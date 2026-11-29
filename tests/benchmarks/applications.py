@@ -39,6 +39,56 @@ async fn main(): Unit {
     await router.serve(listener, Some(shutdown))
 }
 '''
+LYRA_HTTP_WITH_ACCEPTED = '''
+import std.http.{HttpErrorKind, HttpServerOptions, Request, Response, listen}
+import std.io.{readLine}
+
+async fn main(): Unit {
+    val listener = match listen(0, options: HttpServerOptions(capacity: 64, maxRequestsPerConnection: Some(10000))) {
+        Ok(value) => value, Err(error) => throw Exception(error.message()),
+    }
+    val response = Response.bytes(200, "application/json", "{\\"message\\":\\"hello\\",\\"value\\":42}".toBytes())
+    spawn blocking { val _ = readLine(); listener.close() };
+    print(listener.port())
+    while true {
+        match await listener.withAccepted(-1, async (request: Request) => {
+            match await request.respond(response) {
+                Ok(_) => true, Err(error) => throw Exception(error.message()),
+            }
+        }) {
+            Ok(_) => {},
+            Err(error) => {
+                if error.kind == HttpErrorKind.Closed { break }
+                throw Exception(error.message())
+            },
+        }
+    }
+}
+'''
+LYRA_HTTP_ACCEPT = '''
+import std.http.{HttpErrorKind, HttpServerOptions, Response, listen}
+import std.io.{readLine}
+
+async fn main(): Unit {
+    val listener = match listen(0, options: HttpServerOptions(capacity: 64, maxRequestsPerConnection: Some(10000))) {
+        Ok(value) => value, Err(error) => throw Exception(error.message()),
+    }
+    val response = Response.bytes(200, "application/json", "{\\"message\\":\\"hello\\",\\"value\\":42}".toBytes())
+    spawn blocking { val _ = readLine(); listener.close() };
+    print(listener.port())
+    while true {
+        match await listener.accept() {
+            Ok(request) => match await request.respond(response) {
+                Ok(_) => {}, Err(error) => throw Exception(error.message()),
+            },
+            Err(error) => {
+                if error.kind == HttpErrorKind.Closed { break }
+                throw Exception(error.message())
+            },
+        }
+    }
+}
+'''
 GO_HTTP = '''package main
 
 import (
@@ -127,6 +177,34 @@ def memory(process):
             kernel.CloseHandle(handle)
     fields = dict(line.split(':', 1) for line in Path(f'/proc/{process.pid}/status').read_text().splitlines())
     return {'rssBytes': int(fields['VmRSS'].split()[0]) * 1024, 'peakRssBytes': int(fields['VmHWM'].split()[0]) * 1024}
+
+
+def cpu_time_ms(process):
+    if os.name == 'nt':
+        class FileTime(ctypes.Structure):
+            _fields_ = [('low', ctypes.c_ulong), ('high', ctypes.c_ulong)]
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.GetProcessTimes.argtypes = [ctypes.c_void_p, ctypes.POINTER(FileTime), ctypes.POINTER(FileTime),
+                                           ctypes.POINTER(FileTime), ctypes.POINTER(FileTime)]
+        handle = kernel.OpenProcess(0x1000, False, process.pid)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            created, exited, kernel_time, user_time = FileTime(), FileTime(), FileTime(), FileTime()
+            if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                          ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            ticks = lambda value: (value.high << 32) | value.low
+            return (ticks(kernel_time) + ticks(user_time)) / 10000
+        finally:
+            kernel.CloseHandle(handle)
+    stat = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()
+    ticks_per_second = os.sysconf('SC_CLK_TCK')
+    return (int(stat[11]) + int(stat[12])) * 1000 / ticks_per_second
 
 
 @contextmanager
@@ -226,6 +304,8 @@ def main():
     parser.add_argument('--runs', type=positive, default=10)
     parser.add_argument('--http-runs', type=positive, default=5, help='fresh server processes per connection count')
     parser.add_argument('--requests', type=positive, default=1000, help='measured requests per connection')
+    parser.add_argument('--lyra-http-mode', choices=('router', 'with-accepted', 'accept'), default='router',
+                        help='compare Router.serve with scoped or manual listener accept loops')
     parser.add_argument('--connections', nargs='+', type=positive, default=[1, 16, 64])
     parser.add_argument('--warmups', type=positive, default=10)
     parser.add_argument('--functions', type=positive, default=200)
@@ -239,7 +319,7 @@ def main():
               'pythonVersion': platform.python_version(),
               'configuration': {'runs': options.runs, 'httpRuns': options.http_runs, 'requestsPerConnection': options.requests,
                                 'connections': options.connections, 'warmups': options.warmups, 'functions': options.functions,
-                                'gcStats': options.gc_stats},
+                                'gcStats': options.gc_stats, 'lyraHttpMode': options.lyra_http_mode},
               'languages': {}}
     try:
         compiler_image = options.compiler.resolve()
@@ -286,7 +366,9 @@ def main():
                         raise ValueError(f'{language} startup returned an unexpected value: {result.stdout!r} {result.stderr!r}')
                     if index >= options.warmups:
                         startup.append(elapsed)
-                source.write_text(LYRA_HTTP if language == 'lyra' else GO_HTTP, encoding='utf-8')
+                lyra_http = {'router': LYRA_HTTP, 'with-accepted': LYRA_HTTP_WITH_ACCEPTED,
+                             'accept': LYRA_HTTP_ACCEPT}[options.lyra_http_mode]
+                source.write_text(lyra_http if language == 'lyra' else GO_HTTP, encoding='utf-8')
                 http_arguments = [*build, str(http), *([str(source)] if language == 'go' else [])]
                 command(http_arguments, environment, options.timeout)
                 result = {'version': version, 'binaryBytes': executable.stat().st_size, 'httpBinaryBytes': http.stat().st_size,
@@ -299,12 +381,15 @@ def main():
                     for run_index in range(options.http_runs):
                         with server(http, server_environment, options.timeout, gc_profile) as (process, port, shutdown):
                             before = memory(process)
+                            cpu_before = cpu_time_ms(process)
                             try:
                                 load = asyncio.run(http_load(port, connections, options.requests, options.warmups, options.timeout))
                             except (asyncio.IncompleteReadError, ValueError) as error:
                                 raise ValueError(f'{language} HTTP run {run_index + 1}/{options.http_runs} with '
                                                  f'{connections} connections failed: {error}') from error
-                            measurement = {'memoryBefore': before, 'memoryAfter': memory(process), **load}
+                            cpu_ms = cpu_time_ms(process) - cpu_before
+                            measurement = {'memoryBefore': before, 'memoryAfter': memory(process), 'serverCpuMs': cpu_ms,
+                                           'serverCpuCores': cpu_ms / (load['seconds'] * 1000), **load}
                         measurements.append({**measurement, **shutdown})
                     result['http'].append({'connections': connections, 'runs': measurements,
                                            'requestsPerSecond': distribution([item['requestsPerSecond'] for item in measurements])})
