@@ -25,13 +25,14 @@ import std.http.{HttpServerOptions, Request, Response, Router, Shutdown, listen}
 import std.io.{readLine}
 
 async fn main(): Unit {
-    val listener = match listen(0, options: HttpServerOptions(capacity: 64)) {
+    val listener = match listen(0, options: HttpServerOptions(capacity: 64, maxRequestsPerConnection: Some(10000))) {
         Ok(value) => value, Err(error) => throw Exception(error.message()),
     }
     val shutdown = Shutdown()
     val router = Router()
+    val response = Response.bytes(200, "application/json", "{\\"message\\":\\"hello\\",\\"value\\":42}".toBytes())
     router.get("/data", async (request: Request) => {
-        Response.bytes(200, "application/json", "{\\"message\\":\\"hello\\",\\"value\\":42}".toBytes())
+        response
     })
     spawn blocking { val _ = readLine(); shutdown.request() };
     print(listener.port())
@@ -163,28 +164,32 @@ async def http_load(port, connections, requests, warmups, timeout):
     begin = asyncio.Event()
     request = b'GET /data HTTP/1.1\r\nHost: localhost\r\n\r\n'
 
-    async def worker():
+    async def worker(connection_index):
         reader, writer = await asyncio.open_connection('127.0.0.1', port)
         try:
-            async def exchange():
-                writer.write(request)
-                await writer.drain()
-                head = await reader.readuntil(b'\r\n\r\n')
-                fields = head.split(b'\r\n')
-                if fields[0].split()[1] != b'200':
-                    raise ValueError(f'unexpected HTTP response: {head!r}')
-                lengths = [int(field.split(b':', 1)[1]) for field in fields[1:] if field.lower().startswith(b'content-length:')]
-                if lengths != [len(BODY)] or await reader.readexactly(lengths[0]) != BODY:
-                    raise ValueError('HTTP benchmark produced a different response body')
+            async def exchange(request_index):
+                try:
+                    writer.write(request)
+                    await writer.drain()
+                    head = await reader.readuntil(b'\r\n\r\n')
+                    fields = head.split(b'\r\n')
+                    if fields[0].split()[1] != b'200':
+                        raise ValueError(f'unexpected HTTP response: {head!r}')
+                    lengths = [int(field.split(b':', 1)[1]) for field in fields[1:] if field.lower().startswith(b'content-length:')]
+                    if lengths != [len(BODY)] or await reader.readexactly(lengths[0]) != BODY:
+                        raise ValueError('HTTP benchmark produced a different response body')
+                except asyncio.IncompleteReadError as error:
+                    raise ValueError(f'connection {connection_index}, request {request_index}: received '
+                                     f'{error.partial[:160]!r} before EOF') from error
 
-            for _ in range(warmups):
-                await exchange()
+            for request_index in range(warmups):
+                await exchange(request_index + 1)
             await ready.put(True)
             await begin.wait()
             samples = []
-            for _ in range(requests):
+            for request_index in range(requests):
                 start = perf_counter()
-                await exchange()
+                await exchange(warmups + request_index + 1)
                 samples.append((perf_counter() - start) * 1000)
             return samples
         finally:
@@ -192,7 +197,7 @@ async def http_load(port, connections, requests, warmups, timeout):
             await writer.wait_closed()
 
     async with asyncio.timeout(timeout):
-        workers = [asyncio.create_task(worker()) for _ in range(connections)]
+        workers = [asyncio.create_task(worker(index + 1)) for index in range(connections)]
         all_ready = asyncio.create_task(ready.get())
         try:
             for _ in range(connections):
@@ -219,8 +224,8 @@ def main():
     parser.add_argument('compiler', type=Path)
     parser.add_argument('--go', default=shutil.which('go'), help='Go compiler, required for the comparison')
     parser.add_argument('--runs', type=positive, default=10)
-    parser.add_argument('--http-runs', type=positive, default=3, help='fresh server processes per connection count')
-    parser.add_argument('--requests', type=positive, default=200, help='measured requests per connection')
+    parser.add_argument('--http-runs', type=positive, default=5, help='fresh server processes per connection count')
+    parser.add_argument('--requests', type=positive, default=1000, help='measured requests per connection')
     parser.add_argument('--connections', nargs='+', type=positive, default=[1, 16, 64])
     parser.add_argument('--warmups', type=positive, default=10)
     parser.add_argument('--functions', type=positive, default=200)
@@ -228,8 +233,8 @@ def main():
     parser.add_argument('--timeout', type=positive, default=120)
     parser.add_argument('--output', type=Path, help='write the measured JSON report to this file')
     options = parser.parse_args()
-    if not options.go or max(options.connections) > 64 or options.requests + options.warmups > 1000:
-        parser.error('provide --go, 1..64 connections, and at most 1000 total requests per connection')
+    if not options.go or max(options.connections) > 64 or options.requests + options.warmups > 10000:
+        parser.error('provide --go, 1..64 connections, and at most 10000 total requests per connection')
     report = {'platform': platform.platform(), 'machine': platform.machine(), 'cpuCount': os.cpu_count(),
               'pythonVersion': platform.python_version(),
               'configuration': {'runs': options.runs, 'httpRuns': options.http_runs, 'requestsPerConnection': options.requests,
@@ -291,10 +296,14 @@ def main():
                 server_environment = {**environment, 'LYRA_GC_STATS': '1'} if gc_profile else environment
                 for connections in options.connections:
                     measurements = []
-                    for _ in range(options.http_runs):
+                    for run_index in range(options.http_runs):
                         with server(http, server_environment, options.timeout, gc_profile) as (process, port, shutdown):
                             before = memory(process)
-                            load = asyncio.run(http_load(port, connections, options.requests, options.warmups, options.timeout))
+                            try:
+                                load = asyncio.run(http_load(port, connections, options.requests, options.warmups, options.timeout))
+                            except (asyncio.IncompleteReadError, ValueError) as error:
+                                raise ValueError(f'{language} HTTP run {run_index + 1}/{options.http_runs} with '
+                                                 f'{connections} connections failed: {error}') from error
                             measurement = {'memoryBefore': before, 'memoryAfter': memory(process), **load}
                         measurements.append({**measurement, **shutdown})
                     result['http'].append({'connections': connections, 'runs': measurements,

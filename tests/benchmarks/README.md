@@ -12,17 +12,19 @@ python tests/benchmarks/applications.py build/windows-release/bin/lyra.exe --out
 python3 tests/benchmarks/applications.py build/release/bin/lyra --output build/benchmarks/linux-applications.json
 ```
 
-Lyra 和 Go 分别生成本机 Release 应用，以相同的 64 位整数结果核对 CLI；HTTP 应用使用相同的路径、状态码、JSON 正文和 HTTP/1 长连接。两端都限制同时处理的 handler 为 64。负载由同一个 Python asyncio 客户端产生，每条连接顺序发送请求，校验响应状态、长度与正文。
+Lyra 和 Go 分别生成本机 Release 应用，以相同的 64 位整数结果核对 CLI；HTTP 应用使用相同的路径、状态码、JSON 正文和 HTTP/1 长连接。两端都限制同时处理的 handler 为 64。Lyra 复用预先构造的固定响应，避免把每请求 UTF-8 转字节算成服务端成本。负载由同一个 Python asyncio 客户端产生，每条连接顺序发送请求，校验响应状态、长度与正文。
 
 - 构建使用包含 200 个函数的程序，分别记录冷缓存、无修改、函数体修改及再次无修改的耗时。临时 `LYRA_CACHE` 和 `GOCACHE` 相互隔离，Go 冷缓存阶段包含标准库编译。`--functions` 可以扩大输入规模。
 - 启动测量包含创建进程、输出一个已验证结果和退出，以预热后样本报告 p50/p95。默认记录 10 次，`--runs` 可调整。
-- HTTP 默认测 1、16、64 条连接，各启动三个全新的服务进程。每条连接先预热 10 次，再记录 200 次请求。报告各轮吞吐、单请求延迟 p50/p95，以及吞吐的样本分布。
+- HTTP 默认测 1、16、64 条连接，各启动五个全新的服务进程。每条连接先预热 10 次，再记录 1000 次请求。报告各轮吞吐、单请求延迟 p50/p95，以及吞吐的样本分布。可用 `--http-runs`、`--requests`、`--warmups` 调整。
 - 内存记录服务接入负载前后的 RSS 和峰值 RSS。Windows 读取进程 Working Set，Linux 读取 `/proc/<pid>/status`。可执行文件大小单独记录。
 - JSON 报告包含工具版本、编译器 SHA-256、Python 版本、平台和负载参数。脚本正常结束时通过应用的停机入口回收服务。
 
 该负载的并发连接数固定，结果包含 Python 客户端和 loopback 开销。比较时保留同一台机器、相同参数和同一客户端，独立运行各平台基准，保存完整 JSON。需要研究最大吞吐时，应另用独立压测机提高到达率并观察服务端与客户端 CPU。
 
 传入 `--gc-stats` 可以给每轮 Lyra HTTP 样本附上 `gc` 指标，涵盖预热、正式请求及停机。Go 仍按原方式运行。比较两次 Lyra 结果时使用同一开关设定。
+
+要复验 HTTP 吞吐和 GC，可直接使用上述默认 5 轮 / 每连接 1000 请求，并添加 `--gc-stats`；Windows 与 Linux 分开运行，各自在同一台机器、低负载条件下比较两个实现。
 
 ## GC 基准
 
