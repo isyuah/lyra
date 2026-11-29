@@ -17,7 +17,7 @@ Lyra 和 Go 分别生成本机 Release 应用，以相同的 64 位整数结果�
 - 构建使用包含 200 个函数的程序，分别记录冷缓存、无修改、函数体修改及再次无修改的耗时。临时 `LYRA_CACHE` 和 `GOCACHE` 相互隔离，Go 冷缓存阶段包含标准库编译。`--functions` 可以扩大输入规模。
 - 启动测量包含创建进程、输出一个已验证结果和退出，以预热后样本报告 p50/p95。默认记录 10 次，`--runs` 可调整。
 - HTTP 默认测 1、16、64 条连接，各启动五个全新的服务进程。每条连接先预热 10 次，再记录 1000 次请求。报告各轮吞吐、单请求延迟 p50/p95，以及吞吐的样本分布。可用 `--http-runs`、`--requests`、`--warmups` 调整。
-- `--lyra-http-mode with-accepted` 用 `Listener.withAccepted`，`--lyra-http-mode accept` 用手动 `Listener.accept` 循环；二者都绕过 `Router.serve` 并返回同一个固定响应。与默认 `router` 模式对比，可观察路由分派和每请求任务作用域的额外成本；Go 服务保持不变。
+- `--lyra-http-mode with-accepted` 用 `Listener.withAccepted`，`--lyra-http-mode accept` 用手动 `Listener.accept` 循环；二者都绕过 `Router.serve` 并返回同一个固定响应。与默认 `router` 模式对比，可观察路由分派和每请求任务作用域的额外成本；Go 服务保持不变。`--lyra-http-capacity` 可调整 Lyra 的 handler 容量（1..64），默认 64。
 - 内存记录服务接入负载前后的 RSS 和峰值 RSS。Windows 读取进程 Working Set，Linux 读取 `/proc/<pid>/status`。HTTP 样本另记录服务进程 CPU 时间和等效 CPU 核数。可执行文件大小单独记录。
 - JSON 报告包含工具版本、编译器 SHA-256、Python 版本、平台和负载参数。脚本正常结束时通过应用的停机入口回收服务。
 

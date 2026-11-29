@@ -512,6 +512,10 @@ fn preferRoute(current: Route?, candidate: Route): Route? {
     Some(candidate)
 }
 
+async fn cancelOnDisconnect(request: Request, handler: Task<Unit>): Unit {
+    if await request.waitDisconnect() { handler.cancel() }
+}
+
 async fn respond(request: Request, routes: List<Route>): Unit {
     val response = try {
         val method = request.method()
@@ -561,29 +565,22 @@ async fn respond(request: Request, routes: List<Route>): Unit {
     }
 }
 
-async fn cancelOnDisconnect(request: Request, handler: Task<Unit>): Unit {
-    if await request.waitDisconnect() { handler.cancel() }
-}
-
-async fn serveRequest(listener: Listener, routes: List<Route>): Bool {
-    val request = match acceptResult(await lyraHttpAcceptAsync(listener.handle, -1, true, false)) {
-        Ok(value) => value,
-        Err(error) => {
-            if error.kind == HttpErrorKind.Closed { return false }
-            throw Exception(error.message())
-        }
-    }
-    taskGroup {
-        val handler = spawn respond(request, routes)
-        val watcher = spawn cancelOnDisconnect(request, handler)
-        if let Failed(error) = awaitOutcome(handler) { throw error }
-        watcher.cancel()
-    };
-    true
-}
-
 async fn serveSlot(listener: Listener, routes: List<Route>): Unit {
-    while await serveRequest(listener, routes) {}
+    while true {
+        val request = match acceptResult(await lyraHttpAcceptAsync(listener.handle, -1, true, false)) {
+            Ok(value) => value,
+            Err(error) => {
+                if error.kind == HttpErrorKind.Closed { return }
+                throw Exception(error.message())
+            }
+        }
+        taskGroup {
+            val handler = spawn respond(request, routes)
+            val watcher = spawn cancelOnDisconnect(request, handler)
+            if let Failed(error) = awaitOutcome(handler) { throw error }
+            watcher.cancel()
+        };
+    }
 }
 
 async fn drainOnShutdown(listener: Listener, stop: Shutdown, slots: List<Task<Unit>>): Unit {

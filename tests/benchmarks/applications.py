@@ -306,6 +306,8 @@ def main():
     parser.add_argument('--requests', type=positive, default=1000, help='measured requests per connection')
     parser.add_argument('--lyra-http-mode', choices=('router', 'with-accepted', 'accept'), default='router',
                         help='compare Router.serve with scoped or manual listener accept loops')
+    parser.add_argument('--lyra-http-capacity', type=positive, default=64,
+                        help='Lyra HTTP server handler capacity (1..64)')
     parser.add_argument('--connections', nargs='+', type=positive, default=[1, 16, 64])
     parser.add_argument('--warmups', type=positive, default=10)
     parser.add_argument('--functions', type=positive, default=200)
@@ -313,13 +315,14 @@ def main():
     parser.add_argument('--timeout', type=positive, default=120)
     parser.add_argument('--output', type=Path, help='write the measured JSON report to this file')
     options = parser.parse_args()
-    if not options.go or max(options.connections) > 64 or options.requests + options.warmups > 10000:
-        parser.error('provide --go, 1..64 connections, and at most 10000 total requests per connection')
+    if not options.go or max(options.connections) > 64 or options.lyra_http_capacity > 64 or options.requests + options.warmups > 10000:
+        parser.error('provide --go, capacities and connections in 1..64, and at most 10000 total requests per connection')
     report = {'platform': platform.platform(), 'machine': platform.machine(), 'cpuCount': os.cpu_count(),
               'pythonVersion': platform.python_version(),
               'configuration': {'runs': options.runs, 'httpRuns': options.http_runs, 'requestsPerConnection': options.requests,
                                 'connections': options.connections, 'warmups': options.warmups, 'functions': options.functions,
-                                'gcStats': options.gc_stats, 'lyraHttpMode': options.lyra_http_mode},
+                                'gcStats': options.gc_stats, 'lyraHttpMode': options.lyra_http_mode,
+                                'lyraHttpCapacity': options.lyra_http_capacity},
               'languages': {}}
     try:
         compiler_image = options.compiler.resolve()
@@ -368,6 +371,7 @@ def main():
                         startup.append(elapsed)
                 lyra_http = {'router': LYRA_HTTP, 'with-accepted': LYRA_HTTP_WITH_ACCEPTED,
                              'accept': LYRA_HTTP_ACCEPT}[options.lyra_http_mode]
+                lyra_http = lyra_http.replace('capacity: 64', f'capacity: {options.lyra_http_capacity}')
                 source.write_text(lyra_http if language == 'lyra' else GO_HTTP, encoding='utf-8')
                 http_arguments = [*build, str(http), *([str(source)] if language == 'go' else [])]
                 command(http_arguments, environment, options.timeout)

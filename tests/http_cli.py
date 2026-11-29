@@ -249,6 +249,47 @@ async fn main(): Unit {
                 response.begin()
                 self.assertEqual((response.status, response.read()), (200, b"ready"))
 
+    def test_router_cancels_handler_after_disconnect(self):
+        package = self.root / "router-disconnect"
+        (package / "src").mkdir(parents=True)
+        (package / "lyra.json5").write_text("{name:'test/http-router-disconnect',version:'1.0.0'}")
+        (package / "src/main.ly").write_text(HTTP_HELPERS + '''
+import std.http.{Request, Router, Shutdown}
+import std.io.{readLine}
+
+async fn main(): Unit {
+    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 1)))
+    val shutdown = Shutdown()
+    val router = Router()
+    router.get("/hold", async (request: Request) => {
+        defer print("handler cleanup")
+        print("handler started")
+        await sleepMs(30000)
+        Response.text(200, "unexpected")
+    })
+    router.get("/ready", async (request: Request) => { Response.text(200, "ready") })
+    router.get("/stop", async (request: Request) => {
+        shutdown.request()
+        Response.text(200, "stopping")
+    })
+    spawn blocking { val _ = readLine() }
+    print(listener.port())
+    await router.serve(listener, Some(shutdown))
+}
+''', encoding="utf-8")
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile), server(app) as (port, process, output):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as drop:
+                    drop.sendall(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    self.assertEqual(output.line(), b"handler started\n")
+                    reset_on_close(drop)
+                self.assertEqual(output.line(), b"handler cleanup\n")
+                self.assertEqual(exchange(port, "GET", "/ready"), (200, "text/plain", b"ready"))
+                self.assertEqual(exchange(port, "GET", "/stop"), (200, "text/plain", b"stopping"))
+                process.stdin.write(b"stop\n")
+                process.stdin.flush()
+                self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
+
     def test_slow_connections_and_a_busy_worker_do_not_block_ready_requests(self):
         package = self.root / "backpressure"
         (package / "src").mkdir(parents=True)
