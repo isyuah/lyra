@@ -505,34 +505,6 @@ fn allow(methods: List<String>, method: String): Unit {
     methods.add(method)
 }
 
-async fn dispatch(request: Request, routes: List<Route>): Response {
-    val method = request.method()
-    val allowed: List<String> = []
-    var selected: Route? = None
-    var headFallback: Route? = None
-    for route in routes {
-        if lyraHttpRouteMatch(request.handle, route.pattern) {
-            val registered = route.registration.method
-            if method == registered {
-                selected = preferRoute(selected, route)
-            }
-            allow(allowed, registered)
-            if registered == "GET" {
-                allow(allowed, "HEAD")
-                if method == "HEAD" { headFallback = preferRoute(headFallback, route) }
-            }
-        }
-    }
-    if let Some(route) = (if selected == None { headFallback } else { selected }) {
-        lyraHttpRouteBind(request.handle, route.pattern)
-        return await route.registration.handler(request)
-    }
-    if allowed.size == 0 { return Response.text(404, "not found") }
-    var methods = allowed[0]
-    for index in 1..<allowed.size { methods += ", " + allowed[index] }
-    Response.text(405, "method not allowed").withHeader("Allow", methods)
-}
-
 fn preferRoute(current: Route?, candidate: Route): Route? {
     if let Some(previous) = current {
         if !lyraHttpRouteMoreSpecific(candidate.pattern, previous.pattern) { return current }
@@ -541,7 +513,38 @@ fn preferRoute(current: Route?, candidate: Route): Route? {
 }
 
 async fn respond(request: Request, routes: List<Route>): Unit {
-    val response = try { await dispatch(request, routes) } catch {
+    val response = try {
+        val method = request.method()
+        var selected: Route? = None
+        var headFallback: Route? = None
+        for route in routes {
+            if lyraHttpRouteMatch(request.handle, route.pattern) {
+                val registered = route.registration.method
+                if method == registered { selected = preferRoute(selected, route) }
+                if method == "HEAD" && registered == "GET" { headFallback = preferRoute(headFallback, route) }
+            }
+        }
+        val chosen = if selected == None { headFallback } else { selected }
+        if let Some(route) = chosen {
+            lyraHttpRouteBind(request.handle, route.pattern)
+            await route.registration.handler(request)
+        } else {
+            val allowed: List<String> = []
+            for route in routes {
+                if lyraHttpRouteMatch(request.handle, route.pattern) {
+                    val registered = route.registration.method
+                    allow(allowed, registered)
+                    if registered == "GET" { allow(allowed, "HEAD") }
+                }
+            }
+            if allowed.size == 0 { Response.text(404, "not found") }
+            else {
+                var methods = allowed[0]
+                for index in 1..<allowed.size { methods += ", " + allowed[index] }
+                Response.text(405, "method not allowed").withHeader("Allow", methods)
+            }
+        }
+    } catch {
         val _ = writeError("HTTP handler raised an exception\n")
         Response.text(500, "internal server error")
     }
