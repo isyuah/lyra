@@ -162,6 +162,35 @@ fn main(): Unit {
 }
 ''', '')
 
+    def test_filter_map_keeps_order_and_drops_only_outer_none(self):
+        self.run_program('''
+import std.collections.{FrozenListOps, ListOps, filterMap}
+
+fn convert(value: Int): Option<Int?> {
+    if value < 0 { None }
+    else if value == 0 { Some(None) }
+    else { Some(Some(value * 2)) }
+}
+
+fn main(): Unit {
+    val input = [3, -1, 0, 2]
+    var visited = ""
+    val mapped = input.filterMap {
+        visited += "${it},"
+        convert(it)
+    }
+    #assert(visited == "3,-1,0,2,")
+    #assert(mapped.size == 3 && mapped[0] == Some(6) && mapped[1] == None && mapped[2] == Some(4))
+    val frozen = FrozenList(input)
+    val fromFrozen = filterMap(frozen, convert)
+    #assert(fromFrozen.size == 3 && fromFrozen[0] == Some(6) && fromFrozen[1] == None && fromFrozen[2] == Some(4))
+    fromFrozen[0] = None
+    #assert(frozen[0] == 3 && filterMap(input, convert)[0] == Some(6))
+    val empty: List<Int> = []
+    #assert(FrozenList(empty).filterMap { convert(it) }.size == 0)
+}
+''', '')
+
     def test_stable_sorted_by_sum_distinct_and_independent_shallow_keys(self):
         self.run_program('''
 import std.collections.{ListOps}

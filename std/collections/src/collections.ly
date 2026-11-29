@@ -22,6 +22,14 @@ fn filterItems<Items: IndexedItems>(values: Items, predicate: (Items.Item) -> Bo
     output
 }
 
+fn filterMapItems<Items: IndexedItems, R>(values: Items, transform: (Items.Item) -> Option<R>): List<R> {
+    val output: List<R> = []
+    for index in 0..<values.size() {
+        if let Some(mapped) = transform(values.getOrNone(index).unwrap()) { output.add(mapped) }
+    }
+    output
+}
+
 fn foldItems<Items: IndexedItems, R>(values: Items, initial: R, combine: (R, Items.Item) -> R): R {
     var result = initial
     for index in 0..<values.size() { result = combine(result, values.getOrNone(index).unwrap()) }
@@ -89,6 +97,10 @@ pub fn map<T, R>(values: FrozenList<T>, transform: (T) -> R): List<R> { mapItems
 pub fn filter<T>(values: List<T>, predicate: (T) -> Bool): List<T> { filterItems<List<T>>(values, predicate) }
 /// 从只读列表筛出匹配元素，按原顺序放入可写的新列表。
 pub fn filter<T>(values: FrozenList<T>, predicate: (T) -> Bool): List<T> { filterItems<FrozenList<T>>(values, predicate) }
+/// 按输入顺序对每项转换一次，跳过 `None`，把 `Some` 的值放入新列表。
+pub fn filterMap<T, R>(values: List<T>, transform: (T) -> Option<R>): List<R> { filterMapItems<List<T>, R>(values, transform) }
+/// 按输入顺序转换只读列表的每一项，收集 `Some` 的值到新的可写列表。
+pub fn filterMap<T, R>(values: FrozenList<T>, transform: (T) -> Option<R>): List<R> { filterMapItems<FrozenList<T>, R>(values, transform) }
 /// 从 `initial` 开始按输入顺序累积；空列表返回初值，不调用 `combine`。
 pub fn fold<T, R>(values: List<T>, initial: R, combine: (R, T) -> R): R { foldItems<List<T>, R>(values, initial, combine) }
 /// 从左到右归并只读列表；没有元素时返回 `initial`。
@@ -155,6 +167,8 @@ pub extension ListOps<T> for List<T> {
     fn map<R>(transform: (T) -> R): List<R> { map(this, transform) }
     /// 保留满足条件的元素，保持原顺序并返回新列表。
     fn filter(predicate: (T) -> Bool): List<T> { filter(this, predicate) }
+    /// 对每项转换一次，按原顺序收集 `Some` 的值，跳过 `None`。
+    fn filterMap<R>(transform: (T) -> Option<R>): List<R> { filterMap(this, transform) }
     /// 按原顺序累积，空列表返回初值。
     fn fold<R>(initial: R, combine: (R, T) -> R): R { fold(this, initial, combine) }
     /// 是否存在匹配项；遇到第一项就停止。
@@ -171,6 +185,8 @@ pub extension FrozenListOps<T> for FrozenList<T> {
     fn map<R>(transform: (T) -> R): List<R> { map(this, transform) }
     /// 按原顺序收集匹配项，返回新的可写列表。
     fn filter(predicate: (T) -> Bool): List<T> { filter(this, predicate) }
+    /// 按原顺序收集转换结果中的 `Some` 值，返回新的可写列表。
+    fn filterMap<R>(transform: (T) -> Option<R>): List<R> { filterMap(this, transform) }
     /// 按原顺序累积，空列表返回初值。
     fn fold<R>(initial: R, combine: (R, T) -> R): R { fold(this, initial, combine) }
     /// 是否存在匹配项；遇到第一项就停止。
