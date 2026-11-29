@@ -102,7 +102,6 @@ struct Session::Impl {
     ServerOptions options;
     Hooks hooks;
     void* user;
-    std::size_t requestLimit;
     nghttp2_session* session{};
     std::map<int32_t, std::unique_ptr<Stream>> streams;
     std::string_view pendingOutput;
@@ -112,8 +111,7 @@ struct Session::Impl {
     int32_t lastAccepted{};
     bool draining{}, aborted{}, inSend{};
 
-    Impl(const ServerOptions& options, Hooks hooks, void* user) : options(options), hooks(hooks), user(user),
-        requestLimit(options.keepAliveTimeoutMs ? static_cast<std::size_t>(options.maxRequestsPerConnection) : 1) {
+    Impl(const ServerOptions& options, Hooks hooks, void* user) : options(options), hooks(hooks), user(user) {
         nghttp2_session_callbacks* callbacks = nullptr;
         nghttp2_option* settings = nullptr;
         auto result = nghttp2_session_callbacks_new(&callbacks);
@@ -238,6 +236,11 @@ struct Session::Impl {
         submit(nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, lastAccepted, NGHTTP2_NO_ERROR, nullptr, 0));
     }
 
+    bool reachedRequestLimit() const {
+        return options.keepAliveTimeoutMs ? options.maxRequestsPerConnection &&
+            accepted >= static_cast<std::size_t>(options.maxRequestsPerConnection) : accepted >= 1;
+    }
+
     static int beginHeaders(nghttp2_session*, const nghttp2_frame* frame, void* data) {
         auto& self = *static_cast<Impl*>(data);
         const auto id = frame->hd.stream_id;
@@ -250,7 +253,7 @@ struct Session::Impl {
             if (stream) self.failStream(*stream, EPROTO, NGHTTP2_PROTOCOL_ERROR, true);
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
-        if (self.draining || self.accepted >= self.requestLimit ||
+        if (self.draining || self.reachedRequestLimit() ||
             self.streams.size() >= static_cast<std::size_t>(self.options.capacity)) {
             self.submit(nghttp2_submit_rst_stream(self.session, NGHTTP2_FLAG_NONE, id, NGHTTP2_REFUSED_STREAM));
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -464,7 +467,7 @@ int Session::feed(std::string_view bytes) {
     auto consumed = nghttp2_session_mem_recv2(state.session, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     if (consumed < 0) state.failure = nativeStatus(static_cast<int>(consumed));
     else require(static_cast<std::size_t>(consumed) == bytes.size(), "nghttp2 paused an unpausable input callback");
-    if (state.accepted >= state.requestLimit) state.drain();
+    if (state.reachedRequestLimit()) state.drain();
     state.flush();
     return state.failure;
 }

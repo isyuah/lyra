@@ -344,7 +344,7 @@ async fn main(): Unit {
         (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 async fn main(): Unit {
     val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 1, maxBodyBytes: 1048576,
-        maxRequestBytes: 2097152, keepAliveTimeoutMs: 200, maxRequestsPerConnection: 3)))
+        maxRequestBytes: 2097152, keepAliveTimeoutMs: 200, maxRequestsPerConnection: Some(3))))
     print(listener.port())
     val first = requireHttp(await listener.accept(5000))
     #assert(first.target() == "/first" && first.body().size == 200000)
@@ -409,6 +409,37 @@ async fn main(): Unit {
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as connection, connection.makefile('rb') as stream:
                     connection.sendall(b'POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\n\r\n')
                     self.assertEqual(read_response(stream)[0], 413)
+                self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
+
+    def test_default_keep_alive_does_not_limit_requests_per_connection(self):
+        package = self.root / 'unlimited-keep-alive'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json5').write_text("{name:'test/unlimited-keep-alive',version:'1.0.0'}")
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+async fn main(): Unit {
+    val listener = requireHttp(listen(0))
+    print(listener.port())
+    for index in 0..<1001 {
+        val request = requireHttp(await listener.accept(5000))
+        requireHttp(await request.respond(Response.text(200, index.toString())))
+    }
+    await listener.closeAndWait()
+}
+''', encoding='utf-8')
+
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile), server(app) as (port, process, _):
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as connection, connection.makefile('rb') as stream:
+                    for index in range(1001):
+                        connection.sendall(b'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                        status = int(stream.readline().split()[1])
+                        headers = {}
+                        while line := stream.readline().rstrip(b'\r\n'):
+                            name, value = line.split(b':', 1)
+                            headers[name.lower()] = value.strip()
+                        body = stream.read(int(headers[b'content-length']))
+                        self.assertEqual((status, headers[b'connection'], body), (200, b'keep-alive', str(index).encode()))
+                    self.assertEqual(stream.read(1), b'')
                 self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
 
     def test_handler_bounds_failure_does_not_stop_the_server(self):

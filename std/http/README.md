@@ -48,7 +48,7 @@ HTTP/1.1 默认支持 keep-alive，HTTP/1.0 通过 `Connection: keep-alive` 开�
 
 HTTPS 默认通过 ALPN 优先协商 HTTP/2，客户端也可使用 HTTP/1.1。`HttpServerOptions(enableHttp2: false)` 只协商 HTTP/1.1。HTTP/2 同一连接可并发处理多个请求，继续复用 Router、Request 和响应 API。每条连接最多有 `capacity` 个活跃流，整个 listener 最多有 `2 × capacity` 个活跃 HTTP/2 请求，实际运行的 handler 仍受 `capacity` 限制。超过流容量时返回 `REFUSED_STREAM`，客户端可另行重试。
 
-`HttpServerOptions` 的 `maxBodyBytes` 默认 8 MiB，`maxRequestBytes` 默认 16 MiB，分别限制解码后正文和整条请求的传输字节。目标最多 8 KiB，头部最多 100 项且字段名和值合计最多 32 KiB。`keepAliveTimeoutMs` 默认 5000，控制两条请求之间的空闲时间，设为 0 关闭复用。`maxRequestsPerConnection` 默认 1000。同一连接顺序处理请求，管线输入只保留有界读取窗口。
+`HttpServerOptions` 的 `maxBodyBytes` 默认 8 MiB，`maxRequestBytes` 默认 16 MiB，分别限制解码后正文和整条请求的传输字节。目标最多 8 KiB，头部最多 100 项且字段名和值合计最多 32 KiB。`keepAliveTimeoutMs` 默认 5000，控制两条请求之间的空闲时间，设为 0 关闭复用。`maxRequestsPerConnection` 默认 `None`，连接不会因处理过一定数量的请求而主动轮换；设为 `Some(n)` 可在连接处理完 n 个请求后关闭连接，`n` 的范围为 `1..2147483647`。同一连接顺序处理 HTTP/1 请求，管线输入只保留有界读取窗口。
 
 HTTP/2 的大小与截止时间限制分别计入每个流，`maxRequestBytes` 包括该请求的 HEADERS、CONTINUATION 和 DATA 帧。解压后的首部另有 32 KiB 限制，每项计入协议要求的额外 32 字节。达到单连接请求上限或关闭复用时发送 GOAWAY，已接受的请求继续完成。流式上传每流最多缓冲 65535 字节，应用读取后才补回流窗口；暂停某一上传时，其他流仍能推进。
 

@@ -160,8 +160,8 @@ pub struct HttpServerOptions(
     pub val maxRequestBytes: Int = 16777216,
     /// 复用连接在请求间的空闲毫秒数，`0` 禁止复用。
     pub val keepAliveTimeoutMs: Int = 5000,
-    /// 一条连接最多处理的请求数，达上限后不再接受新请求。
-    pub val maxRequestsPerConnection: Int = 1000,
+    /// 可选的单连接请求数上限，范围为 `1..2147483647`；默认不按请求数轮换连接。
+    pub val maxRequestsPerConnection: Int? = None,
     /// 首部就绪后即可处理请求，并通过 `readBody()` 逐块读取正文；默认先缓冲完整正文。
     pub val streamRequestBody: Bool = false,
     /// TLS 监听器用 ALPN 协商 HTTP/2；关闭后仅协商 HTTP/1.1。
@@ -173,7 +173,11 @@ fn serverOptions(options: HttpServerOptions): CPtr {
         None => -1,
         Some(milliseconds) => if milliseconds < 1 { 0 } else { milliseconds },
     }
-    lyraHttpOptions(options.capacity, options.requestTimeoutMs, idle, options.writeTimeoutMs, options.handshakeTimeoutMs, options.graceMs, options.claimTimeoutMs, options.maxBodyBytes, options.maxRequestBytes, options.keepAliveTimeoutMs, options.maxRequestsPerConnection, options.streamRequestBody, options.enableHttp2)
+    val maxRequests = match options.maxRequestsPerConnection {
+        None => 0,
+        Some(requests) => requests,
+    }
+    lyraHttpOptions(options.capacity, options.requestTimeoutMs, idle, options.writeTimeoutMs, options.handshakeTimeoutMs, options.graceMs, options.claimTimeoutMs, options.maxBodyBytes, options.maxRequestBytes, options.keepAliveTimeoutMs, maxRequests, options.streamRequestBody, options.enableHttp2)
 }
 
 fn acceptResult(request: CPtr): Result<Request, HttpError> {

@@ -216,7 +216,7 @@ async fn main(): Int {
         streamRequestBody: true, maxBodyBytes: 1048576, maxRequestBytes: 2097152,
         graceMs: if mode == "grace" { 100 } else { 1000 },
         enableHttp2: mode != "http1", keepAliveTimeoutMs: if mode == "no-keepalive" { 0 } else { 5000 },
-        maxRequestsPerConnection: if mode == "one-request" { 1 } else { 1000 })) {
+        maxRequestsPerConnection: if mode == "one-request" { Some(1) } else if mode == "no-request-limit" { None } else { Some(1000) })) {
         Ok(value) => value, Err(error) => throw Exception(error.message()),
     }
     val shutdown = Shutdown()
@@ -371,6 +371,19 @@ async fn main(): Int {
                                 self.assertEqual(peer.body(streamed), b'0123456789' * 40)
                                 peer.until(lambda: peer.goaway is not None)
                                 self.assertEqual(peer.goaway, (streamed, 0))
+
+                    with running([app, chain, key, 'no-request-limit']) as (process, output):
+                        port = int(output.line())
+                        with contextlib.closing(Http2Peer(port, ca)) as peer:
+                            for _ in range(1001):
+                                healthy = peer.request('/health')
+                                self.assertEqual(peer.body(healthy), b'healthy')
+                            stopped = peer.request('/stop')
+                            self.assertEqual(peer.body(stopped), b'stopping')
+                            peer.until(lambda: peer.goaway is not None)
+                            self.assertEqual(peer.goaway, (stopped, 0))
+                        self.assertEqual(output.line(), b'stopped\n')
+                        self.assertEqual(process.wait(timeout=6), 0)
 
                     for attempt in range(3):
                         with self.subTest(shutdown=attempt), running([app, chain, key]) as (process, output):

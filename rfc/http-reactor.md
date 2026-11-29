@@ -25,7 +25,7 @@
 | `maxBodyBytes` | 8388608 | 解码传输分块后的请求正文上限 |
 | `maxRequestBytes` | 16777216 | 单条请求的请求线、首部、传输分块与正文总上限 |
 | `keepAliveTimeoutMs` | 5000 | 两条请求之间等待首字节的预算，0 关闭连接复用 |
-| `maxRequestsPerConnection` | 1000 | 单条连接最多处理的请求数 |
+| `maxRequestsPerConnection` | `None` | 可选的单条连接请求数上限；`Some(n)`（`1..2147483647`）在处理完 n 个请求后轮换连接 |
 | `streamRequestBody` | `false` | 首部就绪即派发，handler 按需读取正文 |
 | `enableHttp2` | `true` | TLS 通过 ALPN 优先协商 HTTP/2 |
 
@@ -33,7 +33,7 @@
 
 每个 listener 最多同时持有 `2 × capacity` 条普通连接，计入握手、解析、待派发、已发放和关闭中的连接；关闭完成才释放名额。请求按 Reactor 收到就绪通知的顺序派发，不被较早到达的半条请求挡住。额外只有一个限时拒绝槽，尽力回 `503` 与 `Retry-After: 1`（TLS 先握手再加密回复）。拒绝槽也满时暂停接入，等待内核 backlog 与名额释放；没有无限排队或每连接线程。
 
-llhttp 增量解析请求行、首部和正文，检查 UTF-8、`Host` 和 `Expect`。HTTP/1.1 默认复用连接，HTTP/1.0 需要显式 `Connection: keep-alive`。同一连接的请求按顺序执行，最多额外缓存一个 8 KiB 读取窗口的管线数据，其余通过暂停 socket 读取产生背压。达到请求次数上限、客户端要求关闭、半关闭或服务进入停机时，当前响应后关闭连接。空闲连接仍占普通连接名额，到期直接回收。
+llhttp 增量解析请求行、首部和正文，检查 UTF-8、`Host` 和 `Expect`。HTTP/1.1 默认复用连接，HTTP/1.0 需要显式 `Connection: keep-alive`。同一连接的请求按顺序执行，最多额外缓存一个 8 KiB 读取窗口的管线数据，其余通过暂停 socket 读取产生背压。默认不按请求数轮换连接；显式设置 `maxRequestsPerConnection` 后，到达请求数上限、客户端要求关闭、半关闭或服务进入停机时，当前响应后关闭连接。空闲连接仍占普通连接名额，到期直接回收。
 
 每条请求都有独立的 `Request` 对象，物理连接由独立的 Session 管理。完成响应后，旧 Request 的缓冲正文、首部与路由绑定仍可读取，旧对象的关闭、流式读取和写入无法操作下一条请求。声明超过正文限制的 `Content-Length` 在首部完成后即拒绝。拒绝时先写出错误并关闭写侧，再限时消费剩余输入，减少未读上传数据导致的 TCP reset。
 
@@ -60,7 +60,7 @@ TLS ALPN 默认依次提供 `h2`、`http/1.1`，禁用 `enableHttp2` 时只提�
 - 输出每次最多暴露 16 KiB，等待该分块对应的 TLS 密文 `uv_write` 回调完成后才确认消费。每流同时只允许一个挂起写入；完成信号取走后才接受下一块。传输背压、连接窗口和流窗口共同约束输出。
 - 请求截止时间在对端 END_STREAM 后停止，尚未消费的已接收正文仍可读取。网络空闲计时只在等待读取时生效，写入和认领分别计时。新连接等待首个请求使用请求预算，流之间的空闲使用 `keepAliveTimeoutMs`。流超时重置所属流；物理传输写入超时关闭连接并收尾所有流。
 - 取消 handler、请求或 writer 发送所属流的 RST_STREAM，完成该流的原生等待后再释放 roots。提前响应完整发送后用 `RST_STREAM(NO_ERROR)` 停止剩余上传。旧 Request 无法操作其他流。物理连接关闭时先终止所有流并完成原生等待，再释放 TLS 和连接句柄。
-- 优雅停机发送带最后已接受流 ID 的 GOAWAY，停止接受新流，取消未认领流，让已认领流在宽限期内完成。收到对端 GOAWAY 同样收尾。达到 `maxRequestsPerConnection` 或 `keepAliveTimeoutMs == 0` 时发送 GOAWAY，后者每连接只接受第一个请求。
+- 优雅停机发送带最后已接受流 ID 的 GOAWAY，停止接受新流，取消未认领流，让已认领流在宽限期内完成。收到对端 GOAWAY 同样收尾。显式达到 `maxRequestsPerConnection` 或 `keepAliveTimeoutMs == 0` 时发送 GOAWAY；后者每连接只接受第一个请求。
 - 正常结束先确认 GOAWAY 和应用响应已写入传输，再发送 TLS `close_notify` 并关闭 TCP 写侧。读侧继续在 Reactor 上排空最后到达的控制帧密文，直到 EOF、1 秒或收到 64 KiB，避免因未读入站数据导致 TCP reset 丢失已发尾帧。强制关闭和宽限期到期不等待这段自然收尾。
 
 协议引擎只由所属 Reactor 调用。创建回调在 nghttp2 调用栈中分配 Request 与所属状态；返回空指针表示拒绝该流。其他回调在 nghttp2 返回后登记就绪、进度或关闭事件，随后由 Reactor 完成 Task。关闭事件优先于同批进度事件，引擎在关闭通知后释放自身 Request root。每次输出视图在确认消费前保持有效，确认后才可继续生成输出。

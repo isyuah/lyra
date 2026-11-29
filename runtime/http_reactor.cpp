@@ -745,7 +745,7 @@ void Connection::startResponse(Operation& operation) {
     const bool stream = operation.kind == OperationKind::StartStream;
     const bool chunked = stream && !request->http10;
     const bool persistent = !unread && request->keepAlive && (!stream || chunked) && session.endpoint->options.keepAliveTimeoutMs != 0 &&
-        completedRequests + 1 < static_cast<std::size_t>(session.endpoint->options.maxRequestsPerConnection) &&
+        (!session.endpoint->options.maxRequestsPerConnection || completedRequests + 1 < static_cast<std::size_t>(session.endpoint->options.maxRequestsPerConnection)) &&
         session.endpoint->requested.load() == Stop::Open && !tcpEof;
     if (auto status = formatResponse(responseHead, operation.argument, operation.mediaType, operation.body, *operation.headers, persistent, chunked, stream)) {
         finish(operation, status);
@@ -1592,7 +1592,8 @@ bool validOptions(const ServerOptions& options) {
         (options.idleReadTimeoutMs == -1 || positive(options.idleReadTimeoutMs)) && positive(options.writeTimeoutMs) &&
         positive(options.handshakeTimeoutMs) && options.graceMs >= 0 && options.graceMs <= INT_MAX && positive(options.claimTimeoutMs) &&
         positive(options.maxBodyBytes) && positive(options.maxRequestBytes) && options.maxRequestBytes >= options.maxBodyBytes &&
-        options.keepAliveTimeoutMs >= 0 && options.keepAliveTimeoutMs <= INT_MAX && positive(options.maxRequestsPerConnection);
+        options.keepAliveTimeoutMs >= 0 && options.keepAliveTimeoutMs <= INT_MAX && options.maxRequestsPerConnection >= 0 &&
+        (options.maxRequestsPerConnection == 0 || positive(options.maxRequestsPerConnection));
 }
 
 }
