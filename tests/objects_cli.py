@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -102,6 +103,29 @@ fn main(): Unit {
 
     def test_heap_roots_strings_and_inline_data(self):
         self.run_source(GC_FIXTURE.read_text(encoding="utf-8"), "持有\nA\0B\n1\n2\n".encode())
+
+    def test_gc_profile_is_opt_in_and_reports_collection_pauses(self):
+        self.main.write_text(GC_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+        app = executable(self.package / "profile")
+        built = subprocess.run([COMPILER, "build", self.package, "--release", "-o", app], capture_output=True, timeout=30)
+        self.assertEqual(built.returncode, 0, built.stderr.decode())
+        env = {key: value for key, value in os.environ.items() if key != "LYRA_GC_STATS"}
+        plain = subprocess.run([app], env=env, capture_output=True, timeout=20)
+        self.assertEqual((plain.returncode, plain.stderr), (0, b""))
+
+        profiled = subprocess.run([app], env={**env, "LYRA_GC_STATS": "1"}, capture_output=True, timeout=20)
+        self.assertEqual((profiled.returncode, profiled.stdout), (0, plain.stdout))
+        line, = profiled.stderr.splitlines()
+        self.assertTrue(line.startswith(b"LYRA_GC_STATS "), line)
+        stats = json.loads(line.split(b" ", 1)[1])
+        self.assertGreater(stats["allocatedBytes"], 0)
+        self.assertGreater(stats["collections"], 0)
+        pauses = stats["pauseNs"]
+        self.assertGreater(pauses["samples"], 0)
+        self.assertLessEqual(pauses["samples"], pauses["count"])
+        self.assertLessEqual(pauses["p50"], pauses["p95"])
+        self.assertLessEqual(pauses["p95"], pauses["p99"])
+        self.assertLessEqual(pauses["p99"], pauses["max"])
 
     def test_reference_parameters_keep_slots_and_value_arguments_keep_snapshots(self):
         (self.package / 'lyra.json5').write_text('''{

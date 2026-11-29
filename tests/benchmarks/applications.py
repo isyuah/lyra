@@ -16,6 +16,8 @@ import tempfile
 from threading import Thread
 from time import perf_counter
 
+from managed_gc import read_gc_profile
+
 
 BODY = b'{"message":"hello","value":42}'
 LYRA_HTTP = '''
@@ -127,7 +129,7 @@ def memory(process):
 
 
 @contextmanager
-def server(executable, environment, timeout):
+def server(executable, environment, timeout, gc_profile):
     with subprocess.Popen([executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           env=environment) as process:
         lines = Queue()
@@ -140,12 +142,15 @@ def server(executable, environment, timeout):
                 raise TimeoutError('HTTP server did not report its listening port') from error
             if not line:
                 raise ValueError(f'HTTP server exited before listening: {process.stderr.read().decode(errors="replace")}')
-            yield process, int(line)
+            shutdown = {}
+            yield process, int(line), shutdown
             process.stdin.write(b'stop\n')
             process.stdin.flush()
             _, error = process.communicate(timeout=timeout)
-            if process.returncode or error:
+            if process.returncode or (error and not gc_profile):
                 raise ValueError(f'HTTP server shutdown failed: {process.returncode}: {error.decode(errors="replace")}')
+            if gc_profile:
+                shutdown['gc'] = read_gc_profile(error)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -219,6 +224,7 @@ def main():
     parser.add_argument('--connections', nargs='+', type=positive, default=[1, 16, 64])
     parser.add_argument('--warmups', type=positive, default=10)
     parser.add_argument('--functions', type=positive, default=200)
+    parser.add_argument('--gc-stats', action='store_true', help='collect GC metrics from each Lyra HTTP server')
     parser.add_argument('--timeout', type=positive, default=120)
     parser.add_argument('--output', type=Path, help='write the measured JSON report to this file')
     options = parser.parse_args()
@@ -227,7 +233,8 @@ def main():
     report = {'platform': platform.platform(), 'machine': platform.machine(), 'cpuCount': os.cpu_count(),
               'pythonVersion': platform.python_version(),
               'configuration': {'runs': options.runs, 'httpRuns': options.http_runs, 'requestsPerConnection': options.requests,
-                                'connections': options.connections, 'warmups': options.warmups, 'functions': options.functions},
+                                'connections': options.connections, 'warmups': options.warmups, 'functions': options.functions,
+                                'gcStats': options.gc_stats},
               'languages': {}}
     try:
         compiler_image = options.compiler.resolve()
@@ -240,6 +247,7 @@ def main():
             suffix = '.exe' if os.name == 'nt' else ''
             environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache'), 'GOCACHE': str(root / 'go-cache'),
                            'GOPROXY': 'off', 'GOTOOLCHAIN': 'local', 'CGO_ENABLED': '0'}
+            environment.pop('LYRA_GC_STATS', None)
             for language in ('lyra', 'go'):
                 package = root / language
                 package.mkdir()
@@ -279,13 +287,16 @@ def main():
                 result = {'version': version, 'binaryBytes': executable.stat().st_size, 'httpBinaryBytes': http.stat().st_size,
                           'buildMs': {'cold': cold, 'unchanged': unchanged, 'bodyEdit': changed, 'unchangedAfterEdit': restored},
                           'startupMs': distribution(startup), 'http': []}
+                gc_profile = language == 'lyra' and options.gc_stats
+                server_environment = {**environment, 'LYRA_GC_STATS': '1'} if gc_profile else environment
                 for connections in options.connections:
                     measurements = []
                     for _ in range(options.http_runs):
-                        with server(http, environment, options.timeout) as (process, port):
+                        with server(http, server_environment, options.timeout, gc_profile) as (process, port, shutdown):
                             before = memory(process)
                             load = asyncio.run(http_load(port, connections, options.requests, options.warmups, options.timeout))
-                            measurements.append({'memoryBefore': before, 'memoryAfter': memory(process), **load})
+                            measurement = {'memoryBefore': before, 'memoryAfter': memory(process), **load}
+                        measurements.append({**measurement, **shutdown})
                     result['http'].append({'connections': connections, 'runs': measurements,
                                            'requestsPerSecond': distribution([item['requestsPerSecond'] for item in measurements])})
                 report['languages'][language] = result

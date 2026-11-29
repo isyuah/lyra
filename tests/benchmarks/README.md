@@ -22,6 +22,29 @@ Lyra 和 Go 分别生成本机 Release 应用，以相同的 64 位整数结果�
 
 该负载的并发连接数固定，结果包含 Python 客户端和 loopback 开销。比较时保留同一台机器、相同参数和同一客户端，独立运行各平台基准，保存完整 JSON。需要研究最大吞吐时，应另用独立压测机提高到达率并观察服务端与客户端 CPU。
 
+传入 `--gc-stats` 可以给每轮 Lyra HTTP 样本附上 `gc` 指标，涵盖预热、正式请求及停机。Go 仍按原方式运行。比较两次 Lyra 结果时使用同一开关设定。
+
+## GC 基准
+
+```powershell
+python tests/benchmarks/managed_gc.py build/windows-release/bin/lyra.exe --output build/benchmarks/windows-gc.json
+```
+
+```sh
+python3 tests/benchmarks/managed_gc.py build/release/bin/lyra --output build/benchmarks/linux-gc.json
+```
+
+脚本用包含 GC 观测的 SDK 编译一次 Release 应用，之后每轮从新进程运行。不需要 Go。每轮都核对整数求和结果，构建时间不计入，墙钟时间含进程启动与输出。结果保留每一轮原始数据、平台、版本和应用 SHA-256，不设固定性能门槛。
+
+- `lists`：反复构造、读取并丢弃 `List<Int>`，默认 400 批，每批 4096 个整数。用 `--list-batches` 和 `--list-size` 调节。
+- `tasks`：每批启动一组 Task，每个 Task 持有一个在挂起后才读取的对象。收到所有 Task 的就绪信号后才放行，不依赖睡眠。默认 5 批，每批 2000 个 Task；用 `--task-batches` 和 `--tasks-per-batch` 调节。
+
+也可以直接给编译好的 Lyra 应用设置 `LYRA_GC_STATS=1`。应用用到 GC 时，会在正常退出时向 stderr 写一行以 `LYRA_GC_STATS ` 开头的 JSON；未开启时不采样。这个开关不主动触发收集，也不改变收集策略。
+
+- `allocatedBytes` 是 BDWGC 的累计分配字节数；`heapBytes` 和 `heapFreeBytes` 是退出时的 GC 堆快照，不含已归还给系统的页。`heapFreeBytes` 是空闲字节的下界，不用两者相减当作精确存活对象大小。
+- `collections` 是初始化后的收集周期数。`pauseNs` 单独统计从开始暂停线程到恢复线程的窗口，记总耗时、最长停顿以及最近至多 4096 窗口的 p50/p95/p99。没有停顿时样本数为 0。
+- `peakRssBytes` 是整个应用进程的峰值常驻内存（Windows 为峰值 Working Set），与 GC 堆快照是不同指标。
+
 ## 多包 LSP
 
 ```powershell

@@ -2,7 +2,9 @@
 
 #define GC_THREADS
 #include <gc/gc.h>
+#include <algorithm>
 #include <atomic>
+#include <inttypes.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,17 +36,75 @@ namespace {
 uv_once_t initialization = UV_ONCE_INIT;
 thread_local unsigned cancellationShields;
 
-void initialize() {
-    GC_INIT();
-    GC_allow_register_threads();
-}
-
 void *requireMemory(void *memory) {
     if (!memory) {
         fputs("Lyra runtime: managed allocation failed\n", stderr);
         abort();
     }
     return memory;
+}
+
+constexpr size_t pauseCapacity = 4096;
+struct GcProfile {
+    GC_word initialCollection;
+    uint64_t pauseStart;
+    uint64_t totalPause;
+    uint64_t maxPause;
+    size_t pauses;
+    uint64_t samples[pauseCapacity];
+};
+GcProfile *profile;
+
+void GC_CALLBACK recordGcEvent(GC_EventType event) {
+    if (event == GC_EVENT_PRE_STOP_WORLD) {
+        profile->pauseStart = uv_hrtime();
+    } else if (event == GC_EVENT_POST_START_WORLD) {
+        auto elapsed = uv_hrtime() - profile->pauseStart;
+        profile->samples[profile->pauses++ % pauseCapacity] = elapsed;
+        profile->totalPause += elapsed;
+        profile->maxPause = std::max(profile->maxPause, elapsed);
+    }
+}
+
+void reportGcProfile() {
+    GC_set_on_collection_event(nullptr);
+    GC_prof_stats_s heap;
+    GC_get_prof_stats(&heap, sizeof(heap));
+    auto count = std::min(profile->pauses, pauseCapacity);
+    std::sort(profile->samples, profile->samples + count);
+    auto percentile = [count](size_t percent) -> uint64_t {
+        return count ? profile->samples[(count * percent + 99) / 100 - 1] : 0;
+    };
+    uv_rusage_t usage;
+    char peakRss[32] = "null";
+    if (uv_getrusage(&usage) == 0) snprintf(peakRss, sizeof(peakRss), "%" PRIu64, usage.ru_maxrss * 1024);
+    fprintf(stderr, "LYRA_GC_STATS {\"allocatedBytes\":%" PRIu64 ",\"heapBytes\":%" PRIu64
+        ",\"heapFreeBytes\":%" PRIu64 ",\"collections\":%" PRIu64 ",\"peakRssBytes\":%s"
+        ",\"pauseNs\":{\"count\":%zu,\"samples\":%zu,\"total\":%" PRIu64
+        ",\"max\":%" PRIu64 ",\"p50\":%" PRIu64 ",\"p95\":%" PRIu64 ",\"p99\":%" PRIu64 "}}\n",
+        static_cast<uint64_t>(heap.allocd_bytes_before_gc + heap.bytes_allocd_since_gc),
+        static_cast<uint64_t>(heap.heapsize_full - heap.unmapped_bytes),
+        static_cast<uint64_t>(heap.free_bytes_full - heap.unmapped_bytes),
+        static_cast<uint64_t>(heap.gc_no - profile->initialCollection), peakRss,
+        profile->pauses, count, profile->totalPause, profile->maxPause, percentile(50), percentile(95), percentile(99));
+    free(profile);
+}
+
+void initialize() {
+    GC_INIT();
+    GC_allow_register_threads();
+    if (auto *enabled = getenv("LYRA_GC_STATS"); enabled && std::string_view(enabled) == "1") {
+        profile = ::new (requireMemory(malloc(sizeof(GcProfile)))) GcProfile{};
+        GC_prof_stats_s heap;
+        GC_get_prof_stats(&heap, sizeof(heap));
+        profile->initialCollection = heap.gc_no;
+        if (atexit(reportGcProfile) != 0) {
+            fputs("Lyra runtime: could not register GC profile reporting\n", stderr);
+            abort();
+        }
+        uv_hrtime();
+        GC_set_on_collection_event(recordGcEvent);
+    }
 }
 
 }
