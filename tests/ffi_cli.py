@@ -112,9 +112,12 @@ class Ffi(unittest.TestCase):
         source.write_text(text, encoding='utf-8')
         return c_archive(source, self.root / 'ffiFixture', '-O2', '-Wall', '-Wextra', '-Werror', *flags)
 
-    def build_and_run(self, source, archive, expected):
+    def build_and_run(self, source, archive, expected, debug_symbols=False):
         self.main.write_text(source, encoding='utf-8')
-        for mode in ([], ['--release']):
+        modes = [[], ['--release']]
+        if debug_symbols:
+            modes.append(['--release', '--debug-info'])
+        for mode in modes:
             with self.subTest(mode=mode):
                 app = executable(self.root / 'app')
                 self.command('build', self.root, *mode, '--link', archive, '-o', app)
@@ -191,7 +194,35 @@ fn main(): Unit {
         print(callback.function().isNull()); print(callback.context().isNull())
     }
 }''',
-            archive, ['saved capture', '31', 'saved capture', '42', '-9', 'saved capture:0', 'true', 'notification', 'true', 'true'])
+            archive, ['saved capture', '31', 'saved capture', '42', '-9', 'saved capture:0', 'true', 'notification', 'true', 'true'],
+            debug_symbols=True)
+
+    def test_borrowed_native_buffers_stay_live_during_reentrant_collection(self):
+        archive = self.archive('''#include <lyra/string.h>
+#include <stdint.h>
+#include <string.h>
+
+int64_t ffiBorrow(const LyraString *text, const LyraBytes *bytes, void *function, void *context) {
+    LyraStringView label = lyraStringView(text);
+    LyraBytesView data = lyraBytesView(bytes);
+    ((void (*)(void *))function)(context);
+    return label.size == 7 && memcmp(label.data, "label 7", 7) == 0 &&
+           data.size == 2 && data.data[0] == 0 && data.data[1] == 255;
+}
+''', '-I', str(Path(__file__).resolve().parent.parent / 'include'))
+        self.build_and_run('''extern fn ffiBorrow(text: String, bytes: Bytes, function: CPtr, context: CPtr): Int;
+fn main(): Unit {
+    unsafe {
+        val notify = CCallback.register((): Unit => {
+            gcCollect()
+            val replacements: List<String> = []
+            for index in 0..<128 { replacements.add("other " + index.toString()) }
+            gcCollect()
+        })
+        defer notify.close()
+        print(ffiBorrow("label " + 7.toString(), Bytes.fromHex("00ff").unwrap(), notify.function(), notify.context()))
+    }
+}''', archive, ['1'], debug_symbols=True)
 
     def test_unsafe_boundary_and_callback_signature_errors(self):
         cases = [

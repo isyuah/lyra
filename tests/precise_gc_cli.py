@@ -24,6 +24,13 @@ fn churn(): Int {
     total
 }
 
+async fn waitForCancellation(ready: Channel<Unit>, gate: Channel<Unit>): Unit {
+    val kept = Cell(None, "cancelled")
+    defer print(kept.text)
+    await ready.send({})
+    await gate.receive();
+}
+
 async fn main(): Unit {
     val holder = Cell(None, "parent")
     val list = [holder]
@@ -50,6 +57,13 @@ async fn main(): Unit {
     print((await native).text)
     gcCollect()
     print(list[1].text)
+    val ready = Channel<Unit>(0)
+    val gate = Channel<Unit>(0)
+    val child = spawn waitForCancellation(ready, gate)
+    await ready.receive();
+    gcCollect()
+    child.cancel()
+    match awaitOutcome(child) { Cancelled(_) => {}, _ => throw Exception("expected cancellation") }
 }
 '''
 
@@ -71,11 +85,11 @@ class PreciseGc(unittest.TestCase):
                     self.assertEqual(built.returncode, 0, built.stderr)
                     run = subprocess.run([app], env=environment, capture_output=True, text=True, encoding='utf-8', timeout=25)
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertEqual(run.stdout.splitlines(), ['5010', '5010', 'parallel', 'parallel', 'blocking', 'list', 'child'])
+                    self.assertEqual(run.stdout.splitlines(), ['5010', '5010', 'parallel', 'parallel', 'blocking', 'list', 'cancelled', 'child'])
                     stats_line, = run.stderr.splitlines()
                     self.assertTrue(stats_line.startswith('LYRA_GC_STATS '), stats_line)
                     stats = json.loads(stats_line.removeprefix('LYRA_GC_STATS '))
-                    self.assertGreaterEqual(stats['majorCollections'], 3)
+                    self.assertGreaterEqual(stats['majorCollections'], 4)
                     self.assertGreater(stats['minorCollections'], 1)
                     self.assertGreater(stats['promotedBytes'], 0)
                     self.assertGreater(stats['reclaimedBytes'], 4096)
