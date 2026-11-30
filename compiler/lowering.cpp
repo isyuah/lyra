@@ -781,6 +781,7 @@ struct Emitter {
     std::vector<Handler> handlers{};
     std::vector<Value> caught{};
     NativeGcValues gc{};
+    std::map<ExprId, Value> savedOperands{};
 
     Label label(const char* name) { return llvm::BasicBlock::Create(module.getContext(), name, native); }
     bool live() const { return builder.GetInsertBlock() != nullptr; }
@@ -1803,6 +1804,46 @@ struct Emitter {
         return pointer;
     }
 
+    Value loadPlace(const Place& place, Type type) {
+        auto* pointer = materialize(place);
+        auto* storage = layouts.native(builder, type);
+        return track(layouts.workers && place.shared ? sharedRead(builder, storage, pointer) : builder.CreateLoad(storage, pointer), type);
+    }
+
+    void storePlace(const Place& place, Value value) {
+        if (place.list) {
+            if (!place.fields.empty()) {
+                auto latest = listItem(place.list, place.index, place.site);
+                std::vector<unsigned> path;
+                for (const auto& field : place.fields) path.push_back(field.second);
+                auto* previous = track(builder.CreateLoad(layouts.native(builder, place.element), latest), place.element);
+                value = builder.CreateInsertValue(previous, value, path);
+            }
+            NativeLists{builder, &gc}.set(place.list, place.index, value, layouts.gcShape(builder, place.element), layouts.typeToken(builder, boundsError), errorSlot);
+            guardSlot(place.site);
+        } else if (layouts.workers && place.shared) sharedWrite(builder, value, materialize(place));
+        else builder.CreateStore(value, materialize(place));
+    }
+
+    Value emitAssignment(const CheckedAssignment& assignment) {
+        std::optional<Place> place;
+        if (assignment.place) {
+            place = address(*assignment.place);
+            if (!live()) return unit();
+            savedOperands[*assignment.snapshot] = loadPlace(*place, rawType(*assignment.place));
+        }
+        for (auto [input, slot] : assignment.inputs) {
+            auto value = emit(input);
+            if (!live()) return unit();
+            savedOperands[slot] = value;
+        }
+        auto value = emit(assignment.result);
+        if (live() && place) storePlace(*place, value);
+        return unit();
+    }
+
+    Value emitNode(ExprId id, SavedOperand) { return savedOperands.at(id); }
+
     bool directlyAddressable(ExprId id) const {
         const auto& info = fn.expressions[id];
         if (info.sourceType || info.narrowed || info.constantRef || info.callableType || info.callee != Callee::Function) return false;
@@ -2431,7 +2472,8 @@ struct Emitter {
         return arithmetic(Op::Sub, llvm::Constant::getNullValue(value->getType()), value, type, unary.site);
     }
 
-    Value emitNode(ExprId, const Binary& binary) {
+    Value emitNode(ExprId id, const Binary& binary) {
+        if (auto plan = fn.operatorAssignments.find(id); plan != fn.operatorAssignments.end()) return emitAssignment(plan->second);
         auto op = binary.op;
         if (op == Op::Eq || op == Op::Ne) {
             bool emptyLeft = std::holds_alternative<EmptyOption>(fn.syntax.expressions[binary.left].node);
@@ -2448,31 +2490,13 @@ struct Emitter {
             auto place = address(binary.left);
             if (!live()) return unit();
             auto type = fn.expressions[binary.left].type;
-            auto shared = layouts.workers && place.shared;
-            Value left = nullptr;
-            if (op != Op::Set) {
-                auto* pointer = materialize(place);
-                auto* storage = layouts.native(builder, type);
-                left = track(shared ? sharedRead(builder, storage, pointer) : builder.CreateLoad(storage, pointer), type);
-            }
+            auto left = op != Op::Set ? loadPlace(place, type) : nullptr;
             auto right = emit(binary.right);
             if (!live()) return unit();
             if (op != Op::Set) {
                 right = type == Type::String || type == Type::Bytes ? concatenate(left, right) : arithmetic(compoundOperator(op), left, right, type, binary.site);
             }
-            if (place.list) {
-                NativeLists lists{builder, &gc};
-                if (!place.fields.empty()) {
-                    auto latest = listItem(place.list, place.index, place.site);
-                    std::vector<unsigned> path;
-                    for (const auto& field : place.fields) path.push_back(field.second);
-                    auto* previous = track(builder.CreateLoad(layouts.native(builder, place.element), latest), place.element);
-                    right = builder.CreateInsertValue(previous, right, path);
-                }
-                lists.set(place.list, place.index, right, layouts.gcShape(builder, place.element), layouts.typeToken(builder, boundsError), errorSlot);
-                guardSlot(place.site);
-            } else if (shared) sharedWrite(builder, right, materialize(place));
-            else builder.CreateStore(right, materialize(place));
+            storePlace(place, right);
             return unit();
         }
         auto left = emit(binary.left);

@@ -72,6 +72,76 @@ pub operator *(left: Int, right: Amount): Amount { Amount(left * right.cents) }
         self.main(imports + 'operator *(left: Int, right: Amount): Int { left }\nfn main(): Unit {}')
         self.reject('LYT0019', 2)
 
+    def test_index_assignment_uses_a_single_receiver_and_index(self):
+        self.main('''class Table(var value: Int) {
+    fn operator [](index: Int): Int { print("get"); value + index }
+    fn operator []=(index: Int, item: Int): Unit { print("set"); this.value = item - index }
+}
+fn receiver(input: Table): Table { print("receiver"); input }
+fn offset(): Int { print("index"); 1 }
+fn rhs(): Int { print("rhs"); 3 }
+fn fail(): Int { print("throw"); throw Exception("fail") }
+fn main(): Unit {
+    val table = Table(0)
+    receiver(table)[offset()] = rhs()
+    receiver(table)[offset()] += rhs()
+    try { receiver(table)[offset()] += fail() } catch { print("caught") }
+    print(table.value)
+}
+''')
+        self.runBoth('receiver', 'index', 'rhs', 'set', 'receiver', 'index', 'get', 'rhs', 'set',
+                     'receiver', 'index', 'get', 'throw', 'caught', '5')
+
+    def test_value_setter_writes_back_and_compound_works_in_constants(self):
+        definition = '''struct Matrix(val item: Int) {
+    fn operator [](offset: Int): Int { item + offset }
+    fn operator []=(offset: Int, value: Int): Self { Matrix(value - offset) }
+    fn operator +(other: Self): Self { Matrix(item + other.item) }
+}
+'''
+        self.main(definition + '''fn update(): Int {
+    var matrix = Matrix(1)
+    matrix[2] += 4
+    matrix += Matrix(9)
+    matrix.item
+}
+const result: Int = update()
+fn offset(): Int { print("outer index"); 0 }
+fn main(): Unit {
+    val matrices = [Matrix(7)]
+    matrices[offset()][1] += 6
+    print(matrices[0].item)
+    print(result)
+}
+''')
+        self.runBoth('outer index', '13', '14')
+        self.main(definition + 'fn main(): Unit { val matrix = Matrix(0); matrix[0] = 1 }')
+        self.reject('LYT0004', 6)
+
+    def test_call_operator_binds_named_default_and_spread_arguments(self):
+        self.main('''struct Calculator(val base: Int)
+operator ()(owner: Calculator, factor: Int = 1, values: Int...): Int {
+    var sum = owner.base * factor
+    for value in values { sum += value }
+    sum
+}
+struct Wrapper(val compute: Calculator)
+struct Mapper(val value: Int) {
+    fn operator ()(function: (Int) -> Int): Int { function(value) }
+}
+fn receiver(): Calculator { print("receiver"); Calculator(10) }
+fn main(): Unit {
+    val calculator = Calculator(4)
+    print(calculator())
+    print(calculator(factor: 2))
+    print(receiver()(3, ...[1, 2]))
+    print(Wrapper(calculator).compute(2, ...[6]))
+    val mapper = Mapper(5)
+    print(mapper { it * 5 })
+}
+''')
+        self.runBoth('4', '8', 'receiver', '33', '14', '25')
+
 
 if __name__ == '__main__':
     unittest.main()

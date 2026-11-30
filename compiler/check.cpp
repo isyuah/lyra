@@ -476,6 +476,7 @@ Function defaultFunction(const Function& original, std::size_t slot) {
     syntax.body = *parameter.defaultValue;
     syntax.result = parameter.type;
     syntax.throwsTypes.clear();
+    syntax.operation.reset();
     syntax.owner.reset();
     syntax.isAsync = false;
     syntax.initializer = false;
@@ -1836,12 +1837,20 @@ struct Checker {
     std::size_t indexedReferences{};
     std::size_t indexedLocals{};
     std::vector<bool>* observedExpressions{};
+    struct AssignmentExpressions {
+        std::optional<ExprId> calculation, setter;
+        ExprId previous{}, receiver{}, offset{}, getter{}, updated{};
+    };
+    std::map<ExprId, AssignmentExpressions> assignmentExpressions{};
+    std::map<ExprId, ExprId> invocationValues{};
 
     Checker trial(CheckedFunction& body) const {
         Checker trial{body, source, module, symbols, scopes, variables, loops, workers,
             catchOwners, lambdaHints, receiverSlot, implicitReceivers, true, inferredReturn,
             present, unsafeDepth, collectingTail, reachable};
         if (editor && editor->probe) trial.editor = editor;
+        trial.assignmentExpressions = assignmentExpressions;
+        trial.invocationValues = invocationValues;
         return trial;
     }
 
@@ -2011,6 +2020,44 @@ struct Checker {
         fn.expressions.resize(fn.syntax.expressions.size());
     }
 
+    void prepareOperatorExpressions() {
+        if (symbols.operators.empty()) return;
+        auto append = [&](Span site, auto node) {
+            auto id = fn.syntax.expressions.size();
+            fn.syntax.expressions.push_back({site, std::move(node)});
+            return id;
+        };
+        const auto size = fn.syntax.expressions.size();
+        for (ExprId id = 0; id < size; ++id) {
+            const auto& node = fn.syntax.expressions[id].node;
+            if (const auto* expression = std::get_if<Binary>(&node); expression && assignment(expression->op)) {
+                auto binary = *expression;
+                auto indexed = std::get_if<Index>(&fn.syntax.expressions[binary.left].node);
+                const bool setter = indexed && symbols.operators.contains(Operator::IndexSet);
+                const bool compound = binary.op != Op::Set;
+                if (!setter && (!compound || !symbols.operators.contains(binaryOperator(compoundOperator(binary.op))))) continue;
+                auto& slots = assignmentExpressions[id];
+                if (setter) {
+                    auto index = *indexed;
+                    slots.receiver = append(fn.syntax.expressions[index.receiver].span, SavedOperand{});
+                    slots.setter = append(binary.site, SavedOperand{});
+                    if (compound) {
+                        slots.offset = append(fn.syntax.expressions[index.offset].span, SavedOperand{});
+                        slots.getter = append(index.site, Index{slots.receiver, index.offset, index.site});
+                        slots.updated = append(binary.site, SavedOperand{});
+                    }
+                }
+                if (compound) {
+                    slots.previous = append(fn.syntax.expressions[binary.left].span, SavedOperand{});
+                    slots.calculation = append(binary.site, Binary{compoundOperator(binary.op), binary.site, slots.previous, binary.right});
+                }
+            } else if (const auto* call = std::get_if<Call>(&node); call && !call->function && !call->typeOwner && symbols.operators.contains(Operator::Invoke)) {
+                invocationValues.emplace(id, call->receiver ? append(call->name.span, Member{*call->receiver, call->name}) : append(call->name.span, call->name));
+            }
+        }
+        fn.expressions.resize(fn.syntax.expressions.size());
+    }
+
     const Identifier* namespaceReceiver(ExprId id) const {
         auto name = std::get_if<Identifier>(&fn.syntax.expressions[id].node);
         return name && name->moduleAlias && !lookupLocal(*name) && !implicitMember(*name) ? name : nullptr;
@@ -2086,6 +2133,7 @@ struct Checker {
             receiverSlot = fn.locals.size();
             fn.locals.push_back({fn.result, false});
         }
+        prepareOperatorExpressions();
         prepareReceivers();
     }
 
@@ -3673,25 +3721,26 @@ struct Checker {
         return match;
     }
 
+    std::optional<Type> probeOperatorType(ExprId operand) {
+        Symbols::TypeTrial transaction{symbols};
+        auto body = fn;
+        auto probe = trial(body);
+        try {
+            auto type = probe.visit(operand);
+            transaction.committed = true;
+            return type;
+        } catch (const Diagnostic&) { return {}; }
+    }
+
     std::optional<Type> overloadedOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
                                            const auto& builtin, bool exactOperands = false) {
         if (!symbols.operators.contains(operation)) return {};
         symbols.editorBodyEffect |= !probing;
         Symbols::TypeTrial types{symbols};
-        auto probeType = [&](ExprId operand) -> std::optional<Type> {
-            Symbols::TypeTrial transaction{symbols};
-            auto body = fn;
-            auto probe = trial(body);
-            try {
-                auto type = probe.visit(operand);
-                transaction.committed = true;
-                return type;
-            } catch (const Diagnostic&) { return {}; }
-        };
-        std::array typesOfOperands{probeType(*written.receiver), std::optional<Type>{}};
+        std::array typesOfOperands{probeOperatorType(*written.receiver), std::optional<Type>{}};
         auto count = 1u;
         if (!receiverOperator(operation) && !written.arguments.empty()) {
-            typesOfOperands[1] = probeType(written.arguments.front().value);
+            typesOfOperands[1] = probeOperatorType(written.arguments.front().value);
             count = 2;
         }
         auto candidates = symbols.operatorCandidates(operation, std::span(typesOfOperands).first(count), source);
@@ -3713,10 +3762,15 @@ struct Checker {
             auto body = fn;
             auto probe = trial(body);
             auto call = dispatch(index);
+            const auto& syntax = symbols.declaration(symbols.callables[index]);
+            if (operation == Operator::Invoke && !call.receiver && std::ranges::any_of(written.arguments, [&](const Argument& arg) {
+                    return arg.label && arg.label->text == syntax.parameters.front().name.text;
+                })) continue;
             try {
                 auto match = probe.matchOverload(index, id, call, expected, ownerTypes(call), true);
                 auto exact = [](const ArgumentMatch& argument) { return argument.kind == MatchKind::Exact; };
-                if (receiverOperator(operation) && !exact(match.arguments.front())) continue;
+                if (receiverOperator(operation) && (!exact(match.arguments.front()) || (operation == Operator::Invoke &&
+                        !call.receiver && body.expressions[id].argumentSlots.front() != 0))) continue;
                 if (exactOperands && !std::ranges::all_of(match.arguments, exact)) continue;
                 matches.push_back(std::move(match));
             } catch (const Diagnostic&) {}
@@ -3760,6 +3814,7 @@ struct Checker {
         types.committed = true;
         auto call = dispatch(selected);
         if (call.receiver) visit(*call.receiver);
+        fn.expressions[id].callee = Callee::Function;
         auto result = declaredCall(selected, id, call, expected, ownerTypes(call));
         fn.operatorCalls.insert_or_assign(id, std::move(call));
         return result;
@@ -3886,6 +3941,13 @@ struct Checker {
             editorMembers(call.receiver, call.typeOwner ? &*call.typeOwner : nullptr, call.name.span);
         auto& info = fn.expressions[id];
         auto noTypeArgs = [&] { if (!call.typeArguments.empty()) throw at(source, call.typeArguments.front().span, "LYG0001", "此调用不接受类型实参：" + call.name.text); };
+        auto invokeOperator = [&](Type type) -> std::optional<Type> {
+            if (type == Type::Never || type.kind == Type::Closure || !symbols.operators.contains(Operator::Invoke)) return {};
+            auto value = call.function ? *call.function : invocationValues.at(id);
+            auto site = call.invocation.begin != call.invocation.end ? call.invocation : call.name.span;
+            return overloadedOperator(id, Operator::Invoke, {{"()", site}, call.arguments, value, call.typeArguments}, expected,
+                [](Checker&) { return std::optional<Type>{}; });
+        };
         auto invoke = [&](Type type) -> Type {
             info.callee = Callee::Indirect;
             if (type == Type::Never) return type;
@@ -3896,9 +3958,18 @@ struct Checker {
             for (const auto& argument : call.arguments) if (argument.label) throw at(source, argument.label->span, "LYT0002", "函数类型没有形参名，请按位置传参");
             return arguments(id, call, shape.parameters.size(), [](auto) { return ""; }, [&](auto slot) { return shape.parameters[slot]; }) ? Type{Type::Never} : shape.result;
         };
-        if (call.function) return invoke(visit(*call.function));
+        if (call.function) {
+            if (symbols.operators.contains(Operator::Invoke))
+                if (auto type = probeOperatorType(*call.function)) if (auto result = invokeOperator(*type)) return *result;
+            return invoke(visit(*call.function));
+        }
         const auto& key = call.name.linked.empty() ? call.name.text : call.name.linked;
-        if (!call.receiver && !call.typeOwner) if (auto local = lookupLocal(call.name)) return invoke(readLocal(id, call.name, *local));
+        if (!call.receiver && !call.typeOwner) if (auto local = lookupLocal(call.name)) {
+            auto type = fn.locals[*local].type;
+            if (auto fact = present.find(*local); fact != present.end() && fact->second) type = *fact->second;
+            if (auto result = invokeOperator(type)) return *result;
+            return invoke(readLocal(id, call.name, *local));
+        }
         if (key.starts_with(pendingTypedDeclaration)) throw at(source, call.name.span, "LYM0004", "编译期阶段环：类型查询依赖尚未生成的类型宏声明：" + call.name.text);
         if (call.name.moduleAlias) throw at(source, call.name.span, "LYN0003", "模块不是函数；请用点号访问公开声明：" + call.name.text);
         auto builtinType = [&](std::string_view name) { return symbols.resolve(source, Identifier{std::string(name), call.name.span}); };
@@ -4039,6 +4110,7 @@ struct Checker {
                     const auto& fields = symbols.fields[decl.declaration];
                     if (auto field = fields.find(call.name.text); field != fields.end()) {
                         visible(decl.syntax.file, decl.syntax.fields[field->second].isPublic, call.name);
+                        if (auto result = invokeOperator(decl.fields[field->second])) return *result;
                         refer(call.name, decl.syntax.file, decl.syntax.fields[field->second].name.span);
                         info.target = field->second;
                         return invoke(decl.fields[info.target]);
@@ -4203,6 +4275,11 @@ struct Checker {
         } else {
             auto candidates = symbols.visibleFunctions(source, call.name);
             if (candidates.empty()) throw missingName(source, call.name.span, "LYN0001", "找不到函数：" + call.name.text, MissingNameKind::Call, call.name.text);
+            const auto& candidate = symbols.declaration(symbols.callables[candidates.front()]);
+            if (candidate.constant == ConstKind::Value && symbols.operators.contains(Operator::Invoke)) {
+                auto type = symbols.resolve(candidate, candidate.result, {});
+                if (auto result = invokeOperator(type)) return *result;
+            }
             declaration = selectOverload(id, call, expected, candidates);
         }
         return declaredCall(declaration, id, call, expected, ownerTypes);
@@ -4378,6 +4455,7 @@ struct Checker {
     }
 
     Type infer(ExprId id, const Binary& binary, std::optional<Type> expected, bool) {
+        if (assignment(binary.op)) return assign(id, binary);
         if (binary.op >= Op::Add && binary.op <= Op::Shr) {
             auto operation = binaryOperator(binary.op);
             if (auto type = overloadedOperator(id, operation, {{std::string(operatorSpelling(operation)), binary.site}, {{{}, binary.right}}, binary.left}, expected,
@@ -4386,29 +4464,102 @@ struct Checker {
         return builtinBinary(binary, expected);
     }
 
-    Type builtinBinary(const Binary& binary, std::optional<Type> expected) {
-        if (assignment(binary.op)) {
-            const auto& place = fn.syntax.expressions[binary.left];
-            auto type = visit(binary.left);
-            if (type == Type::Never) { visit(binary.right); return type; }
-            auto* member = std::get_if<Member>(&place.node);
-            bool initialize = fn.syntax.initializer && workers.empty() && binary.op == Op::Set && member &&
-                fn.expressions[binary.left].callee != Callee::BoundMethod && fn.expressions[binary.left].callee != Callee::ExtensionProperty &&
-                std::holds_alternative<This>(fn.syntax.expressions[member->receiver].node);
-            if (!initialize && !writable(binary.left)) throw at(source, place.span, "LYT0004", "不能给此位置赋值；需要 var 绑定或可写字段");
-            if (binary.op != Op::Set && bitwise(compoundOperator(binary.op))) {
-                if (!integerType(type)) throw at(source, binary.site, "LYT0006", "位运算需要定宽整数");
-                auto value = shift(compoundOperator(binary.op)) ? shiftCount(binary.right, binary.site) : inspect(binary.right, type);
-                if (value == Type::Never) return value;
-                if (!shift(compoundOperator(binary.op)) && !losslessNumber(value, type))
-                    throw mismatch(module, source, fn.syntax.expressions[binary.right].span, type, value);
-                if (!shift(compoundOperator(binary.op))) fit(binary.right, value, type);
-                return Type::Unit;
-            }
-            if (binary.op != Op::Set && !numericType(type) && !(binary.op == Op::AddSet && (type == Type::String || type == Type::Bytes)))
-                throw mismatch(module, source, place.span, Type::Int, type);
-            return visit(binary.right, type) == Type::Never ? Type::Never : Type::Unit;
+    Type infer(ExprId id, SavedOperand, auto, bool) {
+        const auto& info = fn.expressions[id];
+        return info.sourceType.value_or(info.type);
+    }
+
+    Type assignIndex(ExprId id, const Binary& binary, const Index& index, const AssignmentExpressions& slots) {
+        auto owner = visit(index.receiver);
+        const auto reference = owner.kind == Type::Record && module.aggregates[owner.id].syntax.reference;
+        CheckedAssignment plan{{}, {}, {}, *slots.setter};
+        if (reference) plan.inputs.push_back({index.receiver, slots.receiver});
+        else {
+            if (!writable(index.receiver))
+                throw at(source, fn.syntax.expressions[index.receiver].span, "LYT0004", "值类型索引写入需要可写的接收者");
+            plan.place = index.receiver;
+            plan.snapshot = slots.receiver;
         }
+        fn.expressions[slots.receiver].type = owner;
+        auto offset = index.offset;
+        auto assigned = binary.right;
+        if (slots.calculation) {
+            auto item = visit(slots.getter);
+            if (item == Type::Never) {
+                visit(binary.right);
+                plan.result = slots.getter;
+                fn.operatorAssignments.emplace(id, std::move(plan));
+                return Type::Never;
+            }
+            auto selected = fn.operatorCalls.find(slots.getter);
+            if (selected == fn.operatorCalls.end())
+                throw at(source, index.site, "LYT0004", "索引复合赋值需要可见的索引读取运算符");
+            auto& getter = selected->second;
+            getter.arguments[getter.receiver ? 0 : 1].value = slots.offset;
+            fn.expressions[slots.offset].type = fn.expressions[index.offset].type;
+            fn.expressions[slots.previous].type = item;
+            fn.expressions[slots.updated].type = item;
+            plan.inputs.push_back({index.offset, slots.offset});
+            plan.inputs.push_back({slots.getter, slots.previous});
+            auto result = visit(*slots.calculation, item);
+            if (result == Type::Never) {
+                plan.result = *slots.calculation;
+                fn.operatorAssignments.emplace(id, std::move(plan));
+                return Type::Never;
+            }
+            plan.inputs.push_back({*slots.calculation, slots.updated});
+            offset = slots.offset;
+            assigned = slots.updated;
+        }
+        auto result = overloadedOperator(*slots.setter, Operator::IndexSet,
+            {{"[]=", binary.site}, {{{}, offset}, {{}, assigned}}, slots.receiver}, {},
+            [](Checker&) { return std::optional<Type>{}; }, slots.calculation.has_value());
+        if (!result) throw at(source, binary.site, "LYT0004", "类型没有可见的索引写入运算符：" + typeName(module, owner));
+        fn.expressions[*slots.setter].type = *result;
+        fn.operatorAssignments.emplace(id, std::move(plan));
+        return *result == Type::Never ? Type::Never : Type::Unit;
+    }
+
+    Type assign(ExprId id, const Binary& binary) {
+        auto prepared = assignmentExpressions.find(id);
+        const auto& place = fn.syntax.expressions[binary.left];
+        if (prepared != assignmentExpressions.end() && prepared->second.setter) {
+            const auto& index = std::get<Index>(place.node);
+            if (auto owner = probeOperatorType(index.receiver); owner && symbols.operatorModule(*owner))
+                return assignIndex(id, binary, index, prepared->second);
+        }
+        auto type = visit(binary.left);
+        if (type == Type::Never) { visit(binary.right); return type; }
+        auto* member = std::get_if<Member>(&place.node);
+        bool initialize = fn.syntax.initializer && workers.empty() && binary.op == Op::Set && member &&
+            fn.expressions[binary.left].callee != Callee::BoundMethod && fn.expressions[binary.left].callee != Callee::ExtensionProperty &&
+            std::holds_alternative<This>(fn.syntax.expressions[member->receiver].node);
+        if (!initialize && !writable(binary.left)) throw at(source, place.span, "LYT0004", "不能给此位置赋值；需要 var 绑定或可写字段");
+        if (prepared != assignmentExpressions.end() && prepared->second.calculation) {
+            const auto& slots = prepared->second;
+            auto nominal = [&](Type type) { return symbols.operatorModule(type) != nullptr; };
+            if (nominal(type) || nominal(probeOperatorType(binary.right).value_or(Type::Unit))) {
+                fn.expressions[slots.previous].type = type;
+                auto result = visit(*slots.calculation, type);
+                fn.operatorAssignments.emplace(id, CheckedAssignment{binary.left, slots.previous, {}, *slots.calculation});
+                return result == Type::Never ? Type::Never : Type::Unit;
+            }
+        }
+        if (binary.op != Op::Set && bitwise(compoundOperator(binary.op))) {
+            if (!integerType(type)) throw at(source, binary.site, "LYT0006", "位运算需要定宽整数");
+            auto value = shift(compoundOperator(binary.op)) ? shiftCount(binary.right, binary.site) : inspect(binary.right, type);
+            if (value == Type::Never) return value;
+            if (!shift(compoundOperator(binary.op)) && !losslessNumber(value, type))
+                throw mismatch(module, source, fn.syntax.expressions[binary.right].span, type, value);
+            if (!shift(compoundOperator(binary.op))) fit(binary.right, value, type);
+            return Type::Unit;
+        }
+        if (binary.op != Op::Set && !numericType(type) && !(binary.op == Op::AddSet && (type == Type::String || type == Type::Bytes)))
+            throw mismatch(module, source, place.span, Type::Int, type);
+        return visit(binary.right, type) == Type::Never ? Type::Never : Type::Unit;
+    }
+
+    Type builtinBinary(const Binary& binary, std::optional<Type> expected) {
         if (shift(binary.op)) {
             auto hint = numericHint(expected);
             auto left = inspect(binary.left, hint && integerType(*hint) ? hint : std::nullopt);

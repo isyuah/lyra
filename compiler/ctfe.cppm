@@ -176,6 +176,13 @@ struct Validator {
         if (info.constantRef) validateConstant(*info.constantRef, expr.span);
         for (const auto& pattern : info.patterns) validatePattern(pattern);
         const auto descend = [&](ExprId child) { visit(child); };
+        if (auto assignment = fn.operatorAssignments.find(id); assignment != fn.operatorAssignments.end()) {
+            const auto& plan = assignment->second;
+            if (plan.place) descend(*plan.place);
+            for (auto [input, slot] : plan.inputs) descend(input);
+            descend(plan.result);
+            return;
+        }
         auto validate = [&](const auto& node) {
             using Node = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<Node, Call>) {
@@ -266,7 +273,7 @@ struct Validator {
                     descend(arm.value);
                 }
             } else if constexpr (std::is_same_v<Node, Return>) { if (node.value) descend(*node.value); }
-            else if constexpr (!(std::is_same_v<Node, Identifier> || std::is_same_v<Node, This> || std::is_same_v<Node, QualifiedMember> ||
+            else if constexpr (!(std::is_same_v<Node, Identifier> || std::is_same_v<Node, This> || std::is_same_v<Node, QualifiedMember> || std::is_same_v<Node, SavedOperand> ||
                 std::is_same_v<Node, EmptyOption> || std::is_same_v<Node, Jump> || std::is_same_v<Node, bool> ||
                 std::is_same_v<Node, IntegerLiteral> || std::is_same_v<Node, RealLiteral> || std::is_same_v<Node, CharLiteral> ||
                 std::is_same_v<Node, StringLiteral> || std::is_same_v<Node, BytesLiteral>)) reject(expr.span, "编译期计算不支持此表达式");
@@ -294,6 +301,7 @@ using PatternBindings = std::vector<std::pair<std::size_t, EvalValue>>;
 struct Frame {
     std::vector<EvalSlot> slots;
     Type result;
+    std::map<ExprId, EvalValue> savedOperands{};
 
     EvalValue& cell(std::size_t slot) {
         if (auto shared = std::get_if<EvalValue*>(&slots[slot])) return **shared;
@@ -884,6 +892,23 @@ struct Evaluation {
         const auto& [site, node] = fn.syntax.expressions[id];
         step(fn, site);
         auto sub = [&](ExprId child) { return eval(fn, child, frame); };
+        if (auto assignment = fn.operatorAssignments.find(id); assignment != fn.operatorAssignments.end()) {
+            const auto& plan = assignment->second;
+            std::optional<Place> place;
+            if (plan.place) {
+                place = address(fn, *plan.place, frame);
+                auto* value = &cell(*place, fn, site);
+                for (auto slot : place->path) value = &composite(*value).fields[slot];
+                frame.savedOperands[*plan.snapshot] = *value;
+            }
+            for (auto [input, slot] : plan.inputs) frame.savedOperands[slot] = sub(input);
+            auto value = sub(plan.result);
+            if (place) {
+                auto& destination = cell(*place, fn, site);
+                destination = replace(fn, site, destination, place->path, 0, std::move(value));
+            }
+            return {};
+        }
         auto evaluate = [&](const auto& item) -> EvalValue {
             using Node = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<Node, IntegerLiteral>) {
@@ -900,6 +925,7 @@ struct Evaluation {
                 return info.narrowed ? composite(local).fields.front() : local;
             }
             else if constexpr (std::is_same_v<Node, This>) return frame.cell(info.target);
+            else if constexpr (std::is_same_v<Node, SavedOperand>) return frame.savedOperands.at(id);
             else if constexpr (std::is_same_v<Node, Binding>) { if (!item.constant) initialize(fn, site, frame, info.target, sub(item.value)); }
             else if constexpr (std::is_same_v<Node, PatternBinding>) {
                 auto value = sub(item.value);

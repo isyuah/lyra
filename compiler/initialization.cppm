@@ -38,6 +38,12 @@ struct Flow {
     }
 
     bool eval(ExprId id, State& state, bool restricted = false) const {
+        if (auto assignment = fn.operatorAssignments.find(id); assignment != fn.operatorAssignments.end()) {
+            const auto& plan = assignment->second;
+            if (plan.place && !eval(*plan.place, state, restricted)) return false;
+            for (auto [input, slot] : plan.inputs) if (!eval(input, state, restricted)) return false;
+            return eval(plan.result, state, restricted);
+        }
         if (auto operation = fn.operatorCalls.find(id); operation != fn.operatorCalls.end())
             return walk(id, operation->second, state, restricted) && fn.expressions[id].type != Type::Never;
         const auto& expression = fn.syntax.expressions[id];

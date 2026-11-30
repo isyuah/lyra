@@ -1782,6 +1782,7 @@ private:
             ~CallScope() { current = previous; }
         } frame{callOpen, std::exchange(callOpen, open)};
         Call node{std::move(name), {}, receiver, std::move(types), function, std::move(typeOwner)};
+        node.invocation = open;
         while (!is(")")) {
             if (completion && token.kind == Kind::Hole) completion->result.argumentLabel = true;
             completeAt(CompletionPlace::Expression);
