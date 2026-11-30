@@ -47,7 +47,7 @@ function(lyra_stage_windows_sdk)
             "-DFETCHCONTENT_SOURCE_DIR_LYRA_RE2=${FETCHCONTENT_SOURCE_DIR_LYRA_RE2}"
             "-DFETCHCONTENT_FULLY_DISCONNECTED=${FETCHCONTENT_FULLY_DISCONNECTED}" "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
         BUILD_ALWAYS TRUE)
-    foreach(archive IN ITEMS liblyraRuntime.a libllhttp.a libre2.a libuv.a libjansson.a libsqlite3.a
+    foreach(archive IN ITEMS liblyraRuntime.a libllhttp.a libre2.a libuv.a libjansson.a
             liblyraHttpClient.a liblyraHttpTls.a liblyraCompression.a libcurl.a libcares.a libnghttp2.a libssl.a libcrypto.a libzs.a)
         install(FILES "${CMAKE_BINARY_DIR}/lib/${archive}" DESTINATION lib)
     endforeach()
@@ -56,7 +56,7 @@ function(lyra_stage_windows_sdk)
         install(FILES "${CMAKE_BINARY_DIR}/lib/libgc.a" DESTINATION lib)
         install(DIRECTORY "${CMAKE_BINARY_DIR}/share/lyra/licenses/bdwgc" DESTINATION share/lyra/licenses)
     endif()
-    foreach(port IN ITEMS libuv jansson sqlite3 llhttp re2 tomlc17 curl c-ares nghttp2 openssl zlib)
+    foreach(port IN ITEMS libuv jansson llhttp re2 tomlc17 curl c-ares nghttp2 openssl zlib)
         install(DIRECTORY "${CMAKE_BINARY_DIR}/share/lyra/licenses/${port}" DESTINATION share/lyra/licenses)
     endforeach()
 endfunction()

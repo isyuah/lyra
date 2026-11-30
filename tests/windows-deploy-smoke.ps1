@@ -130,7 +130,6 @@ function Confirm-User([string] $Body, [int] $Id, [string] $Name) {
     if ($user.id -ne $Id -or $user.name -cne $Name) { throw "Expected user $Id ($Name), got $Body" }
 }
 
-$database = Join-Path $PSScriptRoot 'users.db'
 $certificate = Join-Path $PSScriptRoot 'server.pem'
 $key = Join-Path $PSScriptRoot 'server.key'
 $ca = Join-Path $PSScriptRoot 'ca.pem'
@@ -160,15 +159,11 @@ try {
         Confirm-Stats $stats "$profile JSONL override" ('--config "{0}" --input "{1}"' -f $config, $data)
 
         $users = Join-Path $PSScriptRoot "$profile/users.exe"
-        $upstreamDb = Join-Path $scratch "$profile upstream.db"
-        $serviceDb = Join-Path $scratch "$profile service.db"
-        [IO.File]::Copy($database, $upstreamDb)
-        [IO.File]::Copy($database, $serviceDb)
-        $upstream = Start-ExampleServer $users "$profile HTTPS upstream" ('"{0}" {1}' -f $upstreamDb, $tls)
+        $upstream = Start-ExampleServer $users "$profile HTTPS upstream" $tls
         try {
             Confirm-User (Invoke-Https $upstream.Port '/users' 201 '{"name":"Origin"}') 8 'Origin'
             $target = "https://localhost:$($upstream.Port)/users/8"
-            $arguments = '"{0}" {1} --upstream "{2}" --ca "{3}"' -f $serviceDb, $tls, $target, $ca
+            $arguments = '{0} --upstream "{1}" --ca "{2}"' -f $tls, $target, $ca
             $service = Start-ExampleServer $users "$profile HTTPS service" $arguments
             try {
                 Confirm-User (Invoke-Https $service.Port '/users/7' 200) 7 'Ada'
@@ -184,7 +179,7 @@ try {
             Close-Example $upstream.Process
             if ($upstream.ErrorOutput.Result) { [Console]::Error.WriteLine($upstream.ErrorOutput.Result) }
         }
-        Write-Output "PASS $profile JSONL and HTTPS/SQLite standalone"
+        Write-Output "PASS $profile JSONL and HTTPS standalone"
     }
 } finally {
     $client.Dispose()

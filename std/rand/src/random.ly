@@ -7,7 +7,12 @@ extern fn lyraRandomFill(source: ManagedHandle, destination: ManagedHandle): Int
 extern fn lyraSecureRandomFill(destination: ManagedHandle): Int;
 extern fn lyraRandomError(status: Int): String;
 
-pub struct RandomError(pub val code: Int) {
+/// A buffer conflict or failure to acquire secure random bytes.
+pub struct RandomError(
+    /// Code identifying the source of the failure.
+    pub val code: Int,
+) {
+    /// Describe why the fill failed.
     pub fn message(): String { lyraRandomError(code) }
 }
 
@@ -19,7 +24,9 @@ fn filled(status: Int): Result<Unit, RandomError> {
 pub class Random {
     val handle: ManagedHandle
 
+    /// Start the reproducible SplitMix64 sequence selected by `seed`.
     pub init(seed: UInt) { this.handle = lyraRandomCreate(seed) }
+    /// Advance the generator and return the next 64-bit word.
     pub fn nextUInt(): UInt { lyraRandomNext(handle) }
 
     /// Uniform sample in `0..<limit`, honoring all 64 bits of the limit.
@@ -39,6 +46,7 @@ pub fn secureFill(destination: MutableByteView): Result<Unit, RandomError> {
     filled(lyraSecureRandomFill(destination.nativeHandle()))
 }
 
+/// Allocate `size` bytes and fill them from the operating system's secure random source.
 pub fn secureBytes(size: Int): Result<Bytes, Error> {
     val storage = ByteBuffer(size)
     secureFill(storage.writable())?

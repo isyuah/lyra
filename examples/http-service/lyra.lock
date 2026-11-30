@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "members": [
+    "."
+  ],
+  "packages": [
+    {
+      "dependencies": {},
+      "id": "path:.|example/http-service",
+      "name": "example/http-service",
+      "sha256": "12a3d91f4cc105e14f74eea1231cc516852ae2404d538f978f483b44725214c7",
+      "source": "path:.",
+      "version": "0.1.0"
+    }
+  ]
+}

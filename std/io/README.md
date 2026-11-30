@@ -4,6 +4,8 @@
 
 `Reader.readInto` 报告 `Data(count)`、`End(count)` 或 `Failed(count, error)`，末尾和错误可以带已读字节。`Writer.writeSome` 报告已写前缀，失败时的 `TransferFailure` 包含已知进度及是否还可能有额外写入。`readExact`、`writeAll` 和 `copy` 处理短读写，`File`、`MemoryReader` 和 `BufferWriter` 可以直接参与。`BlockingReader` 和 `BlockingWriter` 把同步流接入 `readExactAsync`、`writeAllAsync` 和 `copyAsync`。复制借用两端，调用方管理关闭。
 
+普通包可以通过 `ByteView.withReadLease` 和 `MutableByteView.withWriteLease` 在异步操作期间占用传入的区间。回调使用传入的派生视图继续切片或调用另一个流。外部的重叠写入会报告 `Busy`，作用域结束后释放占用。`LimitedReader`、`LimitedAsyncReader` 提供字节预算，`BufferedReader`、`BufferedAsyncReader` 预读并保留源流的 EOF 和部分失败。
+
 - `readFile(path): Result<String, IoError>` 验证整文件为 UTF-8；`readBytes(path): Result<Bytes, IoError>` 原样读取。空文件成功返回空文本或空字节。
 - `writeFile(path, text)`、`writeBytes(path, bytes)` 创建或覆盖文件，返回 `Result<Unit, IoError>`；报错包含写入和关闭失败。`writeError(text)` 原样写入并刷新标准错误，也返回 `Result<Unit, IoError>`。
 - `IoError.kind` 区分 `System(code)`、`Closed`、`Busy`、`Invalid`、`InvalidUtf8` 和 `LineTooLong`；`operation` 说明失败的操作，`code()` 仅对 `System` 有值，不保证跨平台相同。调用方可读取 `message()`，或经 `?` 传播到共同 `Error`。

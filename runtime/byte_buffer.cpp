@@ -15,32 +15,57 @@ struct LyraByteBuffer {
     char* data() { return reinterpret_cast<char*>(this) + sizeof(*this); }
 };
 
+struct LyraByteBorrow {
+    LyraByteSlice view;
+    LyraByteBorrow* parent;
+    lyraRuntime::BufferLease lease;
+
+    LyraByteBorrow(const LyraByteSlice& slice, bool writing)
+        : view{slice.buffer, slice.bytes, slice.start, slice.size, this}, parent(slice.borrow), lease(slice, writing) {}
+};
+
 namespace lyraRuntime {
 
 BufferLease::BufferLease(const LyraByteSlice& slice, bool writing)
     : buffer(slice.buffer), start(slice.start), end(slice.start + slice.size), writing(writing) {
     if (!buffer) {
         if (writing) std::abort();
+        for (auto* parent = slice.borrow; parent; parent = parent->parent)
+            if (!parent->lease) return;
         address = lyraStringBytes(slice.bytes) + start;
-        held = true;
+        held.store(true, std::memory_order_release);
         return;
     }
     // The list contains only active borrows. The caller keeps the slice rooted
     // until this object is destroyed, including across native I/O callbacks.
     Lock lock(buffer->mutex);
+    for (auto* parent = slice.borrow; parent; parent = parent->parent)
+        if (!parent->lease || (writing && !parent->lease.writing)) return;
     if (start != end) {
-        for (auto* lease = buffer->leases; lease; lease = lease->next)
-            if ((writing || lease->writing) && start < lease->end && lease->start < end) return;
+        for (auto* lease = buffer->leases; lease; lease = lease->next) {
+            if ((!writing && !lease->writing) || start >= lease->end || lease->start >= end) continue;
+            // A derived view may use a reservation held by its ancestors. It
+            // still competes with other operations on the same reserved range.
+            auto* parent = slice.borrow;
+            while (parent && &parent->lease != lease) parent = parent->parent;
+            if (!parent) return;
+        }
         next = buffer->leases;
         buffer->leases = this;
     }
     address = buffer->data() + start;
-    held = true;
+    held.store(true, std::memory_order_release);
 }
 
-BufferLease::~BufferLease() {
-    if (!buffer || !held || start == end) return;
+BufferLease::~BufferLease() { release(); }
+
+void BufferLease::release() {
+    if (!buffer || start == end) {
+        held.store(false, std::memory_order_release);
+        return;
+    }
     Lock lock(buffer->mutex);
+    if (!held.exchange(false, std::memory_order_acq_rel)) return;
     auto** link = &buffer->leases;
     while (*link != this) link = &(*link)->next;
     *link = next;
@@ -64,10 +89,10 @@ extern "C" LyraByteBuffer* lyraByteBufferCreate(int64_t capacity) {
     return buffer;
 }
 
-static LyraByteSlice* view(LyraByteBuffer* buffer, const void* bytes, std::size_t start, std::size_t size) {
-    lyraRuntime::GcNativeRoots roots(buffer, bytes);
-    auto* storage = lyraGcAllocTyped<LyraByteSlice, offsetof(LyraByteSlice, buffer), offsetof(LyraByteSlice, bytes)>();
-    return ::new (storage) LyraByteSlice{buffer, bytes, start, size};
+static LyraByteSlice* view(LyraByteBuffer* buffer, const void* bytes, std::size_t start, std::size_t size, LyraByteBorrow* borrow = nullptr) {
+    lyraRuntime::GcNativeRoots roots(buffer, bytes, borrow);
+    auto* storage = lyraGcAllocTyped<LyraByteSlice, offsetof(LyraByteSlice, buffer), offsetof(LyraByteSlice, bytes), offsetof(LyraByteSlice, borrow)>();
+    return ::new (storage) LyraByteSlice{buffer, bytes, start, size, borrow};
 }
 
 extern "C" LyraByteSlice* lyraByteBufferView(LyraByteBuffer* buffer, int64_t start, int64_t size) {
@@ -79,5 +104,17 @@ extern "C" LyraByteSlice* lyraBytesReadView(const void* bytes) {
 }
 
 extern "C" LyraByteSlice* lyraByteSlicePart(const LyraByteSlice* slice, int64_t start, int64_t size) {
-    return view(slice->buffer, slice->bytes, slice->start + static_cast<std::size_t>(start), static_cast<std::size_t>(size));
+    return view(slice->buffer, slice->bytes, slice->start + static_cast<std::size_t>(start), static_cast<std::size_t>(size), slice->borrow);
 }
+
+extern "C" LyraByteSlice* lyraByteBorrowStart(const LyraByteSlice* slice, uint8_t writing) {
+    lyraRuntime::GcNativeRoots roots(slice);
+    constexpr auto viewOffset = offsetof(LyraByteBorrow, view);
+    static_assert(viewOffset == 0);
+    auto* storage = lyraGcAllocTyped<LyraByteBorrow, viewOffset + offsetof(LyraByteSlice, buffer),
+        viewOffset + offsetof(LyraByteSlice, bytes), offsetof(LyraByteBorrow, parent)>();
+    auto* borrow = ::new (storage) LyraByteBorrow(*slice, writing != 0);
+    return borrow->lease ? &borrow->view : nullptr;
+}
+
+extern "C" void lyraByteBorrowEnd(LyraByteBorrow* borrow) { borrow->lease.release(); }

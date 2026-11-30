@@ -2,14 +2,21 @@ import std.io.{ByteBuffer}
 import std.rand.{secureFill}
 import std.text.{StringOps}
 
-pub struct UuidError(pub val messageText: String) {
+/// A UUID with invalid text syntax or byte length.
+pub struct UuidError(
+    /// Explanation of the invalid input.
+    pub val messageText: String,
+) {
+    /// Describe the UUID construction error.
     pub fn message(): String { messageText }
 }
 
 /// A UUID value stored as the 16 bytes in its standard wire order.
 pub struct Uuid(val raw: Bytes) {
+    /// Return the 16 immutable bytes in standard wire order.
     pub fn bytes(): Bytes { raw }
 
+    /// Construct a UUID from exactly 16 bytes in standard wire order.
     pub static fn fromBytes(bytes: Bytes): Result<Uuid, UuidError> {
         if bytes.size != 16 { return Err(UuidError("a UUID requires 16 bytes")) }
         Ok(Uuid(bytes))
@@ -41,6 +48,7 @@ pub struct Uuid(val raw: Bytes) {
         Ok(Uuid(buffer.view().snapshot()?))
     }
 
+    /// Format lowercase hexadecimal with `8-4-4-4-12` digit groups.
     pub fn toString(): String {
         val hex = raw.toHex()
         "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}"

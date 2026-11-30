@@ -2,7 +2,7 @@
 
 先读 [src/main.ly](src/main.ly) 里的 `getUser(request: Request)`：`GET /users/7` 命中时回 JSON，查不到回 404，数据库报错回 500。代码里没有第四个“已取消”的 `match` 分支——客户端断开是请求停止执行，不是一种数据库查询结果。
 
-这是最终库 API 的设计样例。**要编译并运行服务，请用 [examples/http-sqlite](../http-sqlite/README.md)**：它已经能接收真实请求、查询 SQLite，正常返回、客户端断开或查询失败均有验收。此处的 `server.get`、`Response.json` 等接口名用于讨论目标写法。按本例契约，删去 `#derive(Json)` 会在转换体中缺少编码实现；只删 `User → Response` 转换，则报错的是 handler 返回 `user` 的分支。
+这是最终库 API 的设计样例。**要编译并运行服务，请用 [examples/http-service](../http-service/README.md)**。此处的 SQLite API 是历史设计草案。此处的 `server.get`、`Response.json` 等接口名用于讨论目标写法。按本例契约，删去 `#derive(Json)` 会在转换体中缺少编码实现；只删 `User → Response` 转换，则报错的是 handler 返回 `user` 的分支。
 
 ## 从请求到资源释放
 
@@ -37,10 +37,12 @@ async fn createUser(request: Request): Response {
 
 ## 想连取参代码也省掉：一种可选短写
 
-可以让业务函数直接声明每个参数来自哪里。以下是**替代上面的手写适配**的 HTTP 库提案：`#post` 是声明宏，`[path]`、`[query("tag")]`、`[body]` 是它读取的形参标记，用的是[已定的声明前缀](../../rfc/metaprogramming-data.md)。
+可以让业务函数直接声明每个参数来自哪里。普通 Web 包的 `#route` 读取 `[path]`、`[query("tag")]` 和 `[body]` 形参标记。 [声明宏](../../rfc/metaprogramming-data.md)
 
 ```text
-#post("/teams/{teamId}/users")
+import macro web.route
+
+#route("POST /teams/{teamId}/users", export createUserRoute)
 async fn createUser(
     [path] teamId: Int,
     [query("tag")] tags: List<String>,
@@ -50,7 +52,7 @@ async fn createUser(
 }
 ```
 
-按[宏规则](../../rfc/metaprogramming-data.md#f1-macro-inputs)，声明宏可以读取这些形参标记，并生成接收 `Request` 的同模块适配函数。适配器做与手写版相同的检查，成功才调用 `await createUser(teamId, tags, input)`；原函数仍能直接测试，若有 `@trace` 也照常生效。应用启动时调用 `#mountRoutes(router)`，一次挂载包内标注的路由，不靠导入副作用。需要流式 body 或自定义校验时仍可直接用 `Request`。
+按[宏规则](../../rfc/metaprogramming-data.md#f1-macro-inputs)，声明宏可以读取这些形参标记，并生成接收 `Request` 的同模块适配函数。适配器做与手写版相同的检查，成功才调用 `await createUser(teamId, tags, input)`；原函数仍能直接测试，若有 `@trace` 也照常生效。应用启动时调用 `router.mount([createUserRoute()])` 显式安装路由。需要流式 body 或自定义校验时仍可直接用 `Request`。
 
 用同一请求检验短写：缺少必需路径段是路由未匹配；已匹配但整数越界、必填 body 缺失或 JSON 无法解码，回 400 且不调用业务函数。若再声明 `[query] notify: Bool = false`，仅缺失才用默认值；建议非法布尔值或同一标量传了两次都回 400，而 `tags` 明确是列表，允许重复。路径绑定名不在模板中，或声明了两个 `[body]`，建议在形参处报错，而不是等第一个请求才发现。
 

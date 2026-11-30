@@ -168,7 +168,7 @@ pub class MultipartReader {
         val contentType = if lyraMultipartHasContentType(part) { Some(lyraMultipartContentType(part)) } else { None }
         val headers: List<Header> = []
         for index in 0..<lyraMultipartHeaderCount(part) {
-            headers.add(Header(lyraMultipartHeaderName(part, index), lyraMultipartHeaderValue(part, index)))
+            headers.add(Header.text(lyraMultipartHeaderName(part, index), lyraMultipartHeaderValue(part, index)))
         }
         Ok(Some(MultipartPart(this, lyraMultipartPartNumber(part), lyraMultipartPartName(part), filename, contentType, FrozenList(headers))))
     }

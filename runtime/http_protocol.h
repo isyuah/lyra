@@ -17,6 +17,7 @@ struct Endpoint;
 struct Connection;
 struct Reactor;
 struct Request;
+struct Wire;
 struct Field { const void* name; const void* value; };
 struct Segment { const void* text; bool parameter; };
 struct RoutePattern { Segment* segments; std::size_t count; };
@@ -29,6 +30,7 @@ struct Session {
     Reactor* reactor{};
     Connection* connection{};
     Request* request{};
+    Wire* wire{};
     net::Socket socket{net::invalidSocket};
     bool overload{};
     int ingressError{};

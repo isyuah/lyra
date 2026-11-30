@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -208,7 +207,7 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
             self.assertEqual(lock.read_bytes(), frozen)
             self.assertEqual(server.requests, online_requests, 'an offline command invoked the network transport')
 
-    def test_relocated_sdk_runs_both_application_workspaces(self):
+    def test_relocated_sdk_runs_jsonlines_and_http_service(self):
         with tempfile.TemporaryDirectory(prefix='lyra-apps-') as temporary:
             root = Path(temporary)
             sdk = self.install(root)
@@ -216,8 +215,10 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
             isolated = isolated_environment({**os.environ, 'LYRA_CACHE': str(root / '编译 cache')})
             jsonlines = root / 'JSONL 工作区'
             service = root / 'HTTP 工作区'
-            for name, destination in (('jsonlines', jsonlines), ('http-sqlite', service)):
+            for name, destination in (('jsonlines', jsonlines), ('http-service', service)):
                 shutil.copytree(EXAMPLES / name, destination, ignore=shutil.ignore_patterns('build', '.lyra', '__pycache__'))
+            self.assertFalse((sdk / 'lib/libsqlite3.a').exists())
+            self.assertFalse((sdk / 'share/lyra/std/sqlite').exists())
 
             def run(*args):
                 result = subprocess.run([compiler, *args, '--locked', '--offline'], cwd=root, env=isolated,
@@ -226,10 +227,6 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
                 return result.stdout
 
             self.assertIn('ok tools/metrics/readings.ly', run('test', jsonlines))
-            run('check', service / 'users')
-            database = root / '查询 数据库.db'
-            with contextlib.closing(sqlite3.connect(database)) as connection, connection:
-                connection.executescript("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES(7,'Ada');")
             ca, certificate, key = tls_fixture(root / '本地 CA') if OPENSSL else (None, None, None)
             credentials = ('--cert', certificate, '--key', key) if certificate else ()
             input_path = root / '输入 流.jsonl'
@@ -257,28 +254,26 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout), {'rows': 1, 'total': 7, 'rejected': 1})
                     self.assertIn(b'line 2:', result.stderr)
-                    profile_database = root / f'{profile} 数据库.db'
-                    shutil.copy2(database, profile_database)
                     with contextlib.ExitStack() as stack:
                         upstream_options = ()
                         if ca:
-                            _, upstream = stack.enter_context(running([server, database, *credentials], cwd=root, env=isolated))
+                            _, upstream = stack.enter_context(running([server, *credentials], cwd=root, env=isolated))
                             upstream_options = ('--upstream', f'https://localhost:{int(upstream.line())}/users/7', '--ca', ca)
-                        process, output = stack.enter_context(running([server, profile_database, *credentials, *upstream_options], cwd=root, env=isolated))
+                        process, output = stack.enter_context(running([server, *credentials, *upstream_options], cwd=root, env=isolated))
                         port = int(output.line())
                         status, data = request(port, 'GET', '/users/7')
                         self.assertEqual((status, json.loads(data)), (200, {'id': 7, 'name': 'Ada'}))
                         self.assertEqual(request(port, 'GET', '/users/8')[0], 404)
                         status, data = request(port, 'POST', '/users', b'{"name":"Grace"}')
                         self.assertEqual((status, json.loads(data)), (201, {'id': 8, 'name': 'Grace'}))
-                        with contextlib.closing(sqlite3.connect(profile_database)) as connection:
-                            self.assertEqual(connection.execute('SELECT name FROM users WHERE id=8').fetchone(), ('Grace',))
+                        status, data = request(port, 'GET', '/users/8')
+                        self.assertEqual((status, json.loads(data)), (200, {'id': 8, 'name': 'Grace'}))
                         if ca:
                             status, data = request(port, 'GET', '/upstream')
                             self.assertEqual((status, json.loads(data)), (200, {'id': 7, 'name': 'Ada'}))
                         self.assertIsNone(process.poll())
                     assert_linkage(self, cli)
-                    assert_linkage(self, server, 'libm.so.6')
+                    assert_linkage(self, server)
                     verified.append(profile)
             for name in ('liblyraHttpClient.a', 'liblyraHttpTls.a', 'libssl.a', 'libcrypto.a', 'libcurl.a', 'libcares.a'):
                 library = sdk / 'lib' / name
@@ -318,7 +313,6 @@ fn main(): Unit {
             if OPTIONS.deployment_bundle is not None and len(verified) == len(profiles):
                 bundle = OPTIONS.deployment_bundle
                 bundle.mkdir(parents=True)
-                shutil.copy2(database, bundle / 'users.db')
                 for path in (ca, certificate, key):
                     shutil.copy2(path, bundle)
                 shutil.copy2(Path(__file__).with_name('windows-deploy-smoke.ps1'), bundle / 'verify.ps1')

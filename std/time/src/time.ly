@@ -15,6 +15,10 @@ pub enum TimeError {
     InvalidDate,
     /// 日期时间格式无效，包括缺少明确 UTC 偏移或出现闰秒。
     InvalidDateTime,
+    /// An invalid local clock time or nanosecond count.
+    InvalidTimeOfDay,
+    /// An instant outside the supported civil date or nanosecond range.
+    InvalidInstant,
 }
 
 /// 不含时间与时区的公历日期，年份范围为 `0001`–`9999`。
@@ -65,6 +69,8 @@ pub struct DateTime(val seconds: Int, val nanos: Int, val offset: Int) {
     pub fn unixMs(): Int { unixSeconds * 1000 + nanosecond / 1000000 }
     /// 按 UTC 格式化时间点，以 `Z` 表示偏移。
     pub fn formatUtc(): String { lyraTimeFormat(unixSeconds, nanosecond, 0) }
+    /// Drop the display offset and retain the same time point.
+    pub fn instant(): Instant { Instant(seconds, nanos) }
     /// 按保存的偏移量格式化；偏移为零时使用 `Z`。
     pub fn toString(): String { lyraTimeFormat(unixSeconds, nanosecond, offsetMinutes) }
 }

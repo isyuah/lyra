@@ -1,7 +1,9 @@
-import std.io.{writeError}
+import std.io.{AsyncReader, ByteView, TransferFailure, writeError}
 import std.json.{JsonCodec}
 import std.sync.{Locked}
 import std.task.{withTimeout}
+import std.text.{StringOps}
+import std.url.{Url}
 
 extern fn lyraHttpListen(host: String, port: Int, options: ManagedHandle): ManagedHandle;
 extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool): ManagedHandle;
@@ -32,7 +34,7 @@ extern fn lyraHttpClaim(request: ManagedHandle): Int;
 extern fn lyraHttpDrop(request: ManagedHandle): Unit;
 extern fn lyraHttpRequestCloseAsync(request: ManagedHandle): Task<Unit>;
 extern fn lyraHttpResponseHeaders(count: Int): ManagedHandle;
-extern fn lyraHttpResponseHeaderSet(headers: ManagedHandle, index: Int, name: String, value: String): Int;
+extern fn lyraHttpResponseHeaderSet(headers: ManagedHandle, index: Int, name: String, value: Bytes): Int;
 extern fn lyraHttpRespondAsync(request: ManagedHandle, code: Int, mediaType: String, body: Bytes, headers: ManagedHandle): Task<Int>;
 extern fn lyraHttpStartStreamAsync(request: ManagedHandle, code: Int, mediaType: String, headers: ManagedHandle): Task<Int>;
 extern fn lyraHttpWriteStreamAsync(request: ManagedHandle, body: Bytes, final: Bool): Task<Int>;
@@ -53,7 +55,9 @@ extern fn lyraHttpQueryName(request: ManagedHandle, index: Int): String;
 extern fn lyraHttpQueryValue(request: ManagedHandle, index: Int): String;
 extern fn lyraHttpHeaderCount(request: ManagedHandle): Int;
 extern fn lyraHttpHeaderMatches(request: ManagedHandle, index: Int, name: String): Bool;
-extern fn lyraHttpHeaderValue(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpHeaderValue(request: ManagedHandle, index: Int): Bytes;
+extern fn lyraHttpHeaderName(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpHeaderNameEqual(left: String, right: String): Bool;
 extern fn lyraHttpCookie(request: ManagedHandle, name: String): ManagedHandle;
 extern fn lyraHttpCookieValue(value: ManagedHandle): String;
 
@@ -207,13 +211,18 @@ pub class Listener {
     pub async fn closeAndWait(): Unit { await lyraHttpListenerCloseAsync(handle) }
 }
 
-/// 一项文本 HTTP 首部；同名字段可以分项保存。
+/// One HTTP header field, with a byte-preserving value.
 pub struct Header(
     /// HTTP 字段名，匹配时不区分 ASCII 大小写。
     pub val name: String,
     /// 字段值，不包含名称或冒号。
-    pub val value: String
-)
+    pub val value: Bytes
+) {
+    /// 用 UTF-8 文本构造首部。
+    pub static fn text(name: String, value: String): Header { Header(name, value.toBytes()) }
+    /// 按 HTTP 的 ASCII 大小写无关规则匹配字段名。
+    pub fn matches(name: String): Bool { lyraHttpHeaderNameEqual(this.name, name) }
+}
 
 /// 流式响应正文的写入端，应在生产函数作用域内按顺序等待每次写入。
 pub class ResponseWriter {
@@ -227,6 +236,21 @@ pub class ResponseWriter {
 
     /// 传递一个原始字节块并等待下游写入。网络写入并发竞争返回 `Busy`，空块不写到线上。
     pub async fn write(content: Bytes): Result<Unit, HttpError> { await sink(content) }
+
+    /// 通过 `AsyncWriter` 接口写入字节区间，错误携带能确认的发送进度。
+    pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
+        if source.size == 0 { return Ok(0) }
+        match await source.withReadLease<Result<Int, TransferFailure>>(async (view: ByteView): Result<Int, TransferFailure> => {
+            val bytes = view.snapshot().unwrap()
+            match await write(bytes) {
+                Ok(_) => Ok(bytes.size),
+                Err(error) => Err(TransferFailure(0, Error(error), uncertain: error.kind != HttpErrorKind.Busy)),
+            }
+        }) {
+            Ok(result) => result,
+            Err(error) => Err(TransferFailure(0, Error(error))),
+        }
+    }
 }
 
 async fn writeResponseChunk(handle: ManagedHandle, content: Bytes): Result<Unit, HttpError> {
@@ -267,6 +291,10 @@ pub struct Response(
     }
     /// 返回追加一项首部的新响应，不覆盖旧值，也不修改原响应。
     pub fn withHeader(name: String, value: String): Response {
+        withHeaderBytes(name, value.toBytes())
+    }
+    /// 返回附加一个原始字节首部的响应，保留原有首部顺序。
+    pub fn withHeaderBytes(name: String, value: Bytes): Response {
         val fields: List<Header> = []
         for field in headers { fields.add(field) }
         fields.add(Header(name, value))
@@ -277,12 +305,20 @@ pub struct Response(
 /// 一个服务端请求，包含路由绑定、首部、正文和响应生命周期。
 pub class Request {
     val handle: ManagedHandle
-    init(handle: ManagedHandle) { this.handle = handle }
+    val streamed: BodyReader
+    init(handle: ManagedHandle) {
+        this.handle = handle
+        this.streamed = BodyReader(async (): Result<Bytes?, Error> => { Ok((await readRequestChunk(handle))?) })
+    }
 
     /// 返回客户端发送的 HTTP 方法。
     pub fn method(): String { lyraHttpMethod(handle) }
     /// 返回原始请求目标，保留查询串。
     pub fn target(): String { lyraHttpTarget(handle) }
+    /// 将原始请求目标解析为 URL，保留路径和查询的转义。
+    pub fn url(): Result<Url, HttpError> {
+        match Url.parse(target(), originForm: true) { Ok(value) => Ok(value), Err(error) => Err(HttpError(HttpErrorKind.Malformed, "request.url", error.detail)) }
+    }
     /// 判断正文是否配置为按需流式读取。
     pub fn bodyStreaming(): Bool { lyraHttpBodyStreaming(handle) }
     /// 返回缓冲模式的完整原始正文；流式模式应调用 `readBody()`，否则抛异常。
@@ -292,10 +328,15 @@ pub class Request {
     }
     /// 异步读取下一块正文，正常结束为 `Ok(None)`；同一请求的并发读取返回 `Busy`。
     pub async fn readBody(): Result<Bytes?, HttpError> {
-        val result = await lyraHttpReadBodyAsync(handle)
-        val status = lyraHttpBodyReadStatus(result)
-        if status != 0 { return Err(httpError("request.readBody", status)) }
-        Ok(if lyraHttpBodyReadHasBytes(result) { Some(lyraHttpBodyReadBytes(result)) } else { None })
+        match await streamed.readChunk() {
+            Ok(value) => Ok(value),
+            Err(error) => Err((error.original as? HttpError).unwrap()),
+        }
+    }
+    /// Obtain the request payload for consumption with the standard I/O algorithms.
+    pub fn payload(): Body {
+        if !bodyStreaming() { return Body.Buffered(body()) }
+        Body.Stream(streamed as dyn AsyncReader)
     }
     /// 将缓冲正文按 UTF-8 解码；非法字节返回 `InvalidUtf8`，流式正文返回 `Invalid`。
     pub fn text(): Result<String, HttpError> {
@@ -334,7 +375,10 @@ pub class Request {
                 if value != None {
                     return Err(HttpError(HttpErrorKind.DuplicateHeader, "request.header", "multiple values for header: " + name))
                 }
-                value = Some(lyraHttpHeaderValue(handle, index))
+                match lyraHttpHeaderValue(handle, index).toString() {
+                    Some(text) => { value = Some(text.trim()) },
+                    None => { return Err(HttpError(HttpErrorKind.InvalidUtf8, "request.header", name)) },
+                }
             }
         }
         Ok(value)
@@ -342,10 +386,26 @@ pub class Request {
     /// 不区分 ASCII 大小写地读取该首部的全部值，按出现顺序返回。
     pub fn headers(name: String): List<String> {
         val values: List<String> = []
+        for raw in headerValues(name) {
+            if let Some(value) = raw.toString() { values.add(value.trim()) }
+        }
+        values
+    }
+    /// 读取所有同名首部的原始字节值，保留出现顺序。
+    pub fn headerValues(name: String): List<Bytes> {
+        val values: List<Bytes> = []
         for index in 0..<lyraHttpHeaderCount(handle) {
             if lyraHttpHeaderMatches(handle, index, name) { values.add(lyraHttpHeaderValue(handle, index)) }
         }
         values
+    }
+    /// 返回有序的只读首部快照，保留重复字段及字节值。
+    pub fn headerFields(): FrozenList<Header> {
+        val fields: List<Header> = []
+        for index in 0..<lyraHttpHeaderCount(handle) {
+            fields.add(Header(lyraHttpHeaderName(handle, index), lyraHttpHeaderValue(handle, index)))
+        }
+        FrozenList(fields)
     }
     /// 按区分大小写的 Cookie 名称查找值；找不到时返回 `None`。
     pub fn cookie(name: String): String? {
@@ -400,6 +460,13 @@ pub class Request {
     pub fn close(): Unit { lyraHttpDrop(handle) }
     /// 关闭当前请求并等待原生回收。
     pub async fn closeAndWait(): Unit { await lyraHttpRequestCloseAsync(handle) }
+}
+
+async fn readRequestChunk(handle: ManagedHandle): Result<Bytes?, HttpError> {
+    val result = await lyraHttpReadBodyAsync(handle)
+    val status = lyraHttpBodyReadStatus(result)
+    if status != 0 { return Err(httpError("request.readBody", status)) }
+    Ok(if lyraHttpBodyReadHasBytes(result) { Some(lyraHttpBodyReadBytes(result)) } else { None })
 }
 
 fn listenerResult(handle: ManagedHandle, operation: String): Result<Listener, HttpError> {
@@ -484,20 +551,34 @@ pub class Router {
     /// 接管监听器，按启动时的路由快照和容量处理请求，断线时取消对应处理任务。
     /// 传入 `Shutdown` 可在宽限期内排空请求；直接取消服务会跳过宽限期。
     pub async fn serve(listener: Listener, shutdown: Shutdown? = None): Unit {
-        lyraHttpKeepListener(listener.handle)
-        val snapshot = routes.snapshot()
-        taskGroup {
-            val listening = spawn lyraHttpListenerScopeAsync(listener.handle)
-            val slots: List<Task<Unit>> = []
-            for slot in 0..<lyraHttpCapacity(listener.handle) { slots.add(spawn serveSlot(listener, snapshot)) }
-            if let Some(stop) = shutdown {
-                val stopping = spawn drainOnShutdown(listener, stop, slots)
-                await joinSlots(slots)
-                stopping.cancel()
-            } else { await joinSlots(slots) }
-            await listening
-        };
+        await serveRequests(listener, handler(), shutdown)
     }
+
+    /// Snapshot the current routes as an ordinary HTTP handler.
+    pub fn handler(): (Request) -> Task<Response> {
+        val snapshot = routes.snapshot()
+        (request: Request) => { dispatch(request, snapshot) }
+    }
+}
+
+/// Serve requests with an ordinary asynchronous function.
+pub async fn serve(listener: Listener, handler: (Request) -> Task<Response>, shutdown: Shutdown? = None): Unit {
+    await serveRequests(listener, handler, shutdown)
+}
+
+async fn serveRequests(listener: Listener, handler: (Request) -> Task<Response>, shutdown: Shutdown?): Unit {
+    lyraHttpKeepListener(listener.handle)
+    taskGroup {
+        val listening = spawn lyraHttpListenerScopeAsync(listener.handle)
+        val slots: List<Task<Unit>> = []
+        for slot in 0..<lyraHttpCapacity(listener.handle) { slots.add(spawn serveSlot(listener, handler)) }
+        if let Some(stop) = shutdown {
+            val stopping = spawn drainOnShutdown(listener, stop, slots)
+            await joinSlots(slots)
+            stopping.cancel()
+        } else { await joinSlots(slots) }
+        await listening
+    };
 }
 
 fn allow(methods: List<String>, method: String): Unit {
@@ -516,8 +597,7 @@ async fn cancelOnDisconnect(request: Request, handler: Task<Unit>): Unit {
     if await request.waitDisconnect() { handler.cancel() }
 }
 
-async fn respond(request: Request, routes: List<Route>): Unit {
-    val response = try {
+async fn dispatch(request: Request, routes: List<Route>): Response {
         val method = request.method()
         var selected: Route? = None
         var headFallback: Route? = None
@@ -548,7 +628,10 @@ async fn respond(request: Request, routes: List<Route>): Unit {
                 Response.text(405, "method not allowed").withHeader("Allow", methods)
             }
         }
-    } catch {
+}
+
+async fn respond(request: Request, handler: (Request) -> Task<Response>): Unit {
+    val response = try { await handler(request) } catch {
         val _ = writeError("HTTP handler raised an exception\n")
         Response.text(500, "internal server error")
     }
@@ -565,7 +648,7 @@ async fn respond(request: Request, routes: List<Route>): Unit {
     }
 }
 
-async fn serveSlot(listener: Listener, routes: List<Route>): Unit {
+async fn serveSlot(listener: Listener, handle: (Request) -> Task<Response>): Unit {
     while true {
         val request = match acceptResult(await lyraHttpAcceptAsync(listener.handle, -1, true, false)) {
             Ok(value) => value,
@@ -575,7 +658,7 @@ async fn serveSlot(listener: Listener, routes: List<Route>): Unit {
             }
         }
         taskGroup {
-            val handler = spawn respond(request, routes)
+            val handler = spawn respond(request, handle)
             val watcher = spawn cancelOnDisconnect(request, handler)
             if let Failed(error) = awaitOutcome(handler) { throw error }
             watcher.cancel()

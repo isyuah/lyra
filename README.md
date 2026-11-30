@@ -2,7 +2,7 @@
 
 Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检查的源码编译成 Windows x64 的 PE 或 Linux x86-64 的 ELF 可执行文件，部署应用不需要 Lyra 或 LLVM。语言设计和验收契约见 [RFC 索引](rfc/README.md)，当前可以运行的语法见下文。
 
-**0.1 Alpha 的使用范围：** Windows x64 和 Linux x86-64 上的单机 CLI、可发布的源码库，以及使用 SQLite 的小型 HTTP/HTTPS 服务。语言和包格式仍处于开发期。
+**0.1 Alpha 的使用范围：** Windows x64 和 Linux x86-64 上的单机 CLI、可发布的源码库，和小型 HTTP/HTTPS 服务。语言和包格式仍处于开发期。
 
 教程源码在 [`docs/`](docs/)（Astro Starlight）；本地构建和内容约定见 [`docs/README.md`](docs/README.md)。
 
@@ -52,7 +52,7 @@ $lyra = Resolve-Path 'lyra-0.1.0-alpha.1-windows-x64/bin/lyra.exe'
 & $lyra run hello --release --locked --offline
 ```
 
-**Ubuntu 22.04 x86-64：** 解压 Lyra SDK 即可，无需另装 LLVM、Clang、链接器或 SQLite 开发库。发布包以 Ubuntu 22.04 的 glibc 为基线；`bin/lyra` 启动器会为编译器设置 SDK 内 LLVM 库的搜索路径：
+**Ubuntu 22.04 x86-64：** 解压 Lyra SDK 即可，无需另装 LLVM、Clang 或链接器。发布包以 Ubuntu 22.04 的 glibc 为基线；`bin/lyra` 启动器会为编译器设置 SDK 内 LLVM 库的搜索路径：
 
 ```sh
 tar -xzf lyra-0.1.0-alpha.1-ubuntu22.04-x86_64.tar.gz
@@ -95,7 +95,7 @@ examples/compiler-smoke/pass/build/release/app
 
 `check .../fail` 预期非零退出，在 `;` 处报告 `LYT0001`；最后一条命令应打印 `3` 并正常退出。要构建优化版编译器，把三个 preset 命令中的 `dev` 换成 `release`。用 `cmake --install build/dev --prefix <目录>` 安装工具链，搬迁时整体复制前缀，包含 `bin/`、`lib/`、`libexec/`、`share/` 和给 C 适配器使用的 `include/`。
 
-源码构建需要 `libgc-dev`、`libuv1-dev`、`libsqlite3-dev`、`libjansson-dev`、`zlib1g-dev` 和 `libssl-dev`（OpenSSL 3），完整 HTTPS 测试另用 `openssl` 命令。CMake 下载并校验固定版本的 llhttp、tomlc17、curl、c-ares 和 nghttp2。离线配置可分别传 `-DLYRA_LLHTTP_SOURCE_DIR=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CURL=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CARES=...` 和 `-DFETCHCONTENT_SOURCE_DIR_LYRA_NGHTTP2=...`，指向已准备的源码。nghttp2 固定为 1.70.0。部署**编译好的应用**不用带工具链或这些开发库。
+源码构建需要 `libgc-dev`、`libuv1-dev`、`libjansson-dev`、`zlib1g-dev` 和 `libssl-dev`（OpenSSL 3），完整 HTTPS 测试另用 `openssl` 命令。CMake 下载并校验固定版本的 llhttp、tomlc17、curl、c-ares、RE2 和 nghttp2。离线配置可分别传 `-DLYRA_LLHTTP_SOURCE_DIR=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CURL=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CARES=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_RE2=...` 和 `-DFETCHCONTENT_SOURCE_DIR_LYRA_NGHTTP2=...`，指向已准备的源码。nghttp2 固定为 1.70.0。部署**编译好的应用**不用带工具链或这些开发库。
 
 维护者可用 `python tools/package_sdk.py build/windows-release` 或 `python3 tools/package_sdk.py build/release` 打包已构建的 SDK。脚本安装到新的临时前缀，校验文件清单，在 `build/dist/` 生成带目标和 Git 版本的制品，并附文件 SHA-256 清单；同名制品已存在时不会覆盖。Linux 的 Ubuntu 22.04 发行包应在 Ubuntu 22.04 环境构建。
 
@@ -109,7 +109,7 @@ printf '%s\n' '{"station":"东区","delta":7}' '{"station":"西区","delta":-2}'
   build/dev/bin/lyra run examples/jsonlines/stats --release --locked --offline
 ```
 
-输出是 `{"rows":2,"total":5,"rejected":0}`。CLI 还支持文件输入、TOML 默认值和命令行覆盖。想做服务，可按 [HTTP/SQLite 示例](examples/http-sqlite/README.md)建库，通过 HTTP 或 HTTPS 新增并查询用户。常用模块和各自的 API 示例见[标准库索引](std/README.md)。
+输出是 `{"rows":2,"total":5,"rejected":0}`。CLI 还支持文件输入、TOML 默认值和命令行覆盖。可运行 [HTTP 用户服务](examples/http-service/README.md)，通过 HTTP 或 HTTPS 新增和查询内存中的用户记录。常用模块和各自的 API 示例见[标准库索引](std/README.md)。
 
 ## 发布 SDK
 
@@ -160,10 +160,10 @@ lyra fmt [--check] <文件.ly>...
 - `async fn` 调用返回冷 `Task<T>`；`await` 在需要时启动，重复等待复用结果，`spawn` 在同一串行域调度。`await blocking { ... }` 把同步工作交给有界线程池，不占住当前域；跨挂起点存活的局部值由 GC 扫描。`async fn main(): Result<Unit,String>` 的 `Err` 打印到 stderr 并以非零状态退出。见[异步实现说明](runtime/managed-tasks.md)。
 - `taskGroup` 等待孩子收尾；`parallel` 和 [`parallelFor`](std/collections/README.md#有界并行遍历) 可在多个 OS 线程上同时执行。用 `LYRA_PARALLEL_WORKERS` 调整 CPU Worker 数，复合共享更新可用 [std.sync](std/sync/README.md) 的锁和原子操作。
 - 普通异常写 `throw Exception("reason")`，用 `try { ... } catch e: Exception { ... }` 或 `catch { ... }` 捕获。`defer` 在退出当前块时倒序清理；取消独立于异常。使用 [std.task](std/task/README.md) 给一棵任务树设置 trace 或 deadline，不需要逐层传 `context`。
-- `extern fn` 通过 C ABI 调用原生函数。`--link` 接受 Linux 的 `.o`、`.a`、`.so`，或 Windows x64 COFF 的 `.obj`、`.lib`、`.a`。Windows C 适配器推荐用 LLVM-MinGW UCRT 构建；依赖私有 MSVC CRT 符号的库通过 DLL 的 C 接口调用。`<lyra/string.h>` 可按字节读取 `String`。[std.io](std/io/README.md) 可读参数、标准流和文件；[std.sqlite](std/sqlite/README.md) 提供预编译语句，两端均按需静态链接 SQLite。
+- `extern fn` 通过 C ABI 调用原生函数。`--link` 接受 Linux 的 `.o`、`.a`、`.so`，或 Windows x64 COFF 的 `.obj`、`.lib`、`.a`。Windows C 适配器推荐用 LLVM-MinGW UCRT 构建；依赖私有 MSVC CRT 符号的库通过 DLL 的 C 接口调用。`<lyra/string.h>` 可按字节读取 `String`。[std.io](std/io/README.md) 可读参数、标准流和文件；[std.sql](std/sql/README.md) 提供连接池、预编译语句和供普通包实现的驱动接口。
 - `lyra import-c api.h -I include -o src/bindings.ly` 用 SDK 自带的 Clang 解析 C 头文件并生成 `extern` 声明。`unsafe` 块支持定宽指针读写和同步闭包回调；[FFI RFC](rfc/native-toolchain.md#原生指针与闭包回调)列出生命周期和 ABI 契约。
 - [清单的 `native` 节](compiler/packages.md#随包分发-c-库)可随包分发 C 源码和目标静态库。SDK 自动编译并链接传递依赖，不要求在开发机额外安装 C 编译器。
-- [std.json](std/json/README.md) 支持显式 `#derive(Json)`，派生器本身是 [Lyra 宏](std/meta/README.md)。用 [std.http](std/http/README.md) 可以运行[真实 HTTP/SQLite 查询服务](examples/http-sqlite/README.md)，无需 VM 或外部 Web 服务器。
+- [std.json](std/json/README.md) 支持显式 `#derive(Json)`，派生器本身是 [Lyra 宏](std/meta/README.md)。用 [std.http](std/http/README.md) 可以运行[HTTP 用户服务](examples/http-service/README.md)，无需 VM 或外部 Web 服务器。
 - [std.toml](std/toml/README.md) 同样用显式 `#derive(Toml)` 生成 TOML 编解码器，严格拒绝未知字段，可用显式入口放宽；别名、默认值、嵌套表和数组表均有端到端验收。日期时间目前解析为 TOML 专用值，业务类型需要手写映射。
 - `const` 可调用纯同步函数并预计算复合值，`pub const` 可跨包导入。编译期求值范围与预算见[元编程 RFC](rfc/metaprogramming-data.md#编译期常量)。[std.reflect](std/reflect/README.md) 可显式读取 `Any` 的类型名及公开 Struct/Class 字段；它与静态 JSON/TOML 派生相互独立。
 - 形参和字段可带 `[path]`、`[query("tag")]` 等编译期标记；声明宏据此生成包装函数。表达式宏 `#name(...)` 可以校验显式授予的快照，再把调用者实参拼进普通的类型检查；无需运行时反射或联网。
@@ -176,4 +176,4 @@ lyra fmt [--check] <文件.ly>...
 
 ## 验证 Ubuntu 22.04 部署
 
-在仓库根目录运行 `docker build --platform linux/amd64 -f tests/jammy.Dockerfile --target verify .`。构建阶段在 Ubuntu 22.04 上编译 Debug、Release 并运行 CTest；一个精简镜像用搬迁后的 SDK 编译和运行应用，另一个只运行独立产物，两者的 `openssl` 命令仅作为测试探针。应用验收覆盖 JSONL 标准输入和文件、TOML 配置和 CLI 覆盖、HTTPS 写入 SQLite 后读回，以及校验证书的出站 HTTPS。`readelf -dW` 检查整数、对象、标准 I/O 和 JSONL 只动态依赖 `libc.so.6`，SQLite 与 HTTPS/SQLite 服务另用系统 `libm.so.6`；SQLite 和 TLS 库不以动态依赖交付。
+在仓库根目录运行 `docker build --platform linux/amd64 -f tests/jammy.Dockerfile --target verify .`。构建阶段在 Ubuntu 22.04 上编译 Debug、Release 并运行 CTest；一个精简镜像用搬迁后的 SDK 编译和运行应用，另一个只运行独立产物，两者的 `openssl` 命令仅作为测试探针。应用验收覆盖 JSONL 标准输入和文件、TOML 配置和 CLI 覆盖、HTTPS 新增和查询记录，以及校验证书的出站 HTTPS。`readelf -dW` 检查示例只动态依赖 `libc.so.6`。

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <uv.h>
 
 namespace {
@@ -42,6 +43,26 @@ std::int64_t packedDate(year_month_day date) {
 
 sys_seconds localTime(std::int64_t epochSeconds, std::int64_t offsetMinutes) { return sys_seconds{seconds{epochSeconds}} + minutes{offsetMinutes}; }
 
+constexpr auto dayNanos = duration_cast<nanoseconds>(days{1}).count();
+
+int64_t parseTime(std::string_view text, std::size_t& cursor) {
+    if (text.size() < 8 || text[2] != ':' || text[5] != ':') return -1;
+    int hour = digits(text.data(), 2), minute = digits(text.data() + 3, 2), second = digits(text.data() + 6, 2);
+    if (hour < 0 || hour >= 24 || minute < 0 || minute >= 60 || second < 0 || second >= 60) return -1;
+    int64_t result = duration_cast<nanoseconds>(hours{hour} + minutes{minute} + seconds{second}).count();
+    cursor = 8;
+    if (cursor < text.size() && text[cursor] == '.') {
+        auto begin = ++cursor;
+        while (cursor < text.size() && text[cursor] >= '0' && text[cursor] <= '9') ++cursor;
+        auto count = cursor - begin;
+        if (!count || count > 9) return -1;
+        int64_t fraction = digits(text.data() + begin, static_cast<int>(count));
+        for (; count < 9; ++count) fraction *= 10;
+        result += fraction;
+    }
+    return result;
+}
+
 }
 
 extern "C" std::int64_t lyraDateParse(const void* value) {
@@ -53,20 +74,12 @@ extern "C" std::int64_t lyraDateParse(const void* value) {
 extern "C" const Timestamp* lyraDateTimeParse(const void* value) {
     auto length = lyraStringLength(value);
     auto text = lyraStringBytes(value);
-    if (length < 20 || length > 35 || text[10] != 'T' || text[13] != ':' || text[16] != ':') return nullptr;
+    if (length < 20 || length > 35 || text[10] != 'T') return nullptr;
     auto date = parseDate(text);
-    auto hour = digits(text + 11, 2), minute = digits(text + 14, 2), second = digits(text + 17, 2);
-    if (!date.ok() || hour < 0 || hour >= 24 || minute < 0 || minute >= 60 || second < 0 || second >= 60) return nullptr;
-    std::size_t cursor = 19;
-    std::int64_t nanoseconds = 0;
-    if (text[cursor] == '.') {
-        auto begin = ++cursor;
-        while (cursor < length && text[cursor] >= '0' && text[cursor] <= '9') ++cursor;
-        auto count = cursor - begin;
-        if (count == 0 || count > 9 || cursor == length) return nullptr;
-        nanoseconds = digits(text + begin, static_cast<int>(count));
-        for (; count < 9; ++count) nanoseconds *= 10;
-    }
+    std::size_t clockEnd{};
+    auto clock = parseTime({text + 11, length - 11}, clockEnd);
+    auto cursor = clockEnd + 11;
+    if (!date.ok() || clock < 0 || cursor == length) return nullptr;
     int offset = 0;
     if (text[cursor] == 'Z' && length - cursor == 1) {
         offset = 0;
@@ -81,10 +94,25 @@ extern "C" const Timestamp* lyraDateTimeParse(const void* value) {
             offset = -offset;
         }
     }
-    auto whole = sys_days{date} + hours{hour} + minutes{minute} + seconds{second} - minutes{offset};
+    auto whole = sys_days{date} + duration_cast<seconds>(nanoseconds{clock}) - minutes{offset};
     auto utcDate = year_month_day{floor<days>(whole)};
     if (utcDate.year() < year{1} || utcDate.year() > year{9999}) return nullptr;
-    return timestamp({whole.time_since_epoch().count(), nanoseconds, offset});
+    return timestamp({whole.time_since_epoch().count(), clock % 1000000000, offset});
+}
+
+extern "C" int64_t lyraTimeOfDayParse(const void* value) {
+    const auto length = lyraStringLength(value);
+    std::size_t cursor{};
+    auto result = parseTime({lyraStringBytes(value), length}, cursor);
+    return cursor == length ? result : -1;
+}
+
+extern "C" uint8_t lyraTimeOfDayValid(int64_t nanoseconds) { return nanoseconds >= 0 && nanoseconds < dayNanos; }
+
+extern "C" uint8_t lyraInstantValid(int64_t seconds, int64_t nanoseconds) {
+    constexpr auto lower = duration_cast<std::chrono::seconds>(sys_days{year{1}/1/1}.time_since_epoch()).count();
+    constexpr auto upper = duration_cast<std::chrono::seconds>(sys_days{year{10000}/1/1}.time_since_epoch()).count();
+    return seconds >= lower && seconds < upper && nanoseconds >= 0 && nanoseconds < 1000000000;
 }
 
 extern "C" const Timestamp* lyraTimeNow() {

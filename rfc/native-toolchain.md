@@ -110,7 +110,7 @@ Windows 的解包验收可加 `--deployment-bundle build/dist/windows-apps`，�
 
    ```sh
    sudo apt update
-   sudo apt install build-essential clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 cmake ninja-build python3 libgc-dev libuv1-dev libsqlite3-dev libjansson-dev zlib1g-dev libssl-dev openssl curl
+   sudo apt install build-essential clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 cmake ninja-build python3 libgc-dev libuv1-dev libjansson-dev zlib1g-dev libssl-dev openssl curl
    ```
 
 3. 在同一 Ubuntu 终端做一次冒烟检查。`LLVMConfig.cmake` 应可读；IR 编译链接出的程序应返回 `42`：
@@ -167,13 +167,11 @@ int64_t writeText(const LyraString *text) {
 
 在异步任务中，可能阻塞的 SQLite 操作必须通过隔离的执行入口进行。首例可以在一次隔离的同步操作里打开数据库、执行查询并清理，再把数据值返回执行域。这样 `defer` 仍是同步的，也不会在调度线程上执行可能阻塞的关闭操作。
 
-**已通过的端到端验收**：[原生句柄测试](../tests/runtime_sqlite.cpp)在系统 SQLite 的内存库中建表、写入 `7 / Ada` 并参数化查询；缺表时保留 `prepare` 的操作名、错误码和消息，关闭 statement、连接并触发 GC 后，拷出的文本仍有效。[Lyra 源码测试](../tests/sqlite_cli.py)还区分 SQL `NULL` 与空串，保留文本中的 NUL，并检查 `close()` 抛出 `Busy` 后可以继续用游标，释放游标后再经连接别名成功关闭。[真实 HTTP 服务](../tests/http_cli.py)在隔离线程执行查询，命中、无行、缺文件或缺表分别返回 200、404、500，并测到请求取消后的安全收尾。
-
-**公开 API**：[std.sqlite](../std/sqlite/README.md) 的数据库操作直接返回 `Result<T, DbError>`。`next()` 的 `Ok(false)` 表示游标正常结束；列读取用 `Ok(None)` 表示 SQL `NULL`。`DbError` 保留 `kind`、`operation`、`code` 和 `message()`；[服务的查询库](../examples/http-sqlite/users/src/users.ly)用 `?` 传播为 `Result<User?, DbError>`，不再翻译原生状态。同步 `close()` 的 `Busy` 等清理失败走异常通道。
+**公开 API** 在 `std.sql` 中。应用把普通包提供的驱动交给连接池，查询库通过 `Executor` 执行。`Rows.next()` 的 `Ok(None)` 表示游标结束，列中的 SQL `NULL` 以 `Value.Null` 表示。[SQL 测试](../tests/sql_cli.py)用独立驱动验证参数、值和连接的生命周期。 [通用 SQL 契约](standard-library.md#sql-公共接口)
 
 取消路径单独验收：用可控的测试门闩停住隔离操作，同域另一 Task 应仍能推进。取消拥有该操作的作用域时，**不能在原生操作还可能使用句柄时释放它**；放行并等它安全返回，清理后任务组才可退出。不要求不支持中断的 C 调用立即停止。这两条用例不用定时睡眠来猜调度顺序。
 
-公开 `Connection` 是[普通资源引用](errors-and-resources.md)，可以传参、返回或存入对象；离开注册了 `defer close` 的块时仍照常关闭，带出引用不会延长原生资源的打开期。使用中或正在关闭的连接遇到另一次 `close()` 要报 `Busy`；关闭成功后再关则幂等。原始 C 指针、固定与释放留在不安全 FFI 边界；安全封装须遵守 SQLite 线程模式及 statement 的生命周期。
+公开 `Connection` 是[普通资源引用](errors-and-resources.md)，可以传参、返回或存入对象。所属作用域退出时会关闭活跃的游标和语句，并将连接归还给池。驱动在 FFI 边界处理原生指针、线程约束和句柄释放。
 
 ## 原生指针与闭包回调
 

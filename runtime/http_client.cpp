@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -38,13 +39,22 @@ struct Failure {
 };
 
 struct Field { const void* name; const void* value; };
+struct Job;
+struct UploadOperation;
+struct UploadState {
+    Job* job{};
+    UploadOperation* pending{};
+    bool eof{}, closed{}, paused{};
+};
 
 struct Request {
     const void* method;
     const void* url;
+    const void* target;
     const void* body;
     const void* proxy;
     const void* caPem;
+    UploadState* upload;
     int64_t connectTimeoutMs;
     int64_t timeoutMs;
     int64_t maxResponseBytes;
@@ -56,7 +66,6 @@ struct Request {
     size_t headerCount;
 };
 
-struct Job;
 struct StreamOperation;
 
 struct Response {
@@ -105,6 +114,26 @@ struct StreamOperation {
     const Response** result;
     LyraNativeAsync* task{};
 };
+
+struct UploadOperation {
+    UploadState* state;
+    const void* bytes;
+    int64_t* result;
+    LyraNativeAsync* task{};
+    size_t offset{};
+    bool eof{};
+};
+
+void uploadDone(UploadOperation& operation, bool consumed) {
+    *operation.result = consumed;
+    lyraNativeComplete(std::exchange(operation.task, nullptr), operation.result);
+}
+
+void closeUpload(UploadState& state) {
+    state.closed = true;
+    state.job = nullptr;
+    if (auto* operation = std::exchange(state.pending, nullptr)) uploadDone(*operation, false);
+}
 
 LyraTask* closeStreamTask(Job& job);
 const Response* received(long status, const Transfer& transfer, Job* stream = nullptr);
@@ -176,6 +205,7 @@ Failure requestHeaders(const Request& request, Headers& list, bool sendsBody) {
         if (!addHeader(list, line)) return {Status::Network, CURLE_OUT_OF_MEMORY};
     }
     if (sendsBody && !contentType && !addHeader(list, "Content-Type:")) return {Status::Network, CURLE_OUT_OF_MEMORY};
+    if (request.upload && !addHeader(list, "Expect:")) return {Status::Network, CURLE_OUT_OF_MEMORY};
     return {};
 }
 
@@ -274,6 +304,23 @@ size_t bodyCallback(char* bytes, size_t width, size_t items, void* context) {
     return count;
 }
 
+size_t uploadCallback(char* destination, size_t width, size_t items, void* data) {
+    auto& upload = *static_cast<UploadState*>(data);
+    if (upload.eof) return 0;
+    auto* operation = upload.pending;
+    if (!operation) { upload.paused = true; return CURL_READFUNC_PAUSE; }
+    auto chunk = bytes(operation->bytes).substr(operation->offset);
+    auto count = std::min(chunk.size(), width * items);
+    if (count) std::memcpy(destination, chunk.data(), count);
+    operation->offset += count;
+    if (count == chunk.size()) {
+        upload.eof = operation->eof;
+        upload.pending = nullptr;
+        uploadDone(*operation, true);
+    }
+    return count;
+}
+
 Failure curlFailure(CURLcode code) {
     switch (code) {
         case CURLE_OK: return {};
@@ -300,9 +347,19 @@ struct Configurator {
 };
 
 Failure configure(CURL* easy, CURLU* url, const Request& request, const std::string& method, const std::string& proxy,
-                  const Headers& headers, int64_t timeout, Transfer& transfer) {
+                  const Headers& headers, int64_t timeout, Transfer& transfer, bool firstRequest) {
     Configurator settings{easy};
     settings.set(CURLOPT_CURLU, url);
+    settings.set(CURLOPT_PATH_AS_IS, 1L);
+    if (firstRequest) {
+        std::string target(bytes(request.target));
+        if (request.hasProxy && urlPart(url, CURLUPART_SCHEME) == "http") {
+            const auto address = bytes(request.url);
+            const auto authorityEnd = address.find_first_of("/?#", address.find("://") + 3);
+            target.insert(0, address.substr(0, authorityEnd));
+        }
+        settings.set(CURLOPT_REQUEST_TARGET, target.c_str());
+    }
     settings.set(CURLOPT_PROTOCOLS_STR, "http,https");
     settings.set(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
     settings.set(CURLOPT_PIPEWAIT, 1L);
@@ -343,7 +400,13 @@ Failure configure(CURL* easy, CURLU* url, const Request& request, const std::str
     }
 #endif
     if (method == "HEAD") settings.set(CURLOPT_NOBODY, 1L);
-    else if (request.hasBody || method == "POST") {
+    else if (request.upload) {
+        settings.set(CURLOPT_UPLOAD, 1L);
+        settings.set(CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(-1));
+        settings.set(CURLOPT_READFUNCTION, uploadCallback);
+        settings.set(CURLOPT_READDATA, request.upload);
+        settings.set(CURLOPT_EXPECT_100_TIMEOUT_MS, 0L);
+    } else if (request.hasBody || method == "POST") {
         const auto body = bytes(request.body);
         settings.set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
         settings.set(CURLOPT_POSTFIELDS, body.empty() ? "" : body.data());
@@ -393,7 +456,7 @@ struct Active {
         if (!token(method) || sameAscii(method, "CONNECT") || (readOnly && request.hasBody) || control(address) || control(proxy))
             return {Status::InvalidRequest};
         if (!url || !easy) return {Status::Network, CURLE_OUT_OF_MEMORY};
-        if (curl_url_set(url.get(), CURLUPART_URL, address.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK) return {Status::InvalidRequest};
+        if (curl_url_set(url.get(), CURLUPART_URL, address.c_str(), CURLU_DISALLOW_USER | CURLU_PATH_AS_IS) != CURLUE_OK) return {Status::InvalidRequest};
         firstOrigin = origin(url.get());
         if (!firstOrigin) return {Status::InvalidRequest};
         if (request.hasProxy) {
@@ -428,8 +491,8 @@ class ClientLoop {
     static constexpr std::size_t maxJobs = 128, batchSize = 32;
     static constexpr long maxConnections = 64, maxPerHost = 16;
 
-    enum class CommandKind { Start, Cancel, Read, Close };
-    struct Command { Job* job; StreamOperation* operation; LyraGcRoot* root; CommandKind kind; };
+    enum class CommandKind { Start, Cancel, Read, Close, Upload, CancelUpload };
+    struct Command { Job* job; StreamOperation* operation; LyraGcRoot* root; CommandKind kind; UploadOperation* upload{}; };
     struct Watch { uv_poll_t poll{}; ClientLoop* client; curl_socket_t socket; };
 
     std::mutex mutex;
@@ -565,6 +628,8 @@ class ClientLoop {
                 case CommandKind::Cancel: cancel(*command.job); break;
                 case CommandKind::Read: read(*command.operation); break;
                 case CommandKind::Close: close(*command.operation); break;
+                case CommandKind::Upload: upload(*command.upload); break;
+                case CommandKind::CancelUpload: cancelUpload(*command.upload); break;
             }
             lyraGcRootDrop(command.root);
         }
@@ -598,6 +663,7 @@ class ClientLoop {
         auto* task = std::exchange(job.task, nullptr);
         job.closed = true;
         job.terminal = response->failure;
+        if (job.request->upload) closeUpload(*job.request->upload);
         {
             std::lock_guard lock(mutex);
             --outstanding;
@@ -628,12 +694,35 @@ class ClientLoop {
     void resume(Job& job) {
         if (!job.active) return;
         auto active = transfers.find(job.active);
-        if (!active->second->transfer.paused) return;
-        active->second->transfer.paused = false;
+        auto& transfer = active->second->transfer;
+        auto* upload = job.request->upload;
+        int pause = 0;
+        if (transfer.paused && job.chunk) pause |= CURLPAUSE_RECV;
+        const auto receiveReady = transfer.paused && !job.chunk;
+        const auto sendReady = upload && upload->paused && upload->pending;
+        if (upload && upload->paused && !upload->pending) pause |= CURLPAUSE_SEND;
+        if (!receiveReady && !sendReady) return;
+        if (receiveReady) transfer.paused = false;
+        if (sendReady) upload->paused = false;
         auto* handle = job.active;
-        const auto code = curl_easy_pause(handle, CURLPAUSE_CONT);
+        const auto code = curl_easy_pause(handle, pause);
         deliver(job);
         if (code != CURLE_OK && job.active == handle) completed(handle, code);
+    }
+
+    void upload(UploadOperation& operation) {
+        auto& state = *operation.state;
+        if (state.closed || state.eof || state.pending) { uploadDone(operation, false); return; }
+        lyraRuntime::gcWrite(&state);
+        state.pending = &operation;
+        if (state.job) resume(*state.job);
+    }
+
+    void cancelUpload(UploadOperation& operation) {
+        if (!operation.task) return;
+        auto& state = *operation.state;
+        if (state.job && state.job->active) cancel(*state.job);
+        else closeUpload(state);
     }
 
     void read(StreamOperation& operation) {
@@ -670,7 +759,7 @@ class ClientLoop {
         transfer.readingHeaders = transfer.overBudget = false;
         auto* easy = active->easy.get();
         curl_easy_reset(easy);
-        auto error = configure(easy, active->url.get(), *job.request, active->method, active->proxy, active->headers, timeout, transfer);
+        auto error = configure(easy, active->url.get(), *job.request, active->method, active->proxy, active->headers, timeout, transfer, active->followed == 0);
         if (error.status != Status::Ok) return error;
         if (auto code = curl_multi_add_handle(multi, easy); code != CURLM_OK) return {Status::Network, code};
         job.active = easy;
@@ -680,6 +769,11 @@ class ClientLoop {
 
     void start(Job& job) {
         const auto& request = *job.request;
+        if (request.upload) {
+            if (request.upload->closed) { finish(job, failed({Status::Cancelled})); return; }
+            lyraRuntime::gcWrite(request.upload);
+            request.upload->job = &job;
+        }
         if (request.connectTimeoutMs <= 0 || request.connectTimeoutMs > INT32_MAX || request.maxResponseBytes <= 0 ||
             request.maxRedirects < 0 || request.maxRedirects > 20 || (request.hasCa && bytes(request.caPem).empty())) {
             finish(job, failed({Status::InvalidRequest}));
@@ -774,6 +868,15 @@ public:
         notify();
         return true;
     }
+
+    bool submitUpload(UploadOperation& operation, bool cancelling) {
+        std::call_once(once, [&] { startup = open(); });
+        if (startup.status != Status::Ok) return false;
+        std::lock_guard lock(mutex);
+        inbox.push_back({nullptr, nullptr, lyraGcRootCreate(&operation), cancelling ? CommandKind::CancelUpload : CommandKind::Upload, &operation});
+        notify();
+        return true;
+    }
 };
 
 ClientLoop& clientLoop() {
@@ -804,15 +907,34 @@ LyraTask* closeStreamTask(Job& job) { return streamTask(job, true); }
 
 }
 
-extern "C" Request* lyraHttpClientPrepare(const void* method, const void* url, const void* body, const void* proxy, const void* caPem,
+extern "C" Request* lyraHttpClientPrepare(const void* method, const void* url, const void* target, const void* body, const void* proxy, const void* caPem,
                                           int64_t connectTimeoutMs, int64_t timeoutMs, int64_t maxResponseBytes, int64_t maxRedirects,
-                                          uint8_t hasBody, uint8_t hasProxy, uint8_t hasCa, int64_t count) {
-    auto* request = lyraGcAllocTyped<Request, offsetof(Request, method), offsetof(Request, url), offsetof(Request, body),
-        offsetof(Request, proxy), offsetof(Request, caPem), offsetof(Request, headers)>();
+                                          uint8_t hasBody, uint8_t hasProxy, uint8_t hasCa, uint8_t streamed, int64_t count) {
+    auto* request = lyraGcAllocTyped<Request, offsetof(Request, method), offsetof(Request, url), offsetof(Request, target), offsetof(Request, body),
+        offsetof(Request, proxy), offsetof(Request, caPem), offsetof(Request, headers), offsetof(Request, upload)>();
+    lyraRuntime::GcNativeRoots keep(request);
+    auto* upload = streamed ? ::new (lyraGcAllocTyped<UploadState, offsetof(UploadState, job), offsetof(UploadState, pending)>()) UploadState{} : nullptr;
+    lyraRuntime::GcNativeRoots keepUpload(upload);
     auto size = static_cast<size_t>(count);
-    *request = {method, url, body, proxy, caPem, connectTimeoutMs, timeoutMs, maxResponseBytes, maxRedirects,
+    *request = {method, url, target, body, proxy, caPem, upload, connectTimeoutMs, timeoutMs, maxResponseBytes, maxRedirects,
         hasBody != 0, hasProxy != 0, hasCa != 0, headerArray(size), size};
     return request;
+}
+
+extern "C" LyraTask* lyraHttpClientUploadAsync(const Request* request, const void* chunk, uint8_t eof) {
+    lyraRuntime::GcNativeRoots roots(request, chunk);
+    auto* result = static_cast<int64_t*>(lyraGcAllocAtomic(sizeof(int64_t)));
+    *result = 0;
+    lyraRuntime::GcNativeRoots keep(result);
+    auto* data = ::new (lyraGcAllocTyped<UploadOperation, offsetof(UploadOperation, state), offsetof(UploadOperation, bytes),
+        offsetof(UploadOperation, task), offsetof(UploadOperation, result)>()) UploadOperation{.state = request->upload, .bytes = chunk,
+            .result = result, .eof = eof != 0};
+    return lyraTaskNative([](LyraNativeAsync* task, void* data) {
+        auto& operation = *static_cast<UploadOperation*>(data);
+        lyraRuntime::gcWrite(&operation);
+        operation.task = task;
+        return clientLoop().submitUpload(operation, false);
+    }, [](void* data) { clientLoop().submitUpload(*static_cast<UploadOperation*>(data), true); }, data, result);
 }
 
 extern "C" void lyraHttpClientSetHeader(Request* request, int64_t index, const void* name, const void* value) {
@@ -840,4 +962,3 @@ extern "C" int64_t lyraHttpClientHeaderCount(const Response* response) { return 
 extern "C" const void* lyraHttpClientHeaderName(const Response* response, int64_t index) { return response->headers[index].name; }
 extern "C" const void* lyraHttpClientHeaderValue(const Response* response, int64_t index) { return response->headers[index].value; }
 extern "C" const void* lyraHttpClientBody(const Response* response) { return response->body; }
-extern "C" uint8_t lyraHttpClientHeaderMatches(const void* first, const void* second) { return sameAscii(bytes(first), bytes(second)); }

@@ -131,6 +131,59 @@ async fn main(): Unit {
         observed = error.message == "operation failed" && error.cleanupFailures.size == 1
     }
     #assert(observed)
+
+    val timeout = awaitOutcome(withResources<Unit>(async (scope: ResourceScope): Unit => {
+        val _ = scope.adopt(6, (id: Int) => { release(stages, id) })
+        val _ = scope.adopt(7, async (id: Int): Unit => { await sleepMs(30000) }, cleanupTimeoutMs: Some(15))
+    }))
+    #assert(match timeout { Failed(error) => error.cleanupFailures[0].message == "resource cleanup deadline expired", _ => false })
+    #assert(await stages.receive() == Some(6))
+}
+''')
+
+    def test_async_adapters_reserve_subranges_and_keep_terminal_progress(self):
+        self.run_program(r'''
+import std.io.{BufferedAsyncReader, ByteBuffer, ByteView, IoErrorKind, LimitedAsyncReader, MutableByteView, ReadResult}
+
+class GatedInput(val ready: Channel<Unit>, val resume: Channel<Unit>) {
+    pub async fn readInto(destination: MutableByteView): ReadResult {
+        await ready.send({})
+        val _ = await resume.receive()
+        destination.copyFrom(ByteView.of(b"ab")).unwrap()
+        ReadResult.Failed(2, Error("last two bytes"))
+    }
+}
+
+async fn main(): Result<Unit, Error> {
+    val ready = Channel<Unit>(0)
+    val resume = Channel<Unit>(0)
+    val source = LimitedAsyncReader(GatedInput(ready, resume), 2)
+    val buffered = BufferedAsyncReader(source, 4)
+    val storage = ByteBuffer(4)
+    val reading = spawn buffered.readInto(storage.writable(0, 1))
+    val _ = await ready.receive()
+    #assert(match storage.view(0, 1).snapshot() { Err(error) => error.kind == IoErrorKind.Busy, _ => false })
+    storage.writable().set(2, 90)?
+    await resume.send({})
+    #assert(match await reading { Data(1) => true, _ => false })
+    #assert(match await buffered.readInto(storage.writable(1, 4)) { Failed(1, error) => error.message == "last two bytes", _ => false })
+    #assert(storage.view().snapshot()? == b"abZ\0")
+
+    val escaped = await storage.writable(0, 1).withWriteLease<MutableByteView>(async (borrowed: MutableByteView): MutableByteView => { borrowed })?
+    #assert(match escaped.set(0, 0) { Err(error) => error.kind == IoErrorKind.Busy, _ => false })
+    storage.writable().set(0, 0)?
+    val started = Channel<Unit>(0)
+    val reserving = spawn storage.view(0, 1).withReadLease<Unit>(async (source: ByteView): Unit => {
+        await started.send({})
+        await sleepMs(30000)
+    })
+    val _ = await started.receive()
+    #assert(storage.view(0, 1).snapshot()? == b"\0")
+    #assert(match storage.writable().set(0, 1) { Err(error) => error.kind == IoErrorKind.Busy, _ => false })
+    reserving.cancel()
+    #assert(match awaitOutcome(reserving) { Cancelled(_) => true, _ => false })
+    storage.writable().set(0, 1)?
+    Ok({})
 }
 ''')
 

@@ -1159,6 +1159,11 @@ void lyraNativeKeepCleanup(LyraTask *cleanup) {
 
 extern "C" LyraTask* lyraResourceScopeCurrent() { return currentTask; }
 
+extern "C" uint8_t lyraResourceScopeCancelled(LyraTask* owner) {
+    TaskLock lock;
+    return cancelled(owner);
+}
+
 extern "C" uint8_t lyraResourceScopeAdopt(LyraTask* owner, LyraTask* cleanup) {
     TaskLock lock;
     for (auto* scope = blockingTask ? blockingTask : currentTask; scope; scope = scope->owner) {

@@ -201,14 +201,14 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
 #ifndef LYRA_PRECISE_GC
     append(lib, {"libgc.a"});
 #endif
-    append(lib, {"libuv.a", "libllhttp.a", "libjansson.a", "libsqlite3.a"});
+    append(lib, {"libuv.a", "libllhttp.a", "libjansson.a"});
     auto uses = [&](llvm::StringRef prefix) {
         return std::ranges::any_of(module, [&](const auto& fn) {
             return fn.isDeclaration() && !fn.use_empty() && fn.getName().starts_with(prefix);
         });
     };
     auto client = uses("lyraHttpClient");
-    auto serverTls = uses("lyraHttpTls");
+    auto serverTls = uses("lyraHttpTls") || uses("lyraTls");
     auto compression = uses("lyraGzip");
     auto tls = client || serverTls;
     auto crypto = tls || uses("lyraSha256");

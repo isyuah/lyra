@@ -95,7 +95,7 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
             self.reply(200, b'ok')
         elif self.path == '/reuse':
             self.reply(200, str(self.connection_id).encode('ascii'))
-        elif self.path == 'http://proxy-target.invalid/through':
+        elif self.path == 'http://proxy-target.invalid/from/../through%2Fhere?':
             self.reply(200, b'explicit proxy')
         else:
             self.reply(404, b'not found')
@@ -144,12 +144,12 @@ class HttpClient(unittest.TestCase):
 
     def test_binary_headers_requests_redirects_proxy_and_limits(self):
         for app in self.programs(r'''
-import std.httpClient.{ClientResponse}
-import std.httpClient.{HttpClientError}
-import std.httpClient.{HttpClientOptions}
-import std.httpClient.{HttpHeader}
-import std.httpClient.{httpGet}
-import std.httpClient.{httpRequest}
+import std.http.{ClientResponse}
+import std.http.{HttpClientError}
+import std.http.{HttpClientOptions}
+import std.http.{Header}
+import std.http.{httpGet}
+import std.http.{httpRequest}
 import std.os.{args}
 
 fn require(result: Result<ClientResponse, HttpClientError>): ClientResponse {
@@ -175,7 +175,7 @@ async fn main(): Unit {
     val notFound = require(await httpGet(base + "/missing"))
     print("${notFound.status}: ${notFound.text() ?? ""}")
     val payload = "A\0🙂".toBytes()
-    val sent = require(await httpRequest("PUT", base + "/put", headers: [HttpHeader("x-echo", "token")], body: Some(payload)))
+    val sent = require(await httpRequest("PUT", base + "/put", headers: [Header.text("x-echo", "token")], body: Some(payload)))
     print(sent.status == 201 && sent.body == payload)
     print(match sent.header("X-Echo") { Some(value) => value.toString() == Some("token"), None => false })
     show(await httpGet(base + "/redirect"))
@@ -191,9 +191,9 @@ async fn main(): Unit {
     show(await httpGet(base + "/budget-start", HttpClientOptions(maxRedirects: 1, maxResponseBytes: 160)))
     show(await httpGet(base + "/slow", HttpClientOptions(timeoutMs: 150)))
     show(await httpGet("file:///not-a-network-resource"))
-    show(await httpRequest("GET", base + "/data", headers: [HttpHeader("X-Bad", "a\r\nb")] ))
+    show(await httpRequest("GET", base + "/data", headers: [Header.text("X-Bad", "a\r\nb")] ))
     show(await httpGet(base + "/data", HttpClientOptions(maxResponseBytes: 0)))
-    val proxied = require(await httpGet("http://proxy-target.invalid/through", HttpClientOptions(proxy: Some(base))))
+    val proxied = require(await httpGet("http://proxy-target.invalid/from/../through%2Fhere?", HttpClientOptions(proxy: Some(base))))
     print(proxied.text() ?? "invalid")
 }
 '''):
@@ -228,11 +228,11 @@ subjectAltName = DNS:localhost
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(certificate, key)
         for app in self.programs('''
-import std.httpClient.{ClientResponse}
-import std.httpClient.{HttpClientError}
-import std.httpClient.{HttpClientOptions}
-import std.httpClient.{httpGet}
-import std.httpClient.{ClientStream, withHttpResponse}
+import std.http.{ClientResponse}
+import std.http.{HttpClientError}
+import std.http.{HttpClientOptions}
+import std.http.{httpGet}
+import std.http.{ClientStream, withHttpResponse}
 import std.io.{readBytes}
 import std.os.{args}
 
@@ -257,7 +257,7 @@ async fn main(): Unit {
         }
         Ok(size)
     }, options: options)
-    #assert(streamed == Ok(2))
+    #assert(match streamed { Ok(value) => value == 2, Err(_) => false })
 }
 '''):
             with self.subTest(mode=app.stem), server(tls) as fixture:
@@ -270,8 +270,8 @@ async fn main(): Unit {
 
     def test_cancel_waits_for_native_transfer_to_close(self):
         for app in self.programs('''
-import std.httpClient.{HttpClientOptions}
-import std.httpClient.{httpGet}
+import std.http.{HttpClientOptions}
+import std.http.{httpGet}
 import std.io.{readLine}
 import std.os.{args}
 
@@ -309,9 +309,9 @@ async fn main(): Unit {
 
     def test_transfers_reuse_connections_while_native_workers_are_occupied(self):
         for app in self.programs('''
-import std.httpClient.{HttpClientErrorKind}
-import std.httpClient.{HttpClientOptions}
-import std.httpClient.{httpGet}
+import std.http.{HttpClientErrorKind}
+import std.http.{HttpClientOptions}
+import std.http.{httpGet}
 import std.io.{readLine}
 import std.os.{args}
 import std.sync.{AtomicInt}
@@ -324,17 +324,17 @@ async fn main(): Unit {
     }
     while entered.load() == 0 { await sleepMs(1) }
     val url = match args() { Ok(values) => values[0], Err(error) => throw Exception(error.message()) }
-    val first = match await httpGet(url) { Ok(value) => value, Err(error) => throw Exception(error.message()) }
-    val second = match await httpGet(url) { Ok(value) => value, Err(error) => throw Exception(error.message()) }
+    val first = match await httpGet(url + "/reuse") { Ok(value) => value, Err(error) => throw Exception(error.message()) }
+    val second = match await httpGet(url + "/reuse") { Ok(value) => value, Err(error) => throw Exception(error.message()) }
     #assert(first.body == second.body)
-    val result = await httpGet(url + "/../slow", HttpClientOptions(timeoutMs: 150))
+    val result = await httpGet(url + "/slow", HttpClientOptions(timeoutMs: 150))
     #assert(match result { Err(error) => error.kind == HttpClientErrorKind.TimedOut, _ => false })
     print("reused and timed out")
     await parked
 }
 '''):
             with self.subTest(mode=app.stem), server() as fixture:
-                with running([app, f'http://127.0.0.1:{fixture.server_port}/reuse'],
+                with running([app, f'http://127.0.0.1:{fixture.server_port}'],
                              env={**os.environ, 'UV_THREADPOOL_SIZE': '1'}) as (process, output):
                     self.assertEqual(output.line(timeout=5), b'reused and timed out\n')
                     self.assertTrue(fixture.arrived.is_set())
@@ -345,7 +345,7 @@ async fn main(): Unit {
 
     def test_request_capacity_is_bounded_and_cancellation_releases_it(self):
         for app in self.programs('''
-import std.httpClient.{HttpClientError, HttpClientErrorKind, HttpClientOptions, ClientResponse, httpGet}
+import std.http.{HttpClientError, HttpClientErrorKind, HttpClientOptions, ClientResponse, httpGet}
 import std.io.{readLine}
 import std.os.{args}
 
@@ -379,7 +379,7 @@ async fn main(): Unit {
 
     def test_stream_reads_before_completion_and_reuses_the_connection(self):
         for app in self.programs('''
-import std.httpClient.{ClientStream, HttpClientError, HttpClientOptions, httpGet, withHttpResponse}
+import std.http.{ClientStream, HttpClientError, HttpClientOptions, httpGet, withHttpResponse}
 import std.os.{args}
 
 async fn main(): Unit {
@@ -400,7 +400,7 @@ async fn main(): Unit {
         #assert((await stream.read())? == None)
         Ok(total)
     })
-    #assert(result == Ok(32773))
+    #assert(match result { Ok(value) => value == 32773, Err(_) => false })
     val first = match await httpGet(base + "/reuse") { Ok(value) => value, Err(error) => throw Exception(error.message()) }
     #assert(first.text() == Some("1"))
     val large = await withHttpResponse("GET", base + "/stream-large", async (stream: ClientStream): Result<Int, HttpClientError> => {
@@ -419,7 +419,7 @@ async fn main(): Unit {
         }
         Ok(total)
     }, options: HttpClientOptions(maxResponseBytes: 12 * 1024 * 1024))
-    #assert(large == Ok(10 * 1024 * 1024))
+    #assert(match large { Ok(value) => value == 10 * 1024 * 1024, Err(_) => false })
     print("streamed and reused")
 }
 '''):
@@ -433,7 +433,7 @@ async fn main(): Unit {
 
     def test_stream_timeout_limit_early_exit_and_closed_handle(self):
         for app in self.programs('''
-import std.httpClient.{ClientStream, HttpClientError, HttpClientErrorKind, HttpClientOptions, httpGet, withHttpResponse}
+import std.http.{ClientStream, HttpClientError, HttpClientErrorKind, HttpClientOptions, httpGet, withHttpResponse}
 import std.os.{args}
 
 async fn main(): Unit {
@@ -469,11 +469,11 @@ async fn main(): Unit {
         #assert(match await first { Err(error) => error.kind == HttpClientErrorKind.Closed, _ => false })
         Ok({})
     })
-    #assert(closed == Ok({}))
+    #assert(match closed { Ok(_) => true, Err(_) => false })
     val early = await withHttpResponse("GET", base + "/stream-wait", async (stream: ClientStream): Result<Int, HttpClientError> => {
         Ok(7)
     })
-    #assert(early == Ok(7))
+    #assert(match early { Ok(value) => value == 7, Err(_) => false })
     try {
         val _ = await withHttpResponse("GET", base + "/stream-wait", async (stream: ClientStream): Result<Unit, HttpClientError> => {
             if stream.status == 201 { throw Exception("consumer failed") }
@@ -493,7 +493,7 @@ async fn main(): Unit {
 
     def test_stream_cancellation_closes_pending_reads(self):
         for app in self.programs('''
-import std.httpClient.{ClientStream, HttpClientError, httpGet, withHttpResponse}
+import std.http.{ClientStream, HttpClientError, httpGet, withHttpResponse}
 import std.io.{readLine}
 import std.os.{args}
 

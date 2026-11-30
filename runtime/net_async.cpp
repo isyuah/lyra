@@ -127,7 +127,7 @@ struct Socket {
     int acceptError{};
     Operation* read{};
     Operation* write{};
-    Operation* accept{};
+    std::deque<Operation*> accepts;
     Operation* shutting{};
     std::vector<Operation*> closingOperations;
 
@@ -214,7 +214,8 @@ void Socket::close(Operation* waiter) {
         else uv_read_stop(stream());
         reader->finish(UV_EBADF);
     }
-    if (auto* waiter = std::exchange(accept, nullptr)) waiter->finish(UV_EBADF);
+    for (auto* waiter : accepts) waiter->finish(UV_EBADF);
+    accepts.clear();
     uv_close(handle(), [](uv_handle_t* handle) {
         GcCallbackScope gc;
         auto* socket = static_cast<Socket*>(handle->data);
@@ -272,14 +273,11 @@ void publishSocket(Socket& socket, Operation& operation) {
 }
 
 void Socket::deliverAccept() {
-    if (!accept) return;
-    if (acceptError) {
-        std::exchange(accept, nullptr)->finish(std::exchange(acceptError, 0));
-        return;
-    }
-    if (!acceptReady) return;
+    if (accepts.empty() || (!acceptError && !acceptReady)) return;
+    auto* operation = accepts.front();
+    accepts.pop_front();
+    if (acceptError) { operation->finish(std::exchange(acceptError, 0)); return; }
     acceptReady = false;
-    auto* operation = std::exchange(accept, nullptr);
     int status;
     auto* client = openSocket(reactor, Kind::Dial, status);
     if (!client) { operation->finish(status); return; }
@@ -429,8 +427,7 @@ void Reactor::start(Operation& operation) {
     if (operation.kind == Kind::Close) { socket.close(&operation); return; }
     if (socket.closing) { operation.finish(UV_EBADF); return; }
     if (operation.kind == Kind::Accept) {
-        if (socket.accept) { operation.finish(UV_EBUSY); return; }
-        socket.accept = &operation;
+        socket.accepts.push_back(&operation);
         socket.deliverAccept();
     } else if (operation.kind == Kind::Read || operation.kind == Kind::Receive) {
         if (operation.kind == Kind::Read && !operation.bytes->size) { operation.finish(0); return; }
@@ -463,8 +460,10 @@ void Reactor::cancel(Operation& operation) {
         if (socket.kind == Kind::BindUdp) uv_udp_recv_stop(&socket.udp);
         else uv_read_stop(socket.stream());
         operation.finish(UV_ECANCELED);
-    } else if (socket.accept == &operation) {
-        socket.accept = nullptr;
+    } else if (operation.kind == Kind::Accept) {
+        auto entry = std::ranges::find(socket.accepts, &operation);
+        if (entry == socket.accepts.end()) return;
+        socket.accepts.erase(entry);
         operation.finish(UV_ECANCELED);
     } else if (socket.kind != Kind::BindUdp) socket.close();
 }
@@ -613,6 +612,14 @@ extern "C" LyraTask* lyraNetSendAsync(Endpoint* endpoint, const LyraByteSlice* b
 extern "C" int64_t lyraNetStatus(const Result* result) { return result->status; }
 extern "C" int64_t lyraNetCount(const Result* result) { return result->count; }
 extern "C" uint8_t lyraNetEof(int64_t status) { return status == UV_EOF; }
+extern "C" int64_t lyraNetErrorKind(int64_t status) {
+    switch (status) {
+        case UV_EBADF: case UV_ECANCELED: return 1;
+        case UV_EBUSY: return 2;
+        case UV_EINVAL: return 3;
+        default: return 0;
+    }
+}
 extern "C" uint8_t lyraNetTruncated(const Result* result) { return result->truncated; }
 extern "C" uint8_t lyraNetUncertain(const Result* result) { return result->uncertain; }
 extern "C" Endpoint* lyraNetEndpoint(const Result* result) { return result->endpoint; }

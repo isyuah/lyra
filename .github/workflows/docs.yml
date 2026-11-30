@@ -55,7 +55,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential binutils cmake ninja-build \
             clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 \
-            libgc-dev libuv1-dev libsqlite3-dev libjansson-dev libssl-dev zlib1g-dev
+            libgc-dev libuv1-dev libjansson-dev libssl-dev zlib1g-dev
           cmake --preset dev -DBUILD_TESTING=OFF
           cmake --build --preset dev --target lyra --parallel 2
       - name: Verify the tutorial code examples

@@ -1707,7 +1707,6 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             else parseFile(program.syntax, source, file);
         } else appendCachedSyntax(program.syntax, fileSyntax[file], file);
     }
-    HttpRoutes routes;
     std::vector<TypedMacroUse> typed;
     if (!program.syntax.expansions.empty()) {
         auto declarations = spaces;
@@ -1715,10 +1714,9 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         linker.collect(program.syntax, false);
         DeclarationTypes types(linker, program.syntax);
         expandMacros(program.syntax, program.sources, macroPackages, program.macroInputs,
-            [&](auto file, const auto& annotation, auto parameters) { return types.resolve(file, annotation, parameters); }, types.fingerprint(), environment, routes, typed);
-        assembleHttpRoutes(program.syntax, program.sources, macroPackages, routes);
+            [&](auto file, const auto& annotation, auto parameters) { return types.resolve(file, annotation, parameters); }, types.fingerprint(), environment, typed);
         loadBundled(program.syntax, false);
-    } else if (hasExpressions) assembleHttpRoutes(program.syntax, program.sources, macroPackages, routes);
+    }
     if (!typed.empty()) {
         TypedExports exports;
         MacroTypeQueries queries;
@@ -1747,7 +1745,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         linker.collect(program.syntax, false);
         DeclarationTypes types(linker, program.syntax);
         expandMacros(program.syntax, program.sources, macroPackages, program.macroInputs,
-            [&](auto file, const auto& annotation, auto parameters) { return types.resolve(file, annotation, parameters); }, types.fingerprint(), environment, routes, typed, &queries);
+            [&](auto file, const auto& annotation, auto parameters) { return types.resolve(file, annotation, parameters); }, types.fingerprint(), environment, typed, &queries);
         loadBundled(program.syntax, false);
     }
     if (program.incompleteDeclaration) return program;

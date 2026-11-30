@@ -132,9 +132,9 @@ export default defineConfig({
                   slug: "guide/jsonlines-cli",
                 },
                 {
-                  label: "HTTP/SQLite 用户服务",
-                  translations: { en: "HTTP/SQLite user service" },
-                  slug: "guide/http-sqlite-service",
+                  label: "HTTP 用户服务",
+                  translations: { en: "HTTP user service" },
+                  slug: "guide/http-service",
                 },
               ],
             },

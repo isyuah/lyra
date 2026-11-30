@@ -302,8 +302,8 @@ struct Session::Impl {
             return 0;
         }
         stream->headerBytes += key.size() + content.size() + 32;
-        if (stream->headerBytes > static_cast<std::size_t>(self.options.maxRequestBytes) || !lyraUtf8Valid(content.data(), content.size())) {
-            self.rejected(*stream, stream->headerBytes > static_cast<std::size_t>(self.options.maxRequestBytes) ? EMSGSIZE : EILSEQ);
+        if (stream->headerBytes > static_cast<std::size_t>(self.options.maxRequestBytes)) {
+            self.rejected(*stream, EMSGSIZE);
             return 0;
         }
         if (!key.empty() && key.front() == ':') {

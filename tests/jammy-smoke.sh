@@ -27,9 +27,7 @@ verify_jsonlines_file() (
 
 verify_https() (
     scratch=$(mktemp -d)
-    trap 'rm -f "$scratch"/*.log "$scratch"/*.db* "$scratch"/*.ready "$scratch/server.key" "$scratch/server.pem"; rmdir "$scratch"' EXIT
-    cp "$2" "$scratch/upstream.db"
-    cp "$2" "$scratch/service.db"
+    trap 'rm -f "$scratch"/*.log "$scratch"/*.ready "$scratch/server.key" "$scratch/server.pem"; rmdir "$scratch"' EXIT
     openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
         -subj /CN=localhost -addext 'subjectAltName=DNS:localhost' -addext 'basicConstraints=critical,CA:TRUE' \
         -keyout "$scratch/server.key" -out "$scratch/server.pem" 2> "$scratch/cert.log" \
@@ -57,7 +55,7 @@ start() {
     shift
     ready="$scratch/$name.ready"
     mkfifo "$ready"
-    "$app" "$scratch/$name.db" --cert "$cert" --key "$key" "$@" > "$ready" 2> "$scratch/$name.log" &
+    "$app" --cert "$cert" --key "$key" "$@" > "$ready" 2> "$scratch/$name.log" &
     pids+=("$!")
     exec {gate}<>"$ready"
     IFS= read -r -t 5 port <&"$gate"
@@ -109,14 +107,6 @@ summary='{"rows":2,"total":5,"rejected":0}'
 case "$mode" in
     build)
         mkdir -p "$apps"
-        python3 - "$apps/http-fixture.db" <<'PY'
-import sqlite3
-import sys
-
-with sqlite3.connect(":memory:") as fixture, sqlite3.connect(sys.argv[1]) as output:
-    fixture.executescript("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES(7,'Ada');")
-    fixture.backup(output)
-PY
         for preset in dev release; do
             cmake --preset "$preset" -DLLVM_DIR="$(llvm-config-18 --cmakedir)"
             cmake --build --preset "$preset" --parallel 4
@@ -129,23 +119,19 @@ PY
                 profile=release
                 set -- --release
             fi
-            for sample in integer objects stdio sqlite jsonlines http; do
+            for sample in integer objects stdio jsonlines http; do
                 case "$sample" in
                     integer) package=examples/compiler-smoke/pass; app="$apps/$profile" ;;
                     objects) package=tests/fixtures/objects; app="$apps/objects-$profile" ;;
                     jsonlines) package=examples/jsonlines/stats; app="$apps/jsonlines-$profile" ;;
-                    http) package=examples/http-sqlite; app="$apps/http-$profile" ;;
-                    stdio|sqlite) package="tests/fixtures/$sample"; app="$apps/$sample-$profile" ;;
+                    http) package=examples/http-service; app="$apps/http-$profile" ;;
+                    stdio) package=tests/fixtures/stdio; app="$apps/stdio-$profile" ;;
                 esac
                 "build/$preset/bin/lyra" build "$package" "$@" -o "$app"
                 dynamic=$(readelf -dW "$app")
                 needed=$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p')
                 printf '%s DT_NEEDED: %s\n' "$app" "$needed"
-                if [ "$sample" = sqlite ] || [ "$sample" = http ]; then
-                    test "$(printf '%s\n' "$needed" | sort)" = "$(printf '%s\n' libc.so.6 libm.so.6)"
-                else
-                    test "$needed" = libc.so.6
-                fi
+                test "$needed" = libc.so.6
             done
         done
         ;;
@@ -163,21 +149,20 @@ PY
             if [ "$profile" = release ]; then set -- --release; fi
             output="$apps/isolated builds/$profile"
             lyra build "$apps/jsonlines/stats" "$@" --locked --offline -o "$output/stats"
-            lyra build "$apps/http-sqlite" "$@" --locked --offline -o "$output/users"
+            lyra build "$apps/examples/http-service" "$@" --locked --offline -o "$output/users"
             test "$(verify_jsonlines "$output/stats")" = "$summary"
             test "$(verify_jsonlines_file "$output/stats")" = "$(printf '%s\n%s' "$summary" "$summary")"
-            verify_https "$output/users" "$apps/http-fixture.db"
-            printf '%s SDK: compiled and ran JSONL and HTTPS/SQLite (%s)\n' "$profile" "$PRETTY_NAME"
+            verify_https "$output/users"
+            printf '%s SDK: ran JSONL and HTTPS (%s)\n' "$profile" "$PRETTY_NAME"
         done
         ;;
     verify)
         scratch=$(mktemp -d)
-        for sample in integer objects stdio jsonlines sqlite; do
+        for sample in integer objects stdio jsonlines; do
             case "$sample" in
                 integer) prefix=; printf '3\n' > "$scratch/expected" ;;
                 objects) prefix=objects-; printf '持有\nA\000B\n1\n2\n' > "$scratch/expected" ;;
                 stdio) prefix=stdio-; printf '输入\n' > "$scratch/expected" ;;
-                sqlite) prefix=sqlite-; printf 'SQLite: 文本\n' > "$scratch/expected" ;;
                 jsonlines) prefix=jsonlines-; printf '%s\n' "$summary" > "$scratch/expected" ;;
             esac
             for profile in debug release; do
@@ -198,8 +183,8 @@ PY
         for profile in debug release; do
             app="$apps/http-$profile"
             test "$(verify_jsonlines_file "$apps/jsonlines-$profile")" = "$(printf '%s\n%s' "$summary" "$summary")"
-            verify_https "$app" "$apps/http-fixture.db"
-            printf '%s: HTTPS, SQLite commit, and verified outbound HTTPS matched (%s)\n' "$app" "$PRETTY_NAME"
+            verify_https "$app"
+            printf '%s: local HTTPS and outbound HTTPS matched (%s)\n' "$app" "$PRETTY_NAME"
         done
         rm "$scratch/expected" "$scratch/stdout" "$scratch/stderr"
         rmdir "$scratch"

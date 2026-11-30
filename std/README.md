@@ -1,6 +1,6 @@
 # 原生标准包和 C 边界
 
-直接 `import std.io.{readLine}`、`std.sqlite.open` 或 `std.toml.parseToml`。编译器从随工具链安装的源码解析标准包，编译出的应用不需要复制这些 `.ly` 文件。
+直接 `import std.io.{readLine}`、`std.sql.withDatabase` 或 `std.toml.parseToml`。编译器从随工具链安装的源码解析标准包，编译出的应用不需要复制这些 `.ly` 文件。
 
 | 场景 | 标准库入口 |
 |---|---|
@@ -12,8 +12,9 @@
 | 日期、延时与日志 | [`std.time`](time/README.md) 的 `Clock`、`Date`、`DateTime`；内置 `await sleepMs(...)`；[`std.log`](log/README.md) 的 `Logger` |
 | 并发、上下文与同步 | 内置 `Channel<T>`、`select`、`for await`、`awaitOutcome` 和 `FrozenList<T>`；[`std.task`](task/README.md) 的 `TaskLocal` 用法；[`std.sync`](sync/README.md) 的 `Locked<T>` 和原子操作 |
 | JSON、JSONL 和 TOML | [`std.json`](json/README.md) 的构造器和 codec；[`std.jsonl`](jsonl/README.md) 的 `jsonlReader`；[`std.toml`](toml/README.md) 的 TOML 值和 codec |
-| SQLite 查询与写入 | [`std.sqlite`](sqlite/README.md) 的预编译语句、事务、`DbError` |
-| HTTP 与 TLS | [`std.http`](http/README.md) 的 `Router` 和 `listen`；[`std.httpTls`](httpTls/README.md) 的 `listenTls`；[`std.httpClient`](httpClient/README.md) 的 `httpRequest` 和 `httpGet` |
+| SQL | [`std.sql`](sql/README.md) 的连接池、事务、预编译语句和驱动接口 |
+| HTTP 与 TLS | [`std.http`](http/README.md) 的服务和客户端；`std.net` 的 TCP、UDP 和 DNS；`std.tls` 的任意双向传输包装；`std.url` 的 URL 和相对引用 |
+| 字节与标识符 | `std.encoding` 的 Hex 和 Base64，`std.hash` 的 SHA-256，`std.rand` 的伪随机和安全随机，`std.uuid` 的 v4，`std.regex` 的线性正则 |
 | 流式上传与压缩 | [`std.httpMultipart`](httpMultipart/README.md) 的 `MultipartReader`；[`std.compression`](compression/README.md) 的 `GzipEncoder` 和 `GzipDecoder`；[`std.httpCompression`](httpCompression/README.md) 的 `gzipResponse` 和 `GzipRequestReader` |
 | 测试断言 | 内置 `#assert(condition, message)`，失败位置指向调用处 |
 
@@ -37,4 +38,4 @@ fn main(): Unit { print(llabs(-12)) }
 | `Bytes` | Lyra 不可变、带长度的原始字节句柄，**不是 `unsigned char*`** |
 | 返回 `Unit` | C `void`；不能作为形参 |
 
-声明 C 函数属于受信任的底层边界，作者必须对照 C 头文件保证 ABI、线程和生命周期相符。用 SDK 的 `<lyra/string.h>` 读取 `String`、`Bytes` 的只读视图；视图只在这次 C 调用内借用。普通 class 或内联 struct 不能直接出入这个 ABI，同一 C 符号也不能声明成两份不相容的签名。绑定需要原生指针或出参时，由薄 C 适配层明确转换；SQLite 包就是一个实例。可用 `lyra import-c` 显式生成头文件绑定；普通构建不自动查找第三方库，也不让 Lyra 异常越过 C 帧。
+声明 C 函数属于受信任的底层边界，作者必须对照 C 头文件保证 ABI、线程和生命周期相符。用 SDK 的 `<lyra/string.h>` 读取 `String`、`Bytes` 的只读视图；视图只在这次 C 调用内借用。普通 class 或内联 struct 不能直接出入这个 ABI，同一 C 符号也不能声明成两份不相容的签名。绑定需要原生指针或出参时，由薄 C 适配层明确转换。可用 `lyra import-c` 显式生成头文件绑定；普通构建不自动查找第三方库，也不让 Lyra 异常越过 C 帧。

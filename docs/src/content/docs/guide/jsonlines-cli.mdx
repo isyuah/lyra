@@ -206,4 +206,4 @@ lyra pack examples/jsonlines/metrics -o metrics.lypkg
 2. 给 `Summary` 加 `min` / `max`，在 `aggregate` 中维护，并更新示例输出。
 3. 把坏行错误改成按错误类别计数（解码失败、超长行、I/O），仍然只向标准输出写一份 JSON。
 
-下一章进入 HTTP/SQLite：路由、请求解码、预编译语句、事务、TLS 和出站客户端。
+下一章用 `std.http` 注册路由、解码请求并建立入站和出站 HTTPS 连接。

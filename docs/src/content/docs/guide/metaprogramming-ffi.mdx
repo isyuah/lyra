@@ -7,20 +7,7 @@ Lyra 的元编程分成几层：标记和装饰器改变声明周围的生成代
 
 ## 标记与装饰器
 
-标记写在形参或字段前，用方括号；装饰器写在声明前，用 `@`。标准 HTTP 路由就是一组标记加声明宏：
-
-```lyra
-import std.http
-
-#get("/hello/{name}")
-async fn hello([path] name: String): http.Response {
-    http.Response.text(200, "Hello, ${name}")
-}
-```
-
-`#get` 在编译期为这个 handler 生成私有适配器，把路径参数解码后传给 `name`；`#mountRoutes(router, deps)` 再按包汇总所有 `#get` / `#post` 路由，一次交给 `Router`。生成的适配器不是公开 API，运行时也不扫描声明。
-
-`[query("tag")]`、`[body("codec")]`、`[inject]` 分别读取查询参数、JSON 请求体和依赖注入值。它们只在声明宏展开时生效，普通函数调用看不到这些标记。
+标记用方括号写在形参或字段前。声明宏读取标记并决定生成什么代码，例如下面的 `#derive(Json)` 根据 `[jsonName]` 生成使用指定键名的 codec。装饰器用 `@` 写在声明前。
 
 `@trace` 是标准库自带的装饰器，在函数进入时打印目标名：
 

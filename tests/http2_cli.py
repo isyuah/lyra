@@ -171,7 +171,7 @@ class Http2(unittest.TestCase):
             source.write_text('''
 import std.http.{Request, Response, ResponseWriter, Router, Shutdown}
 import std.httpTls.{HttpServerOptions, listenTls}
-import std.httpClient.{ClientResponse, HttpClientOptions, httpRequest}
+import std.http.{ClientResponse, HttpClientOptions, httpRequest}
 import std.io.{readBytes}
 import std.os.{args}
 

@@ -57,14 +57,16 @@ async fn loadUser(id: Int): User { ... }
 下面用 HTTP 路由 API 展示三种前缀共存：
 
 ```text
-#post("/teams/{teamId}/users")
+import macro web.route
+
+#route("POST /teams/{teamId}/users", export createUserRoute)
 @trace
 async fn createUser([path] teamId: Int, [query("tag")] tags: List<String>, [body] input: NewUser): Response {
     await saveUser(teamId, tags, input)
 }
 ```
 
-声明宏可读取形参名 `tags`、显式类型 `List<String>` 和标记 `query("tag")`，并生成同模块私有适配函数。现有的标准库 `#post` 据此生成 `request.queryAll("tag")`，再调用原 `createUser`，因此仍经过 `@trace`。启动时由 `#mountRoutes(router)`（有 `[inject]` 参数时带依赖值）一次汇总当前包的 `src/` 路由，与手写 handler 使用同一个 Router 注册表。根据包解析结果确定收集范围，不扫描依赖包或运行时类型；依赖包可以公开自己的挂载函数。完整示例见[HTTP/SQLite 服务](../examples/http-sqlite/README.md)。
+声明宏可读取形参名 `tags`、显式类型 `List<String>` 和标记 `query("tag")`。普通 Web 包的声明宏可将 `request.queryAll("tag")` 和对 `createUser` 的调用封装在 `createUserRoute()` 中，原函数的 `@trace` 照常生效。应用可写 `router.mount([createUserRoute()])` 与手写 handler 共用 Router。带 `[inject]` 的参数由调用路由工厂时传入。 [HTTP 核心接口](../std/http/README.md)
 
 已确认的迁移方案将由外部 Web 包使用普通声明宏生成路由工厂，应用显式挂载，并删除编译器的路由宏特判。 [HTTP 核心决策](../docs/adr/0002-http-core.md)
 

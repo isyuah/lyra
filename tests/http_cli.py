@@ -6,18 +6,16 @@ from pathlib import Path
 import queue
 import shutil
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from platform_cli import WINDOWS, assert_linkage, executable, running
+from platform_cli import WINDOWS, executable, running
 
 
 COMPILER = Path(sys.argv.pop(1)).resolve()
-SERVICE = Path(__file__).resolve().parents[1] / "examples/http-sqlite"
 CANCELLATION = Path(__file__).resolve().parent / "fixtures/http-cancel"
 
 HTTP_HELPERS = '''
@@ -85,128 +83,6 @@ class HTTP(unittest.TestCase):
                 result = subprocess.run([COMPILER, "check", package, "--diagnostics=json"], capture_output=True, timeout=20)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("LYF0001", [diagnostic["code"] for diagnostic in json.loads(result.stderr)])
-
-    def test_sqlite_service(self):
-        package = self.root / "service"
-        shutil.copytree(SERVICE, package, ignore=shutil.ignore_patterns("build", ".lyra"))
-        subprocess.run([COMPILER, 'check', package, '--locked', '--offline'], check=True, capture_output=True, timeout=30)
-        for profile, app in self.profiles(package, "--locked", "--offline"):
-            with self.subTest(profile=profile):
-                database = self.root / (profile + ".db")
-                name = '李"\\\n\0Ada'
-                with contextlib.closing(sqlite3.connect(database)) as connection, connection:
-                    connection.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)")
-                    connection.execute("INSERT INTO users VALUES(7,?)", (name,))
-                    connection.execute("INSERT INTO users VALUES(9,?)", ("x" * (2 * 1024 * 1024),))
-                with server(app, database) as (port, process, output):
-                    lock = sqlite3.connect(database, timeout=0)
-                    lock.execute("BEGIN IMMEDIATE")
-                    try:
-                        busy = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                        busy.request("POST", "/users", body=json.dumps({"name": "queued"}), headers={"Content-Type": "application/json"})
-                        response = busy.getresponse()
-                        self.assertEqual((response.status, response.read(), response.getheader("Retry-After")), (503, b"database busy", "1"))
-                        busy.close()
-                    finally:
-                        lock.rollback()
-                        lock.close()
-                    created_status, created_type, created_body = exchange(port, "POST", "/users", json.dumps({"name": "queued"}).encode())
-                    self.assertEqual((created_status, created_type, json.loads(created_body)), (201, "application/json", {"id": 10, "name": "queued"}))
-                    with socket.socket() as drop:
-                        drop.settimeout(5)
-                        drop.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                        drop.connect(("127.0.0.1", port))
-                        drop.sendall(b"GET /users/9 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                        self.assertEqual(drop.recv(1), b"H")
-                        reset_on_close(drop)
-                    status, mime, body = exchange(port, "GET", "/users/7?view=one")
-                    self.assertEqual((status, mime, json.loads(body)), (200, "application/json", {"id": 7, "name": name}))
-                    self.assertEqual(exchange(port, "GET", "/users/8")[0], 404)
-                    self.assertEqual(exchange(port, "GET", "/users/invalid")[0], 400)
-                    self.assertEqual(exchange(port, "POST", "/users/7", b"body")[0], 405)
-                    status, mime, body = exchange(
-                        port, "POST", "/teams/%37?tag=a+b&tag=c%2Bd&single=chosen",
-                        json.dumps({"name": "Ada"}).encode(),
-                    )
-                    self.assertEqual((status, mime, json.loads(body)), (200, "application/json", {
-                        "teamId": 7, "tags": ["a b", "c+d"], "label": "chosen", "name": "Ada",
-                    }))
-                    self.assertEqual(output.line(), b"trace: createUser\n")
-                    for target, request_body in (
-                        ("/teams/9223372036854775808?single=x", b'{"name":"Ada"}'),
-                        ("/teams/7?single=one&single=two", b'{"name":"Ada"}'),
-                        ("/teams/7?single=x", b"{"),
-                        ("/teams/7?single=x", b""),
-                    ):
-                        self.assertEqual(exchange(port, "POST", target, request_body)[0], 400)
-                    self.assertEqual(exchange(port, "POST", "/teams/%ZZ?single=x", b'{"name":"Ada"}')[0], 400)
-                    with self.assertRaises(queue.Empty):
-                        output.pending.get_nowait()
-                    status, _, body = exchange(
-                        port, "POST", "/teams/7?single=x", json.dumps({"name": "Grace"}).encode(),
-                    )
-                    self.assertEqual((status, json.loads(body)["name"]), (200, "Grace"))
-                    self.assertEqual(output.line(), b"trace: createUser\n")
-                    database.unlink()
-                    self.assertEqual(exchange(port, "GET", "/users/7")[0], 500)
-                    with contextlib.closing(sqlite3.connect(database)) as empty:
-                        empty.execute("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
-                    self.assertEqual(exchange(port, "GET", "/users/7")[0], 500)
-                    self.assertIsNone(process.poll())
-                assert_linkage(self, app, 'libm.so.6')
-
-    def test_users_library_without_http(self):
-        library = self.root / 'users'
-        shutil.copytree(SERVICE / 'users', library, ignore=shutil.ignore_patterns('build', '.lyra', 'lyra.lock'))
-        database = self.root / 'users.db'
-        missing_table = self.root / 'empty.db'
-        with contextlib.closing(sqlite3.connect(database)) as connection, connection:
-            connection.executescript((library / 'inputs/schema.sql').read_text(encoding='utf-8'))
-            connection.execute("INSERT INTO users VALUES(7, 'Ada')")
-        with contextlib.closing(sqlite3.connect(missing_table)) as connection:
-            connection.execute('CREATE TABLE unrelated(id INTEGER PRIMARY KEY)')
-
-        consumer = self.root / 'consumer'
-        (consumer / 'src').mkdir(parents=True)
-        (consumer / 'lyra.json5').write_text('''{
-  name: 'test/user-consumer', version: '1.0.0',
-  dependencies: { store: { name: 'example/users', version: '^0.1.0', path: '../users' } },
-}''', encoding='utf-8')
-        (consumer / 'src/main.ly').write_text(r'''
-import store.{findUser}
-import store.{newUserCodec}
-import store.{userCodec}
-import std.os.{args}
-import std.sqlite.{DbErrorKind}
-
-fn main(): Unit {
-    val arguments = match args() { Ok(values) => values, Err(error) => throw Exception(error.message()) }
-    #assert(arguments.size == 2, "expected database paths")
-    val database = arguments[0]
-    val missingTable = arguments[1]
-    #assert(match findUser(database, 7) {
-        Ok(Some(user)) => {
-            val codec = userCodec()
-            match codec.decode(codec.encode(user)) { Ok(decoded) => decoded.id == 7 && decoded.name == "Ada", Err(_) => false }
-        },
-        _ => false,
-    }, "expected user and JSON round trip")
-    #assert(match findUser(database, 8) { Ok(None) => true, _ => false }, "no row is not an error")
-    #assert(match findUser(missingTable, 7) {
-        Err(error) => match error.kind { DbErrorKind.Sqlite => error.operation == "prepare", _ => false },
-        Ok(_) => false,
-    }, "expected typed database error")
-    #assert(match newUserCodec().decode(r#"{"name":"Ada","extra":true}"#) {
-        Err(message) => message == "$.extra: unknown field",
-        Ok(_) => false,
-    }, "expected the library's strict body codec")
-}
-''', encoding='utf-8')
-        locked = subprocess.run([COMPILER, 'lock', consumer, '--offline'], capture_output=True, timeout=20)
-        self.assertEqual(locked.returncode, 0, locked.stderr.decode())
-        run = subprocess.run([COMPILER, 'run', consumer, '--locked', '--offline', '--', database, missing_table],
-                             capture_output=True, timeout=45)
-        self.assertEqual(run.returncode, 0, run.stderr.decode())
 
     def test_router_capacity_releases_after_disconnect(self):
         package = self.root / "capacity"
@@ -770,116 +646,36 @@ async fn main(): Unit {
                 self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
                 self.assertEqual(output.remaining(), b"handler-cleanup\nserver-stopped\n")
 
-    def test_router_shutdown_waits_for_scoped_sqlite_write(self):
-        package = self.root / "shutdown-sqlite"
-        (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-shutdown-sqlite',version:'1.0.0'}")
-        (package / "src/main.ly").write_text(HTTP_HELPERS + '''
-import std.http.{Request}
-import std.http.{Router}
-import std.http.{Shutdown}
-import std.io.{readLine}
-import std.os.{args}
-import std.sqlite.{DbError}
-import std.sqlite.{withConnection}
-
-extern fn uv_sleep(milliseconds: Int32): Unit;
-
-async fn writeDatabase(path: String): Result<Unit, DbError> {
-    await blocking {
-        withConnection<Unit>(path) { db =>
-            db.transaction<Unit>() { tx =>
-                tx.exec("CREATE TABLE IF NOT EXISTS writes(value INTEGER)")?
-                tx.exec("INSERT INTO writes VALUES(1)")?
-                uv_sleep(250)
-                Ok({})
-            }
-        }
-    }
-}
-
-async fn main(): Unit {
-    val arguments = match args() { Ok(value) => value, Err(error) => throw Exception(error.message()) }
-    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 1, graceMs: 2000)))
-    val router = Router()
-    router.get("/write", async (request: Request) => {
-        print("write-started")
-        defer print("handler-cleanup")
-        match await writeDatabase(arguments[0]) {
-            Ok(_) => Response.text(200, "committed"),
-            Err(error) => Response.text(500, error.message()),
-        }
-    })
-    val shutdown = Shutdown()
-    val service = spawn router.serve(listener, Some(shutdown))
-    print(listener.port())
-    await parallel { #assert(match readLine() { Ok(Some(line)) => line == "stop", _ => false }) }
-    shutdown.request()
-    await service
-    print("server-stopped")
-}
-''', encoding="utf-8")
-        for profile, app in self.profiles(package):
-            database_path = self.root / (profile + ".sqlite")
-            with self.subTest(profile=profile), server(app, database_path) as (port, process, output):
-                connection = socket.create_connection(("127.0.0.1", port), timeout=5)
-                try:
-                    connection.sendall(b"GET /write HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                    self.assertEqual(output.line(), b"write-started\n")
-                    process.stdin.write(b"stop\n")
-                    process.stdin.flush()
-                    response = http.client.HTTPResponse(connection)
-                    response.begin()
-                    self.assertEqual((response.status, response.read()), (200, b"committed"))
-                finally:
-                    connection.close()
-                self.assertEqual(output.line(), b"handler-cleanup\n")
-                self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
-                self.assertEqual(output.remaining(), b"server-stopped\n")
-                with contextlib.closing(sqlite3.connect(database_path)) as database:
-                    self.assertEqual(database.execute("SELECT value FROM writes").fetchall(), [(1,)])
-
-    def test_shutdown_cancels_at_grace_deadline_but_joins_native_write(self):
-        package = self.root / "shutdown-deadline"
-        (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-shutdown-deadline',version:'1.0.0'}")
-        (package / "src/main.ly").write_text(HTTP_HELPERS + '''
+    def test_shutdown_cancels_at_grace_deadline_and_joins_native_work(self):
+        package = self.root / 'shutdown-deadline'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json5').write_text('{name:"test/http-shutdown-deadline",version:"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router, Shutdown}
 import std.io.{readLine}
-import std.os.{args}
-import std.sqlite.{DbError, withConnection}
 
-async fn write(path: String): Result<Unit, DbError> {
-    await blocking {
-        withConnection<Unit>(path) { db =>
-            db.transaction<Unit>() { tx =>
-                tx.exec("INSERT INTO writes VALUES (1)")?
-                print("transaction open")
-                #assert(match readLine() { Ok(Some(line)) => line == "commit", _ => false })
-                Ok({})
-            }
-        }
-    }
-}
-
-async fn observe(task: Task<Result<Unit, DbError>>): Unit {
+async fn observe(task: Task<Unit>): Unit {
     defer print("observer stopped")
     print("observer started")
-    val _ = await task
+    await task
 }
 
 async fn main(): Unit {
-    val arguments = match args() { Ok(value) => value, Err(error) => throw Exception(error.message()) }
     val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 2, graceMs: 0)))
     val shutdown = Shutdown()
     val router = Router()
     router.get("/hold", async (request: Request) => {
         defer print("handler released")
         taskGroup {
-            val writing = spawn write(arguments[0])
-            spawn observe(writing);
-            val _ = await writing
-            print("handler resumed")
+            val ready = Channel<Unit>(1)
+            val waiting = spawn blocking {
+                defer print("worker released")
+                val _ = ready.trySend({})
+                #assert(match readLine() { Ok(Some(line)) => line == "continue", _ => false })
+            }
+            val _ = await ready.receive()
+            spawn observe(waiting);
+            await waiting
         };
         Response.text(200, "unexpected response")
     })
@@ -891,128 +687,80 @@ async fn main(): Unit {
     await router.serve(listener, Some(shutdown))
     print("stopped")
 }
-''', encoding="utf-8")
+''', encoding='utf-8')
         for profile, app in self.profiles(package):
-            database = self.root / f"{profile}.sqlite"
-            with contextlib.closing(sqlite3.connect(database, timeout=0)) as connection:
-                connection.execute("CREATE TABLE writes(value INTEGER)")
-                with self.subTest(profile=profile), server(app, database) as (port, process, output):
-                    with socket.create_connection(("127.0.0.1", port), timeout=5) as held:
-                        held.sendall(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                        self.assertEqual({output.line(), output.line()}, {b"transaction open\n", b"observer started\n"})
-                        with socket.create_connection(("127.0.0.1", port), timeout=5) as stop:
-                            stop.sendall(b"GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                            self.assertEqual(output.line(), b"observer stopped\n")
-                            self.assertIsNone(process.poll())
-                            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
-                                connection.execute("BEGIN IMMEDIATE")
-                            process.stdin.write(b"commit\n")
-                            process.stdin.flush()
-                            self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
-                            self.assertEqual(output.remaining(), b"handler released\nstopped\n")
-                    self.assertEqual(connection.execute("SELECT value FROM writes").fetchall(), [(1,)])
+            with self.subTest(profile=profile), server(app) as (port, process, output):
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as held:
+                    held.sendall(b'GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                    self.assertEqual(output.line(), b'observer started\n')
+                    with socket.create_connection(('127.0.0.1', port), timeout=5) as stop:
+                        stop.sendall(b'GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                        self.assertEqual(output.line(), b'observer stopped\n')
+                        self.assertIsNone(process.poll())
+                        process.stdin.write(b'continue\n')
+                        process.stdin.flush()
+                        self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
+                        self.assertEqual(output.remaining(), b'worker released\nhandler released\nstopped\n')
 
-    def test_mount_annotated_routes_across_modules_and_commit_atomically(self):
-        package = self.root / "mounted"
-        (package / "src/handlers").mkdir(parents=True)
-        (package / "other/src").mkdir(parents=True)
-        (package / "lyra.json5").write_text('''{name:'test/mounted',version:'1.0.0',
-            dependencies:{other:{name:'test/other',version:'^1.0.0',path:'other'}}}''')
-        (package / "other/lyra.json5").write_text("{name:'test/other',version:'1.0.0',kind:'lib'}")
-        (package / "other/src/routes.ly").write_text('''
-import std.http.{Router, Response}
-#get("/other")
-async fn privateRoute(): Response { Response.text(200, "other") }
-pub fn install(router: Router): Unit { #mountRoutes(router) }
+    def test_mount_routes_across_modules_and_commit_atomically(self):
+        package = self.root / 'mounted'
+        (package / 'src/handlers').mkdir(parents=True)
+        (package / 'lyra.json5').write_text('{name:"test/mounted",version:"1.0.0"}')
+        (package / 'src/handlers/routes.ly').write_text('''
+import std.http.{Request, Response, RouteRegistration}
+
+pub fn teamRoute(prefix: String): RouteRegistration {
+    RouteRegistration("GET", "/teams/{name}", async (request: Request): Response => {
+        Response.text(200, prefix + request.path("name").unwrap())
+    })
+}
+
+pub fn genericRoute(): RouteRegistration {
+    RouteRegistration("GET", "/{section}/current", async (request: Request): Response => {
+        Response.text(200, request.path("section").unwrap())
+    })
+}
+
+pub fn postRoute(): RouteRegistration {
+    RouteRegistration("POST", "/teams/{name}", async (request: Request): Response => {
+        Response.text(201, request.path("name").unwrap())
+    })
+}
 ''')
-        (package / "src/handlers/routes.ly").write_text('''
-import std.http.{Response}
-type Prefix = String
-#get("/teams/{name}")
-async fn team([path] name: String, [inject] prefix: Prefix): Response { Response.text(200, prefix + name) }
-#get("/{section}/current")
-async fn generic([path] section: String): Response { Response.text(200, section) }
-#post("/teams/{name}")
-async fn post([path] name: String): Response { Response.text(201, name) }
-''')
-        (package / "src/main.ly").write_text(HTTP_HELPERS + '''
-import std.http.{Router, Request}
-import std.sync.{AtomicInt}
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+import std.http.{Router, Request, RouteRegistration}
 import std.text.{StringOps}
-import other
-
-struct AppDeps(val prefix: String)
-fn deps(calls: AtomicInt): AppDeps { val _ = calls.fetchAdd(1); AppDeps("team:") }
-fn pick(router: Router, calls: AtomicInt): Router { val _ = calls.fetchAdd(1); router }
-
-#get("/atomic")
-async fn atomic(): Response { Response.text(200, "atomic") }
+import self.handlers.{teamRoute, genericRoute, postRoute}
 
 async fn main(): Unit {
     val router = Router()
-    val calls = AtomicInt()
-    #mountRoutes(pick(router, calls), deps(calls))
-    #assert(calls.load() == 2)
+    val team = teamRoute("team:")
+    val atomic = RouteRegistration("GET", "/atomic", async (request: Request): Response => { Response.text(200, "atomic") })
+    router.mount([atomic, team, genericRoute(), postRoute()])
     router.get("/teams/current", async (request: Request) => { Response.text(200, "literal") })
     val conflict = Router()
     conflict.get("/teams/{other}", async (request: Request) => { Response.text(200, "manual") })
-    val rejected = try { #mountRoutes(conflict, AppDeps("unused")); false } catch error: Exception {
+    val rejected = try { conflict.mount([atomic, team]); false } catch error: Exception {
         #assert(error.message.startsWith("conflicting HTTP routes: GET /teams/{other} (manual registration) and GET /teams/{name}"))
         true
     }
     #assert(rejected)
     conflict.get("/atomic", async (request: Request) => { Response.text(200, "still available") })
-    other.install(conflict)
     val listener = requireHttp(listen(0))
     print(listener.port())
     await router.serve(listener)
 }
-''', encoding="utf-8")
+''', encoding='utf-8')
         for profile, app in self.profiles(package):
             with self.subTest(profile=profile), server(app) as (port, _, _):
                 for method, target, status, body in [
-                    ("GET", "/teams/alpha", 200, b"team:alpha"),
-                    ("GET", "/teams/current", 200, b"literal"),
-                    ("GET", "/otherSection/current", 200, b"otherSection"),
-                    ("POST", "/teams/current", 201, b"current"),
-                    ("GET", "/other", 404, b"not found"),
+                    ('GET', '/teams/alpha', 200, b'team:alpha'),
+                    ('GET', '/teams/current', 200, b'literal'),
+                    ('GET', '/otherSection/current', 200, b'otherSection'),
+                    ('POST', '/teams/current', 201, b'current'),
+                    ('GET', '/other', 404, b'not found'),
                 ]:
                     self.assertEqual(exchange(port, method, target)[::2], (status, body))
-
-    def test_annotated_route_rejects_duplicate_shapes_and_inexact_dependencies(self):
-        package = self.root / "route-errors"
-        (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/route-errors',version:'1.0.0'}")
-        source = package / "src/main.ly"
-        first = package / "src/first.ly"
-        first.write_text('''import std.http.{Response}
-#get("/caf%C3%A9/{one}")
-async fn first(): Response { Response.text(200, "first") }
-''', encoding="utf-8")
-        source.write_text('''import std.http.{Response}
-#get("/caf\u00e9/{other}")
-async fn second(): Response { Response.text(200, "second") }
-fn main(): Unit {}
-''', encoding="utf-8")
-
-        def diagnostics():
-            result = subprocess.run([COMPILER, 'check', package, '--diagnostics=json'], capture_output=True, timeout=20)
-            self.assertNotEqual(result.returncode, 0)
-            return json.loads(result.stderr)
-
-        duplicate, = diagnostics()
-        self.assertEqual(duplicate["code"], "LYM0002")
-        self.assertEqual(Path(duplicate["file"]).resolve(), source.resolve())
-        self.assertEqual(Path(duplicate["notes"][0]["file"]).resolve(), first.resolve())
-        source.write_text('''import std.http.{Response, Router}
-struct AppDeps(val count: Int8)
-#get("/x")
-async fn count([inject] count: Int): Response { Response.text(200, count.toString()) }
-fn main(): Unit { #mountRoutes(Router(), AppDeps(1)) }
-''', encoding="utf-8")
-        mismatch, = diagnostics()
-        self.assertEqual((mismatch["code"], mismatch["expected"], mismatch["actual"]), ("LYT0001", "Int", "Int8"))
-        self.assertEqual(Path(mismatch["file"]).resolve(), source.resolve())
 
     def test_bind_methods_head_and_allow(self):
         package = self.root / "methods"
@@ -1168,35 +916,6 @@ async fn main(): Unit {
                     self.assertEqual(output.line(), b"finished\n")
                 self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
 
-    def test_query_snapshot_is_checked_without_running_a_prepare_step(self):
-        package = self.root / 'service'
-        shutil.copytree(SERVICE, package, ignore=shutil.ignore_patterns('build', '.lyra'))
-        library = package / 'users'
-        prepare = [sys.executable, library / 'tools/prepareQuery.py']
-        subprocess.run([*prepare, '--check'], check=True, capture_output=True)
-        schema = library / 'inputs/schema.sql'
-        schema.write_bytes(schema.read_bytes().replace(b'\n', b'\r\n') + b'CREATE TABLE events(id INTEGER PRIMARY KEY);\r\n')
-        def check():
-            return subprocess.run([COMPILER, 'check', package, '--locked', '--offline', '--diagnostics=json'],
-                                  capture_output=True, timeout=20)
-        mismatch = check()
-        self.assertNotEqual(mismatch.returncode, 0)
-        diagnostic = next(item for item in json.loads(mismatch.stderr) if item['code'] == 'LYM0002')
-        self.assertEqual(diagnostic['code'], 'LYM0002', diagnostic)
-        source = library / 'src/users.ly'
-        self.assertEqual(Path(diagnostic['file']).resolve(), source.resolve())
-        self.assertEqual(diagnostic['range']['start']['offset'], source.read_bytes().index(b'"SELECT name'))
-        subprocess.run(prepare, check=True, capture_output=True)
-        refreshed = check()
-        self.assertEqual(refreshed.returncode, 0, refreshed.stderr.decode())
-        saved = (library / 'inputs/userById.snapshot').read_bytes()
-        (library / 'tools/userById.sql').write_text('SELECT typo FROM users WHERE id=?1', encoding='utf-8')
-        failed = subprocess.run(prepare, capture_output=True)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn(b'typo', failed.stderr)
-        self.assertEqual((library / 'inputs/userById.snapshot').read_bytes(), saved)
-        self.assertEqual(check().returncode, 0)
-
     def test_disconnect_and_framing(self):
         package = self.root / "listener"
         (package / "src").mkdir(parents=True)
@@ -1224,6 +943,8 @@ async fn main(): Unit {
     #assert(lost && first.disconnected(), "client still connected")
     await first.closeAndWait()
     val second = requireHttp(await server.accept(5000))
+    #assert(second.headerValues("x-binary")[0] == b"\xff")
+    #assert(failed(second.header("x-binary"), HttpErrorKind.InvalidUtf8))
     val headers = second.headers("X-Test")
     #assert(headers.size == 3 && headers[0] == "one" && headers[1] == "two" && headers[2] == "", "header order, case and empty value")
     #assert(failed(second.header("x-test"), HttpErrorKind.DuplicateHeader), "a repeated header is not single-valued")
@@ -1241,7 +962,6 @@ async fn main(): Unit {
     val after = await second.respond(response)
     #assert(failed(after, HttpErrorKind.Closed), "write after close")
     await expectRejection(server, HttpErrorKind.Malformed)
-    await expectRejection(server, HttpErrorKind.InvalidUtf8)
     await expectRejection(server, HttpErrorKind.TooLarge)
     await expectRejection(server, HttpErrorKind.TooLarge)
     for attempt in 0..<3 {
@@ -1263,7 +983,7 @@ async fn main(): Unit {
                 process.stdin.flush()
                 with socket.create_connection(("127.0.0.1", port), 5) as echo:
                     echo.sendall(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
-                                 b"X-TEST: one\t \r\nx-test: two\r\nX-Test:\r\n"
+                                 b"X-TEST: one\t \r\nx-test: two\r\nX-Test:\r\nX-Binary: \xff\r\n"
                                  b'Cookie: other=1; session="x=y"\r\ncOOkie: blank=\r\nX-Long: ' + b"z" * 8500 + b"\r\n\r\n")
                     echo.sendall(b"2\r\nA\x00\r\n2\r\n\xffC\r\n0\r\nX-Test: trailer\r\n\r\n")
                     answer = http.client.HTTPResponse(echo)
@@ -1271,7 +991,6 @@ async fn main(): Unit {
                     self.assertEqual((answer.status, answer.getheader("X-Echo"), answer.read()), (200, "present", b"A\x00\xffC"))
                 for raw, expected in (
                     (b"not a request\r\n\r\n", 400),
-                    (b"GET / HTTP/1.1\r\nHost: x\r\nX-Not-Text: \xff\r\n\r\n", 400),
                     (b"GET /" + b"a" * 9000 + b" HTTP/1.1\r\nHost: x\r\n\r\n", 413),
                     (b"GET / HTTP/1.1\r\nHost: x\r\nX-Large: " + b"a" * 32768 + b"\r\n\r\n", 413),
                     (b"GET / HTTP/1.1\r\n\r\n", 400),
@@ -1288,31 +1007,23 @@ async fn main(): Unit {
                             self.assertEqual((response.status, response.read()), (expected, b""))
                 self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
 
-    def test_disconnect_cancels_owner_before_sqlite_worker_releases_its_cursor(self):
-        package = self.root / "async-listener"
-        shutil.copytree(CANCELLATION, package, ignore=shutil.ignore_patterns("build", "lyra.lock"))
+    def test_disconnect_cancels_owner_before_blocking_worker_finishes(self):
+        package = self.root / 'async-listener'
+        shutil.copytree(CANCELLATION, package, ignore=shutil.ignore_patterns('build', 'lyra.lock'))
         for profile, app in self.profiles(package):
-            with self.subTest(profile=profile):
-                database = self.root / (profile + ".db")
-                with contextlib.closing(sqlite3.connect(database, timeout=0)) as observer:
-                    observer.executescript("CREATE TABLE rows(id INTEGER PRIMARY KEY); INSERT INTO rows VALUES(7),(8);")
-                    with server(app, database) as (port, process, output):
-                        with socket.create_connection(("127.0.0.1", port), timeout=5) as drop:
-                            drop.sendall(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                            self.assertEqual(output.line(), b"cursor open\n")
-                            reset_on_close(drop)
-                        self.assertEqual(output.line(), b"cancellation observed\n")
-                        self.assertIsNone(process.poll())
-                        with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
-                            observer.execute("BEGIN EXCLUSIVE")
-                        process.stdin.write(b"continue\n")
-                        process.stdin.flush()
-                        self.assertEqual(exchange(port, "GET", "/next"), (200, "text/plain", b"ready"))
-                        self.assertEqual(process.wait(timeout=5), 0)
-                        self.assertEqual(output.remaining(), b"cursor closed\ndatabase closed\nrequest closed\nrequest group closed\n")
-                        self.assertEqual(process.stderr.read(), b"")
-                    observer.execute("BEGIN EXCLUSIVE")
-                    observer.rollback()
+            with self.subTest(profile=profile), server(app) as (port, process, output):
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as drop:
+                    drop.sendall(b'GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                    self.assertEqual(output.line(), b'worker waiting\n')
+                    reset_on_close(drop)
+                self.assertEqual(output.line(), b'cancellation observed\n')
+                self.assertIsNone(process.poll())
+                process.stdin.write(b'continue\n')
+                process.stdin.flush()
+                self.assertEqual(exchange(port, 'GET', '/next'), (200, 'text/plain', b'ready'))
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertEqual(output.remaining(), b'worker released\nresource closed\nrequest closed\nrequest group closed\n')
+                self.assertEqual(process.stderr.read(), b'')
 
 
 if __name__ == "__main__":

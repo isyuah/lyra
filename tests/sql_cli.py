@@ -1,0 +1,278 @@
+from pathlib import Path
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from platform_cli import assert_linkage, executable
+
+
+COMPILER = Path(sys.argv.pop(1)).resolve()
+
+LOOKUP = r'''
+import std.sql.{Executor, Query, Rows, SqlError, SqlErrorKind, Value, withRows}
+
+pub struct User(pub val id: Int, pub val name: String)
+
+pub async fn findUser(db: dyn Executor, id: Int): Result<User?, SqlError> {
+    val query = Query("SELECT name FROM users WHERE id=?", FrozenList([Value.Integer(id)]))
+    await withRows<User?>(db, query, async (rows: Rows): Result<User?, SqlError> => {
+        val row = match await rows.next()? { Some(value) => value, None => { return Ok(None) } }
+        match row.at(0) {
+            Text(name) => Ok(Some(User(id, name))),
+            _ => Err(SqlError(SqlErrorKind.Invalid, "users.find", "users.name must contain text")),
+        }
+    })
+}
+'''
+
+
+CONTRACTS = r'''
+import lookup.{findUser}
+import std.decimal.{Decimal}
+import std.sql.{Acquisition, Column, CommitPermit, CommitResult, Connection, ConnectionDisposition, Database, Driver, DriverConnection}
+import std.sql.{DriverRows, DriverStatement, ExecResult, Executor, PoolOptions, Query, Row, Rows, SqlError, SqlErrorKind, Transaction, TransactionOutcome, TransactionReceipt, TypeId, Value, withDatabase, withRows}
+import std.sync.{AtomicInt}
+import std.task.{ResourceScope, withResources, withTimeout}
+import std.time.{Instant, LocalDateTime, TimeOfDay}
+
+class Counters {
+    val opened: AtomicInt = AtomicInt()
+    val closed: AtomicInt = AtomicInt()
+    val prepares: AtomicInt = AtomicInt()
+    val finalized: AtomicInt = AtomicInt()
+    val executions: AtomicInt = AtomicInt()
+    val commits: AtomicInt = AtomicInt()
+    val rollbacks: AtomicInt = AtomicInt()
+    val executing: AtomicInt = AtomicInt()
+    val started: Channel<Unit> = Channel<Unit>(0)
+    val reply: Channel<Unit> = Channel<Unit>(0)
+    var forceCommitLoss: Bool = true
+    var waitCommit: Bool = false
+    init() {}
+}
+
+class FixtureRows(pub val metadata: FrozenList<Column>, val value: FrozenList<Value>) {
+    var done: Bool = false
+    pub fn columns(): FrozenList<Column> { metadata }
+    pub async fn next(): Result<Option<FrozenList<Value>>, SqlError> {
+        if done { return Ok(None) }
+        done = true
+        Ok(Some(value))
+    }
+    pub async fn close(): Unit { done = true }
+}
+
+class FixtureStatement(val owner: FixtureConnection) {
+    pub async fn execute(parameters: FrozenList<Value>): Result<ExecResult, SqlError> {
+        await owner.execute(Query("prepared", parameters))
+    }
+    pub async fn query(parameters: FrozenList<Value>, acquired: Acquisition<dyn DriverRows>): Result<Unit, SqlError> {
+        await owner.query(Query("prepared", parameters), acquired)
+    }
+    pub async fn close(): Unit {
+        #assert(owner.counters.executing.load() == 0)
+        val _ = owner.counters.finalized.fetchAdd(1)
+    }
+}
+
+class FixtureConnection(pub val counters: Counters) {
+    pub async fn execute(query: Query): Result<ExecResult, SqlError> {
+        val attempt = counters.executions.fetchAdd(1)
+        if query.text == "hold" {
+            counters.executing.store(1)
+            defer counters.executing.store(0)
+            await counters.started.send({})
+            val _ = await counters.reply.receive()
+        }
+        if query.text == "retry" && attempt == 0 { return Err(problem(ConnectionDisposition.NotSent)) }
+        if query.text == "sent" { return Err(problem(ConnectionDisposition.Discard)) }
+        Ok(ExecResult(Some(1)))
+    }
+    pub async fn query(query: Query, acquired: Acquisition<dyn DriverRows>): Result<Unit, SqlError> {
+        val rows = if query.text == "typed" {
+            val decimal = Decimal.parse("123456789012345678901234567890.0100").unwrap()
+            FixtureRows(FrozenList([Column("n", Some(TypeId("numeric")), Some(35), Some(4)), Column("n")]),
+                FrozenList([Value.Numeric(decimal), Value.Null(Some(TypeId("uuid", "test")))]))
+        } else {
+            FixtureRows(FrozenList([Column("name")]), FrozenList([Value.Text("Ada")]))
+        }
+        acquired.publish(rows as dyn DriverRows)
+        Ok({})
+    }
+    pub async fn prepare(text: String, acquired: Acquisition<dyn DriverStatement>): Result<Unit, SqlError> {
+        val _ = counters.prepares.fetchAdd(1)
+        acquired.publish(FixtureStatement(this) as dyn DriverStatement)
+        Ok({})
+    }
+    pub async fn begin(): Result<Unit, SqlError> { Ok({}) }
+    pub async fn commit(permit: CommitPermit): CommitResult {
+        if permit.cancelled() { return CommitResult.NotCommitted(problem(ConnectionDisposition.Reusable)) }
+        val _ = counters.commits.fetchAdd(1)
+        if counters.waitCommit {
+            await counters.started.send({})
+            val _ = await counters.reply.receive()
+        }
+        if counters.forceCommitLoss { CommitResult.Unknown(problem(ConnectionDisposition.Discard)) }
+        else { CommitResult.Committed }
+    }
+    pub async fn rollback(): Result<Unit, SqlError> { val _ = counters.rollbacks.fetchAdd(1); Ok({}) }
+    pub async fn reset(): Result<Unit, SqlError> { Ok({}) }
+    pub async fn close(): Unit { val _ = counters.closed.fetchAdd(1) }
+}
+
+fn problem(disposition: ConnectionDisposition): SqlError { SqlError(SqlErrorKind.Driver, "fixture", "connection lost", disposition) }
+
+class Fixture(val counters: Counters) {
+    pub async fn connect(acquired: Acquisition<dyn DriverConnection>): Result<Unit, SqlError> {
+        val _ = counters.opened.fetchAdd(1)
+        acquired.publish(FixtureConnection(counters) as dyn DriverConnection)
+        Ok({})
+    }
+}
+
+async fn useTransaction(tx: Transaction): Result<Unit, SqlError> {
+    val _ = await tx.execute(Query("write"))?
+    Ok({})
+}
+
+async fn common(executor: dyn Executor): Result<Unit, SqlError> {
+    val user = (await findUser(executor, 7))?
+    #assert(user.unwrap().name == "Ada")
+    Ok({})
+}
+
+async fn fixture(counters: Counters, db: Database): Result<Unit, SqlError> {
+    val _ = await db.execute(Query("retry"))?
+    #assert(counters.executions.load() == 2 && counters.opened.load() == 2 && counters.closed.load() == 1)
+    #assert(match await db.execute(Query("sent")) { Err(error) => error.disposition == ConnectionDisposition.Discard, _ => false })
+    #assert(counters.executions.load() == 3)
+    await common(db as dyn Executor)?
+    val saved = (await withRows<Row>(db as dyn Executor, Query("typed"), async (rows: Rows): Result<Row, SqlError> => {
+        val row = ((await rows.next())?).unwrap()
+        #assert(match row.get("n") { Err(error) => error.kind == SqlErrorKind.AmbiguousColumn, _ => false })
+        #assert(match await rows.next()? { None => true, _ => false })
+        Ok(row)
+    }))?
+    #assert(saved.columns[0].scale == Some(4))
+    #assert(match saved.at(0) { Numeric(value) => value.toString() == "123456789012345678901234567890.0100", _ => false })
+    #assert(match saved.at(1) { Null(Some(id)) => id.name == "uuid" && id.vendor == "test", _ => false })
+
+    await withResources<Result<Unit, SqlError>>(async (scope: ResourceScope): Result<Unit, SqlError> => {
+        val prepared = db.prepare(scope, "cached")
+        val _ = await prepared.execute()?
+        val _ = await prepared.execute()?
+        #assert(counters.prepares.load() == 1)
+        val connection = await db.connection(scope)?
+        val bound = await connection.prepare(scope, "session")?
+        val _ = await bound.execute()?
+        val waiting = awaitOutcome(withTimeout(20, db.execute(Query("waiting"))))
+        #assert(match waiting { Cancelled(_) => true, _ => false })
+        await connection.close()
+        #assert(match await bound.execute() { Err(error) => error.kind == SqlErrorKind.Closed, _ => false })
+        val _ = await prepared.execute()?
+        await prepared.close()
+        #assert(counters.prepares.load() == 2 && counters.finalized.load() == 2)
+        Ok({})
+    })?
+
+    await withResources<Result<Unit, SqlError>>(async (outer: ResourceScope): Result<Unit, SqlError> => {
+        val cursor = await db.transaction<Rows>(async (tx: Transaction): Result<Rows, SqlError> => {
+            await tx.query(outer, Query("outer-scope cursor"))
+        }, TransactionReceipt())
+        // The fixture initially loses COMMIT replies. The cursor must close before COMMIT is attempted.
+        #assert(match cursor { Err(error) => error.kind == SqlErrorKind.TransactionUnknown, _ => false })
+        counters.forceCommitLoss = false
+        val ended = (await db.transaction<Rows>((tx: Transaction) => { tx.query(outer, Query("successful cursor")) }))?
+        #assert(match await ended.next() { Err(error) => error.kind == SqlErrorKind.Closed, _ => false })
+        counters.forceCommitLoss = true
+
+        val connection = await db.connection(outer)?
+        val bound = await connection.prepare(outer, "bound")?
+        val rows = await bound.query(outer)?
+        await bound.close()
+        #assert(match await rows.next() { Err(error) => error.kind == SqlErrorKind.Closed, _ => false })
+        await connection.close()
+
+        val cached = db.prepare(outer, "cached")
+        val _ = await cached.execute()?
+        val holding = spawn db.execute(Query("hold"))
+        val _ = await counters.started.receive()
+        val closing = spawn cached.close()
+        #assert(match awaitOutcome(withTimeout(20, closing)) { Cancelled(_) => true, _ => false })
+        await counters.reply.send({})
+        val _ = await holding?
+        await closing
+        Ok({})
+    })?
+
+    val lost = TransactionReceipt()
+    val before = counters.closed.load()
+    #assert(match await db.transaction<Unit>(useTransaction, lost) { Err(error) => error.kind == SqlErrorKind.TransactionUnknown, _ => false })
+    #assert(lost.outcome() == TransactionOutcome.Unknown && counters.closed.load() == before + 1)
+    val cancelled = TransactionReceipt()
+    val entered = Channel<Unit>(0)
+    val job = spawn db.transaction<Unit>(async (tx: Transaction): Result<Unit, SqlError> => {
+        await useTransaction(tx)?
+        await entered.send({})
+        await sleepMs(30000)
+        Ok({})
+    }, cancelled)
+    val _ = await entered.receive()
+    job.cancel()
+    #assert(match awaitOutcome(job) { Cancelled(_) => true, _ => false })
+    #assert(cancelled.outcome() == TransactionOutcome.RolledBack && counters.rollbacks.load() == 1)
+
+    counters.forceCommitLoss = false
+    counters.waitCommit = true
+    val committed = TransactionReceipt()
+    val writing = spawn db.transaction<Unit>(useTransaction, committed)
+    val _ = await counters.started.receive()
+    writing.cancel()
+    await counters.reply.send({})
+    #assert(match awaitOutcome(writing) { Cancelled(_) => true, _ => false })
+    #assert(committed.outcome() == TransactionOutcome.Committed)
+    Ok({})
+}
+
+async fn main(): Result<Unit, Error> {
+    val counters = Counters()
+    (await withDatabase<Unit>(Fixture(counters) as dyn Driver,
+        (db: Database) => { fixture(counters, db) }, options: PoolOptions(capacity: 1)))?
+    #assert(counters.opened.load() == counters.closed.load())
+    val clock = TimeOfDay.parse("03:02:01.000000003").unwrap()
+    #assert(clock.nanosecond == 3 && clock.toString() == "03:02:01.000000003")
+    #assert(LocalDateTime.parse("2000-02-29T03:02:01").unwrap().toString() == "2000-02-29T03:02:01")
+    #assert(Instant.parse("2000-02-29T03:02:01+08:00").unwrap().toString() == "2000-02-28T19:02:01Z")
+    val decimal = Decimal.fromParts("-0042", -9223372036854775808)?
+    #assert((Decimal.parse(decimal.toString())?) == decimal)
+    Ok({})
+}
+'''
+
+
+class SqlContracts(unittest.TestCase):
+    def test_pool_and_driver_contracts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'src').mkdir()
+            (root / 'lyra.json5').write_text(json.dumps({'name': 'test/sql-contracts', 'version': '1.0.0', 'dependencies': {
+                'lookup': {'name': 'test/sql-lookup', 'version': '^1.0.0', 'path': 'lookup'},
+            }}), encoding='utf-8')
+            (root / 'lookup/src').mkdir(parents=True)
+            (root / 'lookup/lyra.json5').write_text('{name:"test/sql-lookup",version:"1.0.0",kind:"lib"}')
+            (root / 'lookup/src/find.ly').write_text(LOOKUP, encoding='utf-8')
+            (root / 'src/main.ly').write_text(CONTRACTS, encoding='utf-8')
+            for flags in ([], ['--release']):
+                with self.subTest(flags=flags):
+                    app = executable(root / 'app')
+                    built = subprocess.run([COMPILER, 'build', root, '-o', app, *flags], capture_output=True, timeout=100)
+                    self.assertEqual(built.returncode, 0, built.stderr.decode())
+                    result = subprocess.run([app], cwd=root, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+                    assert_linkage(self, app)
+
+
+if __name__ == '__main__':
+    unittest.main()

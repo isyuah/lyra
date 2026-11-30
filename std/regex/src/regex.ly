@@ -12,14 +12,32 @@ extern fn lyraRegexRewriteValid(regex: ManagedHandle, rewrite: String): Bool;
 extern fn lyraRegexReplace(regex: ManagedHandle, input: String, rewrite: String): String;
 extern fn lyraRegexNamedGroup(regex: ManagedHandle, name: String): Int;
 
-pub struct RegexError(pub val detail: String) {
+/// A malformed expression, unsupported syntax or invalid replacement template.
+pub struct RegexError(
+    /// Explanation from the expression or replacement parser.
+    pub val detail: String,
+) {
+    /// Describe the pattern or replacement error.
     pub fn message(): String { detail }
 }
 
 /// A match range in zero-based Unicode scalar indices.
-pub struct Capture(pub val start: Int, pub val end: Int, pub val text: String)
+pub struct Capture(
+    /// Index of the first scalar of the capture.
+    pub val start: Int,
+    /// Index immediately after the last scalar of the capture.
+    pub val end: Int,
+    /// Text covered by this range.
+    pub val text: String,
+)
 
-pub struct Match(pub val whole: Capture, pub val groups: FrozenList<Capture?>)
+/// The full match and its explicit capture groups.
+pub struct Match(
+    /// Range and text of the whole match.
+    pub val whole: Capture,
+    /// One element per capture group in pattern order. Unmatched groups contain `None`.
+    pub val groups: FrozenList<Capture?>,
+)
 
 fn capture(matches: ManagedHandle, index: Int, group: Int, start: Int): Capture {
     Capture(start, lyraRegexEnd(matches, index, group), lyraRegexCapture(matches, index, group))
@@ -39,6 +57,7 @@ pub class Regex {
     val handle: ManagedHandle
     init(handle: ManagedHandle) { this.handle = handle }
 
+    /// Compile an RE2 pattern with Unicode scalar match positions.
     pub static fn compile(pattern: String, caseSensitive: Bool = true): Result<Regex, RegexError> {
         // RE2's \C matches one byte. Lyra match ranges always delimit Unicode scalars.
         val bytes = pattern.toBytes()
@@ -63,7 +82,9 @@ pub class Regex {
         else { Err(RegexError(lyraRegexError(expression))) }
     }
 
+    /// Check whether the expression matches anywhere in `input`.
     pub fn matches(input: String): Bool { lyraRegexMatch(handle, input, false) }
+    /// Check whether a match covers the entire input.
     pub fn matchesEntire(input: String): Bool { lyraRegexMatch(handle, input, true) }
 
     /// Index in `Match.groups` for a named capture.
@@ -72,6 +93,7 @@ pub class Regex {
         if group < 0 { None } else { Some(group - 1) }
     }
 
+    /// Return the first match and its captures, or `None`.
     pub fn find(input: String): Match? {
         val found = lyraRegexFind(handle, input, 1)
         if lyraRegexCount(found) == 0 { None } else { Some(matchAt(found, 0)) }

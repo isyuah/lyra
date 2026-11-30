@@ -194,16 +194,16 @@ int parseHeaders(const llhttp_t& parser, const RequestParser& parsed) {
     for (std::size_t index = 0; index < parsed.headerCount; ++index) {
         auto [nameSize, valueSize] = parsed.headers[index];
         std::string_view name{parsed.headerBytes.data() + start, nameSize};
-        auto value = trimField({name.data() + nameSize, valueSize});
+        auto raw = std::string_view{name.data() + nameSize, valueSize};
+        auto value = trimField(raw);
         if (!validFieldName(name) || !validFieldValue(value)) return EPROTO;
-        if (!lyraUtf8Valid(value.data(), value.size())) return EILSEQ;
         if (fieldEqual(name, "Host")) {
             if (host || !validHost(value)) return EPROTO;
             host = true;
         }
         if (fieldEqual(name, "Expect")) expect = true;
         request.headers[request.headerCount++] = {
-            lyraStringFromBytes(name.data(), nameSize), lyraStringFromBytes(value.data(), value.size()),
+            lyraStringFromBytes(name.data(), nameSize), lyraStringFromBytes(raw.data(), raw.size()),
         };
         start += nameSize + valueSize;
     }
@@ -256,13 +256,12 @@ int populateRequest(Request& request, std::string_view method, std::string_view 
         const auto& field = fields[index];
         auto name = text(field.name), value = trimField(text(field.value));
         if (!validFieldName(name) || !validFieldValue(value)) return EPROTO;
-        if (!lyraUtf8Valid(value.data(), value.size())) return EILSEQ;
         if (fieldEqual(name, "Host")) {
             if (host || !validHost(value)) return EPROTO;
             host = true;
         }
         expect |= fieldEqual(name, "Expect");
-        headers[index] = {field.name, lyraStringFromBytes(value.data(), value.size())};
+        headers[index] = field;
     }
     if (!host) return EPROTO;
     if (expect) return unsupportedExpectation;
@@ -315,6 +314,8 @@ extern "C" uint8_t lyraHttpHeaderMatches(const Request* req, int64_t index, cons
     return fieldEqual(text(req->headers[index].name), text(name));
 }
 extern "C" const void* lyraHttpHeaderValue(const Request* req, int64_t index) { return req->headers[index].value; }
+extern "C" const void* lyraHttpHeaderName(const Request* req, int64_t index) { return req->headers[index].name; }
+extern "C" uint8_t lyraHttpHeaderNameEqual(const void* left, const void* right) { return fieldEqual(text(left), text(right)); }
 extern "C" const void* lyraHttpCookie(const Request* req, const void* name) {
     auto key = text(name);
     for (std::size_t index = 0; index < req->headerCount; ++index) {
@@ -326,7 +327,7 @@ extern "C" const void* lyraHttpCookie(const Request* req, const void* name) {
             if (equal == item.npos || trimField(first(item, equal)) != key || key.empty()) return true;
             auto value = trimField(item.substr(equal + 1));
             if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
-            found = lyraStringFromBytes(value.data(), value.size());
+            if (lyraUtf8Valid(value.data(), value.size())) found = lyraStringFromBytes(value.data(), value.size());
             return false;
         });
         if (found) return found;

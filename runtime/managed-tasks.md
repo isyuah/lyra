@@ -91,24 +91,12 @@ LLVM 后端给每个异步函数生成一个用于创建冷 Task 的普通函数
 
 `blocking { ... }` 创建冷 `Task<T>`，本身不阻塞，`await` 或 `spawn` 首次启动后将块提交给 libuv 阻塞池。闭包捕获绑定而非当前值：同一个外层 `var` 经同步函数返回、GC 和挂起仍可读写，循环中的新绑定则每轮独立。同步块有自己的返回目标，`return` 和 `?` 均只退出块；没有上下文可推断 `?` 的目标时可给绑定写 `Task<T?>` 或 `Task<Result<T,E>>` 注解。块内不可直接 `await`/`spawn`。对于跨 Worker 共享的捕获与对象字段，编译器对一次读或一次写同步复制；`number += 1` 的读、改、写仍不是一个原子操作。
 
-```text
-import std.sqlite.{DbError}
-import std.sqlite.{open}
-fn readAnswer(): Result<Int?, DbError> {
-    val db = open(":memory:")?
-    defer db.close()
-    val query = db.prepare("SELECT 42")?
-    defer query.close()
-    if query.next()? == false { return Ok(None) }
-    query.readInt(0)
-}
-async fn main(): Result<Unit, String> {
-    val answer = await blocking { readAnswer() }
-    match answer {
-        Ok(Some(number)) => { print(number); Ok({}) },
-        Ok(None) => Err("no answer"),
-        Err(error) => Err(error.message()),
-    }
+```lyra
+import std.io.{readLine}
+async fn main(): Result<Unit, Error> {
+    val answer = (await blocking { readLine() })?
+    if let Some(text) = answer { print(text) }
+    Ok({})
 }
 ```
 
@@ -116,7 +104,7 @@ async fn main(): Result<Unit, String> {
 
 ### 原生阻塞工作
 
-`lyraTaskBlock(self, work, nativeData)` 将同步 C 回调交给 libuv 进程级有界线程池，当前任务挂起，同域仍能执行其他步骤。工作载荷须用带布局的托管分配；运行时在操作期间保活载荷并注册 Worker，允许原生封装分配对象、复制结果（如 [SQLite 文本](sqlite.md)）。普通 `malloc` 载荷内部不扫描。工作线程不调用 Task API；不要同时无同步地修改同一个 C/C++ 字段。被接纳的工作运行中收到取消时，仍等 C 返回才在所属域恢复清理；提交前已经取消则不发起工作。可以用 `UV_THREADPOOL_SIZE=1` 重跑测试，验证不需要额外 Worker 解围。
+`lyraTaskBlock(self, work, nativeData)` 将同步 C 回调交给 libuv 进程级有界线程池，当前任务挂起，同域仍能执行其他步骤。工作载荷须用带布局的托管分配。运行时在操作期间保活载荷并注册 Worker，原生封装可分配对象和复制结果。普通 `malloc` 载荷内部不扫描。工作线程不调用 Task API；不要同时无同步地修改同一个 C/C++ 字段。被接纳的工作运行中收到取消时，仍等 C 返回才在所属域恢复清理；提交前已经取消则不发起工作。可以用 `UV_THREADPOOL_SIZE=1` 重跑测试，验证不需要额外 Worker 解围。
 
 ### 事件驱动的原生工作
 

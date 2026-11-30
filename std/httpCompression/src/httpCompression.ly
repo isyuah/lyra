@@ -117,7 +117,11 @@ fn noTransform(fields: List<String>): Bool {
 
 fn responseFields(response: Response, name: String): List<String> {
     val values: List<String> = []
-    for field in response.headers { if equalAscii(field.name, name) { values.add(field.value) } }
+    for field in response.headers {
+        if equalAscii(field.name, name) {
+            if let Some(value) = field.value.toString() { values.add(value) }
+        }
+    }
     values
 }
 
@@ -153,7 +157,7 @@ fn encodedFields(response: Response): FrozenList<Header> {
         }
         fields.add(field)
     }
-    fields.add(Header("Content-Encoding", "gzip"))
+    fields.add(Header.text("Content-Encoding", "gzip"))
     FrozenList(fields)
 }
 

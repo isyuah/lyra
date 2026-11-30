@@ -71,4 +71,4 @@ fn trace(target: String, argument: String): Syntax {
 
 `macroQuote` 将文本编码成 Lyra 字符串字面量，`macroContains` 做大小写敏感、按字节的子串匹配，`macroInput` 读取授权快照。宏展开受嵌套深度、语法节点、源码字节数及求值步数限制；耗尽预算会给出宏诊断。表达式宏必须生成一个表达式，最多嵌套 32 层。**不要把 `syntaxCode` 的文本与 `syntaxArgument` 的源码节点混为一谈**：前者是宏作者构造的代码，后者保留实参作用域与错误映射。
 
-示例 HTTP 的 `#get` / `#post` 读取 `[path]`、`[query("tag")]`、`[body]` 和 `[inject]` 标记，生成私有适配器。`#mountRoutes` 由编译器按包汇总，并把适配器一次交给 Router。调用业务 handler 仍经过装饰器；运行时不扫描声明。
+普通包的声明宏可以生成导出的路由工厂。应用可将工厂返回的 `RouteRegistration` 交给 `Router.mount`。 [HTTP 核心决策](../../docs/adr/0002-http-core.md)

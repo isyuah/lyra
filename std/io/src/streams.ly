@@ -2,45 +2,82 @@ import std.sync.{Mutex, withLock}
 
 /// Partial progress precedes end of input or a failure reported by the same read.
 pub enum ReadResult {
+    /// A prefix was filled and more data may be available.
     Data(Int),
+    /// End of input, after filling the indicated prefix.
     End(Int),
+    /// A read failed after filling the indicated prefix.
     Failed(Int, Error),
 }
 
 /// Bytes known to have been transferred before failure. With `uncertain`, the
 /// indicated prefix is guaranteed and further progress could not be determined.
-pub struct TransferFailure(pub val count: Int, pub val cause: Error, pub val uncertain: Bool = false) {
+pub struct TransferFailure(
+    /// Confirmed prefix length, in bytes.
+    pub val count: Int,
+    /// Original read or write error.
+    pub val cause: Error,
+    /// The downstream operation may have accepted more than `count` bytes.
+    pub val uncertain: Bool = false,
+) {
+    /// Describe the underlying failure.
     pub fn message(): String { cause.message }
 }
 
+/// Synchronous input into caller-owned memory.
 pub trait Reader {
+    /// Fill a prefix of `destination`. An empty range returns `Data(0)` without consuming input.
     fn readInto(destination: MutableByteView): ReadResult
 }
 
+/// Synchronous output from a borrowed byte range.
 pub trait Writer {
+    /// Return the accepted prefix length. A nonempty successful write makes progress.
     fn writeSome(source: ByteView): Result<Int, TransferFailure>
 }
 
+/// Asynchronous input into caller-owned memory.
 pub trait AsyncReader {
+    /// Wait for input and fill a prefix. A suspended native read retains its buffer lease until safe completion.
     async fn readInto(destination: MutableByteView): ReadResult
 }
 
+/// Asynchronous output from a borrowed byte range.
 pub trait AsyncWriter {
+    /// Wait until the downstream accepts a prefix or reports a failure with its known progress.
     async fn writeSome(source: ByteView): Result<Int, TransferFailure>
 }
 
+/// Adapts a synchronous reader to the blocking worker pool and borrows it for each read.
 pub class BlockingReader<T: Reader> {
     val source: T
+    /// Wrap a synchronous input stream.
     pub init(source: T) { this.source = source }
     /// Run each synchronous read on the blocking pool.
-    pub async fn readInto(destination: MutableByteView): ReadResult { await blocking { source.readInto(destination) } }
+    pub async fn readInto(destination: MutableByteView): ReadResult {
+        match await destination.withWriteLease<ReadResult>(async (view: MutableByteView): ReadResult => {
+            await blocking { source.readInto(view) }
+        }) {
+            Ok(result) => result,
+            Err(error) => ReadResult.Failed(0, Error(error)),
+        }
+    }
 }
 
+/// Adapts a synchronous writer to the blocking worker pool and borrows it for each write.
 pub class BlockingWriter<T: Writer> {
     val sink: T
+    /// Wrap a synchronous output stream.
     pub init(sink: T) { this.sink = sink }
     /// Run each synchronous write on the blocking pool.
-    pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> { await blocking { sink.writeSome(source) } }
+    pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
+        match await source.withReadLease<Result<Int, TransferFailure>>(async (view: ByteView): Result<Int, TransferFailure> => {
+            await blocking { sink.writeSome(view) }
+        }) {
+            Ok(result) => result,
+            Err(error) => Err(TransferFailure(0, Error(error))),
+        }
+    }
 }
 
 /// An immutable byte sequence as a synchronous stream with its own cursor.
@@ -49,8 +86,10 @@ pub class MemoryReader {
     val mutex: Mutex = Mutex()
     var offset: Int = 0
 
+    /// Start an independent cursor at the beginning of `bytes`.
     pub init(bytes: Bytes) { source = ByteView.of(bytes) }
 
+    /// Copy the next prefix and report EOF when the cursor reaches the end.
     pub fn readInto(destination: MutableByteView): ReadResult {
         if destination.size == 0 { return ReadResult.Data(0) }
         withLock(mutex) {
@@ -73,8 +112,10 @@ pub class BufferWriter {
     val mutex: Mutex = Mutex()
     var offset: Int = 0
 
+    /// Start at the beginning of the given writable range.
     pub init(destination: MutableByteView) { this.destination = destination }
 
+    /// Copy the largest prefix that fits. A full range reports an error on the next nonempty write.
     pub fn writeSome(source: ByteView): Result<Int, TransferFailure> {
         if source.size == 0 { return Ok(0) }
         withLock(mutex) {
@@ -88,6 +129,7 @@ pub class BufferWriter {
         }
     }
 
+    /// Number of bytes written since construction.
     pub fn written(): Int { withLock(mutex) { offset } }
 }
 
@@ -109,6 +151,7 @@ fn checkedWrite(count: Int, capacity: Int): Int {
     count
 }
 
+/// Fill the whole range or report the prefix length reached on early EOF or failure.
 pub fn readExact<R: Reader>(source: R, destination: MutableByteView): Result<Unit, TransferFailure> {
     var offset = 0
     while offset < destination.size {
@@ -123,7 +166,16 @@ pub fn readExact<R: Reader>(source: R, destination: MutableByteView): Result<Uni
     Ok({})
 }
 
+/// Await enough input to fill the range, reporting progress on early EOF or failure.
 pub async fn readExactAsync<R: AsyncReader>(source: R, destination: MutableByteView): Result<Unit, TransferFailure> {
+    if destination.size == 0 { return Ok({}) }
+    match await destination.withWriteLease<Result<Unit, TransferFailure>>((view: MutableByteView) => { fillAsync(source, view) }) {
+        Ok(result) => result,
+        Err(error) => Err(TransferFailure(0, Error(error))),
+    }
+}
+
+async fn fillAsync<R: AsyncReader>(source: R, destination: MutableByteView): Result<Unit, TransferFailure> {
     var offset = 0
     while offset < destination.size {
         val result = await source.readInto(destination.slice(offset, destination.size))
@@ -137,6 +189,7 @@ pub async fn readExactAsync<R: AsyncReader>(source: R, destination: MutableByteV
     Ok({})
 }
 
+/// Send the whole source by retrying short writes, and report cumulative progress on failure.
 pub fn writeAll<W: Writer>(sink: W, source: ByteView): Result<Unit, TransferFailure> {
     var offset = 0
     while offset < source.size {
@@ -148,7 +201,16 @@ pub fn writeAll<W: Writer>(sink: W, source: ByteView): Result<Unit, TransferFail
     Ok({})
 }
 
+/// Await enough downstream capacity to send the entire source, preserving known failure progress.
 pub async fn writeAllAsync<W: AsyncWriter>(sink: W, source: ByteView): Result<Unit, TransferFailure> {
+    if source.size == 0 { return Ok({}) }
+    match await source.withReadLease<Result<Unit, TransferFailure>>((view: ByteView) => { sendAsync(sink, view) }) {
+        Ok(result) => result,
+        Err(error) => Err(TransferFailure(0, Error(error))),
+    }
+}
+
+async fn sendAsync<W: AsyncWriter>(sink: W, source: ByteView): Result<Unit, TransferFailure> {
     var offset = 0
     while offset < source.size {
         match await sink.writeSome(source.slice(offset, source.size)) {
@@ -184,15 +246,22 @@ pub fn copy<R: Reader, W: Writer>(source: R, sink: W, buffer: ByteBuffer = ByteB
     Ok(total)
 }
 
+/// Copy between borrowed asynchronous streams using one reusable buffer. Forward a read's valid prefix before handling its terminal result.
 pub async fn copyAsync<R: AsyncReader, W: AsyncWriter>(source: R, sink: W, buffer: ByteBuffer = ByteBuffer(65536)): Result<Int, TransferFailure> {
     if buffer.capacity == 0 { return Err(TransferFailure(0, Error("copy requires a nonempty buffer"))) }
-    val destination = buffer.writable()
+    match await buffer.writable().withWriteLease<Result<Int, TransferFailure>>((view: MutableByteView) => { copyWithBuffer(source, sink, view) }) {
+        Ok(result) => result,
+        Err(error) => Err(TransferFailure(0, Error(error))),
+    }
+}
+
+async fn copyWithBuffer<R: AsyncReader, W: AsyncWriter>(source: R, sink: W, destination: MutableByteView): Result<Int, TransferFailure> {
     val view = destination.view()
     var total = 0
     while true {
         val read = await source.readInto(destination)
         val count = checkedRead(read, destination.size)
-        if let Err(error) = await writeAllAsync(sink, view.slice(0, count)) { return Err(copyFailure(total, read, error)) }
+        if let Err(error) = await sendAsync(sink, view.slice(0, count)) { return Err(copyFailure(total, read, error)) }
         total += count
         match read {
             End(_) => { break },

@@ -4,17 +4,60 @@ extern fn lyraBase64Invalid(result: ManagedHandle): Int;
 extern fn lyraBase64Value(result: ManagedHandle): Bytes;
 
 /// Select the RFC 4648 regular alphabet or the URL-safe alphabet.
-pub enum Base64Alphabet { Standard, UrlSafe }
+pub enum Base64Alphabet {
+    /// Uses `+` and `/` for the last two symbols.
+    Standard,
+    /// Uses `-` and `_` for the last two symbols.
+    UrlSafe,
+}
 
-pub struct DecodeError(pub val format: String, pub val byteOffset: Int?) {
+/// Invalid encoded text, with a byte position when the decoder provides one.
+pub struct DecodeError(
+    /// Name of the encoding being decoded.
+    pub val format: String,
+    /// Zero-based byte offset of the first detected error, if available.
+    pub val byteOffset: Int?,
+) {
+    /// Describe the bad encoding and its position when known.
     pub fn message(): String {
         if let Some(offset) = byteOffset { "invalid ${format} at byte ${offset}" }
         else { "invalid ${format}" }
     }
 }
 
+/// A text encoding for arbitrary bytes.
+pub trait Encoding {
+    /// Encode arbitrary bytes as text.
+    fn encode(bytes: Bytes): String
+    /// Validate and decode text in this encoding.
+    fn decode(text: String): Result<Bytes, DecodeError>
+}
+
+/// Hexadecimal encoding, with two digits per byte.
+pub struct Hex() {
+    /// Encode as lowercase hexadecimal.
+    pub fn encode(bytes: Bytes): String { encodeHex(bytes) }
+    /// Read hexadecimal digits in either case.
+    pub fn decode(text: String): Result<Bytes, DecodeError> { decodeHex(text) }
+}
+
+/// A reusable RFC 4648 codec with independent alphabet and padding settings.
+pub struct Base64(
+    /// Alphabet used for both encoding and decoding.
+    pub val alphabet: Base64Alphabet = Base64Alphabet.Standard,
+    /// Require canonical `=` padding when enabled, and omit it when disabled.
+    pub val padded: Bool = true,
+) {
+    /// Encode using the configured alphabet and padding policy.
+    pub fn encode(bytes: Bytes): String { encodeBase64(bytes, alphabet, padded) }
+    /// Decode canonical input using the configured alphabet and padding policy.
+    pub fn decode(text: String): Result<Bytes, DecodeError> { decodeBase64(text, alphabet, padded) }
+}
+
+/// Encode each byte as two lowercase hexadecimal digits.
 pub fn encodeHex(bytes: Bytes): String { bytes.toHex() }
 
+/// Decode pairs of hexadecimal digits, accepting upper and lower case.
 pub fn decodeHex(text: String): Result<Bytes, DecodeError> {
     match Bytes.fromHex(text) {
         Some(bytes) => Ok(bytes),

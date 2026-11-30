@@ -427,7 +427,7 @@ struct Document {
             entry.context = "macro";
             add(entry, name, entry.name, entry.spelling, std::string(name) + "::" + entry.name);
         }
-        for (const auto& fn : prelude.functions) if (!fn.name.text.starts_with('$') && fn.name.text != "httpRouteOrigin") {
+        for (const auto& fn : prelude.functions) if (!fn.name.text.starts_with('$')) {
             auto entry = functionEntry(fn, source, false);
             entry.prefix = "fn ";
             entry.context = "macro";

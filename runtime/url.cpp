@@ -84,8 +84,9 @@ bool readAuthority(std::string_view input, Parts& parts) {
     return true;
 }
 
-bool parse(std::string_view input, Parts& parts) {
+bool parse(std::string_view input, Parts& parts, bool originForm = false) {
     if (auto hash = input.find('#'); hash != input.npos) {
+        if (originForm) return false;
         parts[fragment] = input.substr(hash + 1);
         if (!valid(parts[fragment], ":@/?")) return false;
         input = input.substr(0, hash);
@@ -94,6 +95,10 @@ bool parse(std::string_view input, Parts& parts) {
         parts[query] = input.substr(mark + 1);
         if (!valid(parts[query], ":@/?")) return false;
         input = input.substr(0, mark);
+    }
+    if (originForm) {
+        parts[path] = input;
+        return input.starts_with('/') && valid(input, ":@/");
     }
     auto colon = input.find(':');
     if (colon != input.npos && colon < input.find('/')) {
@@ -173,10 +178,10 @@ struct Decoded { const void* value; bool valid; };
 
 }
 
-extern "C" Url* lyraUrlParse(const void* source) {
+extern "C" Url* lyraUrlParse(const void* source, uint8_t originForm) {
     lyraRuntime::GcNativeRoots roots(source);
     auto* url = ::new (lyraGcAllocTyped<Url, offsetof(Url, source)>()) Url{source, {}, false};
-    url->valid = parse(view(source), url->parts);
+    url->valid = parse(view(source), url->parts, originForm);
     return url;
 }
 

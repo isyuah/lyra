@@ -289,11 +289,11 @@ async function checkTyping() {
         await waitForDiagnostics(source, listing => listing.some(item => item.code === 'LYN0001'), 'missing unfinished-name diagnostic');
         const keywords = (await complete(start.translate(0, 1))).items.map(item => item.label);
         assert.ok(keywords.includes('val') && keywords.includes('var'), `keyword completions: ${JSON.stringify(keywords)}`);
-        const mount = document.getText().indexOf('#mountRoutes(router,');
-        assert.notEqual(mount, -1);
-        const routeItems = (await complete(document.positionAt(mount + '#mountRo'.length))).items;
-        assert.ok(routeItems.some(item => item.label === 'mountRoutes' && item.kind === vscode.CompletionItemKind.Function),
-            `route completions: ${JSON.stringify(routeItems.map(item => [item.label, item.kind]))}`);
+        const derive = document.getText().indexOf('#derive(Json)');
+        assert.notEqual(derive, -1);
+        const macroItems = (await complete(document.positionAt(derive + '#deriv'.length))).items;
+        assert.ok(macroItems.some(item => item.label === 'derive' && item.kind === vscode.CompletionItemKind.Function),
+            `macro completions: ${JSON.stringify(macroItems.map(item => [item.label, item.kind]))}`);
         expectTypes(await inlays());
         const known = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', source, use);
         assert.ok(known.some(item => item.range.end.isEqual(router)));

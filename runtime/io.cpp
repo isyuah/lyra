@@ -459,7 +459,7 @@ extern "C" LyraIoBytes* lyraIoViewSnapshot(const LyraByteSlice* view) {
 }
 
 extern "C" int64_t lyraIoViewSet(const LyraByteSlice* view, int64_t index, uint8_t value) {
-    auto item = LyraByteSlice{view->buffer, nullptr, view->start + static_cast<std::size_t>(index), 1};
+    auto item = LyraByteSlice{view->buffer, nullptr, view->start + static_cast<std::size_t>(index), 1, view->borrow};
     lyraRuntime::BufferLease storage(item, true);
     if (!storage) return fileBusy;
     *storage.writableData() = static_cast<char>(value);

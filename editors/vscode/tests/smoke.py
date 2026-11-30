@@ -33,11 +33,11 @@ def main():
         if not (extension / 'node_modules' / 'vscode-languageclient' / 'package.json').is_file():
             parser.error('VSIX is missing vscode-languageclient' if options.vsix else 'run npm ci in editors/vscode first')
         project = root / 'JSONL workspace'
-        http = root / 'HTTP workspace'
+        http = root / 'examples' / 'HTTP workspace'
         debug = root / 'Debug workspace'
         ignores = shutil.ignore_patterns('build', '.lyra', '.lyra-cache')
         shutil.copytree(EXAMPLES / 'jsonlines', project, ignore=ignores)
-        shutil.copytree(EXAMPLES / 'http-sqlite', http, ignore=ignores)
+        shutil.copytree(EXAMPLES / 'http-service', http, ignore=ignores)
         (debug / 'src').mkdir(parents=True)
         (debug / 'lyra.json5').write_text('{name:"debug/smoke",version:"0.1.0"}', encoding='utf-8')
         debug_source = debug / 'src' / 'main.ly'

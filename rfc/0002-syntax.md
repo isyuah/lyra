@@ -137,4 +137,4 @@ val name: String? = absent()
 
 ## 评审边界
 
-[调用与解析正反例](0002-syntax-cases.md)列出首版验收用例。循环标签暂缓。HTTP 的 path/query/body 通过 [`std.http`](../std/http/README.md) 的 `Request` API 读取；可选 `#post` 宏生成同一 Router API 使用的 handler 适配器，不占用新的函数调用规则。
+[调用与解析正反例](0002-syntax-cases.md)列出首版验收用例。循环标签暂缓。HTTP 的 path/query/body 通过 [`std.http`](../std/http/README.md) 的 `Request` API 读取；Web 包可以用普通声明宏生成 Router 使用的处理函数。

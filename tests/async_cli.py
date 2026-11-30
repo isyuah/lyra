@@ -722,21 +722,10 @@ async fn main(): Unit {
                     run = subprocess.run([app], capture_output=True, timeout=10)
                     self.assertEqual((run.returncode, run.stdout, run.stderr), (status, b"1\n", message))
 
-    def test_blocking_io_leaves_domain_free_and_sqlite_results_survive(self):
-        (self.package / "lyra.json5").write_text("{name:'test/blocking',version:'1.0.0'}")
+    def test_blocking_io_leaves_domain_free(self):
+        (self.package / 'lyra.json5').write_text('{name:"test/blocking",version:"1.0.0"}')
         self.main.write_text('''
 import std.io.{readLine}
-import std.sqlite.{DbError}
-import std.sqlite.{open}
-
-fn readDatabase(): Result<String?, DbError> {
-    val db = open(":memory:")?
-    defer db.close()
-    val query = db.prepare("SELECT 'after close'")?
-    defer query.close()
-    #assert(query.next()?, "read")
-    query.readText(0)
-}
 
 async fn release(): Unit { print("domain still running") }
 async fn main(): Unit {
@@ -745,17 +734,6 @@ async fn main(): Unit {
     }
     spawn release();
     print(await reading)
-    val result = await blocking {
-        val read = readDatabase()
-        gcCollect()
-        read
-    }
-    gcCollect()
-    match result {
-        Ok(Some(text)) => print(text),
-        Ok(None) => throw Exception("expected a text result"),
-        Err(error) => throw Exception(error.message()),
-    }
 }
 ''', encoding="utf-8")
         for flags in ([], ["--release"]):
@@ -768,7 +746,7 @@ async fn main(): Unit {
                     process.stdin.write(b"ready\n")
                     process.stdin.flush()
                     self.assertEqual(process.wait(timeout=10), 0)
-                    self.assertEqual((output.remaining(), process.stderr.read()), (b"ready\nafter close\n", b""))
+                    self.assertEqual((output.remaining(), process.stderr.read()), (b"ready\n", b""))
 
     def test_invalid_task_operations(self):
         for source, marked in (("fn main(): Unit { val bad = await work() } async fn work(): Unit {}", "await"),

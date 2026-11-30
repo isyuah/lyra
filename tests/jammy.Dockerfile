@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/keyrings/llvm.asc \
     && echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main' > /etc/apt/sources.list.d/llvm.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-       build-essential binutils clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 libgc-dev libuv1-dev libsqlite3-dev libjansson-dev libssl-dev zlib1g-dev openssl python3-pip \
+       build-essential binutils clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 libgc-dev libuv1-dev libjansson-dev libssl-dev zlib1g-dev openssl python3-pip \
     && python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: cmake==3.30.9 ninja==1.11.1.4 \
     && clang-scan-deps-18 --version
 WORKDIR /src
@@ -17,7 +17,7 @@ COPY runtime/ runtime/
 COPY std/ std/
 COPY tests/ tests/
 COPY examples/compiler-smoke/ examples/compiler-smoke/
-COPY examples/http-sqlite/ examples/http-sqlite/
+COPY examples/http-service/ examples/http-service/
 COPY examples/jsonlines/ examples/jsonlines/
 RUN sh tests/jammy-smoke.sh build /out/apps \
     && cmake --install build/release --prefix /out/sdk
@@ -29,8 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl \
 FROM smoke-base AS bare-sdk
 COPY --from=builder /out/sdk/ /sdk/
 COPY --from=builder /src/examples/jsonlines/ /work/jsonlines/
-COPY --from=builder /src/examples/http-sqlite/ /work/http-sqlite/
-COPY --from=builder /out/apps/http-fixture.db /work/http-fixture.db
+COPY --from=builder /src/examples/http-service/ /work/examples/http-service/
 COPY tests/jammy-smoke.sh /verify.sh
 RUN mv /sdk '/搬迁 SDK' && sh /verify.sh verify-sdk /work '/搬迁 SDK' && touch /sdk-verified
 

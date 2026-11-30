@@ -1,0 +1,47 @@
+---
+title: HTTP 用户服务
+description: 用 std.http 注册路由、处理 JSON，并通过 HTTPS 部署服务。
+---
+
+`examples/http-service` 只使用标准库。它在内存里保存用户，默认监听 `127.0.0.1`，启动后输出实际端口。
+
+## 注册路由
+
+`Router` 将方法和路径映射到 `(Request) -> Task<Response>`。处理函数用 `request.pathInt` 区分合法整数、缺失和非法值，用 `request.json` 显式选择正文 codec。下面是示例的路由写法。
+
+```lyra no-check
+val users = Users()
+val router = http.Router()
+router.get("/users/{id}", async (request: http.Request): http.Response => { users.get(request) })
+router.post("/users", async (request: http.Request): http.Response => { users.create(request) })
+await router.serve(listener)
+```
+
+示例用 `#derive(Json)` 为 `NewUser` 和 `User` 生成 codec。`POST` 只在按 `NewUser` 成功解码 JSON 后才添加记录。响应将记录用 `Response.json` 编码。列表更新持有 `Mutex`，查询在同一把锁下读列表。
+
+## 启动与调用
+
+```bash
+lyra run examples/http-service --locked --offline -- --port 8080
+```
+
+```bash
+curl -i http://127.0.0.1:8080/users/7
+curl -i http://127.0.0.1:8080/users/8
+curl -i -X POST http://127.0.0.1:8080/users -H 'Content-Type: application/json' -d '{"name":"Grace"}'
+curl -i http://127.0.0.1:8080/users/8
+```
+
+第一条请求返回 `200` 和 `{"id":7,"name":"Ada"}`。第二条返回 `404`。新增成功返回 `201` 和 `{"id":8,"name":"Grace"}`，随后可用最后一条请求读回。
+
+## HTTPS、出站请求与停机
+
+用 `--cert` 和 `--key` 为监听器配置 PEM 证书和私钥。用 `--upstream URL` 启用 `GET /upstream`。该路由通过 `std.http.httpGet` 发出请求，默认使用系统信任根。`--ca` 可指定出站连接专用的 PEM 信任根。
+
+可把 `Shutdown()` 传给 `router.serve`。调用 `request()` 后停止接入，已开始的请求可在 `graceMs` 内完成。宽限期结束时服务取消余下的处理任务，并等它们清理资源。
+
+```bash
+lyra build examples/http-service --release --locked --offline
+```
+
+应用在 `examples/http-service/build/release/` 下生成 `app` 或 `app.exe`。HTTP 解析器和 TLS 库静态编入产物。

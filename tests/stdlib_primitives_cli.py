@@ -11,7 +11,7 @@ COMPILER = Path(sys.argv.pop(1)).resolve()
 class StandardLibraryPrimitives(unittest.TestCase):
     def test_primitives(self):
         source = r'''
-import std.encoding.{Base64Alphabet, encodeBase64, decodeBase64, encodeHex, decodeHex}
+import std.encoding.{Base64, Base64Alphabet, Encoding, Hex, encodeBase64, decodeBase64, encodeHex, decodeHex}
 import std.hash.{Sha256, sha256}
 import std.io.{copy, MemoryReader}
 import std.rand.{Random, secureBytes}
@@ -27,6 +27,8 @@ async fn main(): Result<Unit, Error> {
     #assert(decodeBase64("_-4", alphabet: Base64Alphabet.UrlSafe, padded: false)? == b"\xff\xee")
     #assert(match decodeBase64("Zh==") { Err(error) => error.byteOffset == Some(1), _ => false })
     #assert(match decodeBase64("Zg=+") { Err(_) => true, _ => false })
+    val codecs: List<dyn Encoding> = [Hex() as dyn Encoding, Base64(Base64Alphabet.UrlSafe, false) as dyn Encoding]
+    for codec in codecs { #assert(codec.decode(codec.encode(b"\0\xff"))? == b"\0\xff") }
 
     val digest = Sha256()
     #assert(copy(MemoryReader(b"ab"), digest)? == 2)

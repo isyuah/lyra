@@ -66,16 +66,8 @@ fn main(): Unit {
 }
 ''', "8\n3\n1\n8\n6\n4\n31\n30\nbad\n1\n20\n2\n3\n90\n")
 
-    def test_worker_cleanup_closes_sqlite_before_repeated_await(self):
-        self.run_source('''
-import std.sqlite.{DbError}
-import std.sqlite.{DbErrorKind}
-import std.sqlite.{open}
-
-fn require<T>(result: Result<T, DbError>): T {
-    match result { Ok(value) => value, Err(error) => throw Exception(error.message()) }
-}
-
+    def test_worker_cleanup_and_async_resource_scope(self):
+        self.run_source('''import std.task.{ResourceScope, withResources}
 class Label(val text: String)
 async fn collect(): Unit { gcCollect() }
 async fn started(): Unit { print(23) }
@@ -83,32 +75,27 @@ async fn quit(): Unit {
     defer print(24)
     spawn started();
 }
+async fn scoped(): Int {
+    await withResources<Int>(async (scope: ResourceScope): Int => {
+        await blocking {
+            val value = scope.adopt(73, async (number: Int): Unit => { print(number) })
+            defer print("worker ended")
+            value
+        }
+    })
+}
 async fn main(): Unit {
     {
         val label = Label("held" + " across GC")
         defer print(label.text)
         await collect()
     }
-    val job = blocking {
-        val connection = require(open(":memory:"))
-        defer connection.close()
-        val query = require(connection.prepare("SELECT 73"))
-        defer query.close()
-        #assert(require(query.next()), "row")
-        match require(query.readInt(0)) { Some(number) => print(number), None => throw Exception("expected an integer") }
-        connection
-    }
-    val closed = await job
-    #assert(match closed.prepare("SELECT 1") {
-        Err(error) => match error.kind { DbErrorKind.Closed => true, _ => false },
-        Ok(_) => false,
-    }, "defer did not close native handle")
-    val alias = await job
-    alias.close()
+    val job = scoped()
+    #assert(await job == 73 && await job == 73)
     await quit()
     print(25)
 }
-''', "held across GC\n73\n23\n24\n25\n")
+''', "held across GC\nworker ended\n73\n23\n24\n25\n")
 
     def test_cleanup_cannot_suspend(self):
         for program, effect in (

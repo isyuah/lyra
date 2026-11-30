@@ -8,7 +8,6 @@
     "jansson",
     "libuv",
     "nghttp2",
-    "sqlite3",
     "zlib"
   ]
 }

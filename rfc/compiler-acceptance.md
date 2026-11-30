@@ -28,10 +28,10 @@ H 由作者委托设计。顺序是先证明**写错能指出原因、写对能�
 | 日常类型推断 | [返回推断与可空收窄](../tests/inference_cli.py)检查私有函数、泛型方法、递归需标注、短路和提前返回，以及跨 `await` 读取同一局部快照。 |
 | M4：模块、包与工具分发 | [安装验收](../tests/installed_cli.py)搬迁 SDK 后锁定并拉取源码，移走注册中心和生产者源码，在无宿主编译工具搜索环境下用离线缓存和预编译 C 静态库构建、执行。还从同一 SDK 构建和运行两个双包应用。 |
 | M5：异步、异常与收尾 | [词法清理](../tests/defer_cli.py)、[异常](../tests/exceptions_cli.py)和[Context](../tests/context_cli.py)区分业务错误、普通异常和取消。[异步源码用例](../tests/async_cli.py)核对组的清理与错误顺序、类型化任务局部值和有界 `parallelFor`；[原生任务用例](../tests/runtime_tasks.cpp)用门闩验证不同 OS 线程推进、work stealing、单 Worker、等待者回到自身域、跨线程 GC 和取消时等待 C 工作收尾。 |
-| M6：C ABI 与服务 | [HTTP/SQLite](../tests/http_cli.py)使用真实 TCP 和 SQLite。另一个连接断开时，数据库工作安全收尾，释放 statement 和连接；服务仍接受后续请求。 |
+| M6：C ABI 与服务 | [HTTP](../tests/http_cli.py)使用真实 TCP，测到连接断开时挂起的原生工作安全收尾，并且服务仍可接受后续请求。 |
 | 编译期计算 | [常量用例](../tests/const_cli.py)核对普通纯同步函数、临时 Class/List、闭包与共享捕获、跨包常量身份和重导出；检查纯度、范围、依赖环、预算和拒绝将可变引用保存为常量。 |
 | M7：宏与独立应用 | [宏](../tests/macros_cli.py)检查带范围的语法节点、函数/类装饰器、显式派生、生成公开声明的授权和受控输入缓存；参数化查询的快照过期、缺失和类型错误各自报到源码。[JSONL CLI](../tests/jsonlines_cli.py)检查正确输入、坏行、流错误和离线双包部署。 |
-| M8：日常标准库与 HTTP | [文件与集合](../tests/stdlib_daily_cli.py)核对字节 I/O、EOF/失败和集合链式调用；[JSON codec](../tests/json_codec_cli.py)与[TOML](../tests/toml_cli.py)核对跨包编解码、未知键与路径、默认值和不可无损表示的状态；[HTTP/SQLite](../tests/http_cli.py)覆盖 Router、手写 handler、`#post`、重复 query、JSON body 和固定并发容量。 |
+| M8：日常标准库与 HTTP | [文件与集合](../tests/stdlib_daily_cli.py)核对字节 I/O、EOF/失败和集合链式调用；[JSON codec](../tests/json_codec_cli.py)与[TOML](../tests/toml_cli.py)核对跨包编解码、未知键与路径、默认值和不可无损表示的状态；[HTTP](../tests/http_cli.py)覆盖 Router、手写处理函数、批量路由、请求正文和固定并发容量。 |
 | M9：LSP 与编辑器 | [协议测试](../tests/lsp_cli.py)覆盖未保存文件、UTF-16、依赖变化、宏源码映射、多错误与版本化快修、按绑定高亮和跳转、工作区符号、清单校验；[VS Code 联调](../editors/vscode/README.md#真实编辑器验收)用双包项目验证跨包导航、大纲、模块和清单补全。 |
 | 原生调试和反射 | [调试用例](../tests/debug_info_cli.py)检查 DWARF、CodeView/PDB、复合布局、优化版符号与原生回溯。[反射用例](../tests/reflection_cli.py)检查规范类型名、只读公开字段和字段值的类型身份。 |
 
@@ -45,12 +45,12 @@ LSP 按入口包和可达依赖复用分析快照。影响该闭包的源码、�
 
 **SDK 验收。** [SDK 安装验收](native-toolchain.md#打包与复验-sdk)在 Windows 和 Ubuntu 22.04 测试搬迁、依赖锁定、预编译 C 静态库和两个双包应用。Ubuntu 另在裸系统分别验证 SDK 编译和独立应用执行。Windows 清空构建工具环境后编译、执行并检查 PE 系统导入项；全新 Windows 虚拟机首跑仍作为发布复验。编辑器可用同两个项目按 [VS Code 联调步骤](../editors/vscode/README.md#真实编辑器验收)验证。
 
-`lyra fmt` 与 LSP 共用[词法格式化用例](../tests/format_cli.py)：整理缩进和行尾空白，保留语义换行、注释和字面量。`std.reflect` 只读公开字段，完整版反射和文档生成后置。[设计服务](../examples/user-service/README.md)保留早期目标写法；Alpha 编译运行的是[原生服务](../examples/http-sqlite/README.md)。
+`lyra fmt` 与 LSP 共用[词法格式化用例](../tests/format_cli.py)：整理缩进和行尾空白，保留语义换行、注释和字面量。`std.reflect` 只读公开字段，完整版反射和文档生成后置。[设计服务](../examples/user-service/README.md)保留早期目标写法；Alpha 编译运行的是[原生服务](../examples/http-service/README.md)。
 
 ## 后续扩展仍要守住的三个验收点
 
 1. **GC 与对象。** 引入 `class` 和现成收集器，先在优化构建中验证局部值、闭包捕获和集合持有的引用在触发 GC 后仍可读。测试存活性与对象身份，不规定地址、精确回收时刻或固定内存数字。
 2. **异步与诊断。** 用测试门闩让 Task 挂起，只留下异步帧持有对象；触发 GC 后恢复并读取原值。冷 Task 重复等待只执行一次；跨域等待在等待者域恢复。让子任务抛出未捕获异常，报告要能关联抛出、任务创建、`await` 的源码位置。加入 `async fn main(): Result<Unit, E>`（`E` 为业务错误）入口：由根任务组启动并收尾，`Ok` 携带 `Unit` 表示正常完成，`Err` 打印原因链到标准错误并非零退出，不把业务错误转成异常。
-3. **C ABI 与真实服务。** 先通过[同步 SQLite 的句柄与取消用例](native-toolchain.md)，再用[小服务的四条请求路径](../examples/user-service/README.md)验证 200、404、数据库失败和断开连接后的清理。`Debug` 与优化构建都验证原生调用返回前不释放句柄；部署验收检查 SQLite 无额外动态库依赖。最后才在同负载下与 Go 比较多进程总内存、启动时间、吞吐和尾延迟。
+3. **C ABI 与真实服务。** 用[HTTP 测试](../tests/http_cli.py)验证断开连接后的清理，再用[SQL 测试](../tests/sql_cli.py)验证驱动获取资源、释放游标、事务和池关闭。`Debug` 与优化构建都验证原生调用返回前的资源寿命。最后才在同负载下与 Go 比较多进程总内存、启动时间、吞吐和尾延迟。
 
 这样每一步都有单独的失败信号：例如最小程序过不了诊断测试时，只查前端；同一个对象只在跨 `await` 的优化构建中失效时，查异步帧的 GC 根，不必先调试 HTTP。
