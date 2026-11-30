@@ -20,7 +20,7 @@ public:
     };
 
     struct Cycle {
-        size_t reclaimedBytes{}, promotedBytes{};
+        size_t reclaimedBytes{}, promotedBytes{}, youngSurvivorBytes{};
         std::vector<Finalizer> finalizers;
     };
 

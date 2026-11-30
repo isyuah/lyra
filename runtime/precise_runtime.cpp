@@ -19,6 +19,9 @@ namespace {
 using lyraRuntime::PreciseHeap;
 using namespace lyraRuntime::gc;
 
+constexpr size_t nurseryMin = 1024 * 1024;
+constexpr size_t nurseryMax = 4 * nurseryMin;
+
 bool enabled(const char* setting) {
     auto* value = std::getenv(setting);
     return value && std::string_view(value) == "1";
@@ -27,6 +30,8 @@ bool enabled(const char* setting) {
 struct Mutator {
     LyraGcStackFrame* roots{};
     std::array<std::pair<const void*, const LyraGcLayout*>, 128> recentStatics{};
+    std::array<const void*, 128> dirty{};
+    size_t dirtyCount{};
     const void* lastYoung{};
     size_t lastYoungBytes{};
     bool enrolled{}, active{};
@@ -47,7 +52,7 @@ struct World {
     std::unordered_set<LyraGcRoot*> roots;
     std::atomic<bool> requested{}, due{};
     size_t pendingBytes{}, sinceFull{};
-    size_t nurseryBudget = 1024 * 1024;
+    size_t nurseryBudget = nurseryMin;
     size_t majorBudget = 16 * 1024 * 1024;
     const bool stress = enabled("LYRA_GC_STRESS");
     const bool verify = enabled("LYRA_GC_VERIFY_YOUNG");
@@ -100,7 +105,13 @@ void report() {
         profile.pauses, count, profile.totalPause, profile.maxPause, percentile(50), percentile(95), percentile(99));
 }
 
+void flushWrites(World& state, Mutator& mutator) {
+    for (size_t index = 0; index < mutator.dirtyCount; ++index) state.heap.writeBarrier(mutator.dirty[index]);
+    mutator.dirtyCount = 0;
+}
+
 void deactivate(World& state) {
+    flushWrites(state, thread);
     thread.lastYoungBytes = 0;
     thread.active = false;
     if (state.requested.load(std::memory_order_relaxed)) state.changed.notify_all();
@@ -124,6 +135,7 @@ void requireActive(World& state, std::unique_lock<std::mutex>& lock) {
 
 void detach(World& state, Mutator& mutator) {
     if (mutator.roots) reject("unbalanced root frame", "thread exit");
+    flushWrites(state, mutator);
     std::erase(state.mutators, &mutator);
     mutator.lastYoungBytes = 0;
     mutator.active = mutator.enrolled = false;
@@ -159,6 +171,7 @@ void collect(bool forceFull) {
 
     bool full = forceFull || !state.generations || state.sinceFull >= state.majorBudget;
     auto cycle = state.heap.collect(full ? PreciseHeap::Collection::Full : PreciseHeap::Collection::Young, roots, state.verify);
+    state.nurseryBudget = std::max(nurseryMin, 2 * std::min(cycle.youngSurvivorBytes, nurseryMax / 2));
     if (full) {
         state.sinceFull = 0;
         state.majorBudget = std::max<size_t>(16 * 1024 * 1024, state.heap.reservedBytes());
@@ -311,8 +324,12 @@ void lyraGcWriteBarrier(const void* address) {
     if (reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(thread.lastYoung) < thread.lastYoungBytes) return;
     auto& state = world();
     if (!state.generations) return;
-    std::lock_guard lock(state.mutex);
-    state.heap.writeBarrier(address);
+    if (thread.dirtyCount && thread.dirty[thread.dirtyCount - 1] == address) return;
+    if (thread.dirtyCount == thread.dirty.size()) {
+        std::lock_guard lock(state.mutex);
+        flushWrites(state, thread);
+    }
+    thread.dirty[thread.dirtyCount++] = address;
 }
 
 void lyraGcFinishFrame(void* frame) {

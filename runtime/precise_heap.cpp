@@ -279,7 +279,7 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
     if (onlyYoung && verifyYoung) state->checkYoung(roots);
 
     std::vector<Page*> empty;
-    auto sweep = [&](std::vector<Slot*>& candidates) {
+    auto sweep = [&](std::vector<Slot*>& candidates, bool nursery) {
         std::erase_if(candidates, [&](Slot* slot) {
             if (!(slot->mark & liveBit)) {
                 cycle.reclaimedBytes += slot->size();
@@ -287,6 +287,7 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
                 return true;
             }
             slot->mark = 0;
+            if (nursery) cycle.youngSurvivorBytes += slot->size();
             if (onlyYoung && ++slot->age == old) {
                 cycle.promotedBytes += slot->size();
                 state->tenured.push_back(slot);
@@ -296,8 +297,8 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
             return false;
         });
     };
-    if (!onlyYoung) sweep(state->tenured);
-    sweep(state->young);
+    if (!onlyYoung) sweep(state->tenured, false);
+    sweep(state->young, true);
     state->pruneRemembered();
     for (auto* page : empty) state->discardPage(*page);
     return cycle;
