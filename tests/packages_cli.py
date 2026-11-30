@@ -1,15 +1,20 @@
+import base64
+from email import policy
+from email.parser import BytesParser
 import functools
 import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from urllib.parse import parse_qs, urlsplit
+
+from tls_fixture import OPENSSL
 
 
 COMPILER = Path(sys.argv.pop(1)).resolve()
@@ -18,10 +23,102 @@ COMPILER = Path(sys.argv.pop(1)).resolve()
 class RegistryHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         self.server.requests.append(self.path)
+        path = Path(self.translate_path(self.path))
+        if path.suffix == '.json' and path.is_file():
+            body = path.read_bytes()
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+            reused = self.headers.get('If-None-Match') == etag
+            self.server.revalidated += int(reused)
+            self.send_response(304 if reused else 200)
+            self.send_header('ETag', etag)
+            if not reused:
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            if not reused:
+                self.wfile.write(body)
+            return
         super().do_GET()
 
     def log_message(self, format, *args):
         pass
+
+
+class ApiRegistryHandler(RegistryHandler):
+    discovery = '/.well-known/lyra-registry.json'
+    write_token = 'fixture-writer'
+    readers = {'fixture-reader-a', 'fixture-reader-b', write_token}
+
+    def reply(self, status, data, headers=None):
+        body = json.dumps(data).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/problem+json' if status >= 400 else 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def problem(self, status, code, headers=None):
+        self.reply(status, dict(type=f'https://fixture.invalid/{code}', title=code, status=status, code=code,
+                                instance=self.path, detail=code), headers)
+
+    def authorized(self, allowed):
+        auth = self.headers.get('Authorization')
+        if not auth:
+            self.problem(401, 'authentication_required', {'WWW-Authenticate': 'Bearer'})
+        elif auth.removeprefix('Bearer ') not in allowed:
+            self.problem(403, 'forbidden')
+        else:
+            return True
+        return False
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == '/v1/me':
+            if self.authorized(self.readers):
+                self.reply(200, dict(account=dict(handle='acme'), capabilities=['read', 'publish', 'yank'],
+                                     scopes=['acme'], admin=True))
+        elif url.path == '/v1/search':
+            if self.server.restricted and not self.authorized(self.readers):
+                return
+            query = parse_qs(url.query)
+            self.server.queries.append(query)
+            self.reply(200, dict(items=[dict(name='acme/notes', latest=dict(version='1.0.0', status='active'),
+                                             updatedAt='2026-11-30T12:00:00Z', publisher=dict(handle='acme'))],
+                                 nextCursor=None if 'cursor' in query else '+/page='))
+        else:
+            if self.path != self.discovery and self.server.restricted and not self.authorized(self.readers):
+                return
+            if self.path == self.discovery and self.headers.get('Authorization'):
+                self.problem(400, 'credential_forwarded')
+                return
+            super().do_GET()
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        if not self.authorized({self.write_token}):
+            return
+        headers = f'Content-Type: {self.headers["Content-Type"]}\r\nMIME-Version: 1.0\r\n\r\n'.encode('ascii')
+        message = BytesParser(policy=policy.default).parsebytes(headers + body)
+        parts = {part.get_param('name', header='Content-Disposition'): part.get_payload(decode=True)
+                 for part in message.iter_parts()}
+        self.server.uploads.append(parts)
+        if len(self.server.uploads) == 1:
+            self.problem(429, 'rate_limited', {'Retry-After': '0'})
+            return
+        if parts != self.server.uploads[0]:
+            self.problem(409, 'version_exists')
+            return
+        self.reply(201 if len(self.server.uploads) == 2 else 200,
+                   dict(name='acme/notes', version='1.0.0', sha256=hashlib.sha256(parts['artifact']).hexdigest()))
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        if not self.authorized({self.write_token}):
+            return
+        self.server.actions.append((self.path, json.loads(body) if body else None))
+        self.reply(200, {'status': 'banned' if self.path.endswith('/ban') else 'active'})
 
 
 class Packages(unittest.TestCase):
@@ -31,11 +128,15 @@ class Packages(unittest.TestCase):
         self.root = Path(temporary.name)
         self.registry = self.root / 'registry'
         self.cache = self.root / 'cache'
-        self.env = {**os.environ, 'LYRA_CACHE': str(self.cache)}
+        self.env = {**os.environ, 'LYRA_CACHE': str(self.cache), 'NO_PROXY': '127.0.0.1', 'no_proxy': '127.0.0.1'}
+        for name in ('LYRA_REGISTRY_SOURCE', 'LYRA_REGISTRY_TOKEN'):
+            self.env.pop(name, None)
+        self.env.update(LOCALAPPDATA=str(self.root / 'appdata'), XDG_CACHE_HOME=str(self.root / 'private-cache'),
+                        XDG_CONFIG_HOME=str(self.root / 'private-config'))
 
-    def cli(self, *args, good=True, env=None):
+    def cli(self, *args, good=True, env=None, stdin=None):
         result = subprocess.run([COMPILER, *args], capture_output=True, text=True, env=env or self.env,
-                                timeout=45, cwd=self.root)
+                                timeout=45, cwd=self.root, input=stdin)
         if good:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -61,6 +162,22 @@ class Packages(unittest.TestCase):
         entries = json.loads((root / 'lyra.lock').read_text())['packages']
         return next(entry for entry in entries if entry['name'] == name)
 
+    def serve(self, handler=RegistryHandler, *, restricted=False):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(handler, directory=self.registry))
+        server.requests, server.queries, server.uploads, server.actions = [], [], [], []
+        server.revalidated, server.restricted = 0, restricted
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(), server.server_close()))
+        base = f'http://127.0.0.1:{server.server_port}'
+        if handler is ApiRegistryHandler:
+            discovery = self.registry / '.well-known/lyra-registry.json'
+            document = json.loads(discovery.read_bytes())
+            document.update(write={'api': base + '/v1'}, capabilities=['publish', 'yank', 'ban', 'search'],
+                            access='restricted' if restricted else 'public')
+            discovery.write_text(json.dumps(document))
+        return server, base
+
     def test_new_deterministic_pack_and_immutable_release(self):
         root = self.root / 'library with space'
         self.cli('new', root, '--lib', '--name', 'acme/notes')
@@ -78,12 +195,14 @@ class Packages(unittest.TestCase):
         self.assertEqual(output.read_bytes(), (self.root / 'release2.lypkg').read_bytes())
         self.assertNotIn(b'private-local-setting', output.read_bytes())
         self.cli('pack', root, '--registry', self.registry)
-        index = self.registry / 'index/acme/notes.json'
+        index = self.registry / 'packages/acme/notes.json'
         digest = json.loads(index.read_text())['versions'][0]['sha256']
         self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), digest)
         before = index.read_bytes()
+        self.cli('pack', root, '--registry', self.registry)
+        self.assertEqual(index.read_bytes(), before)
         binary.write_bytes(b'changed source')
-        self.assertIn('LYK0004', self.cli('pack', root, '--registry', self.registry, good=False).stderr)
+        self.assertIn('version_exists', self.cli('pack', root, '--registry', self.registry, good=False).stderr)
         self.assertEqual(index.read_bytes(), before)
         binary.unlink()
         binary.symlink_to(root / '.env')
@@ -132,7 +251,7 @@ class Packages(unittest.TestCase):
         self.cli('lock', app, '--offline')
         self.assertFalse((app / 'lyra.lock').exists())
         entry = self.locked(workspace, 'acme/cfg')
-        self.assertEqual(self.locked(workspace, 'acme/app')['dependencies']['cfg'], entry['id'])
+        self.assertEqual(self.locked(workspace, 'acme/app')['dependencies'], [entry['id']])
         previous = (workspace / 'lyra.lock').read_bytes()
         (cfg / 'src/main.ly').write_text('fn new_content(): Int { 9 }')
         self.cli('fetch', workspace, '--locked', '--offline')
@@ -181,6 +300,25 @@ class Packages(unittest.TestCase):
             self.assertIn(text, error)
         self.assertEqual((app / 'lyra.lock').read_bytes(), previous)
 
+    def test_mirror_is_a_distinct_source_even_for_identical_bytes(self):
+        self.publish('acme/notes', '1.0.0')
+        first, origin = self.serve()
+        second, mirror = self.serve()
+        app = self.pkg('app', 'acme/consumer', deps={
+            'origin': self.dep('acme/notes', '1.0.0', origin),
+            'mirror': self.dep('acme/notes', '1.0.0', mirror),
+        })
+        self.cli('lock', app)
+        entries = json.loads((app / 'lyra.lock').read_bytes())['packages']
+        packages = [entry for entry in entries if entry['name'] == 'acme/notes']
+        self.assertEqual({entry['source'] for entry in packages}, {origin, mirror})
+        self.assertEqual(len({entry['id'] for entry in packages}), 2)
+        self.assertEqual(len({entry['sha256'] for entry in packages}), 1)
+        self.cli('fetch', app, '--locked')
+        artifact = '/artifacts/' + packages[0]['sha256'] + '.lypkg'
+        self.assertIn(artifact, first.requests)
+        self.assertIn(artifact, second.requests)
+
     def test_yank_keep_existing_lock_verify_hash_and_skip_new_resolve(self):
         self.publish('acme/serve', '1.0.0')
         self.publish('acme/serve', '1.1.0')
@@ -189,9 +327,10 @@ class Packages(unittest.TestCase):
         self.cli('lock', app)
         chosen = self.locked(app, 'acme/serve')
         self.assertEqual(chosen['version'], '1.1.0')
-        index = self.registry / 'index/acme/serve.json'
+        index = self.registry / 'packages/acme/serve.json'
         data = json.loads(index.read_text())
-        data['versions'][1]['yanked'] = True
+        current = data['versions'][1]
+        current.update(status='yanked', yankedAt=current['publishedAt'])
         index.write_text(json.dumps(data))
         result = self.cli('fetch', app, '--locked')
         self.assertIn('acme/serve@1.1.0', result.stdout + result.stderr)
@@ -199,47 +338,173 @@ class Packages(unittest.TestCase):
         self.cli('lock', new_app)
         self.assertEqual(self.locked(new_app, 'acme/serve')['version'], '1.0.0')
         (self.registry / 'artifacts' / (chosen['sha256'] + '.lypkg')).write_bytes(b'tampered')
-        self.assertIn('LYK0005', self.cli('fetch', app, '--locked', good=False).stderr)
-        data['versions'][1]['sha256'] = '0' * 64
+        self.assertIn('digest_mismatch', self.cli('fetch', app, '--locked', good=False).stderr)
+        current['sha256'] = '0' * 64
         index.write_text(json.dumps(data))
-        self.assertIn('LYK0005', self.cli('fetch', app, '--locked', good=False).stderr)
+        self.assertIn('digest_mismatch', self.cli('fetch', app, '--locked', good=False).stderr)
+        current.update(sha256=chosen['sha256'], status='banned', bannedAt=current['publishedAt'], banReason='fixture ban')
+        index.write_text(json.dumps(data))
+        self.assertIn('fixture ban', self.cli('fetch', app, '--locked', '--offline', good=False).stderr)
 
     def test_http_fetch_locked_offline_and_no_hidden_scripts(self):
         marker = self.root / 'should-not-exist'
         library = self.pkg('library', 'acme/read', scripts={'prepare': {'command': f'touch {marker}', 'outputs': ['out/ready']}})
         self.cli('pack', library, '--registry', self.registry)
-        handler = functools.partial(RegistryHandler, directory=self.registry)
-        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
-        httpd.requests = []
-        thread = threading.Thread(target=httpd.serve_forever)
-        thread.start()
-        self.addCleanup(lambda: (httpd.shutdown(), thread.join(), httpd.server_close()))
-        base = f'http://127.0.0.1:{httpd.server_port}'
+        httpd, base = self.serve()
         app = self.pkg('app', 'acme/client', deps={'read': self.dep('acme/read', '^1.0.0', base)})
         forbidden = {**self.env, 'PATH': ''}
-        warnings = self.cli('fetch', app, env=forbidden)
-        self.assertIn('prepare', warnings.stdout + warnings.stderr)
-        self.assertFalse(marker.exists())
+        self.cli('lock', app, env=forbidden)
         pin = self.locked(app, 'acme/read')
         self.assertEqual(pin['source'], base)
-        self.assertEqual(httpd.requests, ['/index/acme/read.json', '/artifacts/' + pin['sha256'] + '.lypkg'])
-        self.assertEqual((self.cache / 'sources' / pin['sha256'] / 'src/main.ly').read_bytes(), (library / 'src/main.ly').read_bytes())
-        self.cli('fetch', app, '--locked', env=forbidden)
-        self.cli('fetch', app, env=forbidden)
-        self.cli('fetch', app, '--offline', '--locked', env=forbidden)
-        self.assertEqual(len(httpd.requests), 2)
+        discovery = '/.well-known/lyra-registry.json'
+        summary = '/packages/acme/read.json'
+        version = '/packages/acme/read/1.0.0.json'
+        artifact = '/artifacts/' + pin['sha256'] + '.lypkg'
+        self.assertEqual(httpd.requests, [discovery, summary, version])
         previous = (app / 'lyra.lock').read_bytes()
-        shutil.rmtree(self.cache)
         missing = self.cli('fetch', app, '--offline', '--locked', good=False, env=forbidden)
         self.assertIn('acme/read@1.0.0', missing.stderr)
         self.assertIn(pin['sha256'], missing.stderr)
-        self.assertEqual(len(httpd.requests), 2)
-        self.cli('fetch', app, '--locked', env=forbidden)
-        self.assertEqual(httpd.requests[2:], ['/artifacts/' + pin['sha256'] + '.lypkg'])
+        self.assertEqual(httpd.requests, [discovery, summary, version])
+        warnings = self.cli('fetch', app, '--locked', env=forbidden)
+        self.assertIn('prepare', warnings.stdout + warnings.stderr)
+        self.assertEqual(httpd.requests[3:], [discovery, summary, artifact])
+        self.assertGreaterEqual(httpd.revalidated, 1)
+        self.cli('fetch', app, '--offline', '--locked', env=forbidden)
+        self.assertEqual(len(httpd.requests), 6)
         self.assertEqual((app / 'lyra.lock').read_bytes(), previous)
         self.cli('lock', app, '--update', env=forbidden)
-        self.assertEqual(httpd.requests[3:], ['/index/acme/read.json'])
+        self.assertEqual(httpd.requests[6:], [discovery, summary])
         self.assertFalse(marker.exists())
+        self.assertIn('read_only', self.cli('search', '--registry', base, good=False).stderr)
+
+        summary_path = self.registry / summary.lstrip('/')
+        body = json.loads(summary_path.read_bytes())
+        record = body['versions'][0]
+        record.update(status='banned', bannedAt=record['publishedAt'], banReason='cached release is now banned')
+        summary_path.write_text(json.dumps(body))
+        self.cli('fetch', app, '--offline', '--locked', env=forbidden)
+        self.assertIn(record['banReason'], self.cli('fetch', app, '--locked', good=False, env=forbidden).stderr)
+        self.assertIn(record['banReason'], self.cli('fetch', app, '--offline', '--locked', good=False, env=forbidden).stderr)
+
+    def test_api_publish_retry_governance_and_search(self):
+        library = self.publish('acme/notes', '1.0.0')
+        server, base = self.serve(ApiRegistryHandler)
+        self.addCleanup(lambda: self.cli('logout', base))
+        token = ApiRegistryHandler.write_token
+        login = self.cli('login', base + '/', stdin=token + '\n')
+        self.assertIn('(acme)', login.stdout)
+        self.assertNotIn(token, login.stdout + login.stderr)
+        metadata = library / 'display.json'
+        metadata.write_text('{"description":"notes","license":"MIT"}')
+        readme = library / 'README.md'
+        readme.write_bytes(b'# Notes\n')
+        publish = ('publish', library, '--registry', base, '--metadata', metadata, '--readme', readme)
+        self.cli(*publish)
+        self.cli(*publish)
+        self.assertEqual(len(server.uploads), 3)
+        self.assertEqual(server.uploads[0], server.uploads[1])
+        self.assertEqual(server.uploads[1], server.uploads[2])
+        self.assertEqual(json.loads(server.uploads[0]['metadata']), json.loads(metadata.read_bytes()))
+        self.assertEqual(server.uploads[0]['readme'], readme.read_bytes())
+        (library / 'src/main.ly').write_text('fn main(): Unit { print(0) }')
+        self.assertIn('version_exists', self.cli(*publish, good=False).stderr)
+
+        self.cli('yank', 'acme/notes@1.0.0', '--registry', base)
+        self.cli('unyank', 'acme/notes@1.0.0', '--registry', base)
+        self.cli('ban', 'acme/notes', '--registry', base, '--reason', 'fixture')
+        self.cli('unban', 'acme/notes', '--registry', base)
+        self.assertEqual(server.actions, [('/v1/packages/acme/notes/versions/1.0.0/yank', None),
+                                          ('/v1/packages/acme/notes/versions/1.0.0/unyank', None),
+                                          ('/v1/packages/acme/notes/ban', {'reason': 'fixture'}),
+                                          ('/v1/packages/acme/notes/unban', None)])
+
+        self.cli('logout', base)
+        self.assertIn('authentication_required', self.cli('yank', 'acme/notes@1.0.0', '--registry', base, good=False).stderr)
+        search = ('search', 'note & 文', '--registry', base, '--limit', '1')
+        first = json.loads(self.cli(*search).stdout)
+        second = json.loads(self.cli(*search, '--cursor', first['nextCursor']).stdout)
+        self.assertEqual(first['items'][0]['name'], 'acme/notes')
+        self.assertIsNone(second['nextCursor'])
+        self.assertEqual(server.queries[1]['q'], ['note & 文'])
+        self.assertEqual(server.queries[1]['cursor'], [first['nextCursor']])
+
+    def test_restricted_caches_are_bound_to_source_and_credential(self):
+        self.publish('acme/notes', '1.0.0')
+        _, base = self.serve(ApiRegistryHandler, restricted=True)
+        app = self.pkg('app', 'acme/consumer', deps={'notes': self.dep('acme/notes', '1.0.0', base)})
+        required_login = self.cli('lock', app, good=False).stderr
+        self.assertIn('authentication_required', required_login)
+        self.assertIn('lyra login', required_login)
+        with_token = {**self.env, 'LYRA_REGISTRY_SOURCE': base + '/', 'LYRA_REGISTRY_TOKEN': 'fixture-reader-a'}
+        self.cli('lock', app, env=with_token)
+        self.cli('fetch', app, '--locked', env=with_token)
+        self.cli('fetch', app, '--locked', '--offline', env=with_token)
+        self.assertFalse((self.cache / 'registry-v1/artifacts').exists())
+        other_token = {**with_token, 'LYRA_REGISTRY_TOKEN': 'fixture-reader-b'}
+        self.assertIn('offline_missing', self.cli('fetch', app, '--locked', '--offline', env=other_token, good=False).stderr)
+        denied = {**with_token, 'LYRA_REGISTRY_TOKEN': 'fixture-no-read'}
+        self.assertIn('forbidden', self.cli('lock', app, env=denied, good=False).stderr)
+        other_source = {**with_token, 'LYRA_REGISTRY_SOURCE': base + '/another'}
+        self.assertIn('authentication_required', self.cli('lock', app, env=other_source, good=False).stderr)
+
+    def test_discovery_and_version_document_validation(self):
+        self.publish('acme/notes', '1.0.0')
+        app = self.pkg('app', 'acme/consumer', deps={'notes': self.dep('acme/notes', '1.0.0')})
+        discovery = self.registry / '.well-known/lyra-registry.json'
+        original = json.loads(discovery.read_bytes())
+        discovery.write_text(json.dumps({**original, 'protocol': 2}))
+        self.assertIn('protocol_unsupported', self.cli('lock', app, good=False).stderr)
+        discovery.unlink()
+        self.assertIn('registry_invalid', self.cli('lock', app, good=False).stderr)
+        discovery.write_text(json.dumps(original))
+        version = self.registry / 'packages/acme/notes/1.0.0.json'
+        document = json.loads(version.read_bytes())
+        version.write_text(json.dumps({**document, 'sha256': 'f' * 64}))
+        self.assertIn('metadata_mismatch', self.cli('lock', app, good=False).stderr)
+        version.write_text(json.dumps({**document, 'kind': 'lib'}))
+        self.cli('lock', app)
+        previous = (app / 'lyra.lock').read_bytes()
+        self.assertIn('metadata_mismatch', self.cli('fetch', app, '--locked', good=False).stderr)
+        self.assertEqual((app / 'lyra.lock').read_bytes(), previous)
+
+    @unittest.skipUnless(OPENSSL, 'OpenSSL is needed to create a signature fixture')
+    def test_readme_and_required_publisher_signature(self):
+        self.publish('acme/notes', '1.0.0')
+        discovery = self.registry / '.well-known/lyra-registry.json'
+        discovery.write_text(json.dumps({**json.loads(discovery.read_bytes()), 'trust': {'publisherSignatures': 'required'}}))
+        app = self.pkg('app', 'acme/consumer', deps={'notes': self.dep('acme/notes', '1.0.0')})
+        self.assertIn('signature_required', self.cli('lock', app, good=False).stderr)
+        version = self.registry / 'packages/acme/notes/1.0.0.json'
+        document = json.loads(version.read_bytes())
+        readme = version.with_suffix('') / 'readme.md'
+        readme.parent.mkdir()
+        readme.write_bytes(b'# Notes\n')
+        document['readme'] = dict(path='readme.md', bytes=len(readme.read_bytes()), sha256=hashlib.sha256(readme.read_bytes()).hexdigest())
+        identity = self.root / 'release.txt'
+        identity.write_bytes(('lyra-release-v1\nacme/notes\n1.0.0\n' + document['sha256'] + '\n').encode('ascii'))
+        key = self.root / 'fixture.pem'
+
+        def openssl(*args):
+            return subprocess.run([OPENSSL, *args], check=True, capture_output=True, timeout=15).stdout
+
+        openssl('genpkey', '-algorithm', 'ED25519', '-out', key)
+        public = openssl('pkey', '-in', key, '-pubout', '-outform', 'DER')[-32:]
+        sig = openssl('pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', identity)
+
+        def encode(value):
+            return base64.urlsafe_b64encode(value).decode('ascii').rstrip('=')
+
+        signature = dict(algorithm='ed25519', publicKey=encode(public), keyid=encode(hashlib.sha256(public).digest()), sig=encode(sig))
+        document['signatures'] = [signature]
+        version.write_text(json.dumps(document))
+        self.cli('lock', app)
+        self.assertIn('签名已验证', self.cli('fetch', app, '--locked').stdout)
+        readme.write_bytes(b'# Modified\n')
+        self.assertIn('metadata_mismatch', self.cli('fetch', app, '--locked', good=False).stderr)
+        signature['sig'] = encode(bytes(64))
+        version.write_text(json.dumps(document))
+        self.assertIn('invalid_signature', self.cli('lock', app, '--locked', good=False).stderr)
 
     def test_invalid_manifest_or_incomplete_archive_is_rejected(self):
         app = self.pkg('app', 'acme/client', deps={'invalid': self.dep('acme//notes', '^1.0.0')})
@@ -248,14 +513,18 @@ class Packages(unittest.TestCase):
         name = b'src/notes.ly'
         contents = b'LYRA-PACK-1\n' + len(name).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + name + b'X'
         digest = hashlib.sha256(contents).hexdigest()
-        (self.registry / 'index/acme').mkdir(parents=True)
-        (self.registry / 'artifacts').mkdir()
-        (self.registry / 'index/acme/lib.json').write_text(json.dumps(dict(name='acme/lib', versions=[dict(version='1.0.0', sha256=digest)])))
+        self.publish('acme/lib', '1.0.0')
+        summary = self.registry / 'packages/acme/lib.json'
+        document = self.registry / 'packages/acme/lib/1.0.0.json'
+        old = json.loads(summary.read_bytes())
+        old['versions'][0]['sha256'] = digest
+        summary.write_text(json.dumps(old))
+        document.write_text(json.dumps({**json.loads(document.read_bytes()), 'sha256': digest}))
         (self.registry / 'artifacts' / (digest + '.lypkg')).write_bytes(contents)
         self.pkg('app', 'acme/client', deps={'safe': self.dep('acme/lib', '1.0.0')})
         self.assertIn('LYK0001', self.cli('fetch', app, good=False).stderr)
         self.assertFalse((app / 'lyra.lock').exists())
-        self.assertFalse((self.cache / 'sources').exists())
+        self.assertFalse(list(self.cache.glob('registry-v1/expanded/*')))
 
 
 if __name__ == '__main__':

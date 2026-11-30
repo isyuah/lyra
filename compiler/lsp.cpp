@@ -369,6 +369,7 @@ struct DiskInputs {
     AnalysisInputs inputs;
     std::optional<PackageGraph> graph;
     std::vector<fs::path> extraOverlayPaths;
+    std::optional<PackageError> packageError;
 };
 
 struct WorkspaceInputs {
@@ -1593,6 +1594,7 @@ private:
         std::erase_if(catalogPackages, [&](const auto& entry) {
             if (!anyChanged([&](const auto& path) {
                 return inside(standard, path) || below(entry.second.trees, path) ||
+                    std::ranges::find(entry.second.graph.registryInputs, path) != entry.second.graph.registryInputs.end() ||
                     ((path.filename() == "lyra.lock" || path.filename() == manifestFile) &&
                         (path.parent_path() == entry.first || inside(path.parent_path(), entry.first) ||
                          std::ranges::any_of(entry.second.graph.packages, [&](const auto& package) { return path.parent_path() == package.root; })));
@@ -1663,11 +1665,18 @@ private:
         if (fs::is_regular_file(root / manifestFile)) {
             PackageOptions options;
             options.readOnly = true;
-            graph = resolvePackages(root, options);
+            try { graph = resolvePackages(root, options); }
+            catch (const PackageError& error) {
+                if (error.registryInputs.empty()) throw;
+                for (const auto& resource : error.registryInputs) trackFile(inputs, resource);
+                result.packageError = error;
+                return result;
+            }
             if (graph->workspace != root) {
                 trackFile(inputs, graph->workspace / manifestFile);
                 trackFile(inputs, graph->workspace / "lyra.lock");
             }
+            for (const auto& resource : graph->registryInputs) trackFile(inputs, resource);
             inputs.entry = graph->entry;
             if (graph->entry.empty()) throw Diagnostic{"LYK0001", "workspace 根没有可分析的 Lyra 包"};
             std::map<std::string, const ResolvedPackage*> packages;
@@ -1715,6 +1724,7 @@ private:
 
     const Workspace& analyze(const AnalysisView& view, const Documents& documents) {
         auto [base, overlays] = collectInputs(view, documents);
+        if (base->packageError) throw *base->packageError;
         auto inputs = std::shared_ptr<const AnalysisInputs>(base, &base->inputs);
         auto label = pathText(view.test.value_or(view.root));
         EditorBodyBaseline previousBodies;
@@ -1903,8 +1913,8 @@ private:
         if (!relativeWatchers) return;
         std::set<WatchPattern> desired;
         for (const auto& [view, owner] : roots) {
-            if (auto found = snapshots.find(view); found != snapshots.end()) {
-                const auto& watchers = found->second.inputs->watchers;
+            if (auto found = diskInputs.find(view); found != diskInputs.end()) {
+                const auto& watchers = found->second->inputs.watchers;
                 desired.insert(watchers.begin(), watchers.end());
             } else {
                 desired.insert({view.root, "src/**/*.ly"});

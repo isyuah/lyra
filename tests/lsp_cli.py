@@ -123,6 +123,57 @@ def interactive_server(root):
 
 
 class LanguageServer(unittest.TestCase):
+    def test_locked_fetch_invalidates_missing_registry_dependency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library, app, registry = (root / name for name in ('library', 'app', 'registry'))
+            environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache')}
+
+            def cli(*args):
+                result = subprocess.run([COMPILER, *args], env=environment, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8'))
+
+            cli('new', library, '--lib', '--name', 'test/notes')
+            cli('pack', library, '--registry', registry)
+            cli('new', app)
+            manifest = app / 'lyra.json'
+            document = json.loads(manifest.read_bytes())
+            document['dependencies'] = {'notes': {'name': 'test/notes', 'version': '0.1.0', 'registry': str(registry)}}
+            manifest.write_text(json.dumps(document), encoding='utf-8')
+            source = app / 'src/main.ly'
+            text = 'import notes.{answer}\nfn main(): Unit { print(answer()) }\n'
+            source.write_text(text, encoding='utf-8')
+            cli('lock', app, '--offline')
+            previous_lock = (app / 'lyra.lock').read_bytes()
+
+            with interactive_server(root) as (send, receive):
+                send({'id': 1, 'method': 'initialize', 'params': {'rootUri': uri(app), 'capabilities': {'workspace': {
+                    'didChangeWatchedFiles': {'dynamicRegistration': True, 'relativePatternSupport': True}}}}})
+                self.assertEqual(receive()['id'], 1)
+                send({'method': 'initialized', 'params': {}})
+                send({'method': 'textDocument/didOpen', 'params': {'textDocument': {
+                    'uri': uri(source), 'languageId': 'lyra', 'version': 1, 'text': text}}})
+
+                watches = []
+
+                def diagnostics():
+                    while True:
+                        event = receive()
+                        if event.get('method') == 'client/registerCapability':
+                            for registered in event['params']['registrations']:
+                                watches.extend(watch['globPattern'] for watch in registered['registerOptions']['watchers'])
+                            send({'id': event['id'], 'result': None})
+                        if event.get('method') == 'textDocument/publishDiagnostics' and event['params']['uri'] == uri(source):
+                            return event['params']['diagnostics']
+
+                self.assertIn('lyra fetch', diagnostics()[0]['message'])
+                self.assertTrue(any('expanded/' in watch['pattern'] for watch in watches))
+                cli('fetch', app, '--locked', '--offline')
+                self.assertEqual((app / 'lyra.lock').read_bytes(), previous_lock)
+                cached, = (root / 'cache/registry-v1/expanded').iterdir()
+                send({'method': 'workspace/didChangeWatchedFiles', 'params': {'changes': [{'uri': uri(cached), 'type': 1}]}})
+                self.assertEqual(diagnostics(), [])
+
     def test_tests_have_separate_analysis_contexts_and_see_unsaved_sources(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -14,6 +14,7 @@
 | 异步执行 | [async-execution.md](async-execution.md) | 冷 Task 重复等待、任务组收尾、同域串行、显式跨域共享、竞争与内存安全 |
 | HTTP 网络运行时 | [http-reactor.md](http-reactor.md) | libuv TCP Reactor、任务取消交接、TLS memory BIO、有界背压与停机的实现契约 |
 | 模块、包与构建 | [modules-packages.md](modules-packages.md) | 文件与模块映射、可见性、re-export、包身份、锁文件、源码发布与显式脚本授权 |
+| 注册中心协议 v1 | [registry-protocol.md](registry-protocol.md) | 发现、静态读取、制品校验、鉴权、发布、治理、签名和缓存 |
 | 原生工具链与 FFI | [native-toolchain.md](native-toolchain.md) | Windows 与 Linux 原生构建和 AOT 交付、GC 演进路线、SQLite 句柄与取消验收 |
 | 编译器与运行时验收 | [compiler-acceptance.md](compiler-acceptance.md) | H 委托设计：先交付源码诊断与最小 AOT 正反例，再验证 GC、异步、FFI 与服务 |
 | 元编程与数据交换 | [metaprogramming-data.md](metaprogramming-data.md) | `[标记]`、`@装饰器`、`#宏` 分写；声明宏与表达式宏、只读输入、独立授权的外部工具和 JSON/TOML 显式派生 |

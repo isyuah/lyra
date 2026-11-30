@@ -1,14 +1,14 @@
 {
-  "format": 1,
+  "format": 2,
   "members": [
     ".",
     "users"
   ],
   "packages": [
     {
-      "dependencies": {
-        "users": "path:users|example/users"
-      },
+      "dependencies": [
+        "path:users|example/users"
+      ],
       "id": "path:.|example/http-sqlite",
       "name": "example/http-sqlite",
       "sha256": "e2ad32e2b3b39ed35f906a43301e9eaac5792919bb1c911fd4e2bb0526654bb1",
@@ -16,7 +16,7 @@
       "version": "0.1.0"
     },
     {
-      "dependencies": {},
+      "dependencies": [],
       "id": "path:users|example/users",
       "name": "example/users",
       "sha256": "cd3d71da762a0be3c99d853e04c6dce3a08d2578bf2fa4903b50060efc7ef491",

@@ -1,7 +1,6 @@
 import argparse
 import contextlib
 import functools
-import hashlib
 import http.client
 import http.server
 import json
@@ -108,10 +107,14 @@ class Installed(unittest.TestCase):
             package = next(item for item in json.loads(frozen)['packages'] if item['name'] == 'release/catalog')
             digest = package['sha256']
             self.assertEqual((package['version'], package['source']), ('0.1.0', origin))
-            online_requests = ['/index/release/catalog.json', f'/artifacts/{digest}.lypkg']
+            discovery = '/.well-known/lyra-registry.json'
+            summary = '/packages/release/catalog.json'
+            resolution_requests = [discovery, summary, '/packages/release/catalog/0.1.0.json']
+            self.assertEqual(server.requests, resolution_requests)
+            run(compiler, 'fetch', app, '--locked')
+            online_requests = resolution_requests + [discovery, summary, f'/artifacts/{digest}.lypkg']
             self.assertEqual(server.requests, online_requests)
-            self.assertEqual(hashlib.sha256((cache / 'artifacts' / f'{digest}.lypkg').read_bytes()).hexdigest(), digest)
-            source = cache / 'sources' / digest
+            source, = cache.glob('registry-v1/expanded/*')
             for relative, content in files.items():
                 self.assertEqual((source / relative).read_text(encoding='utf-8'), content)
             self.assertFalse((source / 'inputs/unlisted.txt').exists())

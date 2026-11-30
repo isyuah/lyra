@@ -48,7 +48,12 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
                        "lyra build|run|test <包目录> [--rebuild]\n"
                        "lyra lock|fetch <目录> [--locked] [--offline] | lock <目录> --update\n"
-                       "lyra pack <目录> [-o <源码包>|--registry <本地目录>]";
+                       "lyra pack <目录> [-o <源码包>|--registry <本地目录>]\n"
+                       "lyra login|logout <注册中心 URL>\n"
+                       "lyra publish <目录> --registry <URL> [--metadata <JSON>] [--readme <Markdown>]\n"
+                       "lyra yank|unyank <包名>@<版本> --registry <URL>\n"
+                       "lyra ban|unban <包名>[@<版本>] --registry <URL>（ban 需 --reason <原因>）\n"
+                       "lyra search [查询] --registry <URL> [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]";
 
 struct Options {
     std::string_view command;
@@ -317,7 +322,7 @@ int run(std::vector<std::string_view> args) {
         } else if (args[0] == "doc") {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = documentReference(std::span(args).subspan(1), LYRA_TOOLCHAIN_VERSION, diagnostics);
-        } else if (args[0] == "new" || args[0] == "lock" || args[0] == "fetch" || args[0] == "pack") {
+        } else if (isPackageCommand(args[0])) {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = packageCommand(args);
         } else code = project(options(args, arguments, forwards), json, diagnostics);

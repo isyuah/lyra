@@ -89,7 +89,7 @@ fn main(): Unit {
 { "name": "demo/config", "version": "0.1.0", "kind": "lib" }
 ```
 
-`kind` 为 `app` 时必须有入口 `fn main`；`lib` 可以没有。依赖项里的 `name` 是被依赖包的真实包名，`version` 是 SemVer 约束，`path` 指向本地目录。把 `path` 换成 `registry` 或 HTTP(S) 源时，源码里的 `import cfg...` 不需要改，只有解析来源和锁内容变化。
+`kind` 为 `app` 时必须有入口 `fn main`，`lib` 可省略入口。依赖项中的 `name` 是包的完整名称，`version` 是 SemVer 约束。用 `path` 指定本地源码目录，或用 `registry` 指定本地中心目录或 HTTP(S) 基地址。源码中的 `import cfg...` 继续使用清单中的简称。
 
 从 workspace 根运行：
 
@@ -99,9 +99,9 @@ lyra test demo/app
 lyra lock demo/app
 ```
 
-`lyra lock` 在 workspace 根生成 `lyra.lock`，记录整张依赖图、来源、确切版本和内容摘要。锁文件应该提交到版本控制；`build/`、`.lyra-cache/` 和缓存目录不应该提交。
+`lyra lock` 读取清单和注册中心元数据，在 workspace 根生成 `lyra.lock`，记录整张依赖图、来源、确切版本和内容摘要。准备离线构建时，先运行 `lyra fetch demo/app --locked` 下载并校验制品。将锁文件提交到版本控制。
 
-`--locked` 要求现有锁与清单兼容，缺锁或清单变化会失败；`--offline` 禁止联网，只使用本地路径、静态中心和已校验缓存。两者可以一起用：
+`--locked` 要求锁与清单一致。`--offline` 使用本地路径和缓存，包括最后获取的撤回和封禁状态。两者可以一起用。
 
 ```bash
 lyra run demo/app --release --locked --offline
