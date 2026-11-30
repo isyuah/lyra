@@ -583,7 +583,7 @@ struct Symbols {
     void indexSignature(const CheckedFunction& fn) const {
         if (!editor || editor->probe) return;
         const auto& syntax = fn.syntax;
-        if (!syntax.initializer && syntax.name.text.contains('$')) return;
+        if (!syntax.initializer && !syntax.operation && syntax.name.text.contains('$')) return;
         auto kind = syntax.constant == ConstKind::Value ? EditorKind::Constant : syntax.initializer ? EditorKind::Constructor :
             syntax.property ? EditorKind::Property : syntax.owner || syntax.extensionGroup ? EditorKind::Method : EditorKind::Function;
         unsigned modifiers = syntax.isAsync ? AsyncFunction : 0u;
@@ -1999,6 +1999,26 @@ struct Checker {
     };
     std::map<ExprId, AssignmentExpressions> assignmentExpressions{};
     std::map<ExprId, ExprId> invocationValues{};
+    struct TraitOperator {
+        const Trait* trait;
+        const TraitMethod* method;
+        std::vector<std::string> alternatives;
+    };
+    using OperatorChoice = std::variant<std::monostate, std::size_t, TraitOperator>;
+    struct OperatorSearch {
+        using Key = std::pair<ExprId, std::optional<std::string>>;
+        Facts facts;
+        bool reachable;
+        std::map<Key, OperatorChoice> choices{};
+        struct Scope {
+            OperatorSearch*& current;
+            OperatorSearch* previous = current;
+            ~Scope() { current = previous; }
+        };
+    };
+    OperatorSearch* operatorSearch{};
+
+    static bool overloadableBinary(Op op) { return op >= Op::Add && op <= Op::Shr; }
 
     Checker trial(CheckedFunction& body) const {
         Checker trial{body, source, module, symbols, scopes, variables, loops, workers,
@@ -2007,6 +2027,7 @@ struct Checker {
         if (editor && editor->probe) trial.editor = editor;
         trial.assignmentExpressions = assignmentExpressions;
         trial.invocationValues = invocationValues;
+        trial.operatorSearch = operatorSearch;
         return trial;
     }
 
@@ -2439,9 +2460,20 @@ struct Checker {
     }
 
     Type inspect(ExprId id, std::optional<Type> hint, bool discard = false) {
+        const auto& expr = fn.syntax.expressions[id];
+        std::optional<OperatorSearch> search;
+        OperatorSearch::Scope restore{operatorSearch};
+        if (!symbols.operators.empty()) {
+            auto binary = std::get_if<Binary>(&expr.node);
+            bool chain = (binary && overloadableBinary(binary->op)) || std::holds_alternative<Unary>(expr.node) ||
+                std::holds_alternative<RangeValue>(expr.node) || std::holds_alternative<Index>(expr.node);
+            // Share choices across trials within an operator chain. Other expressions can introduce a new inference scope.
+            if (!chain) operatorSearch = nullptr;
+            else if (!operatorSearch || operatorSearch->facts != present || operatorSearch->reachable != reachable)
+                operatorSearch = &search.emplace(present, reachable);
+        }
         if (!hint && !discard && !collecting(id) && branchJoin(id)) hint = probeJoin(id);
         resolveReceiver(id);
-        const auto& expr = fn.syntax.expressions[id];
         auto type = std::visit([&](const auto& node) { return infer(id, node, hint, discard); }, expr.node);
         if (const auto* call = std::get_if<Call>(&expr.node); call && fn.expressions[id].callee != Callee::Function)
             rejectReferenceArguments(*call);
@@ -3884,97 +3916,63 @@ struct Checker {
         return match;
     }
 
-    std::optional<Type> probeOperatorType(ExprId operand) {
-        Symbols::TypeTrial transaction{symbols};
-        auto body = fn;
-        auto probe = trial(body);
+    template<class Result>
+    std::optional<Result> probeOperator(const auto& check, bool keepTypes = false) {
+        struct Trial {
+            Symbols::TypeTrial types;
+            CheckedFunction body;
+            Checker checker;
+            explicit Trial(Checker& owner) : types{owner.symbols}, body(owner.fn), checker(owner.trial(body)) {}
+        };
+        // Nested operators keep their speculative function bodies off the checker stack.
+        auto probe = std::make_unique<Trial>(*this);
         try {
-            auto type = probe.visit(operand);
-            transaction.committed = true;
-            return type;
+            auto result = std::optional<Result>(check(probe->checker));
+            probe->types.committed = keepTypes && result.has_value();
+            return result;
         } catch (const Diagnostic&) { return {}; }
     }
 
-    std::optional<Type> overloadedOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
-                                           const auto& builtin, bool exactOperands = false) {
-        if (fn.syntax.builtinOperatorBody || !symbols.operators.contains(operation)) return {};
-        symbols.editorBodyEffect |= !probing;
-        Symbols::TypeTrial types{symbols};
-        std::array typesOfOperands{probeOperatorType(*written.receiver), std::optional<Type>{}};
-        if (auto owner = typesOfOperands.front()) {
-            auto bind = [&](const Trait& trait, const TraitMethod& method, const std::vector<std::string>& alternatives) {
-                types.committed = true;
-                if (visit(*written.receiver) == Type::Never) return Type{Type::Never};
-                auto result = interfaceCall(id, written, *owner, trait, method, expected, alternatives);
-                if (exactOperands && std::ranges::any_of(written.arguments, [&](const Argument& argument) {
-                        return argumentMatch(argument.value).kind != MatchKind::Exact;
-                    })) throw at(source, written.name.span, "LYT0019", "复合赋值的 setter 必须使用与 getter 相同的索引和元素类型");
-                fn.operatorCalls.insert_or_assign(id, written);
-                return result;
-            };
-            if (auto found = fn.syntax.operatorBounds.find(id); found != fn.syntax.operatorBounds.end()) {
-                const auto& [bound, alternatives] = found->second;
-                const auto& trait = symbols.contracts.declaration(bound);
-                const auto& method = *std::ranges::find(trait.methods, operation, &TraitMethod::operation);
-                return bind(trait, method, alternatives);
-            }
-            if (auto bound = symbols.boundMember(*owner, operatorName(operation), source, written.name.span)) {
-                auto& info = fn.expressions[id];
-                info.boundTrait = bound->trait->name.text;
-                info.alternateTraits = bound->alternatives;
-                return bind(*bound->trait, *bound->method, bound->alternatives);
-            }
+    std::optional<Type> probeOperatorType(ExprId operand) {
+        return probeOperator<Type>([&](Checker& probe) { return probe.inspect(operand, {}); }, true);
+    }
+
+    Call operatorCall(std::size_t declaration, Call call) const {
+        if (!symbols.declaration(symbols.callables[declaration]).hasReceiver) {
+            call.arguments.insert(call.arguments.begin(), Argument{{}, *call.receiver});
+            call.receiver.reset();
         }
-        auto count = 1u;
-        if (!receiverOperator(operation) && !written.arguments.empty()) {
-            typesOfOperands[1] = probeOperatorType(written.arguments.front().value);
-            count = 2;
-        }
-        auto candidates = symbols.operatorCandidates(operation, std::span(typesOfOperands).first(count), source);
-        if (candidates.empty()) return {};
-        auto dispatch = [&](std::size_t index) {
-            auto call = written;
-            if (!symbols.declaration(symbols.callables[index]).hasReceiver) {
-                call.arguments.insert(call.arguments.begin(), Argument{{}, *call.receiver});
-                call.receiver.reset();
-            }
-            return call;
-        };
-        auto ownerTypes = [&](const Call& call) -> std::span<const Type> {
-            return call.receiver ? std::span<const Type>(symbols.instanceArguments(*typesOfOperands.front())) : std::span<const Type>{};
-        };
+        return call;
+    }
+
+    OperatorChoice rankOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
+                                std::optional<Type> owner, std::span<const std::size_t> candidates, const auto& builtin, bool exactOperands) {
         std::vector<OverloadMatch> matches;
         for (auto index : candidates) {
-            Symbols::TypeTrial transaction{symbols};
-            auto body = fn;
-            auto probe = trial(body);
-            auto call = dispatch(index);
+            auto call = operatorCall(index, written);
             const auto& syntax = symbols.declaration(symbols.callables[index]);
             if (operation == Operator::Invoke && !call.receiver && std::ranges::any_of(written.arguments, [&](const Argument& arg) {
                     return arg.label && arg.label->text == syntax.parameters.front().name.text;
                 })) continue;
-            try {
-                auto match = probe.matchOverload(index, id, call, expected, ownerTypes(call), true);
+            auto match = probeOperator<OverloadMatch>([&](Checker& probe) -> std::optional<OverloadMatch> {
+                auto ownerTypes = call.receiver ? std::span<const Type>(symbols.instanceArguments(*owner)) : std::span<const Type>{};
+                auto match = probe.matchOverload(index, id, call, expected, ownerTypes, true);
                 auto exact = [](const ArgumentMatch& argument) { return argument.kind == MatchKind::Exact; };
                 if (receiverOperator(operation) && (!exact(match.arguments.front()) || (operation == Operator::Invoke &&
-                        !call.receiver && body.expressions[id].argumentSlots.front() != 0))) continue;
-                if (exactOperands && !std::ranges::all_of(match.arguments, exact)) continue;
-                matches.push_back(std::move(match));
-            } catch (const Diagnostic&) {}
+                        !call.receiver && probe.fn.expressions[id].argumentSlots.front() != 0))) return {};
+                if (exactOperands && !std::ranges::all_of(match.arguments, exact)) return {};
+                return match;
+            });
+            if (match) matches.push_back(std::move(*match));
         }
         const auto builtinIndex = symbols.callables.size();
-        {
-            Symbols::TypeTrial transaction{symbols};
-            auto body = fn;
-            auto probe = trial(body);
-            try {
-                if (std::optional<Type>(builtin(probe))) {
-                    OverloadMatch match{builtinIndex, {probe.argumentMatch(*written.receiver)}, false, false, 0};
-                    for (const auto& argument : written.arguments) match.arguments.push_back(probe.argumentMatch(argument.value));
-                    matches.push_back(std::move(match));
-                }
-            } catch (const Diagnostic&) {}
-        }
+        auto builtinMatch = probeOperator<OverloadMatch>([&](Checker& probe) -> std::optional<OverloadMatch> {
+            if (!std::optional<Type>(builtin(probe))) return {};
+            OverloadMatch match{builtinIndex, {probe.argumentMatch(*written.receiver)}, false, false, 0};
+            for (const auto& argument : written.arguments) match.arguments.push_back(probe.argumentMatch(argument.value));
+            return match;
+        });
+        if (builtinMatch) matches.push_back(std::move(*builtinMatch));
         auto name = "operator " + std::string(operatorSpelling(operation));
         auto signature = [&](std::size_t index) {
             if (index == builtinIndex) return name + "（内置）";
@@ -3997,14 +3995,76 @@ struct Checker {
             throw error;
         }
         auto selected = best.front()->declaration;
-        if (selected == builtinIndex) return {};
-        types.committed = true;
-        auto call = dispatch(selected);
-        if (call.receiver) visit(*call.receiver);
+        return selected == builtinIndex ? OperatorChoice{} : OperatorChoice{selected};
+    }
+
+    OperatorChoice selectOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
+                                  const auto& builtin, bool exactOperands) {
+        Symbols::TypeTrial types{symbols};
+        std::array operands{probeOperatorType(*written.receiver), std::optional<Type>{}};
+        if (auto owner = operands.front())
+            if (auto bound = symbols.boundMember(*owner, operatorName(operation), source, written.name.span))
+                return TraitOperator{bound->trait, bound->method, std::move(bound->alternatives)};
+        auto count = 1u;
+        if (!receiverOperator(operation) && !written.arguments.empty()) {
+            operands[1] = probeOperatorType(written.arguments.front().value);
+            count = 2;
+        }
+        auto candidates = symbols.operatorCandidates(operation, std::span(operands).first(count), source);
+        if (candidates.empty()) return {};
+        return rankOperator(id, operation, written, expected, operands.front(), candidates, builtin, exactOperands);
+    }
+
+    Type bindOperator(ExprId id, const Call& written, std::optional<Type> expected, const Trait& trait,
+                      const TraitMethod& method, const std::vector<std::string>& alternatives, bool exactOperands) {
+        auto owner = visit(*written.receiver);
+        if (owner == Type::Never) return owner;
+        auto result = interfaceCall(id, written, owner, trait, method, expected, alternatives);
+        if (exactOperands && std::ranges::any_of(written.arguments, [&](const Argument& argument) {
+                return argumentMatch(argument.value).kind != MatchKind::Exact;
+            })) throw at(source, written.name.span, "LYT0019", "复合赋值的 setter 必须使用与 getter 相同的索引和元素类型");
+        fn.operatorCalls.insert_or_assign(id, written);
+        return result;
+    }
+
+    Type callOperator(std::size_t declaration, ExprId id, const Call& written, std::optional<Type> expected) {
+        auto call = operatorCall(declaration, written);
+        std::span<const Type> ownerTypes;
+        if (call.receiver) ownerTypes = symbols.instanceArguments(visit(*call.receiver));
         fn.expressions[id].callee = Callee::Function;
-        auto result = declaredCall(selected, id, call, expected, ownerTypes(call));
+        auto result = declaredCall(declaration, id, call, expected, ownerTypes);
         fn.operatorCalls.insert_or_assign(id, std::move(call));
         return result;
+    }
+
+    std::optional<Type> overloadedOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
+                                           const auto& builtin, bool exactOperands = false) {
+        if (fn.syntax.builtinOperatorBody || !symbols.operators.contains(operation)) return {};
+        symbols.editorBodyEffect |= !probing;
+        if (auto found = fn.syntax.operatorBounds.find(id); found != fn.syntax.operatorBounds.end()) {
+            const auto& [bound, alternatives] = found->second;
+            const auto& trait = symbols.contracts.declaration(bound);
+            const auto& method = *std::ranges::find(trait.methods, operation, &TraitMethod::operation);
+            return bindOperator(id, written, expected, trait, method, alternatives, exactOperands);
+        }
+        auto choose = [&]() -> OperatorChoice {
+            if (!operatorSearch) return selectOperator(id, operation, written, expected, builtin, exactOperands);
+            // Trials can roll back allocated Type IDs. Canonical spellings keep the keys valid across trials.
+            OperatorSearch::Key key{id, expected ? std::optional(typeName(module, *expected, true)) : std::nullopt};
+            if (auto found = operatorSearch->choices.find(key); found != operatorSearch->choices.end()) return found->second;
+            auto choice = selectOperator(id, operation, written, expected, builtin, exactOperands);
+            operatorSearch->choices.emplace(std::move(key), choice);
+            return choice;
+        };
+        auto choice = choose();
+        if (auto bound = std::get_if<TraitOperator>(&choice)) {
+            auto& info = fn.expressions[id];
+            info.boundTrait = bound->trait->name.text;
+            info.alternateTraits = bound->alternatives;
+            return bindOperator(id, written, expected, *bound->trait, *bound->method, bound->alternatives, exactOperands);
+        }
+        if (auto declaration = std::get_if<std::size_t>(&choice)) return callOperator(*declaration, id, written, expected);
+        return {};
     }
 
     std::size_t selectOverloadWith(ExprId id, const Call& call, std::optional<Type> expected, std::span<const std::size_t> candidates, const auto& ownerTypes) {
@@ -4118,6 +4178,10 @@ struct Checker {
                 else if (ambiguous) throw at(source, call.name.span, "LYG0006", "调用有多个适用的 trait 默认实现：" + call.name.text);
                 else if (fallback) info.target = symbols.traitDefault(owner, *fallback, arguments, source, call.name.span);
                 else throw at(source, call.name.span, "LYG0005", "缺少满足约束的可见方法：" + call.name.text);
+                if (method.operation) {
+                    const auto& target = module.functions[info.target].syntax;
+                    if (!target.builtinOperatorBody) fn.calls.push_back({target.file, target.name.span});
+                }
             }
         }
         return exits ? Type{Type::Never} : method.asynchronous ? symbols.task(result) : result;
@@ -4647,7 +4711,7 @@ struct Checker {
 
     Type infer(ExprId id, const Binary& binary, std::optional<Type> expected, bool) {
         if (assignment(binary.op)) return assign(id, binary);
-        if (binary.op >= Op::Add && binary.op <= Op::Shr) {
+        if (overloadableBinary(binary.op)) {
             auto operation = binaryOperator(binary.op);
             if (auto type = overloadedOperator(id, operation, {{std::string(operatorSpelling(operation)), binary.site}, {{{}, binary.right}}, binary.left}, expected,
                     [&](Checker& checker) { return checker.builtinBinary(binary, expected); })) return *type;
@@ -4781,10 +4845,11 @@ struct Checker {
         bool equality = binary.op == Op::Eq || binary.op == Op::Ne;
         bool emptyLeft = std::holds_alternative<EmptyOption>(fn.syntax.expressions[binary.left].node);
         bool emptyRight = std::holds_alternative<EmptyOption>(fn.syntax.expressions[binary.right].node);
-        if (equality && (emptyLeft || emptyRight)) {
+        if ((equality || ordering(binary.op)) && (emptyLeft || emptyRight)) {
             auto other = inspectOption(emptyLeft ? binary.right : binary.left);
             if (other == Type::Never) return other;
             visit(emptyLeft ? binary.left : binary.right, other);
+            if (!equality) requireValueOperation(other, ValueOperation::Compare, binary.site);
             return Type::Bool;
         }
         auto hint = binary.op > Op::Ge ? numericHint(expected) : std::nullopt;
@@ -5462,9 +5527,9 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         const auto& syntax = symbols.declaration(callable);
         if (!callable.generic) symbols.indexSignature(checked.functions[callable.target]);
         const auto& source = sources[syntax.file];
-            auto name = editorSpelling(source, syntax.name);
+        auto name = editorSpelling(source, syntax.name);
         auto separator = syntax.name.text.rfind("::");
-        if (syntax.name.text.find('$', separator == std::string::npos ? 0 : separator + 2) != std::string::npos ||
+        if ((!syntax.operation && syntax.name.text.find('$', separator == std::string::npos ? 0 : separator + 2) != std::string::npos) ||
             syntax.conversion || syntax.initializer || name == "_") continue;
         if (syntax.constant == ConstKind::Value) {
             editor->descriptions.push_back({{syntax.file, syntax.name.span}, "const " + name + ": " + editorSpelling(source, syntax.result),

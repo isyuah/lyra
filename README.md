@@ -153,6 +153,7 @@ lyra fmt [--check] <文件.ly>...
 - `lock` 只读取版本元数据。`fetch --locked` 下载并校验锁定的制品。用 `lyra config set registry <URL>` 配置远程操作的默认中心。撤回与封禁的用法见 `lyra registry --help`。[包工具手册](compiler/packages.md)
 - `doc` 从编译后的公开接口生成参考数据，标准库模式还包含内置 API 和语法速查。说明和例子只需写在声明前的 `///` 中；[JSON 接入和注释约定](compiler/reference.md)适用于自建文档站。
 - 支持有符号和无符号整数 `Int8/16/32/64`、`UInt8/16/32/64`（`Int`、`UInt` 为 64 位别名）、`Float32`、`Float64`（`Float`）、`Bool` 和 `Unit`。提供数值四则、余数、比较和复合赋值；整数溢出或除零在 Debug/Release 都带源码位置报错。窄化可用 `value.toInt8Checked()` 等方法，返回 `Option`。
+- Struct、Class 和 Enum 可用 `fn operator +` 等实例声明重载，也可在类型定义模块声明顶层运算符。索引可读写并参与复合赋值。可全序比较的字段或载荷让值类型自动获得 `Ord`。[运算符重载与全序](rfc/operator-overloading.md)
 - 支持具名形参、按源码顺序求值的命名实参、`val` / `var`、嵌套作用域、短路 `&&` / `||`、`if` / `else`、`while`、`break`、`continue` 和 `return`。普通块以末表达式为值，空块或带末尾分号的块取 `Unit`。
 - [文本与字节](rfc/language-core.md#文本与字节)：`String` 支持 UTF-8、拼接和 `"Hello, ${name}"` 插值；单引号给出 Unicode `Char`，`b"\xFF"` 给出不可变 `Bytes`，可显式检查和转换为文本。
 - `struct` 按值复制，`class` 保留对象身份，可定义字段、主构造和方法。`gcCollect()` 可主动收集。对象由 BDWGC 管理；编译器安装目录带静态 GC 和 libuv 归档，部署应用不需要安装这两个库。见[对象验收程序](tests/fixtures/objects/src/main.ly)。

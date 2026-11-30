@@ -29,5 +29,6 @@ pub fn answer(value: Int = 42): Int { value }
 - `entries` 包含 `name`、`qualifiedName`、`kind`、`visibility`、`signature`、结构化 `parameters` 和 Markdown `documentation`。`source` 为相对所属包根目录的正斜杠路径，行列从 1 开始；内置条目的 `source` 为 `null`。宏生成的声明标记为 `generated`，定位到宏调用处。
 - 重导出使用公开别名，并通过 `originId` 指向原声明。原声明来自依赖包时，原 ID 可能属于另一份参考数据。宏的 `signature` 显示调用名称，`implementationSignature` 显示编译期入口的实际签名；不同宏的调用语法应在其说明中写清楚。
 - `missingDocumentation` 列出说明为空的条目 ID；这些条目仍保留签名。`--stdlib` 还输出 `syntax.keywords`、`syntax.contextualKeywords` 和 `syntax.operators`，运算符的 `precedence` 越大绑定越紧。
+- 公开运算符会按声明形式显示在类型成员或模块的 API 列表中，例如 `pub fn operator +(rhs: Self): Self`。内置 API 包含 `Ord` 和 `compareTo`。[运算符重载与全序](../rfc/operator-overloading.md)
 
 文档站可以直接读取 JSON，按模块、类型、成员分组，渲染签名与 Markdown 正文。教程、示例文章和页面布局由站点维护，不需要跟着生成参考数据一起改动。

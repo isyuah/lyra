@@ -118,6 +118,26 @@ fn main(): Unit {
         self.main(definition + 'fn main(): Unit { val matrix = Matrix(0); matrix[0] = 1 }')
         self.reject('LYT0004', 6)
 
+    def test_enum_index_setter_writes_back_to_its_receiver(self):
+        source = '''enum Cell {
+    Item(Int);
+    fn operator [](index: Int): Int { match this { Item(n) => n + index } }
+}
+operator []=(cell: Cell, index: Int, value: Int): Cell { Cell.Item(value - index) }
+fn calculate(): Int {
+    var cell = Cell.Item(2)
+    cell[1] = 12
+    cell[2] += 3
+    cell[0]
+}
+const result: Int = calculate()
+fn main(): Unit { print(result); print(calculate()) }
+'''
+        self.main(source)
+        self.runBoth('14', '14')
+        self.main(source.replace('var cell', 'val cell'))
+        self.assertIn('可写', self.reject('LYT0004'))
+
     def test_call_operator_binds_named_default_and_spread_arguments(self):
         self.main('''struct Calculator(val base: Int)
 operator ()(owner: Calculator, factor: Int = 1, values: Int...): Int {
@@ -156,7 +176,7 @@ fn scenarios(): Int {
     if less(Key("x", -1), Key("x", 0)) { count += 1 }
     if less(Rank.First(Key("z", 0)), Rank.Middle) { count += 1 }
     if less(Rank.Last(-1), Rank.Last(0)) { count += 1 }
-    if less(none, some) && less(ok, error) { count += 1 }
+    if less(none, some) && None < some && some > None && less(ok, error) { count += 1 }
     if less(FrozenList([5]), FrozenList([5, 1])) && less(FrozenList([5, 8]), FrozenList([6])) { count += 1 }
     if less(1..<5, 1..5) && less('a', '猫') && less(b"\\x00", b"\\xFF") { count += 1 }
     count
@@ -247,6 +267,94 @@ fn main(): Unit {
         for source, code in cases:
             self.main(source)
             self.reject(code)
+
+    def test_compound_write_preserves_gc_values_across_await(self):
+        self.main('''struct Text(val prefix: String, val payload: String, val suffix: String) {
+    fn operator +(other: Self): Self { Text(prefix, payload + other.payload, suffix) }
+}
+struct Buffer(val item: Text) {
+    fn operator [](index: Int): Text { item }
+    fn operator []=(index: Int, value: Text): Self { Buffer(value) }
+}
+class Holder(var buffer: Buffer)
+fn holder(value: Holder): Holder { print("receiver"); value }
+fn offset(): Int { print("index"); 0 }
+async fn fetchText(owner: Holder): Text {
+    owner.buffer = Buffer(Text("", "replaced", ""))
+    await sleepMs(1)
+    gcCollect()
+    Text("", "right", "")
+}
+async fn main(): Unit {
+    val obj = Holder(Buffer(Text("<", "le" + "ft", ">")))
+    holder(obj).buffer[offset()] += await fetchText(obj)
+    print(obj.buffer.item.prefix + obj.buffer.item.payload + obj.buffer.item.suffix)
+}
+''')
+        self.runBoth('receiver', 'index', '<leftright>')
+
+    def test_binary_bitwise_and_compound_operator_symbols(self):
+        self.main('''struct Bits(val n: UInt8) {
+    fn operator &(right: Self): Self { Bits(n & right.n) }
+    fn operator |(right: Self): Self { Bits(n | right.n) }
+    fn operator ^(right: Self): Self { Bits(n ^ right.n) }
+    fn operator <<(bits: Int): Self { Bits(n << bits) }
+    fn operator >>(bits: Int): Self { Bits(n >> bits) }
+    fn operator /(right: Self): Self { Bits(n / right.n) }
+    fn operator %(right: Self): Self { Bits(n % right.n) }
+}
+fn main(): Unit {
+    var value = Bits(7)
+    value &= Bits(3)
+    value <<= 2
+    value ^= Bits(5)
+    value >>= 1
+    value |= Bits(2)
+    print((value / Bits(2)).n)
+    print((value % Bits(2)).n)
+}
+''')
+        self.runBoth('3', '0')
+
+    def test_top_level_operators_participate_in_type_macros_and_decorators(self):
+        self.write('app/src/.typedMacros/report.ly', '''fn report(target: String, argument: String): Syntax {
+    syntaxCode("pub fn resultType(): String { " + macroQuote(syntaxText(syntaxResultType())) + " }")
+}
+''')
+        self.write('app/src/values/.decorators/logCall.ly', '''fn logCall(target: String, argument: String): Syntax {
+    syntaxAround(quote { print("operator"); }, syntaxCode(""), syntaxCode(""))
+}
+''')
+        self.write('app/src/values/value.ly', '''pub struct Value(pub val n: Int) {
+    @logCall
+    pub fn operator +(rhs: Self): Self { Value(n + rhs.n) }
+}
+@logCall
+pub operator *(left: Value, right: Int): Int { left.n * right }
+''')
+        self.main('''import self.values.{Value}
+#report(export resultType)
+fn calculate() { (Value(1) + Value(2)) * 4 }
+fn main(): Unit { print(resultType()); print(calculate()) }
+''')
+        self.runBoth('Int', 'operator', 'operator', '12')
+
+    def test_long_operator_chains_use_builtin_member_and_trait_dispatch(self):
+        builtin = ' + '.join(['1'] * 80)
+        member = ' + '.join(['Count(2)'] * 80)
+        bound = ' + '.join(['item'] * 80)
+        self.main('''trait Addable { fn operator +(rhs: Self): Self }
+struct Count(val n: Int) {
+    fn operator +(rhs: Self): Self { Count(n + rhs.n) }
+}
+''' + f'''fn total<T: Addable>(item: T): T {{ {bound} }}
+fn main(): Unit {{
+    print({builtin})
+    print(({member}).n)
+    print(total(Count(3)).n)
+}}
+''')
+        self.runBoth('80', '160', '240')
 
 
 if __name__ == '__main__':

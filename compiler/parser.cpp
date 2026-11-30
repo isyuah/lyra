@@ -2235,9 +2235,13 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
         auto& children = container(item, EditorKind::Enum).children;
         for (const auto& entry : item.cases) children.push_back(symbol(entry.name, EditorKind::EnumCase, entry.span));
     }
+    auto operatorLabel = [](OutlineSymbol item, std::optional<Operator> operation) {
+        if (operation) item.name = "operator " + std::string(operatorSpelling(*operation));
+        return item;
+    };
     for (const auto& trait : syntax.traits) {
         auto& children = container(trait, EditorKind::Trait).children;
-        for (const auto& method : trait.methods) children.push_back(symbol(method.name, EditorKind::Method, method.span));
+        for (const auto& method : trait.methods) children.push_back(operatorLabel(symbol(method.name, EditorKind::Method, method.span), method.operation));
         for (const auto& member : trait.associated) children.push_back(symbol(member, EditorKind::TypeAlias, member.span));
     }
     for (const auto& group : syntax.extensions) container(group, EditorKind::Extension);
@@ -2247,16 +2251,17 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
     auto topFunction = directory == ".decorators" ? EditorKind::Decorator :
         macroSourceDirectory(directory) ? EditorKind::Macro : EditorKind::Function;
     for (const auto& fn : syntax.functions) {
-        if ((!fn.initializer && !fn.conversion && fn.name.text.contains('$')) || fn.name.text == "_") continue;
+        if ((!fn.initializer && !fn.conversion && !fn.operation && fn.name.text.contains('$')) || fn.name.text == "_") continue;
         auto where = fn.header;
         if (!fn.expressions.empty()) where.end = fn.expressions[fn.body].span.end;
         else if (where.end < source.text.size() && source.text[where.end] == ';') ++where.end;
         const auto& owner = fn.owner ? fn.owner : fn.extensionGroup;
         auto kind = fn.constant == ConstKind::Value ? EditorKind::Constant : fn.initializer ? EditorKind::Constructor :
             fn.property ? EditorKind::Property : owner ? EditorKind::Method : topFunction;
-        if (!owner) result.push_back(symbol(fn.name, kind, where));
+        auto declaration = operatorLabel(symbol(fn.name, kind, where), fn.operation);
+        if (!owner) result.push_back(std::move(declaration));
         else if (auto found = owners.find(owner->text); found != owners.end())
-            result[found->second].children.push_back(symbol(fn.name, kind, where));
+            result[found->second].children.push_back(std::move(declaration));
     }
     for (auto& item : result) std::ranges::stable_sort(item.children, {}, &OutlineSymbol::selection);
     std::ranges::stable_sort(result, {}, &OutlineSymbol::selection);
@@ -2380,8 +2385,9 @@ EditorSignature describeFunction(const Source& source, const Function& function,
     if (function.owner && !function.hasReceiver && !function.initializer) signature.label += "static ";
     if (function.isAsync) signature.label += "async ";
     if (function.foreignSymbol) signature.label += "extern ";
-    if (!function.initializer) signature.label += "fn ";
-    signature.label += label;
+    if (!function.initializer && (!function.operation || function.hasReceiver)) signature.label += "fn ";
+    if (function.operation) signature.label += "operator " + std::string(operatorSpelling(*function.operation));
+    else signature.label += label;
     if (function.typeParameters.size() > enclosingTypes) {
         signature.label += '<';
         for (const auto& parameter : std::span(function.typeParameters).subspan(enclosingTypes)) {

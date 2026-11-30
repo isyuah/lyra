@@ -151,6 +151,25 @@ pub fn target(): Unit {}
         self.assertEqual(operators['..<', 'infix']['associativity'], 'none')
         self.assertGreater(operators['*', 'infix']['precedence'], operators['+', 'infix']['precedence'])
 
+    def test_operator_signatures_use_public_spelling(self):
+        self.write('lyra.json', '{"name":"test/math","version":"0.1.0","kind":"lib"}')
+        self.write('src/math.ly', '''pub struct Count(pub val n: Int) {
+    pub fn operator +(rhs: Self): Self { Count(n + rhs.n) }
+}
+pub operator *(left: Int, right: Count): Count { Count(left * right.n) }
+pub trait Subtractable {
+    fn operator -(): Self
+    fn operator -(rhs: Self): Self
+}
+''')
+        data = json.loads(self.command(self.root).stdout)
+        entries = [entry for entry in data['entries'] if entry['name'].startswith('operator ')]
+        self.assertEqual({entry['signature'] for entry in entries}, {
+            'pub fn operator +(rhs: Self): Self', 'pub operator *(left: Int, right: Count): Count',
+            'fn operator -(): Self', 'fn operator -(rhs: Self): Self',
+        })
+        self.assertTrue(all('$operator' not in entry['id'] for entry in entries))
+
     def test_overload_ids_follow_types_not_positions_or_parameter_spelling(self):
         self.write('lyra.json', '{"name":"test/sample","version":"0.1.0","kind":"lib"}')
         original = '''pub struct Key(pub val value: Int)
