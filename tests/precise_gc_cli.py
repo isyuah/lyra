@@ -24,6 +24,16 @@ fn churn(): Int {
     total
 }
 
+class DelayedInit {
+    val child: Cell
+
+    init() {
+        val _ = churn()
+        child = Cell(None, "after collection")
+        val _ = churn()
+    }
+}
+
 async fn waitForCancellation(ready: Channel<Unit>, gate: Channel<Unit>): Unit {
     val kept = Cell(None, "cancelled")
     defer print(kept.text)
@@ -32,6 +42,7 @@ async fn waitForCancellation(ready: Channel<Unit>, gate: Channel<Unit>): Unit {
 }
 
 async fn main(): Unit {
+    print(DelayedInit().child.text)
     val holder = Cell(None, "parent")
     val list = [holder]
     print(churn())
@@ -85,7 +96,8 @@ class PreciseGc(unittest.TestCase):
                     self.assertEqual(built.returncode, 0, built.stderr)
                     run = subprocess.run([app], env=environment, capture_output=True, text=True, encoding='utf-8', timeout=25)
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertEqual(run.stdout.splitlines(), ['5010', '5010', 'parallel', 'parallel', 'blocking', 'list', 'cancelled', 'child'])
+                    self.assertEqual(run.stdout.splitlines(), ['after collection', '5010', '5010', 'parallel', 'parallel',
+                                                               'blocking', 'list', 'cancelled', 'child'])
                     stats_line, = run.stderr.splitlines()
                     self.assertTrue(stats_line.startswith('LYRA_GC_STATS '), stats_line)
                     stats = json.loads(stats_line.removeprefix('LYRA_GC_STATS '))

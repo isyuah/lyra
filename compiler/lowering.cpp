@@ -3,6 +3,7 @@ module;
 #include <cmath>
 #include <cstdint>
 #include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/DIBuilder.h>
@@ -2763,13 +2764,22 @@ void keepRecursivePolls(llvm::Module& module, const std::vector<llvm::CallInst*>
 }
 
 void gcInstrumentWrites(llvm::Module& module) {
-    if constexpr (preciseCollectorEnabled) for (auto& function : module) {
-        for (auto& instruction : llvm::make_early_inc_range(llvm::instructions(function))) {
+    if constexpr (preciseCollectorEnabled) for (auto& function : module) for (auto& block : function) {
+        llvm::SmallPtrSet<const llvm::Value*, 8> fresh;
+        for (auto& instruction : llvm::make_early_inc_range(block)) {
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+                if (!llvm::isa<llvm::IntrinsicInst>(call) && !gcRuntimeNoSafepoint(*call)) fresh.clear();
+                if (gcDescribedAllocation(*call)) fresh.insert(call);
+            }
             Value address = nullptr;
-            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction); store && gcMayContainReference(store->getValueOperand()->getType()))
-                address = store->getPointerOperand();
-            else if (auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(&instruction)) address = copy->getRawDest();
-            if (address && !llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(llvm::getUnderlyingObject(address))) {
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
+                auto* value = store->getValueOperand();
+                auto* constant = llvm::dyn_cast<llvm::Constant>(value);
+                if (gcMayContainReference(value->getType()) && (!constant || !constant->isNullValue())) address = store->getPointerOperand();
+            } else if (auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(&instruction)) address = copy->getRawDest();
+            if (!address) continue;
+            auto* base = llvm::getUnderlyingObject(address);
+            if (!llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(base) && !fresh.contains(base)) {
                 Builder builder(&instruction);
                 gcWriteBarrier(builder, address);
             }

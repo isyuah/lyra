@@ -4,6 +4,7 @@ module;
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
@@ -389,6 +390,25 @@ export void gcWriteBarrier(llvm::IRBuilder<>& builder, llvm::Value* address) {
     }
 }
 
+export bool gcDescribedAllocation(const llvm::CallBase& call) {
+    const auto* callee = call.getCalledFunction();
+    return callee && callee->isDeclaration() && callee->getName() == "lyraGcAllocDescribed" &&
+        !call.hasFnAttr("lyra.gc.blocking");
+}
+
+export bool gcRuntimeNoSafepoint(const llvm::CallBase& call) {
+    const auto* callee = call.getCalledFunction();
+    if (!callee || !callee->isDeclaration() || call.hasFnAttr("lyra.gc.blocking")) return false;
+    if (gcDescribedAllocation(call)) return true;
+    return llvm::StringSwitch<bool>(callee->getName())
+        .Cases("lyraGcDescribeStatic", "lyraGcWriteBarrier", "lyraGcPushRoots", "lyraGcPopRoots", true)
+        .Cases("lyraTaskCreateDescribed", "lyraTaskSetCleanupOffset", "lyraTaskCreatedAt", "lyraTaskSharedCopy", true)
+        .Cases("lyraTaskOutcome", "lyraTaskException", "lyraTaskState", true)
+        .Cases("lyraStringEqual", "lyraStringLength", "lyraListSize", "lyraFrozenListItem", true)
+        .Cases("lyraHttpMethod", "lyraHttpDisconnected", "lyraHttpRouteMatch", "lyraHttpRouteBind", "lyraHttpRouteMoreSpecific", true)
+        .Default(false);
+}
+
 export llvm::Value* gcAllocateFrame(llvm::IRBuilder<>& builder, llvm::StructType* type, llvm::ArrayRef<GcShape> states, const GcShape& cleanup) {
     if constexpr (preciseRootsEnabled) {
         auto& module = *builder.GetInsertBlock()->getModule();
@@ -420,9 +440,9 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
         GcLiveness{function, values}.atCalls(cleanup, [&](llvm::CallInst& call, std::vector<GcLocation> roots) {
             bool poll = false, blocked = false;
             if constexpr (preciseCollectorEnabled) {
-                const auto* callee = call.getCalledFunction();
-                poll = pollAllocations && callee && callee->getName() == "lyraGcAllocDescribed";
+                poll = pollAllocations && gcDescribedAllocation(call);
                 blocked = call.hasFnAttr("lyra.gc.blocking");
+                if (!poll && !blocked && gcRuntimeNoSafepoint(call)) return;
             }
             if (roots.empty() && !poll && !blocked) return;
             capacity = std::max(capacity, roots.size());
