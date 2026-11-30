@@ -766,7 +766,7 @@ class LanguageServer(unittest.TestCase):
                 document_request(3, source, 'completion', position=position_at(edited, edited.index('item.n') + len('item.n'))),
             ])
             results = {item['id']: item['result'] for item in output if 'id' in item}
-            self.assertEqual({item['label'] for item in results[2]['items']}, {'key', 'name', 'equals', 'hashCode'})
+            self.assertEqual({item['label'] for item in results[2]['items']}, {'key', 'name', 'equals', 'hashCode', 'compareTo'})
             self.assertEqual({item['label'] for item in results[3]['items']}, {'name'})
             traces = [item['params']['message'] for item in output if item.get('method') == '$/logTrace']
             self.assertEqual(sum('rebuilt declaration catalog' in item for item in traces), 1, traces)

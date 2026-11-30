@@ -192,7 +192,7 @@ std::string typeName(const CheckedModule& module, Type type, bool canonical) {
 
 std::vector<EditorSymbol> editorBuiltins(bool types, bool constraints) {
     std::vector<EditorSymbol> symbols;
-    if (constraints) return {{"Eq", EditorKind::Trait}, {"Hash", EditorKind::Trait}};
+    if (constraints) return {{"Eq", EditorKind::Trait}, {"Hash", EditorKind::Trait}, {"Ord", EditorKind::Trait}};
     if (types) {
         CheckedModule module;
         for (const auto& item : scalarTypes) symbols.push_back({typeName(module, item.type), EditorKind::TypeAlias});
@@ -834,21 +834,21 @@ struct Symbols {
     }
 
     std::optional<std::size_t> valueOverride(Type type, ValueOperation operation) {
-        if (type.kind != Type::Enum && (type.kind != Type::Record || module.aggregates[type.id].syntax.reference)) return {};
+        if (type.kind != Type::Enum && (type.kind != Type::Record ||
+                (operation != ValueOperation::Compare && module.aggregates[type.id].syntax.reference))) return {};
         const auto& arguments = instanceArguments(type);
-        auto name = operation == ValueOperation::Equal ? "equals" : "hashCode";
         const auto& members = instanceMethods(type);
-        auto candidates = members.find(name);
+        auto candidates = members.find(std::string(valueMethodName(operation)));
         if (candidates == members.end()) return {};
         for (auto index : candidates->second) {
             const auto& callable = callables[index];
             const auto& candidate = declaration(callable);
             if (candidate.isAsync || candidate.typeParameters.size() != arguments.size()) continue;
-            bool equality = operation == ValueOperation::Equal;
-            if (candidate.parameters.size() != (equality ? 2u : 1u)) continue;
-            if (equality && (candidate.parameters[1].variadic || candidate.parameters[1].passing != Passing::Value || resolve(candidate, candidate.parameters[1].type, arguments) != type)) continue;
+            bool binary = operation != ValueOperation::Hash;
+            if (candidate.parameters.size() != (binary ? 2u : 1u)) continue;
+            if (binary && (candidate.parameters[1].variadic || candidate.parameters[1].passing != Passing::Value || resolve(candidate, candidate.parameters[1].type, arguments) != type)) continue;
             const auto& result = resultAnnotation(callable, sources[candidate.file], candidate.name.span);
-            if (resolve(candidate, result, arguments) == (equality ? Type::Bool : Type::Int)) return index;
+            if (resolve(candidate, result, arguments) == (operation == ValueOperation::Equal ? Type::Bool : Type::Int)) return index;
         }
         return {};
     }
@@ -863,6 +863,7 @@ struct Symbols {
         std::set<Type> seen;
         std::string path;
         const auto equality = operation == ValueOperation::Equal;
+        const auto ordered = operation == ValueOperation::Compare;
         auto check = [&](auto&& self, Type type) -> bool {
             if (!seen.insert(type).second) return true;
             auto reject = [&](std::string reason) {
@@ -877,20 +878,26 @@ struct Symbols {
                 return supported;
             };
             if (auto implementation = valueOverride(type, operation)) {
+                if (ordered) if (auto equal = valueSupport(type, ValueOperation::Equal); equal.missing)
+                    return reject(*equal.missing);
                 result.overrides.emplace_back(type, *implementation);
                 return true;
             }
             if (!equality && valueOverride(type, ValueOperation::Equal))
-                return reject(typeName(module, type) + " 手写了 equals，需要配套的 hashCode 才能满足 Hash");
+                return reject(typeName(module, type) + " 手写了 equals，需要配套的 " + std::string(valueMethodName(operation)) + " 才能满足 " + std::string(valueConstraintName(operation)));
             switch (type.kind) {
-                case Type::Int: case Type::UInt: case Type::Real: case Type::Bool: case Type::Char:
+                case Type::Int: case Type::UInt: case Type::Bool: case Type::Char:
                 case Type::String: case Type::Bytes: case Type::Unit: case Type::IntRange: return true;
+                case Type::Real: if (!ordered) return true; break;
                 case Type::Variable:
-                    if (std::ranges::find(contracts.constraints(type), equality ? "Eq" : "Hash") != contracts.constraints(type).end()) return true;
+                    if (std::ranges::any_of(contracts.constraints(type), [&](const auto& name) {
+                        return name == valueConstraintName(operation) || (equality && name == "Ord");
+                    })) return true;
                     break;
                 case Type::Record: {
                     const auto& record = module.aggregates[type.id];
                     if (record.syntax.reference) {
+                        if (ordered) return reject(typeName(module, type) + " 需要 compareTo 才能满足 Ord");
                         return equality || reject(typeName(module, type) + " 按身份比较，但没有默认 Hash；请使用显式哈希回调");
                     }
                     for (std::size_t slot = 0; slot < record.fields.size(); ++slot) {
@@ -920,7 +927,7 @@ struct Symbols {
                     break;
                 default: break;
             }
-            return reject(typeName(module, type) + (equality ? " 未提供 Eq" : " 未提供 Hash"));
+            return reject(typeName(module, type) + " 未提供 " + std::string(valueConstraintName(operation)));
         };
         check(check, root);
         return result;
@@ -1320,7 +1327,7 @@ struct Symbols {
         const auto& definition = sources[file];
         auto nameOf = [&](Type type) { return typeName(module, type); };
         for (const auto& bound : bounds) {
-            if (bound.trait.text != "Eq") continue;
+            if (bound.trait.text != "Eq" && bound.trait.text != "Ord") continue;
             if (!std::ranges::any_of(bounds, [&](const Bound& other) { return other.parameter == bound.parameter && other.trait.text == "Hash"; })) continue;
             if (auto mismatch = valuePairMismatch(types[bound.parameter]))
                 throw at(use, site, "LYG0005", nameOf(types[bound.parameter]) + " 不满足 Eq + Hash：" + *mismatch);
@@ -1863,6 +1870,12 @@ struct Checker {
     void requireValueOperation(Type type, ValueOperation operation, Span site) {
         auto support = symbols.valueSupport(type, operation);
         if (support.missing) throw at(source, site, "LYT0006", typeName(module, type) + "：" + *support.missing);
+        if (operation == ValueOperation::Compare) {
+            for (auto [owner, candidate] : support.overrides) if (owner == type) {
+                const auto& method = symbols.declaration(symbols.callables[candidate]);
+                refer({"compareTo", site}, method.file, method.name.span, EditorKind::Method);
+            }
+        }
         if (materializing()) {
             symbols.bindValueOperations(operation, support, source, site);
             for (auto [owner, candidate] : support.overrides) {
@@ -3451,6 +3464,7 @@ struct Checker {
             symbols.builtinProperties(owner, {}, [&](auto name, auto type, auto, auto) { property(std::string(name), type); });
             if (!symbols.valueSupport(owner, ValueOperation::Equal).missing) shape("equals", {{"other"}, {owner}, Type::Bool, false});
             if (!symbols.valueSupport(owner, ValueOperation::Hash).missing) shape("hashCode", {{}, {}, Type::Int, false});
+            if (!symbols.valueSupport(owner, ValueOperation::Compare).missing) shape("compareTo", {{"other"}, {owner}, Type::Int, false});
             auto traitMembers = [&](const Trait& trait) {
                 for (const auto& required : trait.methods) {
                     auto signature = symbols.requirement(trait, required);
@@ -4081,16 +4095,22 @@ struct Checker {
             auto valueMember = [&](ValueOperation operation) {
                 bool equality = operation == ValueOperation::Equal;
                 noTypeArgs();
-                auto exits = arguments(id, call, equality ? 1u : 0u, [](auto) { return "other"; }, [&](auto) { return owner; });
+                auto exits = arguments(id, call, operation != ValueOperation::Hash ? 1u : 0u, [](auto) { return "other"; }, [&](auto) { return owner; });
                 requireValueOperation(owner, operation, call.name.span);
-                info.callee = equality ? Callee::ValueEqual : Callee::ValueHash;
-                if (owner.kind == Type::Variable) info.boundTrait = equality ? "Eq" : "Hash";
+                info.callee = equality ? Callee::ValueEqual : operation == ValueOperation::Hash ? Callee::ValueHash : Callee::ValueCompare;
+                if (owner.kind == Type::Variable) info.boundTrait = valueConstraintName(operation);
                 return exits ? Type{Type::Never} : equality ? Type::Bool : Type::Int;
             };
+            auto capability = [&]() -> std::optional<ValueOperation> {
+                for (auto operation : {ValueOperation::Equal, ValueOperation::Hash, ValueOperation::Compare})
+                    if (call.name.text == valueMethodName(operation)) return operation;
+                return {};
+            }();
             if (owner.kind == Type::Variable) {
-                auto capability = call.name.text == "equals" ? "Eq" : call.name.text == "hashCode" ? "Hash" : "";
                 auto constraints = symbols.contracts.constraints(owner);
-                if (std::ranges::find(constraints, capability) != constraints.end()) return valueMember(valueConstraint(capability).value());
+                if (capability && std::ranges::any_of(constraints, [&](const auto& name) {
+                        return name == valueConstraintName(*capability) || (*capability == ValueOperation::Equal && name == "Ord");
+                    })) return valueMember(*capability);
                 if (auto method = symbols.boundMember(owner, call.name.text, source, call.name.span)) {
                     info.boundTrait = method->trait->name.text;
                     info.alternateTraits = std::move(method->alternatives);
@@ -4126,9 +4146,7 @@ struct Checker {
                     privateMember = true;
                 }
             }
-            if (call.name.text == "equals" || call.name.text == "hashCode") {
-                if (!privateMember && !staticMember) return valueMember(call.name.text == "equals" ? ValueOperation::Equal : ValueOperation::Hash);
-            }
+            if (capability && !privateMember && !staticMember) return valueMember(*capability);
             if (auto result = extensionCall(id, call, owner, expected)) return *result;
             if (privateMember) throw at(source, call.name.span, "LYN0003", "此成员是模块私有的：" + call.name.text);
             if (staticMember) throw at(source, call.name.span, "LYT0018", "静态方法必须通过类型名调用：" + call.name.text);
@@ -4625,6 +4643,10 @@ struct Checker {
         }
         right = fit(binary.right, right, left);
         if (equality) requireValueOperation(left, ValueOperation::Equal, binary.site);
+        if (ordering(binary.op)) {
+            requireValueOperation(left, ValueOperation::Compare, binary.site);
+            return Type::Bool;
+        }
         if (binary.op == Op::Add && (left == Type::String || left == Type::Bytes)) return left;
         if (!equality) throw mismatch(module, source, binary.site, Type::Int, left);
         return Type::Bool;
@@ -4882,7 +4904,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         for (const auto& item : scalarTypes) {
             if (name == typeName(checked, item.type)) throw at(sources[decl.file], decl.name.span, "LYN0002", "类型名与内置类型冲突：" + std::string(name));
         }
-        if (name == "Never" || name == "TaskLocal" || name == "Range" || name == "Eq" || name == "Hash" || name == "Channel" || name == "TaskOutcome" ||
+        if (name == "Never" || name == "TaskLocal" || name == "Range" || name == "Eq" || name == "Hash" || name == "Ord" || name == "Channel" || name == "TaskOutcome" ||
             name == "ChannelSendResult" || name == "ChannelReceiveResult" || name == "FrozenList")
             throw at(sources[decl.file], decl.name.span, "LYN0002", "类型名与内置类型冲突：" + std::string(name));
         if (decl.name.text == "print" || decl.name.text == "gcCollect" || !names.emplace(declaration, index).second) throw at(sources[decl.file], decl.name.span, "LYN0002", "类型名称已声明：" + decl.name.text);
@@ -5612,6 +5634,8 @@ std::vector<BuiltinReference> builtinReference() {
     entries.push_back({"Hash", "trait", {}, {}, {}, {}, {}, "用于泛型约束，要求类型可以计算哈希；与 `Eq` 一起用于哈希集合时，相等值必须产生相同哈希。"});
     entries.push_back({"equals", "method", "Eq", "Bool", {{"other", "Self"}}, {}, {}, "判断两个同类型值是否相等。自定义实现应满足自反、对称和传递。"});
     entries.push_back({"hashCode", "method", "Hash", "Int", {}, {}, {}, "返回用于哈希容器的整数；哈希相同不代表值相等，不应当作跨版本的持久化标识。"});
+    entries.push_back({"Ord", "trait", {}, {}, {}, {}, {}, "泛型全序约束，包含 Eq。字段或载荷均可全序比较的值类型自动满足该约束。"});
+    entries.push_back({"compareTo", "method", "Ord", "Int", {{"other", "Self"}}, {}, {}, "按全序比较同类型值，返回负数、零或正数。比较结果为零时两值须相等。"});
     return entries;
 }
 

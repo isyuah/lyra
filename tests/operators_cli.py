@@ -142,6 +142,62 @@ fn main(): Unit {
 ''')
         self.runBoth('4', '8', 'receiver', '33', '14', '25')
 
+    def test_ord_derivation_in_native_and_constant_expressions(self):
+        self.main('''struct Key(val prefix: String, val id: Int)
+enum Rank { First(Key), Middle, Last(Int) }
+fn less<T: Ord>(a: T, b: T): Bool { a < b && a != b && a.compareTo(b) < 0 }
+fn scenarios(): Int {
+    val none: Int? = None
+    val some: Int? = Some(-1)
+    val ok: Result<Int,String> = Ok(40)
+    val error: Result<Int,String> = Err("a")
+    var count = 0
+    if less(Key("é", 0), Key("猫", -1)) { count += 1 }
+    if less(Key("x", -1), Key("x", 0)) { count += 1 }
+    if less(Rank.First(Key("z", 0)), Rank.Middle) { count += 1 }
+    if less(Rank.Last(-1), Rank.Last(0)) { count += 1 }
+    if less(none, some) && less(ok, error) { count += 1 }
+    if less(FrozenList([5]), FrozenList([5, 1])) && less(FrozenList([5, 8]), FrozenList([6])) { count += 1 }
+    if less(1..<5, 1..5) && less('a', '猫') && less(b"\\x00", b"\\xFF") { count += 1 }
+    count
+}
+const built: Int = scenarios()
+fn main(): Unit {
+    print(built)
+    print(scenarios())
+    print(3.compareTo(2))
+    print(false < true)
+    print({} >= {})
+}
+''')
+        self.runBoth('7', '7', '1', 'true', 'true')
+
+    def test_ord_override_and_ieee_float_comparisons(self):
+        self.main('''struct Descending(val value: Int) {
+    fn compareTo(other: Self): Int { print("compare"); other.value - value }
+}
+class Key(val id: Int) {
+    fn compareTo(other: Self): Int { id.compareTo(other.id) }
+}
+fn main(): Unit {
+    print(Descending(2) < Descending(1))
+    print(Descending(1) <= Descending(1))
+    print(Descending(1) > Descending(2))
+    print(Descending(1) >= Descending(2))
+    print(Key(0) < Key(1))
+    val zero = 0.0
+    val nan = zero / zero
+    print(nan < zero || nan <= zero || nan > zero || nan >= zero)
+}
+''')
+        self.runBoth('compare', 'true', 'compare', 'true', 'compare', 'true', 'compare', 'true', 'true', 'false')
+        self.main('fn less<T: Ord>(a: T, b: T): Bool { a < b }\nfn main(): Unit { print(less(1.0, 2.0)) }')
+        self.reject('LYG0005', 2)
+        self.main('''struct Key(val id: Int) { fn equals(other: Self): Bool { true } }
+fn main(): Unit { print(Key(1) < Key(2)) }
+''')
+        self.assertIn('compareTo', self.reject('LYT0006', 2))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -49,10 +49,10 @@ enum class Callee { Function, Constructor, Variant, Print, Collect, Sum, SumPres
     TaskCheckCancellation, AwaitOutcome, Exception, Indirect, ToReal, ToIntegerChecked, NumericAbs, NumericMin, NumericMax, NumericClamp,
     IsFinite, IsNaN, IsInfinite, ToString, ToBytes, DecodeUtf8, Dynamic,
     BusinessError, ErrorSuppress, FailureInfo, LocalKey, LocalGet, WithLocal, ExtensionProperty, BoundMethod, ReflectTypeName,
-    ReflectFieldCount, ReflectFieldName, ReflectField, Size, ValueEqual, ValueHash, ChannelCreate, ChannelIterator, ChannelSend,
+    ReflectFieldCount, ReflectFieldName, ReflectField, Size, ValueEqual, ValueHash, ValueCompare, ChannelCreate, ChannelIterator, ChannelSend,
     ChannelReceive, ChannelTrySend, ChannelTryReceive, ChannelClose, Sleep, PtrAllocate, PtrNull, PtrIsNull, PtrFree, PtrOffset, PtrRead, PtrWrite, CallbackRegister,
     CallbackContext, CallbackFunction, CallbackClose, CallbackTakeError };
-enum class ValueOperation { Equal, Hash };
+enum class ValueOperation { Equal, Hash, Compare };
 struct PatternSlot { std::size_t local; };
 struct PatternListRest { std::size_t local; };
 struct PatternConstant { ConstantUse target; Type type; };

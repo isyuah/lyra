@@ -5,6 +5,7 @@
 #include <lyra/utf8.hpp>
 #include <lyra/value_hash.hpp>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -98,6 +99,13 @@ const void* lyraStringJoin(std::size_t count, const void* const* parts) {
 std::uint8_t lyraStringEqual(const void* left, const void* right) {
     auto count = lyraStringLength(left);
     return count == lyraStringLength(right) && std::memcmp(lyraStringBytes(left), lyraStringBytes(right), count) == 0;
+}
+
+std::int64_t lyraStringCompare(const void* left, const void* right) {
+    auto first = lyraStringLength(left), second = lyraStringLength(right);
+    auto prefix = std::memcmp(lyraStringBytes(left), lyraStringBytes(right), std::min(first, second));
+    if (prefix != 0) return prefix < 0 ? -1 : 1;
+    return first < second ? -1 : first > second ? 1 : 0;
 }
 
 std::uint64_t lyraStringHash(const void* value) {

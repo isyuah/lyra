@@ -69,6 +69,7 @@ enum class Op { Set, AddSet, SubSet, MulSet, DivSet, RemSet, BitAndSet, BitXorSe
 constexpr bool assignment(Op op) { return op <= Op::ShrSet; }
 constexpr bool bitwise(Op op) { return op >= Op::BitAnd && op <= Op::Shr; }
 constexpr bool shift(Op op) { return op == Op::Shl || op == Op::Shr; }
+constexpr bool ordering(Op op) { return op >= Op::Lt && op <= Op::Ge; }
 constexpr Op compoundOperator(Op op) {
     return static_cast<Op>(static_cast<int>(Op::Add) + static_cast<int>(op) - static_cast<int>(Op::AddSet));
 }
