@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cinttypes>
 #include <mutex>
@@ -29,6 +30,17 @@ constexpr size_t stressBudgetBytes = 4096, stressBatchBytes = stressBudgetBytes 
 bool enabled(const char* setting) {
     auto* value = std::getenv(setting);
     return value && std::string_view(value) == "1";
+}
+
+size_t markThreads() {
+    auto* value = std::getenv("LYRA_GC_MARK_THREADS");
+    if (!value) return 1;
+    std::string_view setting(value);
+    size_t threads;
+    const auto [end, error] = std::from_chars(setting.data(), setting.data() + setting.size(), threads);
+    if (error != std::errc{} || end != setting.data() + setting.size() || !threads || threads > 64)
+        reject("LYRA_GC_MARK_THREADS must be an integer from 1 to 64", "runtime");
+    return threads;
 }
 
 size_t processHeapTarget() {
@@ -111,7 +123,7 @@ struct Profile {
 };
 
 struct World {
-    PreciseHeap heap;
+    PreciseHeap heap{markThreads()};
     std::mutex mutex;
     std::condition_variable changed;
     std::vector<Mutator*> mutators;

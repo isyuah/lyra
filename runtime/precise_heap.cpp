@@ -2,9 +2,13 @@
 #include "gc_trace.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
+#include <condition_variable>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -121,12 +125,13 @@ struct PreciseHeap::State {
     std::vector<Span::Word*> checked;
     size_t reserved{}, footprint{};
 
-    Span*& recentSpan(uintptr_t block) { return recent[(block / granularity) % recent.size()]; }
+    using SpanCache = decltype(recent);
+    static Span*& recentSpan(SpanCache& cache, uintptr_t block) { return cache[(block / granularity) % cache.size()]; }
 
-    Object find(const void* address) {
+    Object find(const void* address, SpanCache& cache) const {
         auto raw = reinterpret_cast<uintptr_t>(address);
         auto block = blockOf(raw);
-        auto& span = recentSpan(block);
+        auto& span = recentSpan(cache, block);
         if (!span || raw - span->base() >= span->bytes) {
             auto found = ownership.find(block);
             if (found == ownership.end()) return {};
@@ -137,6 +142,8 @@ struct PreciseHeap::State {
         Object object{span, index};
         return object.word().used & object.bit() ? object : Object{};
     }
+
+    Object find(const void* address) { return find(address, recent); }
 
     Object base(const void* address, const char* from) {
         auto object = find(address);
@@ -189,7 +196,7 @@ struct PreciseHeap::State {
         for (size_t offset = 0; offset < span.bytes; offset += granularity) {
             auto block = span.base() + offset;
             ownership.erase(block);
-            auto& cached = recentSpan(block);
+            auto& cached = recentSpan(recent, block);
             if (cached == &span) cached = nullptr;
         }
         reserved -= span.bytes;
@@ -294,6 +301,141 @@ struct PreciseHeap::State {
         }
     };
 
+    struct ParallelMark {
+        struct Job {
+            std::vector<Object> work, next, remembered;
+            SpanCache cache{};
+        };
+
+        State& heap;
+        std::vector<Job> jobs;
+        std::vector<std::thread> helpers;
+        std::atomic<size_t> cursor{};
+        std::mutex mutex;
+        std::condition_variable workReady, workDone;
+        size_t phase{}, finished{};
+        bool stopping = false;
+
+        ParallelMark(State& heap, size_t threads) : heap(heap), jobs(threads) {}
+
+        ~ParallelMark() {
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+            }
+            workReady.notify_all();
+            for (auto& thread : helpers) thread.join();
+        }
+
+        void start() {
+            if (!helpers.empty()) return;
+            helpers.reserve(jobs.size() - 1);
+            for (size_t worker = 1; worker < jobs.size(); ++worker) helpers.emplace_back([this, worker] {
+                std::unique_lock lock(mutex);
+                size_t seen = 0;
+                while (true) {
+                    workReady.wait(lock, [&] { return stopping || phase != seen; });
+                    if (stopping) return;
+                    seen = phase;
+                    lock.unlock();
+                    scan(jobs[worker]);
+                    lock.lock();
+                    if (++finished == helpers.size()) workDone.notify_one();
+                }
+            });
+        }
+
+        bool push(Job& job, const void* address, const char* from) {
+            if (!address) return false;
+            auto object = heap.find(address, job.cache);
+            if (!object.span) {
+                if (std::as_const(heap.statics).contains(address)) return false;
+                gc::reject("unregistered object layout", from);
+            }
+            if (object.address() != address) gc::reject("unregistered object layout", from);
+            const auto bit = object.bit();
+            auto marked = std::atomic_ref(object.word().marked);
+            if (!(marked.load(std::memory_order_relaxed) & bit) && !(marked.fetch_or(bit, std::memory_order_relaxed) & bit) &&
+                traces(object.layout())) job.next.push_back(object);
+            return object.young();
+        }
+
+        void reset() {
+            for (auto& job : jobs) job.cache.fill(nullptr);
+        }
+
+        void roots(std::span<const void* const> roots) {
+            auto& main = jobs.front();
+            for (auto* root : roots) push(main, root, "heap root");
+            for (auto* object : heap.finalizing) push(main, object, "pending finalizer");
+            for (const auto& [address, layout] : heap.statics) if (traces(*layout))
+                gc::traceObject(address, layout, 1, [&](const void* child, const char* from) { push(main, child, from); });
+        }
+
+        void scan(Job& job) {
+            constexpr size_t batch = 32;
+            while (true) {
+                size_t begin = cursor.fetch_add(batch, std::memory_order_relaxed);
+                size_t remaining = batch;
+                for (const auto& source : jobs) {
+                    if (begin >= source.work.size()) { begin -= source.work.size(); continue; }
+                    auto count = std::min(remaining, source.work.size() - begin);
+                    for (const auto& object : std::span(source.work).subspan(begin, count)) {
+                        bool keepsYoung = false;
+                        gc::traceObject(object.address(), &object.layout(), object.span->count(object.index),
+                            [&](const void* child, const char* from) { keepsYoung |= push(job, child, from); });
+                        if (keepsYoung && !object.young()) job.remembered.push_back(object);
+                    }
+                    remaining -= count;
+                    if (!remaining) break;
+                    begin = 0;
+                }
+                if (remaining == batch) return;
+            }
+        }
+
+        void drain() {
+            for (;;) {
+                size_t ready = 0;
+                for (auto& job : jobs) {
+                    job.work.clear();
+                    job.work.swap(job.next);
+                    ready += job.work.size();
+                }
+                if (!ready) break;
+                cursor.store(0, std::memory_order_relaxed);
+                if (ready < 256) scan(jobs.front());
+                else {
+                    start();
+                    {
+                        std::lock_guard lock(mutex);
+                        finished = 0;
+                        ++phase;
+                    }
+                    workReady.notify_all();
+                    scan(jobs.front());
+                    std::unique_lock lock(mutex);
+                    workDone.wait(lock, [&] { return finished == helpers.size(); });
+                }
+            }
+            for (auto& job : jobs) {
+                for (auto object : job.remembered) heap.remember(object, true);
+                job.remembered.clear();
+            }
+        }
+    };
+
+    std::unique_ptr<ParallelMark> parallel;
+
+    void clearRemembered() {
+        for (auto* span : remembered) {
+            eachBit(span->rememberedWords, [&](size_t index, uint64_t) { span->words[index].remembered = 0; });
+            span->rememberedWords = 0;
+            span->listedRemembered = false;
+        }
+        remembered.clear();
+    }
+
     void sweep(Span& span, bool onlyYoung, bool profile, Cycle& cycle) {
         bool wasFull = span.used == span.slots.size();
         for (size_t block = 0; block < span.words.size(); ++block) {
@@ -348,7 +490,9 @@ void* PreciseHeap::Cache::take(const Request& request) {
     return batch.span->initialize(index, request);
 }
 
-PreciseHeap::PreciseHeap() : state(std::make_unique<State>()) {}
+PreciseHeap::PreciseHeap(size_t markThreads) : state(std::make_unique<State>()) {
+    if (markThreads > 1) state->parallel = std::make_unique<State::ParallelMark>(*state, markThreads);
+}
 PreciseHeap::~PreciseHeap() = default;
 
 void* PreciseHeap::allocate(const LyraGcLayout& layout, size_t count) { return allocate({layout, count}, nullptr, 0).object; }
@@ -422,22 +566,34 @@ void PreciseHeap::finishFinalizer(void* object) {
 
 PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* const> roots, bool verifyYoung, bool profile) {
     bool onlyYoung = kind == Collection::Young;
-    State::Marking mark{*state, onlyYoung};
-    mark.roots(roots);
-    if (onlyYoung) mark.scanRemembered();
-    mark.drain();
-
     Cycle cycle;
-    std::erase_if(state->finalizers, [&](const auto& entry) {
-        const auto& [object, call] = entry;
-        auto slot = state->base(object, "finalizer registration");
-        if ((onlyYoung && !slot.young()) || (slot.word().marked & slot.bit())) return false;
-        cycle.finalizers.push_back({object, call});
-        state->finalizing.insert(object);
-        mark.push(object, "new finalizer");
-        return true;
-    });
-    mark.drain();
+    auto finalizers = [&](const auto& mark) {
+        std::erase_if(state->finalizers, [&](const auto& entry) {
+            const auto& [object, call] = entry;
+            auto slot = state->base(object, "finalizer registration");
+            if ((onlyYoung && !slot.young()) || (slot.word().marked & slot.bit())) return false;
+            cycle.finalizers.push_back({object, call});
+            state->finalizing.insert(object);
+            mark(object);
+            return true;
+        });
+    };
+    if (!onlyYoung && state->parallel) {
+        auto& mark = *state->parallel;
+        state->clearRemembered();
+        mark.reset();
+        mark.roots(roots);
+        mark.drain();
+        finalizers([&](const void* root) { mark.push(mark.jobs.front(), root, "new finalizer"); });
+        mark.drain();
+    } else {
+        State::Marking mark{*state, onlyYoung};
+        mark.roots(roots);
+        if (onlyYoung) mark.scanRemembered();
+        mark.drain();
+        finalizers([&](const void* root) { mark.push(root, "new finalizer"); });
+        mark.drain();
+    }
     if (onlyYoung && verifyYoung) {
         State::Marking verify{*state, false, true};
         verify.roots(roots);

@@ -104,8 +104,9 @@ void finalizer(void* object, void*) {
     ++finalizerCalls;
 }
 
-void finalizerRunsOnceAndCanResurrect() {
-    PreciseHeap heap;
+void finalizerRunsOnceAndCanResurrect(size_t markThreads) {
+    finalizerCalls = 0;
+    PreciseHeap heap(markThreads);
     auto* owner = static_cast<Node*>(heap.allocate(nodeLayout));
     owner->child = static_cast<Node*>(heap.allocate(nodeLayout));
     owner->child->number = 99;
@@ -125,6 +126,35 @@ void finalizerRunsOnceAndCanResurrect() {
         "finished finalizer was repeated or retained dead objects");
 }
 
+void parallelFullCollectionPreservesSharedGraphsAndYoungEdges() {
+    PreciseHeap heap(4);
+    constexpr size_t count = 2048;
+    auto* nodes = static_cast<Node*>(heap.allocate(nodeLayout, count));
+    const void* roots[]{nodes};
+    heap.collect(Young, roots, true);
+    heap.collect(Young, roots, true);
+
+    auto* shared = static_cast<Node*>(heap.allocate(nodeLayout));
+    shared->child = shared;
+    shared->number = 42;
+    for (size_t index = 0; index < count; ++index) {
+        auto* parent = static_cast<Node*>(heap.allocate(nodeLayout));
+        parent->number = index;
+        parent->child = shared;
+        nodes[index].child = parent;
+    }
+    heap.allocate(nodeLayout);
+    check(heap.collect(Full, roots).reclaimedBytes == sizeof(Node), "parallel mark lost reachable data or kept a dead object");
+    check(heap.collect(Full, roots).reclaimedBytes == 0, "repeated parallel mark lost the graph");
+    heap.allocate(nodeLayout);
+    check(heap.collect(Young, roots, true).reclaimedBytes == sizeof(Node),
+        "parallel mark did not restore the old-to-young set");
+    check(nodes[0].child->child->number == 42 && nodes[count - 1].child->number == count - 1,
+        "parallel mark changed reachable payloads");
+    check(heap.collect(Full, {}).reclaimedBytes == (2 * count + 1) * sizeof(Node),
+        "parallel mark retained an unreachable graph");
+}
+
 }
 
 int main() {
@@ -132,5 +162,7 @@ int main() {
     promotionAndInteriorWritesKeepYoungObjects();
     largeObjectsStartTenured();
     asyncLayoutFollowsOnlyCurrentState();
-    finalizerRunsOnceAndCanResurrect();
+    finalizerRunsOnceAndCanResurrect(1);
+    finalizerRunsOnceAndCanResurrect(4);
+    parallelFullCollectionPreservesSharedGraphsAndYoungEdges();
 }

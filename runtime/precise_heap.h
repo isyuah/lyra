@@ -58,7 +58,7 @@ public:
         std::vector<Finalizer> finalizers;
     };
 
-    PreciseHeap();
+    explicit PreciseHeap(size_t markThreads = 1);
     ~PreciseHeap();
     PreciseHeap(const PreciseHeap&) = delete;
     PreciseHeap& operator=(const PreciseHeap&) = delete;
