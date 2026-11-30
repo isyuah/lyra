@@ -198,6 +198,56 @@ fn main(): Unit { print(Key(1) < Key(2)) }
 ''')
         self.assertIn('compareTo', self.reject('LYT0006', 2))
 
+    def test_trait_operator_binds_the_required_signature(self):
+        self.main('''trait Addable { fn operator +(rhs: Self): Self }
+fn sum<T: Addable>(left: T, right: T): T { left + right }
+fn forward<T: Addable>(left: T, right: T): T { sum(left, right) }
+struct Count(val n: Int) {
+    fn operator +(rhs: Self): String { "different result" }
+}
+operator +<T>(left: Pair<T>, rhs: Pair<T>): Pair<T> { Pair(rhs.value) }
+struct Pair<T>(val value: T)
+operator +(left: Count, rhs: Count): Count { Count(left.n + rhs.n) }
+const result: Int = sum(Count(1), Count(9)).n
+fn main(): Unit {
+    print(result)
+    print(forward(15, 8))
+    print(sum(Pair(3), Pair(9)).value)
+}
+''')
+        self.runBoth('10', '23', '9')
+
+    def test_trait_operator_defaults_and_other_operator_forms(self):
+        self.main('''trait Defaults { fn operator ~( ): Int { 42 } }
+trait ReadWrite {
+    fn operator [](offset: Int): Int
+    fn operator []=(offset: Int, value: Int): Unit
+    fn operator ()(amount: Int): Int
+}
+fn invert<T: Defaults>(item: T): Int { ~item }
+fn update<T: ReadWrite>(item: T): Int { item[0] += 5; item(amount: 2) }
+class Table(var n: Int) {
+    fn operator [](offset: Int): Int { n }
+    fn operator []=(offset: Int, value: Int): Unit { this.n = value }
+    fn operator ()(amount: Int): Int { n * amount }
+}
+fn main(): Unit {
+    print(invert(Table(3)))
+    print(update(Table(7)))
+}
+''')
+        self.runBoth('42', '24')
+
+    def test_trait_operator_diagnostics(self):
+        cases = (
+            ('fn missing<T>(left: T, right: T): T { left + right }\nfn main(): Unit {}', 'LYT0001'),
+            ('trait Add { fn operator +(rhs: Self): Self }\nfn apply<T: Add>(item: T): T { item + item }\nfn main(): Unit { val _ = apply(true) }', 'LYG0005'),
+            ('trait Read { fn operator [](index: Int): Int }\nfn deny(value: dyn Read): Unit {}\nfn main(): Unit {}', 'LYG0007'),
+        )
+        for source, code in cases:
+            self.main(source)
+            self.reject(code)
+
 
 if __name__ == '__main__':
     unittest.main()

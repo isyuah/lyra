@@ -849,7 +849,10 @@ private:
                 bool asynchronous = is("async");
                 if (asynchronous) consume();
                 require("fn");
-                auto name = identifier();
+                bool isOperator = is("operator");
+                if (isOperator) consume();
+                auto name = isOperator ? operatorSymbol() : identifier();
+                if (isOperator && asynchronous) throw at(source, name.span, "LYP0001", "运算符需要同步实现");
                 name.documentation = documentation;
                 std::vector<Identifier> generics;
                 std::vector<Bound> bounds;
@@ -866,9 +869,11 @@ private:
                     consume();
                 }
                 require(")"); require(":");
+                auto operation = isOperator ? std::optional(declaredOperator(name, parameters, true, true)) : std::nullopt;
                 auto result = type();
                 auto end = result.span.end;
                 TraitMethod method{std::move(name), std::move(parameters), std::move(result), asynchronous, {begin, end}, std::move(generics), std::move(bounds)};
+                method.operation = operation;
                 if (is("{")) {
                     if (completingBlock()) {
                         for (const auto& parameter : method.parameters) completion->add(parameter.name, EditorKind::Parameter);

@@ -2,6 +2,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -156,6 +157,7 @@ struct TraitMethod {
     std::vector<Identifier> typeParameters{};
     std::vector<Bound> bounds{};
     std::optional<Identifier> defaultFunction{};
+    std::optional<Operator> operation{};
 };
 struct Trait { std::size_t file; Identifier name; std::vector<TraitMethod> methods; bool isPublic; std::vector<Identifier> associated{}; Span span{}; };
 enum class ConstKind { None, Value, Function };
@@ -184,6 +186,8 @@ struct Function {
     bool incompleteBody{};
     std::optional<Identifier> traitOwner{};
     std::optional<Operator> operation{};
+    std::map<ExprId, std::pair<std::string, std::vector<std::string>>> operatorBounds{};
+    bool builtinOperatorBody{};
 };
 
 struct FieldDefault { std::size_t function; bool emptyOption; };

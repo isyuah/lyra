@@ -499,7 +499,7 @@ bool traitUsesSelf(const Trait& trait) {
         return contains(contains, typeForm(annotation.text));
     };
     return std::ranges::any_of(trait.methods, [&](const auto& method) {
-        return usesSelf(method.result) || std::ranges::any_of(method.parameters, [&](const auto& parameter) { return usesSelf(parameter.type); }) ||
+        return method.operation || usesSelf(method.result) || std::ranges::any_of(method.parameters, [&](const auto& parameter) { return usesSelf(parameter.type); }) ||
             std::ranges::any_of(method.bounds, [&](const Bound& bound) {
                 return std::ranges::any_of(bound.bindings, [&](const AssociatedBinding& binding) { return usesSelf(binding.type); });
             });
@@ -521,6 +521,7 @@ struct Symbols {
     std::vector<DirectConversion> conversions{};
     std::map<std::pair<std::string, Operator>, std::vector<std::size_t>> moduleOperators{};
     std::set<Operator> operators{};
+    std::map<std::tuple<Operator, Type, std::vector<Type>>, std::size_t> builtinOperators{};
     StructuralContracts contracts{};
     std::map<std::pair<std::string, std::string>, std::vector<Type>> methodVariables{};
     Names traitNames{};
@@ -647,6 +648,7 @@ struct Symbols {
             if (types.committed) return;
             auto& module = symbols.module;
             std::erase_if(symbols.builtinImplementations, [&](const auto& entry) { return entry.second >= functions; });
+            std::erase_if(symbols.builtinOperators, [&](const auto& entry) { return entry.second >= functions; });
             if (module.functions.size() != functions) {
                 std::erase_if(symbols.specializations, [&](const auto& entry) { return entry.second >= functions; });
                 for (auto& aggregate : module.aggregates)
@@ -1252,6 +1254,138 @@ struct Symbols {
             requirementTypes(owner, provided, use, site, arguments), requirementTypes(owner, required, use, site, arguments));
     }
 
+    std::optional<Type> builtinOperatorResult(Operator operation, Type owner, std::span<const Type> parameters) const {
+        if (operation == Operator::Invoke) {
+            if (owner.kind != Type::Closure) return {};
+            const auto& shape = module.signatures[owner.id];
+            if (std::ranges::equal(shape.parameters, parameters)) return shape.result;
+            return {};
+        }
+        if (operation == Operator::Negate) return owner.kind == Type::Int || owner.kind == Type::Real ? std::optional(owner) : std::nullopt;
+        if (operation == Operator::Not) return owner == Type::Bool ? std::optional(owner) : std::nullopt;
+        if (operation == Operator::Complement) return integerType(owner) ? std::optional(owner) : std::nullopt;
+        auto right = parameters.front();
+        if (operation == Operator::Index || operation == Operator::IndexSet) {
+            if (right != Type::Int) return {};
+            if (operation == Operator::IndexSet)
+                return owner.kind == Type::List && module.listElements[owner.id] == parameters[1] ? std::optional(Type{Type::Unit}) : std::nullopt;
+            if (owner.kind == Type::List || owner.kind == Type::FrozenList) return module.listElements[owner.id];
+            if (owner == Type::String) return Type::Char;
+            if (owner == Type::Bytes) return number(Type::UInt, 8);
+            return {};
+        }
+        if (operation == Operator::ClosedRange || operation == Operator::OpenRange)
+            return losslessNumber(owner, Type::Int) && losslessNumber(right, Type::Int) ? std::optional(Type{Type::IntRange}) : std::nullopt;
+        if (operation == Operator::ShiftLeft || operation == Operator::ShiftRight)
+            return integerType(owner) && integerType(right) ? std::optional(owner) : std::nullopt;
+        if (operation == Operator::Add && owner == right && (owner == Type::String || owner == Type::Bytes)) return owner;
+        if (operation <= Operator::Remainder && owner.kind == Type::Real && right.kind == Type::Real)
+            return number(Type::Real, std::max(numberWidth(owner), numberWidth(right)));
+        return commonInteger(owner, right);
+    }
+
+    std::size_t builtinOperatorTarget(Operator operation, Type owner, const RequiredMethod& shape, std::size_t file, Span site) {
+        editorBodyEffect = true;
+        auto [entry, inserted] = builtinOperators.try_emplace({operation, owner, shape.parameters}, module.functions.size());
+        if (!inserted) return entry->second;
+        std::vector<Parameter> parameters;
+        std::vector<Expr> expressions;
+        auto append = [&](auto node) {
+            auto id = expressions.size();
+            expressions.push_back({site, std::move(node)});
+            return id;
+        };
+        auto addParameter = [&](Type type) {
+            Identifier name{"$operand" + std::to_string(parameters.size()), site};
+            parameters.push_back({name, {typeName(module, type, true), site}});
+            append(std::move(name));
+        };
+        addParameter(owner);
+        for (auto type : shape.parameters) addParameter(type);
+        ExprId body;
+        switch (operation) {
+            case Operator::Invoke: {
+                Call call{{"()", site}, {}, {}, {}, 0};
+                for (ExprId id = 1; id < expressions.size(); ++id) call.arguments.push_back({{}, id});
+                body = append(std::move(call));
+                break;
+            }
+            case Operator::Index: body = append(Index{0, 1, site}); break;
+            case Operator::IndexSet: body = append(Binary{Op::Set, site, append(Index{0, 1, site}), 2}); break;
+            case Operator::Negate: body = append(Unary{Op::Sub, site, 0}); break;
+            case Operator::Not: body = append(Unary{Op::Not, site, 0}); break;
+            case Operator::Complement: body = append(Unary{Op::Complement, site, 0}); break;
+            case Operator::ClosedRange: case Operator::OpenRange:
+                body = append(RangeValue{0, 1, operation == Operator::ClosedRange, site}); break;
+            default: body = append(Binary{static_cast<Op>(static_cast<int>(Op::Add) + static_cast<int>(operation)), site, 0, 1}); break;
+        }
+        Function syntax{file, {operatorName(operation), site}, std::move(parameters), {typeName(module, shape.result, true), site}, std::move(expressions), body};
+        syntax.builtinOperatorBody = true;
+        addConcrete(prepare(std::move(syntax)));
+        return entry->second;
+    }
+
+    struct OperatorImplementation { std::size_t candidate; std::vector<Type> types; };
+
+    std::optional<OperatorImplementation> matchOperator(Type owner, const Trait& trait, const TraitMethod& method,
+        std::span<const Type> methodTypes, const RequiredMethod& shape, const Source& use, Span site) {
+        auto concrete = std::vector<Type>{owner};
+        concrete.insert(concrete.end(), shape.parameters.begin(), shape.parameters.end());
+        std::vector<std::optional<Type>> operands{concrete.begin(), concrete.end()};
+        auto candidates = operatorCandidates(*method.operation, operands, sources[trait.file]);
+        std::vector<OperatorImplementation> matches;
+        auto contract = requirement(trait, method);
+        auto requiredTypes = requirementTypes(owner, trait, use, site, methodTypes);
+        for (auto index : candidates) {
+            const auto& callable = callables[index];
+            const auto& syntax = declaration(callable);
+            if (syntax.parameters.size() != concrete.size()) continue;
+            auto types = std::vector<Type>{};
+            if (syntax.hasReceiver) {
+                types = instanceArguments(owner);
+                auto enclosing = types.size();
+                if (syntax.typeParameters.size() != enclosing + methodTypes.size()) continue;
+                types.insert(types.end(), methodTypes.begin(), methodTypes.end());
+                if (!supportsBounds(syntax, enclosing, contract, trait.associated.size() + 1, types, requiredTypes)) continue;
+            } else if (callable.generic) {
+                std::vector<GenericArgument<Type>> actuals;
+                for (std::size_t slot = 0; slot < concrete.size(); ++slot) actuals.push_back({slot, concrete[slot], site});
+                try {
+                    types = inferGenericArguments<Type>(syntax, {{std::string(operatorSpelling(*method.operation)), site}, {}}, site,
+                        {}, actuals, shape.result, use, [&](Type type) { return typeName(module, type); },
+                        [&](Type value, const std::string& name, std::size_t slot) { return project(value, name, slot); }, commonInteger,
+                        [&](const Identifier& annotation) { return expandAliases(annotation, sources[syntax.file]); });
+                    requireBounds(syntax, types, use, site);
+                } catch (const Diagnostic&) { continue; }
+            }
+            if (resolve(syntax, syntax.result, types) != shape.result) continue;
+            bool matchesSignature = true;
+            for (std::size_t slot = 0; slot < concrete.size(); ++slot) {
+                const auto& param = syntax.parameters[slot];
+                if (param.passing != Passing::Value || param.variadic || resolve(syntax, param.type, types) != concrete[slot] ||
+                    (slot && param.name.text != shape.labels[slot - 1])) { matchesSignature = false; break; }
+            }
+            if (matchesSignature) matches.push_back({index, std::move(types)});
+        }
+        auto independent = [&](const auto& match) {
+            const auto& syntax = declaration(callables[match.candidate]);
+            return syntax.typeParameters.size() == enclosingParameters(syntax);
+        };
+        if (std::ranges::any_of(matches, independent)) std::erase_if(matches, [&](const auto& match) { return !independent(match); });
+        if (matches.size() > 1) {
+            auto name = "operator " + std::string(operatorSpelling(*method.operation));
+            auto error = at(use, site, "LYT0019", "约束的运算符实现存在歧义：" + name);
+            for (const auto& match : matches) {
+                const auto& syntax = declaration(callables[match.candidate]);
+                auto detail = signature(match.candidate, name);
+                error.message += "\n  " + detail;
+                error.notes.push_back({sources[syntax.file].userSite(syntax.name.span), std::move(detail)});
+            }
+            throw error;
+        }
+        return matches.empty() ? std::nullopt : std::optional(std::move(matches.front()));
+    }
+
     std::optional<std::size_t> matchingImplementation(Type owner, const Trait& trait, const TraitMethod& method, const Source& use, Span site) {
         const auto& arguments = traitMethodVariables(trait, method);
         auto required = requirement(trait, method);
@@ -1283,6 +1417,16 @@ struct Symbols {
 
     std::optional<std::size_t> traitTarget(Type owner, const Trait& trait, const TraitMethod& method, std::span<const Type> arguments,
         const Source& use, std::size_t file, Span site) {
+        if (method.operation) {
+            auto shape = requiredShape(owner, trait, method, use, site, arguments);
+            if (auto implementation = matchOperator(owner, trait, method, arguments, shape, use, site)) {
+                const auto& candidate = callables[implementation->candidate];
+                return candidate.generic ? instantiate(implementation->candidate, implementation->types, use, site) : candidate.target;
+            }
+            if (builtinOperatorResult(*method.operation, owner, shape.parameters) == shape.result)
+                return builtinOperatorTarget(*method.operation, owner, shape, file, site);
+            return {};
+        }
         if (arguments.empty()) if (auto builtin = builtinMember(owner, method.name.text)) {
             if (builtin->shape == requiredShape(owner, trait, method, use, site))
                 return builtinImplementation(owner, method.name.text, *builtin, file, site);
@@ -1362,6 +1506,11 @@ struct Symbols {
                 } else if (actual.kind == Type::Dyn) {
                     if (candidate(module.traits[module.dynamicTypes[actual.id].trait])) continue;
                 } else {
+                    if (method.operation) {
+                        if (matchOperator(actual, trait, method, traitMethodVariables(trait, method), expected, use, site) ||
+                            builtinOperatorResult(*method.operation, actual, expected.parameters) == expected.result || method.defaultFunction) continue;
+                        throw fail("需要精确匹配的 operator " + std::string(operatorSpelling(*method.operation)));
+                    }
                     if (method.typeParameters.empty()) if (auto builtin = builtinMember(actual, name)) {
                         if (builtin->shape == expected) continue;
                         found = std::move(builtin->shape);
@@ -3748,10 +3897,34 @@ struct Checker {
 
     std::optional<Type> overloadedOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
                                            const auto& builtin, bool exactOperands = false) {
-        if (!symbols.operators.contains(operation)) return {};
+        if (fn.syntax.builtinOperatorBody || !symbols.operators.contains(operation)) return {};
         symbols.editorBodyEffect |= !probing;
         Symbols::TypeTrial types{symbols};
         std::array typesOfOperands{probeOperatorType(*written.receiver), std::optional<Type>{}};
+        if (auto owner = typesOfOperands.front()) {
+            auto bind = [&](const Trait& trait, const TraitMethod& method, const std::vector<std::string>& alternatives) {
+                types.committed = true;
+                if (visit(*written.receiver) == Type::Never) return Type{Type::Never};
+                auto result = interfaceCall(id, written, *owner, trait, method, expected, alternatives);
+                if (exactOperands && std::ranges::any_of(written.arguments, [&](const Argument& argument) {
+                        return argumentMatch(argument.value).kind != MatchKind::Exact;
+                    })) throw at(source, written.name.span, "LYT0019", "复合赋值的 setter 必须使用与 getter 相同的索引和元素类型");
+                fn.operatorCalls.insert_or_assign(id, written);
+                return result;
+            };
+            if (auto found = fn.syntax.operatorBounds.find(id); found != fn.syntax.operatorBounds.end()) {
+                const auto& [bound, alternatives] = found->second;
+                const auto& trait = symbols.contracts.declaration(bound);
+                const auto& method = *std::ranges::find(trait.methods, operation, &TraitMethod::operation);
+                return bind(trait, method, alternatives);
+            }
+            if (auto bound = symbols.boundMember(*owner, operatorName(operation), source, written.name.span)) {
+                auto& info = fn.expressions[id];
+                info.boundTrait = bound->trait->name.text;
+                info.alternateTraits = bound->alternatives;
+                return bind(*bound->trait, *bound->method, bound->alternatives);
+            }
+        }
         auto count = 1u;
         if (!receiverOperator(operation) && !written.arguments.empty()) {
             typesOfOperands[1] = probeOperatorType(written.arguments.front().value);
@@ -4489,7 +4662,13 @@ struct Checker {
 
     Type assignIndex(ExprId id, const Binary& binary, const Index& index, const AssignmentExpressions& slots) {
         auto owner = visit(index.receiver);
-        const auto reference = owner.kind == Type::Record && module.aggregates[owner.id].syntax.reference;
+        auto reference = owner.kind == Type::List || (owner.kind == Type::Record && module.aggregates[owner.id].syntax.reference);
+        if (owner.kind == Type::Variable) {
+            const auto setter = symbols.boundMember(owner, operatorName(Operator::IndexSet), source, binary.site);
+            if (setter->shape.result != owner && setter->shape.result != Type::Unit)
+                throw at(source, binary.site, "LYT0019", "索引写入约束必须返回 Self 或 Unit");
+            reference = setter->shape.result == Type::Unit;
+        }
         CheckedAssignment plan{{}, {}, {}, *slots.setter};
         if (reference) plan.inputs.push_back({index.receiver, slots.receiver});
         else {
@@ -4543,7 +4722,9 @@ struct Checker {
         const auto& place = fn.syntax.expressions[binary.left];
         if (prepared != assignmentExpressions.end() && prepared->second.setter) {
             const auto& index = std::get<Index>(place.node);
-            if (auto owner = probeOperatorType(index.receiver); owner && symbols.operatorModule(*owner))
+            if (auto owner = probeOperatorType(index.receiver); owner && (symbols.operatorModule(*owner) ||
+                    fn.syntax.operatorBounds.contains(*prepared->second.setter) ||
+                    symbols.boundMember(*owner, operatorName(Operator::IndexSet), source, binary.site)))
                 return assignIndex(id, binary, index, prepared->second);
         }
         auto type = visit(binary.left);
@@ -4556,7 +4737,8 @@ struct Checker {
         if (prepared != assignmentExpressions.end() && prepared->second.calculation) {
             const auto& slots = prepared->second;
             auto nominal = [&](Type type) { return symbols.operatorModule(type) != nullptr; };
-            if (nominal(type) || nominal(probeOperatorType(binary.right).value_or(Type::Unit))) {
+            if (nominal(type) || type.kind == Type::Variable || fn.syntax.operatorBounds.contains(*slots.calculation) ||
+                    nominal(probeOperatorType(binary.right).value_or(Type::Unit))) {
                 fn.expressions[slots.previous].type = type;
                 auto result = visit(*slots.calculation, type);
                 fn.operatorAssignments.emplace(id, CheckedAssignment{binary.left, slots.previous, {}, *slots.calculation});
@@ -4971,6 +5153,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         const auto& source = sources[trait.file];
         if (symbols.records.contains(trait.name.text) || symbols.enums.contains(trait.name.text) || symbols.aliases.contains(trait.name.text) || symbols.exceptionTypes.contains(trait.name.text)) throw at(source, trait.name.span, "LYN0002", "类型名称已声明：" + trait.name.text);
         symbols.contracts.declare(trait, source);
+        for (const auto& method : trait.methods) if (method.operation) symbols.operators.insert(*method.operation);
         symbols.traitNames.emplace(trait.name.text, checked.traits.size());
         checked.traits.push_back(trait);
         symbols.indexBinding(trait.file, trait.name, EditorKind::Trait);
@@ -5299,11 +5482,15 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         auto& callable = symbols.callables[declaration];
         if (!callable.generic || (macro && callable.generic->pendingExpansion) || !checkedGenerics.insert(declaration).second) return;
         auto rememberContracts = [&](const CheckedFunction& fn) {
-            for (ExprId id = 0; id < callable.generic->expressions.size(); ++id) {
+            for (ExprId id = 0; id < fn.expressions.size(); ++id) {
                 if (const auto& bound = fn.expressions[id].boundTrait) {
-                    auto& call = std::get<Call>(callable.generic->expressions[id].node);
-                    call.boundTrait = bound;
-                    call.alternateTraits = fn.expressions[id].alternateTraits;
+                    if (fn.operatorCalls.contains(id)) {
+                        callable.generic->operatorBounds.insert_or_assign(id, std::pair{*bound, fn.expressions[id].alternateTraits});
+                    } else if (id < callable.generic->expressions.size()) {
+                        auto& call = std::get<Call>(callable.generic->expressions[id].node);
+                        call.boundTrait = bound;
+                        call.alternateTraits = fn.expressions[id].alternateTraits;
+                    }
                 }
             }
         };
