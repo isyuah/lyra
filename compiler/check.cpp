@@ -460,6 +460,13 @@ struct OverloadMatch {
     }
 };
 
+std::vector<const OverloadMatch*> bestOverloads(const std::vector<OverloadMatch>& matches) {
+    std::vector<const OverloadMatch*> best;
+    for (const auto& match : matches)
+        if (std::ranges::none_of(matches, [&](const auto& other) { return other.betterThan(match); })) best.push_back(&match);
+    return best;
+}
+
 Function defaultFunction(const Function& original, std::size_t slot) {
     auto syntax = original;
     const auto& parameter = original.parameters[slot];
@@ -511,6 +518,8 @@ struct Symbols {
     std::map<GenericInstanceKey, std::size_t> specializations;
     std::map<std::pair<Type, std::string>, std::size_t> builtinImplementations{};
     std::vector<DirectConversion> conversions{};
+    std::map<std::pair<std::string, Operator>, std::vector<std::size_t>> moduleOperators{};
+    std::set<Operator> operators{};
     StructuralContracts contracts{};
     std::map<std::pair<std::string, std::string>, std::vector<Type>> methodVariables{};
     Names traitNames{};
@@ -709,6 +718,54 @@ struct Symbols {
 
     const std::vector<Type>& instanceArguments(Type owner) const {
         return owner.kind == Type::Enum ? module.enums[owner.id].arguments : module.aggregates[owner.id].arguments;
+    }
+
+    const std::string* operatorModule(Type type) const {
+        if (type.kind == Type::Record) return &sources[module.aggregates[type.id].syntax.file].moduleId;
+        if (type.kind == Type::Enum) return &sources[module.enums[type.id].syntax.file].moduleId;
+        return nullptr;
+    }
+
+    void validateOperator(const Callable& callable) {
+        const auto& syntax = declaration(callable);
+        auto operation = *syntax.operation;
+        const auto& source = sources[syntax.file];
+        auto parameter = [&](std::size_t slot) { return resolve(syntax, syntax.parameters[slot].type, callable.variables); };
+        auto receiver = parameter(0);
+        if (!syntax.hasReceiver) {
+            auto owned = [&](Type type) {
+                auto module = operatorModule(type);
+                return module && *module == source.moduleId;
+            };
+            if (!owned(receiver) && (receiverOperator(operation) || syntax.parameters.size() == 1 || !owned(parameter(1))))
+                throw at(source, syntax.name.span, "LYT0019", "顶层运算符需在操作数类型定义所在的模块声明，索引和调用需定义接收者类型");
+        }
+        if (operation == Operator::IndexSet) {
+            auto result = resolve(syntax, syntax.result, callable.variables);
+            auto reference = receiver.kind == Type::Record && module.aggregates[receiver.id].syntax.reference;
+            auto expected = reference ? Type{Type::Unit} : receiver;
+            if (result != expected)
+                throw at(source, syntax.result.span, "LYT0019", "索引写入运算符必须返回 " + typeName(module, expected));
+        }
+    }
+
+    std::vector<std::size_t> operatorCandidates(Operator operation, std::span<const std::optional<Type>> operands, const Source& use) const {
+        std::vector<std::size_t> candidates;
+        if (operands.front() && operatorModule(*operands.front())) {
+            const auto& members = instanceMethods(*operands.front());
+            if (auto found = members.find(operatorName(operation)); found != members.end())
+                candidates = visibleCandidates(found->second, use);
+        }
+        std::set<std::string> modules;
+        for (auto operand : receiverOperator(operation) ? operands.first(1) : operands)
+            if (operand) if (auto module = operatorModule(*operand)) modules.insert(*module);
+        for (const auto& module : modules) {
+            if (auto found = moduleOperators.find({module, operation}); found != moduleOperators.end()) {
+                auto visible = visibleCandidates(found->second, use);
+                candidates.insert(candidates.end(), visible.begin(), visible.end());
+            }
+        }
+        return candidates;
     }
 
     std::string signature(std::size_t index, const std::string& spelling) const {
@@ -2390,7 +2447,13 @@ struct Checker {
         return symbols.list(*element);
     }
 
-    Type infer(ExprId, const Index& index, auto, bool) {
+    Type infer(ExprId id, const Index& index, std::optional<Type> expected, bool) {
+        if (auto type = overloadedOperator(id, Operator::Index, {{"[]", index.site}, {{{}, index.offset}}, index.receiver}, expected,
+                [&](Checker& checker) { return checker.builtinIndex(index); })) return *type;
+        return builtinIndex(index);
+    }
+
+    Type builtinIndex(const Index& index) {
         auto owner = visit(index.receiver);
         auto offset = visit(index.offset, Type::Int);
         if (owner == Type::Never || offset == Type::Never) return Type::Never;
@@ -3598,6 +3661,110 @@ struct Checker {
         return {MatchKind::Exact};
     }
 
+    OverloadMatch matchOverload(std::size_t index, ExprId id, const Call& call, std::optional<Type> expected,
+                                std::span<const Type> ownerTypes, bool rankReceiver = false) {
+        const auto& syntax = symbols.declaration(symbols.callables[index]);
+        if (rankReceiver && call.receiver) visit(*call.receiver);
+        declaredCall(index, id, call, expected, ownerTypes, true);
+        OverloadMatch match{index, {}, syntax.typeParameters.size() > symbols.enclosingParameters(syntax),
+            !syntax.parameters.empty() && syntax.parameters.back().variadic, fn.expressions[id].omittedDefaults.size()};
+        if (rankReceiver && call.receiver) match.arguments.push_back({MatchKind::Exact});
+        for (const auto& argument : call.arguments) match.arguments.push_back(argumentMatch(argument.value));
+        return match;
+    }
+
+    std::optional<Type> overloadedOperator(ExprId id, Operator operation, const Call& written, std::optional<Type> expected,
+                                           const auto& builtin, bool exactOperands = false) {
+        if (!symbols.operators.contains(operation)) return {};
+        symbols.editorBodyEffect |= !probing;
+        Symbols::TypeTrial types{symbols};
+        auto probeType = [&](ExprId operand) -> std::optional<Type> {
+            Symbols::TypeTrial transaction{symbols};
+            auto body = fn;
+            auto probe = trial(body);
+            try {
+                auto type = probe.visit(operand);
+                transaction.committed = true;
+                return type;
+            } catch (const Diagnostic&) { return {}; }
+        };
+        std::array typesOfOperands{probeType(*written.receiver), std::optional<Type>{}};
+        auto count = 1u;
+        if (!receiverOperator(operation) && !written.arguments.empty()) {
+            typesOfOperands[1] = probeType(written.arguments.front().value);
+            count = 2;
+        }
+        auto candidates = symbols.operatorCandidates(operation, std::span(typesOfOperands).first(count), source);
+        if (candidates.empty()) return {};
+        auto dispatch = [&](std::size_t index) {
+            auto call = written;
+            if (!symbols.declaration(symbols.callables[index]).hasReceiver) {
+                call.arguments.insert(call.arguments.begin(), Argument{{}, *call.receiver});
+                call.receiver.reset();
+            }
+            return call;
+        };
+        auto ownerTypes = [&](const Call& call) -> std::span<const Type> {
+            return call.receiver ? std::span<const Type>(symbols.instanceArguments(*typesOfOperands.front())) : std::span<const Type>{};
+        };
+        std::vector<OverloadMatch> matches;
+        for (auto index : candidates) {
+            Symbols::TypeTrial transaction{symbols};
+            auto body = fn;
+            auto probe = trial(body);
+            auto call = dispatch(index);
+            try {
+                auto match = probe.matchOverload(index, id, call, expected, ownerTypes(call), true);
+                auto exact = [](const ArgumentMatch& argument) { return argument.kind == MatchKind::Exact; };
+                if (receiverOperator(operation) && !exact(match.arguments.front())) continue;
+                if (exactOperands && !std::ranges::all_of(match.arguments, exact)) continue;
+                matches.push_back(std::move(match));
+            } catch (const Diagnostic&) {}
+        }
+        const auto builtinIndex = symbols.callables.size();
+        {
+            Symbols::TypeTrial transaction{symbols};
+            auto body = fn;
+            auto probe = trial(body);
+            try {
+                if (std::optional<Type>(builtin(probe))) {
+                    OverloadMatch match{builtinIndex, {probe.argumentMatch(*written.receiver)}, false, false, 0};
+                    for (const auto& argument : written.arguments) match.arguments.push_back(probe.argumentMatch(argument.value));
+                    matches.push_back(std::move(match));
+                }
+            } catch (const Diagnostic&) {}
+        }
+        auto name = "operator " + std::string(operatorSpelling(operation));
+        auto signature = [&](std::size_t index) {
+            if (index == builtinIndex) return name + "（内置）";
+            const auto& syntax = symbols.declaration(symbols.callables[index]);
+            return symbols.signature(index, syntax.owner ? editorSpelling(symbols.sources[syntax.file], *syntax.owner) + '.' + name : name);
+        };
+        auto best = bestOverloads(matches);
+        if (best.size() != 1) {
+            auto error = at(source, written.name.span, "LYT0019", best.empty() ? "没有适用的运算符重载：" + name : "运算符重载存在歧义：" + name);
+            auto note = [&](auto index) {
+                auto text = signature(index);
+                error.message += "\n  " + text;
+                if (index != builtinIndex) {
+                    const auto& syntax = symbols.declaration(symbols.callables[index]);
+                    error.notes.push_back({symbols.sources[syntax.file].userSite(syntax.name.span), std::move(text)});
+                }
+            };
+            if (best.empty()) for (auto index : candidates) note(index);
+            else for (auto match : best) note(match->declaration);
+            throw error;
+        }
+        auto selected = best.front()->declaration;
+        if (selected == builtinIndex) return {};
+        types.committed = true;
+        auto call = dispatch(selected);
+        if (call.receiver) visit(*call.receiver);
+        auto result = declaredCall(selected, id, call, expected, ownerTypes(call));
+        fn.operatorCalls.insert_or_assign(id, std::move(call));
+        return result;
+    }
+
     std::size_t selectOverloadWith(ExprId id, const Call& call, std::optional<Type> expected, std::span<const std::size_t> candidates, const auto& ownerTypes) {
         if (auto cursor = editorArgument(call)) {
             for (auto declaration : candidates)
@@ -3609,18 +3776,11 @@ struct Checker {
         std::vector<OverloadMatch> matches;
         std::vector<std::pair<std::size_t, std::string>> rejected;
         for (auto index : candidates) {
-            const auto& item = symbols.callables[index];
-            const auto& syntax = symbols.declaration(item);
             Symbols::TypeTrial transaction{symbols};
             auto body = fn;
             auto checker = trial(body);
             try {
-                const auto& trialCall = std::get<Call>(body.syntax.expressions[id].node);
-                checker.declaredCall(index, id, trialCall, expected, ownerTypes(index), true);
-                OverloadMatch match{index, {}, syntax.typeParameters.size() > symbols.enclosingParameters(syntax), !syntax.parameters.empty() && syntax.parameters.back().variadic,
-                    body.expressions[id].omittedDefaults.size()};
-                for (const auto& argument : trialCall.arguments) match.arguments.push_back(checker.argumentMatch(argument.value));
-                matches.push_back(std::move(match));
+                matches.push_back(checker.matchOverload(index, id, call, expected, ownerTypes(index)));
             } catch (const Diagnostic& error) {
                 rejected.emplace_back(index, error.message);
             }
@@ -3630,8 +3790,7 @@ struct Checker {
             for (const auto& [index, reason] : rejected) error.message += "\n  " + symbols.signature(index, call.name.text) + "：" + reason;
             throw error;
         }
-        std::vector<const OverloadMatch*> best;
-        for (const auto& match : matches) if (std::ranges::none_of(matches, [&](const auto& other) { return other.betterThan(match); })) best.push_back(&match);
+        auto best = bestOverloads(matches);
         if (best.size() == 1) return best.front()->declaration;
         auto error = at(source, site, "LYT0019", "调用存在重载歧义：" + call.name.text);
         for (const auto* match : best) {
@@ -4179,7 +4338,14 @@ struct Checker {
         return false;
     }
 
-    Type infer(ExprId, const Unary& unary, std::optional<Type> expected, bool) {
+    Type infer(ExprId id, const Unary& unary, std::optional<Type> expected, bool) {
+        auto operation = unary.op == Op::Not ? Operator::Not : unary.op == Op::Complement ? Operator::Complement : Operator::Negate;
+        if (auto type = overloadedOperator(id, operation, {{std::string(operatorSpelling(operation)), unary.site}, {}, unary.operand}, expected,
+                [&](Checker& checker) { return checker.builtinUnary(unary, expected); })) return *type;
+        return builtinUnary(unary, expected);
+    }
+
+    Type builtinUnary(const Unary& unary, std::optional<Type> expected) {
         if (unary.op == Op::Not) return visit(unary.operand, Type::Bool);
         auto hint = numericHint(expected);
         auto type = inspect(unary.operand, unary.op == Op::Complement && hint && !integerType(*hint) ? std::nullopt : hint);
@@ -4198,13 +4364,29 @@ struct Checker {
         return count;
     }
 
-    Type infer(ExprId, const RangeValue& range, auto, bool) {
+    Type infer(ExprId id, const RangeValue& range, std::optional<Type> expected, bool) {
+        auto operation = range.inclusive ? Operator::ClosedRange : Operator::OpenRange;
+        if (auto type = overloadedOperator(id, operation, {{std::string(operatorSpelling(operation)), range.site}, {{{}, range.end}}, range.start}, expected,
+                [&](Checker& checker) { return checker.builtinRange(range); })) return *type;
+        return builtinRange(range);
+    }
+
+    Type builtinRange(const RangeValue& range) {
         auto start = visit(range.start, Type::Int);
         auto end = visit(range.end, Type::Int);
         return start == Type::Never || end == Type::Never ? Type{Type::Never} : Type{Type::IntRange};
     }
 
-    Type infer(ExprId, const Binary& binary, std::optional<Type> expected, bool) {
+    Type infer(ExprId id, const Binary& binary, std::optional<Type> expected, bool) {
+        if (binary.op >= Op::Add && binary.op <= Op::Shr) {
+            auto operation = binaryOperator(binary.op);
+            if (auto type = overloadedOperator(id, operation, {{std::string(operatorSpelling(operation)), binary.site}, {{{}, binary.right}}, binary.left}, expected,
+                    [&](Checker& checker) { return checker.builtinBinary(binary, expected); })) return *type;
+        }
+        return builtinBinary(binary, expected);
+    }
+
+    Type builtinBinary(const Binary& binary, std::optional<Type> expected) {
         if (assignment(binary.op)) {
             const auto& place = fn.syntax.expressions[binary.left];
             auto type = visit(binary.left);
@@ -4783,6 +4965,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         auto enumOwner = function.owner ? symbols.enums.find(function.owner->text) : symbols.enums.end();
         auto owner = function.owner && enumOwner == symbols.enums.end() ? std::optional(symbols.records.at(function.owner->text)) : std::nullopt;
         auto group = function.extensionGroup ? std::optional(symbols.extensions.at(function.extensionGroup->text)) : std::nullopt;
+        if (function.operation) symbols.operators.insert(*function.operation);
         if (function.initializer) {
             if (symbols.initializers[*owner]) throw at(source, function.name.span, "LYN0002", "class 只允许一个 init");
             symbols.initializers[*owner] = symbols.callables.size();
@@ -4804,6 +4987,8 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
                 throw at(source, function.name.span, "LYN0002", "实例成员名已声明：" + name);
             if (function.property) symbols.properties[*owner].emplace(name, symbols.callables.size());
             else addOverload(names[name], function, source);
+        } else if (function.operation) {
+            addOverload(symbols.moduleOperators[{source.moduleId, *function.operation}], function, source);
         } else {
             const auto& name = function.name.text;
             if (symbols.records.contains(name) || symbols.enums.contains(name) || symbols.aliases.contains(name) || symbols.exceptionTypes.contains(name) || name == "print" || name == "gcCollect")
@@ -4838,6 +5023,8 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         symbols.callables.push_back({checked.functions.size(), {}, {}});
         symbols.addConcrete(std::move(concrete));
     }
+    for (const auto& callable : symbols.callables)
+        if (symbols.declaration(callable).operation) symbols.validateOperator(callable);
     for (std::size_t index = 0; index < checked.functions.size(); ++index) if (checked.functions[index].syntax.conversion) registerConversion(symbols.conversions, checked, sources, index);
     symbols.boundsReady = true;
     symbols.validateNominalBounds();
@@ -4919,7 +5106,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         const auto& syntax = symbols.declaration(callable);
         if (!callable.generic) symbols.indexSignature(checked.functions[callable.target]);
         const auto& source = sources[syntax.file];
-        auto name = editorSpelling(source, syntax.name);
+            auto name = editorSpelling(source, syntax.name);
         auto separator = syntax.name.text.rfind("::");
         if (syntax.name.text.find('$', separator == std::string::npos ? 0 : separator + 2) != std::string::npos ||
             syntax.conversion || syntax.initializer || name == "_") continue;

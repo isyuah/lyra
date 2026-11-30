@@ -38,6 +38,8 @@ struct Flow {
     }
 
     bool eval(ExprId id, State& state, bool restricted = false) const {
+        if (auto operation = fn.operatorCalls.find(id); operation != fn.operatorCalls.end())
+            return walk(id, operation->second, state, restricted) && fn.expressions[id].type != Type::Never;
         const auto& expression = fn.syntax.expressions[id];
         return std::visit([&](const auto& node) { return walk(id, node, state, restricted); }, expression.node) && fn.expressions[id].type != Type::Never;
     }

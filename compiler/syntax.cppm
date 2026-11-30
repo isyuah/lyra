@@ -70,9 +70,25 @@ constexpr bool shift(Op op) { return op == Op::Shl || op == Op::Shr; }
 constexpr Op compoundOperator(Op op) {
     return static_cast<Op>(static_cast<int>(Op::Add) + static_cast<int>(op) - static_cast<int>(Op::AddSet));
 }
+enum class Operator {
+    Add, Subtract, Multiply, Divide, Remainder, BitAnd, BitXor, BitOr, ShiftLeft, ShiftRight,
+    Negate, Not, Complement, ClosedRange, OpenRange, Index, IndexSet, Invoke
+};
+constexpr std::string_view operatorSpelling(Operator operation) {
+    constexpr std::string_view spellings[] = {"+", "-", "*", "/", "%", "&", "^", "|", "<<", ">>",
+        "-", "!", "~", "..", "..<", "[]", "[]=", "()"};
+    return spellings[static_cast<std::size_t>(operation)];
+}
+inline std::string operatorName(Operator operation) {
+    return "$operator$" + std::to_string(static_cast<unsigned>(operation));
+}
+constexpr bool receiverOperator(Operator operation) { return operation >= Operator::Index; }
+constexpr Operator binaryOperator(Op op) {
+    return static_cast<Operator>(static_cast<int>(op) - static_cast<int>(Op::Add));
+}
 struct Unary { Op op; Span site; ExprId operand; };
 struct Binary { Op op; Span site; ExprId left, right; };
-struct RangeValue { ExprId start, end; bool inclusive; };
+struct RangeValue { ExprId start, end; bool inclusive; Span site{}; };
 enum class TypeOperator { Is, CheckedCast, InterfaceCast };
 struct TypeOperation { TypeOperator op; ExprId value; Identifier type; Span site; };
 struct Statement { ExprId expression; std::optional<Span> semicolon; };
@@ -164,6 +180,7 @@ struct Function {
     Span header{};
     bool incompleteBody{};
     std::optional<Identifier> traitOwner{};
+    std::optional<Operator> operation{};
 };
 
 struct FieldDefault { std::size_t function; bool emptyOption; };

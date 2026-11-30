@@ -89,6 +89,7 @@ struct CheckedFunction {
     std::vector<NameReference> references{};
     std::vector<SourceAnchor> calls{};
     std::vector<Type> throwsTypes{};
+    std::map<ExprId, Call> operatorCalls{};
 };
 struct CheckedAggregate { Aggregate syntax; std::vector<Type> fields; std::size_t declaration; std::vector<Type> arguments; bool abstract; std::vector<std::optional<std::size_t>> defaultFunctions{}; };
 struct CheckedEnum { Enumeration syntax; std::vector<std::vector<Type>> payloads; std::size_t declaration; std::vector<Type> arguments; bool abstract; };

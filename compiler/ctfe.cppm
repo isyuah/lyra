@@ -176,7 +176,7 @@ struct Validator {
         if (info.constantRef) validateConstant(*info.constantRef, expr.span);
         for (const auto& pattern : info.patterns) validatePattern(pattern);
         const auto descend = [&](ExprId child) { visit(child); };
-        std::visit([&](const auto& node) {
+        auto validate = [&](const auto& node) {
             using Node = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<Node, Call>) {
                 if (node.function) descend(*node.function);
@@ -270,7 +270,9 @@ struct Validator {
                 std::is_same_v<Node, EmptyOption> || std::is_same_v<Node, Jump> || std::is_same_v<Node, bool> ||
                 std::is_same_v<Node, IntegerLiteral> || std::is_same_v<Node, RealLiteral> || std::is_same_v<Node, CharLiteral> ||
                 std::is_same_v<Node, StringLiteral> || std::is_same_v<Node, BytesLiteral>)) reject(expr.span, "编译期计算不支持此表达式");
-        }, expr.node);
+        };
+        if (auto operation = fn.operatorCalls.find(id); operation != fn.operatorCalls.end()) validate(operation->second);
+        else std::visit(validate, expr.node);
     }
 
     void run() const {
@@ -882,7 +884,7 @@ struct Evaluation {
         const auto& [site, node] = fn.syntax.expressions[id];
         step(fn, site);
         auto sub = [&](ExprId child) { return eval(fn, child, frame); };
-        auto result = std::visit([&](const auto& item) -> EvalValue {
+        auto evaluate = [&](const auto& item) -> EvalValue {
             using Node = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<Node, IntegerLiteral>) {
                 if (info.realLiteral) return *info.realLiteral;
@@ -1246,7 +1248,9 @@ struct Evaluation {
                 return invoke(target, std::move(args), fn, item.name.span);
             } else std::abort();
             return {};
-        }, node);
+        };
+        auto operation = fn.operatorCalls.find(id);
+        auto result = operation != fn.operatorCalls.end() ? evaluate(operation->second) : std::visit(evaluate, node);
         if (const auto* scalar = std::get_if<ConstScalar>(&result))
             if (const auto* text = std::get_if<std::string>(scalar)) chargeText(fn, site, text->size());
         if (info.sourceType) {

@@ -1226,11 +1226,13 @@ struct Emitter {
             return nullptr;
         }
         auto into = info.sourceType || info.type == Type::Never ? nullptr : destination;
-        auto value = std::visit([&](const auto& node) {
-            if constexpr (requires { emitNode(id, node, destination); })
-                return emitNode(id, node, into);
-            else return emitNode(id, node);
-        }, fn.syntax.expressions[id].node);
+        auto operation = fn.operatorCalls.find(id);
+        auto value = operation != fn.operatorCalls.end() ? emitNode(id, operation->second, into) :
+            std::visit([&](const auto& node) {
+                if constexpr (requires { emitNode(id, node, destination); })
+                    return emitNode(id, node, into);
+                else return emitNode(id, node);
+            }, fn.syntax.expressions[id].node);
         if (!live()) return value;
         if (info.sourceType) {
             track(value, *info.sourceType);
