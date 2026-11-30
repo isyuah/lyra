@@ -387,19 +387,38 @@ class Packages(unittest.TestCase):
         self.assertIn(record['banReason'], self.cli('fetch', app, '--locked', good=False, env=forbidden).stderr)
         self.assertIn(record['banReason'], self.cli('fetch', app, '--offline', '--locked', good=False, env=forbidden).stderr)
 
+    def test_user_default_registry_and_explicit_override(self):
+        self.publish('acme/notes', '1.0.0')
+        server, base = self.serve(ApiRegistryHandler)
+        self.assertIn('lyra config set registry', self.cli('search', good=False).stderr)
+        self.cli('config', 'set', 'registry', 'HTTPS://registry.invalid:443/')
+        self.assertEqual(self.cli('config', 'get', 'registry').stdout.strip(), 'https://registry.invalid')
+        self.cli('search', 'explicit', '--registry', base)
+
+        self.cli('config', 'set', 'registry', base + '/')
+        self.cli('config', 'set', 'registry', base + '?invalid', good=False)
+        self.assertEqual(self.cli('config', 'get', 'registry').stdout.strip(), base)
+        self.cli('search', 'default')
+
+        self.cli('config', 'unset', 'registry')
+        self.cli('config', 'get', 'registry', good=False)
+        self.cli('search', 'after-unset', '--registry', base)
+        self.assertEqual([query['q'] for query in server.queries], [['explicit'], ['default'], ['after-unset']])
+
     def test_api_publish_retry_governance_and_search(self):
         library = self.publish('acme/notes', '1.0.0')
         server, base = self.serve(ApiRegistryHandler)
         self.addCleanup(lambda: self.cli('logout', base))
         token = ApiRegistryHandler.write_token
-        login = self.cli('login', base + '/', stdin=token + '\n')
+        self.cli('config', 'set', 'registry', base + '/')
+        login = self.cli('login', stdin=token + '\n')
         self.assertIn('(acme)', login.stdout)
         self.assertNotIn(token, login.stdout + login.stderr)
         metadata = library / 'display.json'
         metadata.write_text('{"description":"notes","license":"MIT"}')
         readme = library / 'README.md'
         readme.write_bytes(b'# Notes\n')
-        publish = ('publish', library, '--registry', base, '--metadata', metadata, '--readme', readme)
+        publish = ('publish', library, '--metadata', metadata, '--readme', readme)
         self.cli(*publish)
         self.cli(*publish)
         self.assertEqual(len(server.uploads), 3)
@@ -410,18 +429,19 @@ class Packages(unittest.TestCase):
         (library / 'src/main.ly').write_text('fn main(): Unit { print(0) }')
         self.assertIn('version_exists', self.cli(*publish, good=False).stderr)
 
-        self.cli('yank', 'acme/notes@1.0.0', '--registry', base)
-        self.cli('unyank', 'acme/notes@1.0.0', '--registry', base)
-        self.cli('ban', 'acme/notes', '--registry', base, '--reason', 'fixture')
-        self.cli('unban', 'acme/notes', '--registry', base)
+        self.cli('registry', 'yank', 'acme/notes@1.0.0')
+        self.cli('registry', 'unyank', 'acme/notes@1.0.0', '--registry', base)
+        self.cli('registry', 'ban', 'acme/notes', '--reason', 'fixture')
+        self.cli('registry', 'unban', 'acme/notes')
         self.assertEqual(server.actions, [('/v1/packages/acme/notes/versions/1.0.0/yank', None),
                                           ('/v1/packages/acme/notes/versions/1.0.0/unyank', None),
                                           ('/v1/packages/acme/notes/ban', {'reason': 'fixture'}),
                                           ('/v1/packages/acme/notes/unban', None)])
 
-        self.cli('logout', base)
-        self.assertIn('authentication_required', self.cli('yank', 'acme/notes@1.0.0', '--registry', base, good=False).stderr)
-        search = ('search', 'note & 文', '--registry', base, '--limit', '1')
+        self.cli('logout')
+        yank = ('registry', 'yank', 'acme/notes@1.0.0')
+        self.assertIn('authentication_required', self.cli(*yank, good=False).stderr)
+        search = ('search', 'note & 文', '--limit', '1')
         first = json.loads(self.cli(*search).stdout)
         second = json.loads(self.cli(*search, '--cursor', first['nextCursor']).stdout)
         self.assertEqual(first['items'][0]['name'], 'acme/notes')

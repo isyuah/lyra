@@ -51,11 +51,11 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra build|run|test <包目录> [--rebuild]\n"
                        "lyra lock|fetch <目录> [--locked] [--offline] | lock <目录> --update\n"
                        "lyra pack <目录> [-o <源码包>|--registry <本地目录>]\n"
-                       "lyra login|logout <注册中心 URL>\n"
-                       "lyra publish <目录> --registry <URL> [--metadata <JSON>] [--readme <Markdown>]\n"
-                       "lyra yank|unyank <包名>@<版本> --registry <URL>\n"
-                       "lyra ban|unban <包名>[@<版本>] --registry <URL>（ban 需 --reason <原因>）\n"
-                       "lyra search [查询] --registry <URL> [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]";
+                       "lyra config set registry <URL> | config get|unset registry\n"
+                       "lyra login|logout [<注册中心 URL>]\n"
+                       "lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]\n"
+                       "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]\n"
+                       "lyra registry yank|unyank|ban|unban ...（详见 lyra registry --help）";
 
 struct Options {
     std::string_view command;

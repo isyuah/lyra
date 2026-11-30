@@ -1475,24 +1475,48 @@ constexpr auto packageUsage = "lyra new <目录> [--name <包名>] [--lib]\n"
     "lyra lock <目录> [--locked|--update] [--offline]\n"
     "lyra fetch <目录> [--locked] [--offline]\n"
     "lyra pack <目录> [-o <源码包>|--registry <本地目录>]";
-constexpr auto registryUsage = "lyra login|logout <注册中心 URL>\n"
-    "lyra publish <目录> --registry <URL> [--metadata <JSON>] [--readme <Markdown>]\n"
-    "lyra yank|unyank <包名>@<版本> --registry <URL>\n"
-    "lyra ban|unban <包名>[@<版本>] --registry <URL>（ban 需 --reason <原因>）\n"
-    "lyra search [查询] --registry <URL> [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]";
+constexpr auto registryUsage = "lyra login|logout [<注册中心 URL>]\n"
+    "lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]\n"
+    "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]";
+constexpr auto governanceUsage = "lyra registry yank|unyank <包名>@<版本> [--registry <URL>]\n"
+    "lyra registry ban <包名>[@<版本>] --reason <原因> [--registry <URL>]\n"
+    "lyra registry unban <包名>[@<版本>] [--registry <URL>]";
+constexpr auto configUsage = "lyra config set registry <URL>\nlyra config get|unset registry";
 
-string remoteSource(string_view name) {
-    auto source = normalizeRegistry(name, {});
-    if (!isNetworkRegistry(source)) invalid("此命令需要 HTTP(S) 注册中心 URL");
-    return source;
+string configuredSource() {
+    if (auto source = defaultRegistry()) return std::move(*source);
+    invalid("尚未设置默认注册中心。请运行 lyra config set registry <URL> 或在命令中指定 URL");
 }
 
-void registryCommand(const std::vector<string_view>& args) {
+void configCommand(const std::vector<string_view>& args) {
+    if (args.size() == 2 && args[1] == "--help") {
+        std::cout << configUsage << '\n';
+        return;
+    }
+    if (args.size() < 3 || args[2] != "registry") invalid(configUsage);
+    if (args[1] == "set" && args.size() == 4) setDefaultRegistry(args[3]);
+    else if (args[1] == "unset" && args.size() == 3) setDefaultRegistry(std::nullopt);
+    else if (args[1] == "get" && args.size() == 3) std::cout << configuredSource() << '\n';
+    else invalid(configUsage);
+}
+
+void registryCommand(std::span<const string_view> args) {
+    auto usage = registryUsage;
+    if (args.front() == "registry") {
+        args = args.subspan(1);
+        usage = governanceUsage;
+        if (args.size() == 1 && args.front() == "--help") {
+            std::cout << usage << '\n';
+            return;
+        }
+        constexpr std::array actions{"yank", "unyank", "ban", "unban"};
+        if (args.empty() || std::ranges::find(actions, args.front()) == actions.end()) invalid(usage);
+    }
     auto command = args.front();
     RegistryClient client(packageCache(fs::current_path()));
     if (command == "login" || command == "logout") {
-        if (args.size() != 2) invalid(registryUsage);
-        auto source = remoteSource(args[1]);
+        if (args.size() > 2 || (args.size() == 2 && args[1].starts_with('-'))) invalid(usage);
+        auto source = args.size() == 2 ? normalizeRemoteRegistry(args[1]) : configuredSource();
         if (command == "login") {
             auto response = client.login(source, readRegistryToken());
             std::cout << "已登录 " << source;
@@ -1512,7 +1536,7 @@ void registryCommand(const std::vector<string_view>& args) {
     for (std::size_t index = 1; index < args.size(); ++index) {
         auto flag = args[index];
         auto value = [&] {
-            if (++index == args.size() || args[index].empty() || args[index].starts_with("--")) invalid(registryUsage);
+            if (++index == args.size() || args[index].empty() || args[index].starts_with("--")) invalid(usage);
             return string(args[index]);
         };
         if (flag == "--registry" && registry.empty()) registry = value();
@@ -1523,10 +1547,10 @@ void registryCommand(const std::vector<string_view>& args) {
         else if (command == "search" && flag == "--cursor" && cursor.empty()) cursor = value();
         else if (command == "search" && flag == "--sort" && sort.empty()) sort = value();
         else if (!flag.empty() && flag.front() != '-' && subject.empty()) subject = flag;
-        else invalid(registryUsage);
+        else invalid(usage);
     }
-    if (registry.empty() || (subject.empty() && command != "search")) invalid(registryUsage);
-    auto source = remoteSource(registry);
+    if (subject.empty() && command != "search") invalid(usage);
+    auto source = registry.empty() ? configuredSource() : normalizeRemoteRegistry(registry);
     if (command == "publish") publishPackage(client, source, fromUtf8(subject), metadata, readme);
     else if (command == "search") searchRegistry(client, source, subject, limit, cursor, sort.empty() ? "relevance" : sort);
     else governRelease(client, source, command, subject, reason);
@@ -1576,14 +1600,15 @@ bool localCommand(string_view name) {
 }
 
 bool isPackageCommand(string_view name) {
-    constexpr std::array commands{"login", "logout", "publish", "search", "yank", "unyank", "ban", "unban"};
+    constexpr std::array commands{"config", "login", "logout", "publish", "search", "registry"};
     return localCommand(name) || std::ranges::find(commands, name) != commands.end();
 }
 
 int packageCommand(const std::vector<string_view>& args) {
-    if (args.empty() || !isPackageCommand(args.front())) invalid(string(packageUsage) + '\n' + registryUsage);
+    if (args.empty() || !isPackageCommand(args.front())) invalid(string(packageUsage) + '\n' + registryUsage + '\n' + governanceUsage + '\n' + configUsage);
     try {
         if (localCommand(args.front())) localPackageCommand(args);
+        else if (args.front() == "config") configCommand(args);
         else registryCommand(args);
     } catch (const RegistryError& error) { fail(error.code, error.message); }
     return 0;

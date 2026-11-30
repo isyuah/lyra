@@ -3,6 +3,7 @@ module;
 #include "json_metadata.hpp"
 #include <lyra/registry_wire.hpp>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/SHA256.h>
 #include <algorithm>
@@ -45,6 +46,9 @@ export namespace lyra {
 struct RegistryError { std::string code, message; std::filesystem::path resource{}; };
 
 std::string normalizeRegistry(std::string_view input, const std::filesystem::path& directory);
+std::string normalizeRemoteRegistry(std::string_view url);
+std::optional<std::string> defaultRegistry();
+void setDefaultRegistry(std::optional<std::string_view> url);
 bool isNetworkRegistry(std::string_view source);
 std::filesystem::path localRegistryDirectory(std::string_view source);
 std::string readRegistryToken();
@@ -428,6 +432,17 @@ string readBounded(const fs::path& path, size_t limit, const string& label) {
     return bytes;
 }
 
+fs::path userConfigPath() { return userDirectory(true) / "config.json"; }
+
+json::Object userConfig(const fs::path& path) {
+    if (!fs::exists(path)) return {};
+    auto label = "Lyra 用户配置 " + pathText(path);
+    if (!fs::is_regular_file(path)) storageFailure("无效的 " + label);
+    auto document = parseJsonObject(readBounded(path, wire::maxBodyBytes, label));
+    if (!document) registryFailure("LYK0001", label + "：" + llvm::toString(document.takeError()));
+    return std::move(*document);
+}
+
 #ifdef _WIN32
 std::wstring credentialName(const string& source) { return L"Lyra/registry/" + fromUtf8(digest(source)).native(); }
 
@@ -671,16 +686,45 @@ bool isNetworkRegistry(string_view source) { return source.starts_with("http://"
 
 fs::path localRegistryDirectory(string_view source) { return fromUtf8(source.substr(localPrefix.size())); }
 
+string normalizeRemoteRegistry(string_view url) {
+    auto address = parseAddress(url);
+    if (!address) invalidRegistry("注册中心地址必须是有效的 HTTP(S) 基地址，且禁止 userinfo、query 和 fragment");
+    if (address->path.ends_with('/')) address->path.pop_back();
+    return address->base();
+}
+
 string normalizeRegistry(string_view input, const fs::path& directory) {
-    if (input.contains("://")) {
-        auto address = parseAddress(input);
-        if (!address) invalidRegistry("注册中心地址必须是有效的 HTTP(S) 基地址，且禁止 userinfo、query 和 fragment");
-        if (address->path.ends_with('/')) address->path.pop_back();
-        return address->base();
-    }
+    if (input.contains("://")) return normalizeRemoteRegistry(input);
     if (input.empty() || input.contains('\0') || input.contains('|') || !json::isUTF8(input))
         invalidRegistry("注册中心来源必须是 HTTP(S) URL 或有效的本地目录");
     return string(localPrefix) + pathText(fs::weakly_canonical(fs::absolute(directory / fromUtf8(input))));
+}
+
+optional<string> defaultRegistry() {
+    auto path = userConfigPath();
+    auto config = userConfig(path);
+    auto value = config.get("registry");
+    if (!value) return {};
+    auto url = value->getAsString();
+    if (!url) registryFailure("LYK0001", "Lyra 用户配置的 registry 应为 URL 字符串：" + pathText(path));
+    return normalizeRemoteRegistry(*url);
+}
+
+void setDefaultRegistry(optional<string_view> url) {
+    auto path = userConfigPath();
+    auto config = userConfig(path);
+    if (url) {
+        normalizeRemoteRegistry(*url);
+        config["registry"] = string(*url);
+    } else if (!config.erase("registry")) return;
+    auto bytes = llvm::formatv("{0:2}\n", json::Value(std::move(config))).str();
+    StagingDirectory staging(path.parent_path());
+    auto file = staging.path / "config.json";
+    std::ofstream output(file, std::ios::binary);
+    output.write(bytes.data(), bytes.size());
+    output.close();
+    if (!output) storageFailure("无法写入 Lyra 用户配置：" + pathText(path));
+    fs::rename(file, path);
 }
 
 string readRegistryToken() {

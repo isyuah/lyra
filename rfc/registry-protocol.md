@@ -68,7 +68,9 @@
 
 公开中心的读取可以匿名完成，受限中心在摘要、版本文档、README、制品和搜索上要求 `read` 能力。Bearer token 由中心签发、可撤销，能力为 `read`、`publish`、`yank`、`admin`。客户端将凭据绑定到规范化后的来源。公开数据的匿名读取及发现请求不发送 token。
 
-`lyra login <registry>` 从终端或标准输入接收 token 并保存至用户受限存储，有 API 时用 `GET <write.api>/me` 验证。响应包括 `account`（`handle` 和可选 `displayName`）、`capabilities`、`scopes` 和 `admin`。`lyra logout <registry>` 删除本机凭据。自动化可同时提供 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。
+`lyra login [URL]` 从终端或标准输入接收 token 并保存至用户受限存储，有 API 时用 `GET <write.api>/me` 验证。响应包括 `account`（`handle` 和可选 `displayName`）、`capabilities`、`scopes` 和 `admin`。`lyra logout [URL]` 删除本机凭据。自动化可同时提供 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。
+
+`lyra config set registry URL` 在用户的严格 JSON 配置中保存默认远程中心。`login`、`logout`、`publish`、`search` 和 `lyra registry` 的治理子命令在省略显式来源时使用默认值。包身份及依赖解析取清单、版本文档和锁文件中的来源。
 
 ### 发布与治理
 
@@ -84,7 +86,7 @@
 
 封禁请求包含 `{ "reason": "..." }`，原因至多 500 字符。解封恢复封禁前的状态。包级动作只影响当时已有的版本。成功响应为受影响的状态对象或 `versions` 数组，重复调用返回当前状态。对 `banned` 版本调用撤回或取消撤回返回 409 `banned`。
 
-CLI 发布命令为 `lyra publish DIR --registry URL [--metadata FILE] [--readme FILE]`。治理命令为 `lyra yank|unyank PACKAGE@VERSION --registry URL`、`lyra ban PACKAGE[@VERSION] --registry URL --reason TEXT` 及对应的 `unban`。本地 `lyra pack DIR --registry DIRECTORY` 生成公开静态读取面，先写不可变资源再原子更新摘要。
+CLI 发布命令为 `lyra publish DIR [--registry URL] [--metadata FILE] [--readme FILE]`。治理命令为 `lyra registry yank|unyank PACKAGE@VERSION`、`lyra registry ban PACKAGE[@VERSION] --reason TEXT` 及对应的 `unban`，均可传 `--registry URL`。本地 `lyra pack DIR --registry DIRECTORY` 生成公开静态读取面，先写不可变资源再原子更新摘要。
 
 ### 搜索
 

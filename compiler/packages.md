@@ -51,13 +51,18 @@ lyra pack demo/config --registry ./center
 ## 远程发布和搜索
 
 ```sh
-lyra login https://registry.example
-lyra publish demo/config --registry https://registry.example --readme demo/config/README.md
-lyra search config --registry https://registry.example --limit 20
-lyra yank acme/config@0.1.0 --registry https://registry.example
+lyra config set registry https://registry.example
+lyra login
+lyra publish demo/config --readme demo/config/README.md
+lyra search config --limit 20
+lyra registry yank acme/config@0.1.0
 ```
 
-登录从终端或标准输入读取令牌。Windows 写入凭据管理器，Linux 写入用户独占的配置目录。CI 可同时设置 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。发布可通过 `--metadata <JSON>` 提供描述、许可证、关键词、链接和发布者签名。搜索返回 JSON，可将 `nextCursor` 的值传给 `--cursor`。普通撤回可通过 `unyank` 取消，管理员通过 `ban --reason` 和 `unban` 管理封禁。
+`lyra config get registry` 显示默认中心，`lyra config unset registry` 清除它。用户配置文件是 Windows 的 `%LOCALAPPDATA%/Lyra/config.json` 或 Linux 的 `$XDG_CONFIG_HOME/Lyra/config.json`，后者在未设置 `XDG_CONFIG_HOME` 时使用 `~/.config/Lyra/config.json`。配置可直接写成 `{ "registry": "https://registry.example" }`。`publish`、`search` 和 `registry` 子命令可传 `--registry <URL>` 临时覆盖，`login` 和 `logout` 可以直接带 URL。包依赖按 `lyra.json` 和 `lyra.lock` 中的来源解析。
+
+登录从终端或标准输入读取令牌。Windows 写入凭据管理器，Linux 写入用户独占的配置目录。CI 可同时设置 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。发布可通过 `--metadata <JSON>` 提供描述、许可证、关键词、链接和发布者签名。搜索返回 JSON，可将 `nextCursor` 的值传给 `--cursor`。
+
+包所有者可用 `lyra registry unyank <包名>@<版本>` 取消撤回。管理员可用 `lyra registry ban <包名>[@<版本>] --reason <原因>` 封禁，再用 `lyra registry unban <包名>[@<版本>]` 恢复原状态。
 
 `build`、`run` 和 `test` 在包解析后校验源码、宏输入、SDK 与原生目标文件、静态库的内容指纹。现有可执行文件及其 PDB 也匹配时，直接复用构建结果和警告，跳过解析、类型检查、LLVM lowering 和链接。每次直接校验项目输入与产物内容；未变化的 SDK 文件用文件身份、大小和系统变更时间复用其摘要。构建记录使用 `LYRA_CACHE/compiler/builds/`，未设置时写入输出目录的 `.lyra-cache/builds/`。删除或修改产物、输入变化、损坏或缺失记录会触发构建；`--rebuild` 可跳过构建结果和 SDK 摘要的复用。
 
