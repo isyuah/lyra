@@ -12,6 +12,7 @@
 | 泛型与接口 | [generics-and-interfaces.md](generics-and-interfaces.md) | 首版泛型函数、编译期结构约束、静态成员解析、泛型语义与代码生成分离 |
 | 错误与资源 | [errors-and-resources.md](errors-and-resources.md) | `Result`、`?` 复用普通 `implicit`、异常与取消、资源别名、关闭后的错误和同步 `defer` |
 | 异步执行 | [async-execution.md](async-execution.md) | 冷 Task 重复等待、任务组收尾、同域串行、显式跨域共享、竞争与内存安全 |
+| 标准库 | [standard-library.md](standard-library.md) | SDK 边界、异步资源作用域、字节流、网络、HTTP、SQL、独立能力及依赖验收 |
 | HTTP 网络运行时 | [http-reactor.md](http-reactor.md) | libuv TCP Reactor、任务取消交接、TLS memory BIO、有界背压与停机的实现契约 |
 | 模块、包与构建 | [modules-packages.md](modules-packages.md) | 文件与模块映射、可见性、re-export、包身份、锁文件、源码发布与显式脚本授权 |
 | 原生工具链与 FFI | [native-toolchain.md](native-toolchain.md) | Windows 与 Linux 原生构建和 AOT 交付、GC 演进路线、SQLite 句柄与取消验收 |
@@ -20,7 +21,7 @@
 
 ## 标准库演进
 
-基础接口先按长期使用场景完成设计，再按依赖顺序实施。下游以完整的公开契约为开发和验收依据。
+基础接口先按长期使用场景完成设计，再按依赖顺序实施。下游以完整的公开契约为开发和验收依据。 [标准库契约与验收](standard-library.md)
 
 字节流与异步资源作用域支撑网络、HTTP 和 SQL 的实现。SQL 公共接口定下来后，SQLite 驱动可以作为普通包迁出。 [标准包交付](../docs/adr/0001-standard-library-distribution.md) · [HTTP 核心](../docs/adr/0002-http-core.md) · [字节流](../docs/adr/0003-shared-byte-streams.md) · [异步资源作用域](../docs/adr/0006-async-resource-scopes.md) · [SQL 接口与驱动](../docs/adr/0004-sql-interfaces-and-drivers.md)
 
