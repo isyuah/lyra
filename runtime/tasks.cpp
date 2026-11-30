@@ -115,7 +115,7 @@ struct LyraTask {
     BlockingRequest *blocking;
     LyraNativeAsync *native;
     NativeCleanup *nativeCleanups;
-    bool joining, resumeAfterChildren, nativeShielded;
+    bool joining, resumeAfterChildren, cleanupTask;
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
     bool describedFrame;
 #endif
@@ -678,7 +678,7 @@ void startTask(LyraDomain *domain, LyraTask *task) {
     task->activeRoot = lyraGcRootCreate(task);
     task->domain = domain;
     gcWrite(task);
-    task->context = task->owner && !task->nativeShielded ? task->owner->context : nullptr;
+    task->context = task->owner && !task->cleanupTask ? task->owner->context : nullptr;
     task->deadline.store(lyraContextDeadline(task->context), std::memory_order_relaxed);
     ++domain->live;
     enqueue(task);
@@ -695,7 +695,7 @@ void startChild(LyraTask *owner, LyraTask *child, bool reportToGroup, LyraDomain
     if (owner->lastChild) { gcWrite(owner->lastChild); owner->lastChild->nextChild = child; }
     else owner->firstChild = child;
     owner->lastChild = child;
-    if (!child->nativeShielded && (owner->cancelRequested || owner->failures)) {
+    if (!child->cleanupTask && (owner->cancelRequested || owner->failures)) {
         child->cancelRequested = true;
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
         finishDescribedFrame(child);
@@ -851,7 +851,14 @@ void publish(TaskLock& lock, LyraTask *task) {
         if (task->nextChild) { gcWrite(task->nextChild); task->nextChild->previousChild = task->previousChild; }
         else parent->lastChild = task->previousChild;
         task->owner = task->nextChild = task->previousChild = nullptr;
-        if (task->state == LYRA_TASK_FAILED && task->reportToGroup) {
+        if (task->cleanupTask && task->state != LYRA_TASK_COMPLETED) {
+            const auto* failure = task->error;
+            if (!failure) {
+                constexpr char text[] = "asynchronous resource cleanup was cancelled";
+                failure = lyraExceptionCreate(lyraStringFromBytes(text, sizeof(text) - 1));
+            }
+            addFailure(parent->cancelledCleanups, task->ordinal + 1, failure);
+        } else if (task->state == LYRA_TASK_FAILED && task->reportToGroup) {
             addFailure(parent->failures, task->ordinal + 1, task->error);
             for (auto *sibling = parent->firstChild; sibling; sibling = sibling->nextChild) requestCancel(sibling);
         } else if (task->state == LYRA_TASK_CANCELLED && task->error && (parent->cancelRequested || parent->failures || (parent->joining && parent->pendingState == LYRA_TASK_FAILED))) {
@@ -872,7 +879,7 @@ void publish(TaskLock& lock, LyraTask *task) {
 void requestCancel(LyraTask *task) {
     auto *current = task;
     for (;;) {
-        if (!isTerminal(current) && !current->cancelRequested && !current->nativeShielded &&
+        if (!isTerminal(current) && !current->cancelRequested && (!current->cleanupTask || current == task) &&
             !(current->wait && current->wait->winner) && !(current->native && current->native->state == LyraNativeAsync::State::Done)) {
             current->cancelRequested = true;
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
@@ -943,13 +950,13 @@ void blockingStep(LyraTask *self, void *storage) {
     else { closure->submitted = true; lyraTaskBlock(self, runClosure, closure); }
 }
 
-void attachNativeCleanup(LyraTask *owner, LyraTask *cleanup) {
-    require(owner && cleanup->native && !cleanup->nativeShielded && cleanup->state == LYRA_TASK_COLD,
-        "invalid native cleanup task");
-    cleanup->nativeShielded = true;
+bool attachCleanup(LyraTask *owner, LyraTask *cleanup) {
+    if (cleanup->cleanupTask || cleanup->state != LYRA_TASK_COLD || owner == cleanup) return false;
+    cleanup->cleanupTask = true;
     gcWrite(owner);
     auto *memory = lyraGcAllocTyped<NativeCleanup, offsetof(NativeCleanup, task), offsetof(NativeCleanup, next)>();
     owner->nativeCleanups = ::new (memory) NativeCleanup{cleanup, owner->nativeCleanups};
+    return true;
 }
 
 void readyNative(LyraNativeAsync& operation, void *boxed) {
@@ -1126,7 +1133,7 @@ LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void 
 bool lyraNativeTryComplete(LyraNativeAsync *operation, void *boxed, LyraTask *cleanup) {
     TaskLock lock;
     if (cancelled(operation->task)) return false;
-    if (cleanup) attachNativeCleanup(operation->task->owner, cleanup);
+    if (cleanup) require(operation->task->owner && attachCleanup(operation->task->owner, cleanup), "invalid native cleanup task");
     readyNative(*operation, boxed);
     return true;
 }
@@ -1140,7 +1147,18 @@ void lyraNativeComplete(LyraNativeAsync *operation, void *boxed) {
 
 void lyraNativeKeepCleanup(LyraTask *cleanup) {
     TaskLock lock;
-    attachNativeCleanup(currentTask, cleanup);
+    require(currentTask && attachCleanup(currentTask, cleanup), "invalid native cleanup task");
+}
+
+extern "C" LyraTask* lyraResourceScopeCurrent() { return currentTask; }
+
+extern "C" uint8_t lyraResourceScopeAdopt(LyraTask* owner, LyraTask* cleanup) {
+    TaskLock lock;
+    for (auto* scope = blockingTask ? blockingTask : currentTask; scope; scope = scope->owner) {
+        if (scope == owner) return attachCleanup(owner, cleanup);
+        if (scope->cleanupTask) break;
+    }
+    return false;
 }
 
 LyraChannel *lyraChannelCreate(int64_t capacity, const void *closedType, const LyraException **error) {

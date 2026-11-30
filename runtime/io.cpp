@@ -1,4 +1,5 @@
 #include "text_io.h"
+#include "byte_buffer.h"
 #include "locks.h"
 #include "managed.h"
 #include "strings.h"
@@ -448,6 +449,66 @@ LyraIoBytes* lyraIoFileRead(LyraIoFile* file, int64_t maximum) {
         status = std::ferror(file->stream) ? systemStatus() : count ? 0 : fileEof;
     }
     return bytes(buffer, count, status);
+}
+
+extern "C" LyraIoBytes* lyraIoViewSnapshot(const LyraByteSlice* view) {
+    lyraRuntime::GcNativeRoots roots(view);
+    lyraRuntime::BufferLease storage(*view, false);
+    if (!storage) return bytes(nullptr, 0, fileBusy);
+    return bytes(storage.data(), view->size, 0);
+}
+
+extern "C" int64_t lyraIoViewSet(const LyraByteSlice* view, int64_t index, uint8_t value) {
+    auto item = LyraByteSlice{view->buffer, nullptr, view->start + static_cast<std::size_t>(index), 1};
+    lyraRuntime::BufferLease storage(item, true);
+    if (!storage) return fileBusy;
+    *storage.writableData() = static_cast<char>(value);
+    return 0;
+}
+
+extern "C" int64_t lyraIoViewCopy(const LyraByteSlice* destination, const LyraByteSlice* source) {
+    lyraRuntime::GcNativeRoots roots(destination, source);
+    if (!source->size) return 0;
+    lyraRuntime::BufferLease input(*source, false);
+    if (!input) return fileBusy;
+    lyraRuntime::BufferLease output(*destination, true);
+    if (!output) return fileBusy;
+    std::memcpy(output.writableData(), input.data(), source->size);
+    return 0;
+}
+
+extern "C" LyraIoPosition* lyraIoFileReadInto(LyraIoFile* file, const LyraByteSlice* view) {
+    FileLease lease(*file);
+    if (auto status = lease.access(false)) return position(status);
+    if (!view->size) return position(0);
+    lyraRuntime::GcNativeRoots roots(file, view);
+    lyraRuntime::BufferLease storage(*view, true);
+    if (!storage) return position(fileBusy);
+    int status;
+    std::size_t count;
+    {
+        lyraRuntime::GcBlocking blocked;
+        errno = 0;
+        count = std::fread(storage.writableData(), 1, view->size, file->stream);
+        status = std::ferror(file->stream) ? systemStatus() : std::feof(file->stream) ? fileEof : 0;
+    }
+    return position(status, count);
+}
+
+extern "C" LyraIoPosition* lyraIoFileWriteSome(LyraIoFile* file, const LyraByteSlice* view) {
+    FileLease lease(*file);
+    if (auto status = lease.access(true)) return position(status);
+    if (!view->size) return position(0);
+    lyraRuntime::GcNativeRoots roots(file, view);
+    lyraRuntime::BufferLease storage(*view, false);
+    if (!storage) return position(fileBusy);
+    std::size_t count;
+    auto status = streamOutput([&] {
+        errno = 0;
+        count = std::fwrite(storage.data(), 1, view->size, file->stream);
+        return std::ferror(file->stream) || count == 0 ? systemStatus() : 0;
+    });
+    return position(status, count);
 }
 
 extern "C" LyraIoText* lyraIoFileReadLine(LyraIoFile* file, int64_t maximum) {

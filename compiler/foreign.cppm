@@ -51,6 +51,9 @@ llvm::Attribute::AttrKind extension(Type type) {
 
 void validateForeign(const CheckedFunction& fn, const CheckedModule& program, const Source& source) {
     const auto& symbol = *fn.syntax.foreignSymbol;
+    const auto taskUnit = [](Type type, const CheckedModule& checked) {
+        return type.kind == Type::Task && checked.taskResults[type.id] == Type::Unit;
+    };
     struct SdkBinding { std::string_view module, symbol; std::vector<Type> parameters; Type result; bool task; };
     static const std::vector<SdkBinding> bindings{
         {"$std/http", "lyraHttpAcceptAsync", {Type::ManagedHandle, Type::Int, Type::Bool, Type::Bool}, Type::ManagedHandle, true},
@@ -68,15 +71,20 @@ void validateForeign(const CheckedFunction& fn, const CheckedModule& program, co
         {"$std/httpClient", "lyraHttpClientReadAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
         {"$std/httpClient", "lyraHttpClientCloseAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
         {"$std/os", "lyraOsWaitSignal", {Type::Int}, Type::Int, true},
+        {"$std/task", "lyraResourceScopeCurrent", {}, Type::ManagedHandle, false},
+        {"$std/task", "lyraResourceScopeAdopt", {Type::ManagedHandle, Type::Task}, Type::Bool, false},
     };
     if (auto binding = std::ranges::find(bindings, symbol.text, &SdkBinding::symbol); binding != bindings.end()) {
         bool result = binding->task ? fn.result.kind == Type::Task && program.taskResults[fn.result.id] == binding->result
                                     : fn.result == binding->result;
         if (source.moduleId != binding->module || !result || fn.syntax.parameters.size() != binding->parameters.size())
             throw at(source, symbol.span, "LYF0001", "此符号仅供内置运行时使用：" + symbol.text);
-        for (std::size_t slot = 0; slot < binding->parameters.size(); ++slot)
-            if (fn.locals[slot].type != binding->parameters[slot])
+        for (std::size_t slot = 0; slot < binding->parameters.size(); ++slot) {
+            const auto expected = binding->parameters[slot];
+            const auto actual = fn.locals[slot].type;
+            if (!(expected.kind == Type::Task ? taskUnit(actual, program) : expected == actual))
                 throw at(source, fn.syntax.parameters[slot].type.span, "LYF0001", "内置运行时签名不匹配");
+        }
         return;
     }
     if (symbol.text == "main" || symbol.text == "wmain" || symbol.text.starts_with("llvm.")) throw at(source, symbol.span, "LYF0001", "不能绑定此保留 C 符号：" + symbol.text);
@@ -117,9 +125,10 @@ void emitForeign(const CheckedFunction& fn, const Source& source, llvm::Function
         auto raw = cType(type, builder);
         parameters.push_back(raw);
         values.push_back(type == Type::Bool ? builder.CreateZExt(&argument, raw) : &argument);
+        const auto borrowed = managedAbiType(type) || type.kind == Type::Task;
         if constexpr (preciseRootsEnabled) {
-            roots.remember(&argument, managedAbiType(type) ? gcReference() : gcNoReferences());
-        } else if (managedAbiType(type)) {
+            roots.remember(&argument, borrowed ? gcReference() : gcNoReferences());
+        } else if (borrowed) {
             auto root = builder.CreateAlloca(raw, nullptr, "borrowed.buffer");
             builder.CreateStore(&argument, root, true);
             borrowedRoots.push_back(root);
@@ -130,8 +139,12 @@ void emitForeign(const CheckedFunction& fn, const Source& source, llvm::Function
     if (auto previous = module.getFunction(symbol.text); previous && previous->getFunctionType() != signature) throw at(source, symbol.span, "LYF0001", "此符号的 C ABI 签名冲突：" + symbol.text);
     auto foreign = llvm::cast<llvm::Function>(module.getOrInsertFunction(symbol.text, signature).getCallee());
     auto result = builder.CreateCall(foreign, values);
-    if constexpr (preciseCollectorEnabled) if (!source.moduleId.starts_with("$std/"))
-        result->addFnAttr(llvm::Attribute::get(builder.getContext(), "lyra.gc.blocking"));
+    if constexpr (preciseCollectorEnabled) {
+        // Public functions returning a managed value can construct it through
+        // the SDK C API before transferring it to the Lyra caller.
+        if (!source.moduleId.starts_with("$std/") && !managedAbiType(fn.result))
+            result->addFnAttr(llvm::Attribute::get(builder.getContext(), "lyra.gc.blocking"));
+    }
     for (unsigned slot = 0; slot < parameters.size(); ++slot) if (auto attr = extension(fn.locals[slot].type); attr != llvm::Attribute::None) {
         foreign->addParamAttr(slot, attr);
         result->addParamAttr(slot, attr);

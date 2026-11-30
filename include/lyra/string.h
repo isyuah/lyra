@@ -24,6 +24,9 @@ typedef struct LyraBytesView {
 } LyraBytesView;
 
 LyraBytesView lyraBytesView(const LyraBytes *value);
+/* Copies a native byte range into a managed immutable value. The source must
+ * remain readable until the call returns. An empty range may use NULL. */
+const LyraBytes *lyraBytesCopy(const void *data, size_t size);
 
 #ifdef __cplusplus
 }

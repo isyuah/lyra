@@ -21,6 +21,8 @@ async fn main(): Unit {
 
 任意类型的作用域值用 `TaskLocal<T>()` 创建键，通过 `key.get(): Option<T>` 读取，以 `await withLocal(key, value, task)` 激活一个冷作用域。相同类型的两个键互不影响。`taskGroup { ... }` 在当前域运行并等待组内孩子收尾；`parallel { ... }` 在另一执行域启动异步块并返回已启动的 Task。共享读改写可用 [std.sync](../sync/README.md) 显式同步。
 
+`withResources` 给回调一个 `ResourceScope`。用 `scope.adopt(value, release)` 登记异步清理，随后可以在回调及其子任务中使用资源。作用域等子任务停止使用资源后，倒序等待清理。清理可以用自己的 `withTimeout`，失败附在已有异常或取消上。`blocking` 获取的资源应在取得它的同一个 `blocking` 块中登记。
+
 `parallelism()` 返回并行 Worker 池容量。进程首次查询或启动并行池时读取 `LYRA_PARALLEL_WORKERS`；未设置时为 `2`，有效范围为 `1`–`64`，无效值会报告 Runtime 配置错误。该值表示并行 Worker 数，不包括调用 `main` 的根执行线程；配置在进程生命周期内固定。
 
 ## 通道与等待结果

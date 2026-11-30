@@ -58,6 +58,10 @@ const void* lyraStringFromBytes(const char* bytes, std::size_t count) {
     return memory;
 }
 
+const LyraBytes* lyraBytesCopy(const void* data, std::size_t size) {
+    return static_cast<const LyraBytes*>(lyraStringFromBytes(static_cast<const char*>(data), size));
+}
+
 const void* lyraStringConcat(const void* left, const void* right) {
     auto first = lyraStringLength(left);
     auto second = lyraStringLength(right);

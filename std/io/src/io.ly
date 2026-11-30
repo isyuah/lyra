@@ -13,11 +13,13 @@ extern fn lyraIoFileOpen(path: String, mode: Int): ManagedHandle;
 extern fn lyraIoFileOpenStatus(result: ManagedHandle): Int;
 extern fn lyraIoFileOpened(result: ManagedHandle): ManagedHandle;
 extern fn lyraIoFileRead(file: ManagedHandle, maximum: Int): ManagedHandle;
+extern fn lyraIoFileReadInto(file: ManagedHandle, destination: ManagedHandle): ManagedHandle;
 extern fn lyraIoFileReadLine(file: ManagedHandle, maximum: Int): ManagedHandle;
 extern fn lyraIoFileSeek(file: ManagedHandle, offset: Int, origin: Int): ManagedHandle;
 extern fn lyraIoPositionStatus(result: ManagedHandle): Int;
 extern fn lyraIoPositionValue(result: ManagedHandle): Int;
 extern fn lyraIoFileWrite(file: ManagedHandle, content: Bytes): Int;
+extern fn lyraIoFileWriteSome(file: ManagedHandle, source: ManagedHandle): ManagedHandle;
 extern fn lyraIoFileFlush(file: ManagedHandle): Int;
 extern fn lyraIoFileClose(file: ManagedHandle): Int;
 
@@ -181,6 +183,25 @@ pub class File(val handle: ManagedHandle) {
             -1 => Ok(None),
             status => Err(ioError("read", status)),
         }
+    }
+
+    /// Fill caller storage, retaining any bytes read before EOF or a system error.
+    pub fn readInto(destination: MutableByteView): ReadResult {
+        val result = lyraIoFileReadInto(handle, destination.handle)
+        val count = lyraIoPositionValue(result)
+        match lyraIoPositionStatus(result) {
+            0 => ReadResult.Data(count),
+            -1 => ReadResult.End(count),
+            status => ReadResult.Failed(count, Error(ioError("readInto", status))),
+        }
+    }
+
+    /// Write from caller storage and report the accepted byte count.
+    pub fn writeSome(source: ByteView): Result<Int, TransferFailure> {
+        val result = lyraIoFileWriteSome(handle, source.handle)
+        val count = lyraIoPositionValue(result)
+        val status = lyraIoPositionStatus(result)
+        if status == 0 { Ok(count) } else { Err(TransferFailure(count, Error(ioError("writeSome", status)))) }
     }
 
     /// 写入原始字节；追加模式下写到末尾，与此前的定位无关。
