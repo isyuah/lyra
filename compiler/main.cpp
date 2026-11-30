@@ -54,7 +54,8 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra config set registry <URL> | config get|unset registry\n"
                        "lyra login|logout [<注册中心 URL>]\n"
                        "lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]\n"
-                       "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]\n"
+                       "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent|name>]\n"
+                       "    [--keyword <关键词>]... [--license <SPDX>]... [--publisher <handle>]...\n"
                        "lyra registry yank|unyank|ban|unban ...（详见 lyra registry --help）";
 
 struct Options {

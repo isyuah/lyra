@@ -54,13 +54,15 @@ lyra pack demo/config --registry ./center
 lyra config set registry https://registry.example
 lyra login
 lyra publish demo/config --readme demo/config/README.md
-lyra search config --limit 20
+lyra search config --keyword cli --keyword tools --license "MIT OR Apache-2.0" --publisher acme --sort name
 lyra registry yank acme/config@0.1.0
 ```
 
 `lyra config get registry` 显示默认中心，`lyra config unset registry` 清除它。用户配置文件是 Windows 的 `%LOCALAPPDATA%/Lyra/config.json` 或 Linux 的 `$XDG_CONFIG_HOME/Lyra/config.json`，后者在未设置 `XDG_CONFIG_HOME` 时使用 `~/.config/Lyra/config.json`。配置可直接写成 `{ "registry": "https://registry.example" }`。`publish`、`search` 和 `registry` 子命令可传 `--registry <URL>` 临时覆盖，`login` 和 `logout` 可以直接带 URL。包依赖按 `lyra.json` 和 `lyra.lock` 中的来源解析。
 
-登录从终端或标准输入读取令牌。Windows 写入凭据管理器，Linux 写入用户独占的配置目录。CI 可同时设置 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。发布可通过 `--metadata <JSON>` 提供描述、许可证、关键词、链接和发布者签名。搜索返回 JSON，可将 `nextCursor` 的值传给 `--cursor`。
+登录从终端或标准输入读取令牌。Windows 写入凭据管理器，Linux 写入用户独占的配置目录。CI 可同时设置 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。发布可通过 `--metadata <JSON>` 提供描述、许可证、关键词、链接和发布者签名。
+
+搜索返回 JSON，每项可包含 `license`。`--keyword`、`--license` 和 `--publisher` 均可重复。同一种筛选的值满足任意一个即可，不同筛选和自由文本查询须同时满足。`--sort name` 按完整包名排序，既可搜索也可直接浏览。重复传入 `--sort` 时须使用同一个值。筛选和 `name` 排序需要注册中心在发现文档中声明支持。翻页时保留同一查询、筛选、排序和 `--limit`，把 `nextCursor` 传给 `--cursor`。调整查询条件时从第一页开始。
 
 包所有者可用 `lyra registry unyank <包名>@<版本>` 取消撤回。管理员可用 `lyra registry ban <包名>[@<版本>] --reason <原因>` 封禁，再用 `lyra registry unban <包名>[@<版本>]` 恢复原状态。
 

@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,73 @@ class ApiRegistryHandler(RegistryHandler):
             return True
         return False
 
+    def search_items(self):
+        for path in (Path(self.directory) / 'packages').glob('*/*.json'):
+            summary = json.loads(path.read_bytes())
+            latest = next((version for version in reversed(summary['versions']) if version['status'] == 'active'), None)
+            if latest is None:
+                continue
+            release = json.loads((path.with_suffix('') / f"{latest['version']}.json").read_bytes())
+            yield dict(release.get('display', {}), name=summary['name'], updatedAt=summary['updatedAt'],
+                       latest=dict(version=latest['version'], status='active'),
+                       publisher=dict(handle=summary['name'].split('/')[0]))
+
+    def search(self, query):
+        self.server.queries.append(query)
+        text = query.get('q', [''])[0]
+        sort = query.get('sort', ['relevance'])[0]
+        if not text and sort == 'relevance':
+            sort = 'recent'
+        filters = {name: set(query.get(name, ())) for name in ('keyword', 'license', 'publisher')}
+        filters['keyword'] = {keyword.casefold() for keyword in filters['keyword']}
+        if sort not in {'relevance', 'recent', 'name'} or set(query) - {'q', 'sort', 'limit', 'cursor', *filters}:
+            self.problem(400, 'registry_invalid')
+            return
+        limit = int(query.get('limit', ['20'])[0])
+        binding = (text, limit, sort, filters)
+        cursor = query.get('cursor', [''])[0]
+        offset = 0
+        if cursor:
+            saved = self.server.search_cursors.get(cursor)
+            if saved is None or saved[0] != binding:
+                self.problem(400, 'invalid_cursor')
+                return
+            offset = saved[1]
+
+        text = text.casefold()
+        matches = []
+        for item in self.search_items():
+            keywords = {word.casefold() for word in item.get('keywords', ())}
+            if filters['keyword'] and filters['keyword'].isdisjoint(keywords):
+                continue
+            if filters['license'] and item.get('license') not in filters['license']:
+                continue
+            if filters['publisher'] and item['publisher']['handle'] not in filters['publisher']:
+                continue
+            name = item['name']
+            rank = 0
+            if text:
+                if text == name:
+                    rank = 4
+                elif name.startswith(text):
+                    rank = 3
+                elif any(text in keyword for keyword in keywords):
+                    rank = 2
+                elif text in name or text in item.get('description', '').casefold():
+                    rank = 1
+                else:
+                    continue
+            matches.append((item, rank))
+        matches.sort(key=lambda match: match[0]['name'])
+        if sort != 'name':
+            matches.sort(key=lambda match: (match[1] if sort == 'relevance' else 0, match[0]['updatedAt']), reverse=True)
+        end = offset + limit
+        next_cursor = None
+        if end < len(matches):
+            next_cursor = '+/' + secrets.token_urlsafe(16) + '='
+            self.server.search_cursors[next_cursor] = (binding, end)
+        self.reply(200, dict(items=[item for item, _ in matches[offset:end]], nextCursor=next_cursor))
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == '/v1/me':
@@ -82,11 +150,10 @@ class ApiRegistryHandler(RegistryHandler):
         elif url.path == '/v1/search':
             if self.server.restricted and not self.authorized(self.readers):
                 return
-            query = parse_qs(url.query)
-            self.server.queries.append(query)
-            self.reply(200, dict(items=[dict(name='acme/notes', latest=dict(version='1.0.0', status='active'),
-                                             updatedAt='2026-11-30T12:00:00Z', publisher=dict(handle='acme'))],
-                                 nextCursor=None if 'cursor' in query else '+/page='))
+            if not self.server.restricted and self.headers.get('Authorization'):
+                self.problem(400, 'credential_forwarded')
+                return
+            self.search(parse_qs(url.query, keep_blank_values=True))
         else:
             if self.path != self.discovery and self.server.restricted and not self.authorized(self.readers):
                 return
@@ -162,9 +229,10 @@ class Packages(unittest.TestCase):
         entries = json.loads((root / 'lyra.lock').read_text())['packages']
         return next(entry for entry in entries if entry['name'] == name)
 
-    def serve(self, handler=RegistryHandler, *, restricted=False):
+    def serve(self, handler=RegistryHandler, *, restricted=False, search=None):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(handler, directory=self.registry))
         server.requests, server.queries, server.uploads, server.actions = [], [], [], []
+        server.search_cursors = {}
         server.revalidated, server.restricted = 0, restricted
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -175,8 +243,28 @@ class Packages(unittest.TestCase):
             document = json.loads(discovery.read_bytes())
             document.update(write={'api': base + '/v1'}, capabilities=['publish', 'yank', 'ban', 'search'],
                             access='restricted' if restricted else 'public')
+            if search is not None:
+                document['search'] = search
             discovery.write_text(json.dumps(document))
         return server, base
+
+    def search_release(self, name, version='1.0.0', *, status='active', updated='2026-11-30T12:00:00Z', **display):
+        self.publish(name, version)
+        path = self.registry / 'packages' / name
+        summary_path = path.with_suffix('.json')
+        summary = json.loads(summary_path.read_bytes())
+        summary['updatedAt'] = updated
+        record = next(entry for entry in summary['versions'] if entry['version'] == version)
+        record['status'] = status
+        if status == 'yanked':
+            record['yankedAt'] = updated
+        elif status == 'banned':
+            record.update(bannedAt=updated, banReason='fixture')
+        summary_path.write_text(json.dumps(summary))
+        version_path = path / f'{version}.json'
+        release = json.loads(version_path.read_bytes())
+        release['display'] = display
+        version_path.write_text(json.dumps(release))
 
     def test_new_deterministic_pack_and_immutable_release(self):
         root = self.root / 'library with space'
@@ -438,16 +526,117 @@ class Packages(unittest.TestCase):
                                           ('/v1/packages/acme/notes/ban', {'reason': 'fixture'}),
                                           ('/v1/packages/acme/notes/unban', None)])
 
+        search = json.loads(self.cli('search', 'notes', '--limit', '1').stdout)
+        self.assertEqual(search['items'][0]['name'], 'acme/notes')
+        self.assertNotIn('license', search['items'][0])
+        self.assertIsNone(search['nextCursor'])
+        self.assertEqual(server.queries[-1], {'q': ['notes'], 'limit': ['1'], 'sort': ['relevance']})
         self.cli('logout')
         yank = ('registry', 'yank', 'acme/notes@1.0.0')
         self.assertIn('authentication_required', self.cli(*yank, good=False).stderr)
-        search = ('search', 'note & 文', '--limit', '1')
-        first = json.loads(self.cli(*search).stdout)
-        second = json.loads(self.cli(*search, '--cursor', first['nextCursor']).stdout)
-        self.assertEqual(first['items'][0]['name'], 'acme/notes')
+
+    def test_search_filters_sort_and_cursor_binding(self):
+        text = 'note & 文'
+        display = dict(description=text, keywords=['C++'], license='MIT')
+        self.search_release('acme/alpha', '1.9.0')
+        self.search_release('acme/alpha', '1.10.0', description=text, keywords=['Straße'],
+                            license='MIT OR Apache-2.0', homepage='https://fixture.invalid/alpha')
+        self.search_release('acme/alpha', '2.0.0', status='yanked')
+        self.search_release('acme/alpha', '3.0.0', status='banned')
+        self.search_release('beta/bravo', updated='2026-11-30T13:00:00Z', **display)
+        self.search_release('acme/other-keyword', **{**display, 'keywords': ['C++ tools']})
+        self.search_release('acme/other-license', **{**display, 'license': 'MIT AND Apache-2.0'})
+        self.search_release('acmetools/other-publisher', **display)
+        self.search_release('acme/other-text', **{**display, 'description': 'unrelated'})
+        self.search_release('acme/retired', status='yanked', **display)
+        self.search_release('acme/retired', '2.0.0', status='banned', **display)
+
+        filters = dict(keyword=['STRASSE', 'C++'], license=['MIT OR Apache-2.0', 'MIT'], publisher=['acme', 'beta'])
+        server, base = self.serve(ApiRegistryHandler, search=dict(filters=list(filters), sorts=['relevance', 'recent', 'name']))
+
+        def search(*, query=text, limit='1', sort='name', cursor=None, good=True, **overrides):
+            args = ['search', query, '--registry', base, '--limit', limit, '--sort', sort]
+            for name, values in {**filters, **overrides}.items():
+                for value in values:
+                    args.extend([f'--{name}', value])
+            if cursor is not None:
+                args.extend(['--cursor', cursor])
+            return self.cli(*args, good=good)
+
+        first = json.loads(search().stdout)
+        self.assertEqual([item['name'] for item in first['items']], ['acme/alpha'])
+        self.assertEqual(first['items'][0]['latest'], {'version': '1.10.0', 'status': 'active'})
+        self.assertEqual(first['items'][0]['license'], 'MIT OR Apache-2.0')
+        self.assertEqual(first['items'][0]['homepage'], 'https://fixture.invalid/alpha')
+        self.assertEqual(server.queries[0], {'q': [text], 'limit': ['1'], 'sort': ['name'], **filters})
+        cursor = first['nextCursor']
+        self.assertIsInstance(cursor, str)
+        second = json.loads(search(cursor=cursor, keyword=['c++', 'Straße', 'C++'],
+                                   license=['MIT', 'MIT OR Apache-2.0'], publisher=['beta', 'acme']).stdout)
+        self.assertEqual([item['name'] for item in second['items']], ['beta/bravo'])
+        self.assertEqual(second['items'][0]['license'], 'MIT')
         self.assertIsNone(second['nextCursor'])
-        self.assertEqual(server.queries[1]['q'], ['note & 文'])
-        self.assertEqual(server.queries[1]['cursor'], [first['nextCursor']])
+        self.assertEqual(server.queries[1]['cursor'], [cursor])
+
+        changes = (dict(keyword=['C++']), dict(license=['MIT']), dict(publisher=['acme']),
+                   dict(sort='recent'), dict(query='note'), dict(limit='2'))
+        for change in changes:
+            with self.subTest(change=change):
+                error = search(cursor=cursor, good=False, **change).stderr
+                self.assertIn('invalid_cursor', error)
+                self.assertIn('HTTP 400', error)
+        self.assertIn('invalid_cursor', search(cursor='unknown+/=', good=False).stderr)
+        self.assertEqual(json.loads(search(license=['mit']).stdout)['items'], [])
+
+        browse = ('search', '--registry', base, '--limit', '1')
+        named = json.loads(self.cli(*browse, '--sort', 'name', '--sort', 'name').stdout)
+        self.assertEqual(named['items'][0]['name'], 'acme/alpha')
+        self.assertEqual(server.queries[-1]['sort'], ['name'])
+        recent = json.loads(self.cli(*browse).stdout)
+        self.assertEqual(recent['items'][0]['name'], 'beta/bravo')
+        self.assertEqual(server.queries[-1]['sort'], ['recent'])
+
+    def test_search_checks_discovery_before_using_new_options(self):
+        self.search_release('acme/notes', keywords=['Notes'])
+        server, base = self.serve(ApiRegistryHandler)
+        search = ('search', 'notes', '--registry', base)
+        self.cli(*search, '--sort', 'recent')
+        for flag, value in (('--keyword', 'notes'), ('--license', 'MIT'), ('--publisher', 'acme'), ('--sort', 'name')):
+            with self.subTest(flag=flag):
+                error = self.cli(*search, flag, value, good=False).stderr
+                self.assertIn('read_only', error)
+                self.assertIn(flag, error)
+        for args in (('--topic', 'notes'), ('--sort', 'popular'), ('--sort', 'name', '--sort', 'recent')):
+            with self.subTest(args=args):
+                self.assertIn('LYK0001', self.cli(*search, *args, good=False).stderr)
+        self.assertEqual(len(server.queries), 1)
+
+        discovery = self.registry / '.well-known/lyra-registry.json'
+        original = json.loads(discovery.read_bytes())
+        supported = dict(filters=['keyword'], sorts=['name'], futureField=True)
+        discovery.write_text(json.dumps({**original, 'search': supported}))
+        result = json.loads(self.cli(*search, '--keyword', 'NOTES', '--sort', 'name').stdout)
+        self.assertEqual(result['items'][0]['name'], 'acme/notes')
+        self.cli(*search, '--sort', 'relevance')
+        self.assertIn('read_only', self.cli(*search, '--license', 'MIT', good=False).stderr)
+
+        invalid_options = (None, dict(filters=['keyword']), dict(filters='keyword', sorts=['name']),
+                           dict(filters=['topic'], sorts=['name']), dict(filters=['keyword'], sorts=['popular']),
+                           dict(filters=['keyword', 'keyword'], sorts=['name']))
+        for options in invalid_options:
+            with self.subTest(options=options):
+                discovery.write_text(json.dumps({**original, 'search': options}))
+                self.assertIn('registry_invalid', self.cli(*search, good=False).stderr)
+        discovery.write_text(json.dumps({**original, 'capabilities': ['publish'], 'search': supported}))
+        self.assertIn('registry_invalid', self.cli(*search, good=False).stderr)
+        self.assertEqual(len(server.queries), 3)
+
+    def test_search_rejects_invalid_license_metadata(self):
+        self.search_release('acme/notes', license=123)
+        _, base = self.serve(ApiRegistryHandler)
+        error = self.cli('search', '--registry', base, good=False).stderr
+        self.assertIn('invalid_metadata', error)
+        self.assertIn('license', error)
 
     def test_restricted_caches_are_bound_to_source_and_credential(self):
         self.publish('acme/notes', '1.0.0')

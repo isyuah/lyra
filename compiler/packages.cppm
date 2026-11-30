@@ -1423,18 +1423,37 @@ string queryEscape(string_view value) {
     return escaped;
 }
 
-void searchRegistry(RegistryClient& client, const string& source, const string& query, string_view limit, const string& cursor, const string& sort) {
+struct SearchOptions {
+    string limit, cursor, sort;
+    std::map<string_view, Strings> filters;
+};
+
+void searchRegistry(RegistryClient& client, const string& source, string_view query, const SearchOptions& options) {
     if (!json::isUTF8(query) || characters(query) > 200) invalid("搜索查询最多 200 个 UTF-8 字符");
-    if (sort != "relevance" && sort != "recent") invalid("搜索排序须为 relevance 或 recent");
-    auto maximum = client.discover(source).searchLimit;
+    string_view sort = options.sort.empty() ? "relevance" : string_view(options.sort);
+    if (std::ranges::find(registrySearchSorts, sort) == registrySearchSorts.end()) invalid("搜索排序须为 relevance、recent 或 name");
+    const auto& discovery = client.discover(source);
+    if (sort == "name" && !discovery.searchSorts.contains(sort)) fail("read_only", "注册中心未声明支持 --sort name：" + source);
+    if (query.empty() && sort == "relevance") sort = "recent";
+    auto maximum = discovery.searchLimit;
     auto count = std::min<std::size_t>(20, maximum);
+    string_view limit = options.limit;
     if (!limit.empty()) {
         auto parsed = std::from_chars(limit.data(), limit.data() + limit.size(), count);
         if (parsed.ec != std::errc{} || parsed.ptr != limit.data() + limit.size() || count == 0 || count > maximum)
             invalid("搜索 --limit 须为 1 至 " + std::to_string(maximum));
     }
-    auto path = "/search?q=" + queryEscape(query) + "&limit=" + std::to_string(count) + "&sort=" + (query.empty() ? "recent" : sort);
-    if (!cursor.empty()) path += "&cursor=" + queryEscape(cursor);
+    auto path = "/search?q=" + queryEscape(query) + "&limit=" + std::to_string(count) + "&sort=" + string(sort);
+    if (!options.cursor.empty()) path += "&cursor=" + queryEscape(options.cursor);
+    for (const auto& [filter, values] : options.filters) {
+        auto flag = "--" + string(filter);
+        if (!discovery.searchFilters.contains(filter)) fail("read_only", "注册中心未声明支持 " + flag + "：" + source);
+        auto parameter = "&" + string(filter) + "=";
+        for (const auto& value : values) {
+            if (!json::isUTF8(value)) invalid(flag + " 需要 UTF-8 字符串");
+            path += parameter + queryEscape(value);
+        }
+    }
     auto results = objectFrom(client.apiRequest(source, "search", "GET", path, {}, {}, true), "搜索响应");
     const auto& items = arrayField(results, "items", "搜索响应");
     auto next = results.get("nextCursor");
@@ -1446,6 +1465,11 @@ void searchRegistry(RegistryClient& client, const string& source, const string& 
         if (!latest) fail("invalid_metadata", "搜索响应缺少 latest");
         versionOf(required(*latest, "version", "搜索响应"));
         if (statusOf(*latest, "搜索响应") != ReleaseStatus::Active) fail("invalid_metadata", "搜索响应包含不可用版本");
+        if (auto field = item.get("license")) {
+            auto license = field->getAsString();
+            if (!license || license->empty() || characters(*license) > 64)
+                fail("invalid_metadata", "搜索响应的 license 须为 1 至 64 字符的 SPDX 表达式");
+        }
     }
     std::cout << render(std::move(results));
 }
@@ -1477,7 +1501,8 @@ constexpr auto packageUsage = "lyra new <目录> [--name <包名>] [--lib]\n"
     "lyra pack <目录> [-o <源码包>|--registry <本地目录>]";
 constexpr auto registryUsage = "lyra login|logout [<注册中心 URL>]\n"
     "lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]\n"
-    "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]";
+    "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent|name>]\n"
+    "    [--keyword <关键词>]... [--license <SPDX>]... [--publisher <handle>]...";
 constexpr auto governanceUsage = "lyra registry yank|unyank <包名>@<版本> [--registry <URL>]\n"
     "lyra registry ban <包名>[@<版本>] --reason <原因> [--registry <URL>]\n"
     "lyra registry unban <包名>[@<版本>] [--registry <URL>]";
@@ -1531,7 +1556,8 @@ void registryCommand(std::span<const string_view> args) {
         }
         return;
     }
-    string registry, subject, reason, limit, cursor, sort;
+    string registry, subject, reason;
+    SearchOptions search;
     fs::path metadata, readme;
     for (std::size_t index = 1; index < args.size(); ++index) {
         auto flag = args[index];
@@ -1543,16 +1569,22 @@ void registryCommand(std::span<const string_view> args) {
         else if (command == "publish" && flag == "--metadata" && metadata.empty()) metadata = fromUtf8(value());
         else if (command == "publish" && flag == "--readme" && readme.empty()) readme = fromUtf8(value());
         else if (command == "ban" && flag == "--reason" && reason.empty()) reason = value();
-        else if (command == "search" && flag == "--limit" && limit.empty()) limit = value();
-        else if (command == "search" && flag == "--cursor" && cursor.empty()) cursor = value();
-        else if (command == "search" && flag == "--sort" && sort.empty()) sort = value();
-        else if (!flag.empty() && flag.front() != '-' && subject.empty()) subject = flag;
+        else if (command == "search" && flag == "--limit" && search.limit.empty()) search.limit = value();
+        else if (command == "search" && flag == "--cursor" && search.cursor.empty()) search.cursor = value();
+        else if (command == "search" && flag == "--sort") {
+            auto sort = value();
+            if (!search.sort.empty() && search.sort != sort) invalid("搜索 --sort 只能指定一种排序");
+            search.sort = std::move(sort);
+        } else if (command == "search" && flag.starts_with("--") &&
+                   std::ranges::find(registrySearchFilters, flag.substr(2)) != registrySearchFilters.end()) {
+            search.filters[flag.substr(2)].push_back(value());
+        } else if (!flag.empty() && flag.front() != '-' && subject.empty()) subject = flag;
         else invalid(usage);
     }
     if (subject.empty() && command != "search") invalid(usage);
     auto source = registry.empty() ? configuredSource() : normalizeRemoteRegistry(registry);
     if (command == "publish") publishPackage(client, source, fromUtf8(subject), metadata, readme);
-    else if (command == "search") searchRegistry(client, source, subject, limit, cursor, sort.empty() ? "relevance" : sort);
+    else if (command == "search") searchRegistry(client, source, subject, search);
     else governRelease(client, source, command, subject, reason);
 }
 

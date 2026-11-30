@@ -142,7 +142,8 @@ lyra pack <目录> [-o <源码包>|--registry <本地目录>]
 lyra config set registry <URL> | config get|unset registry
 lyra login|logout [<注册中心 URL>]
 lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]
-lyra search [查询] [--registry <URL>]
+lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent|name>]
+    [--keyword <关键词>]... [--license <SPDX>]... [--publisher <handle>]...
 lyra registry yank|unyank|ban|unban ...
 lyra lsp --stdio
 lyra fmt [--check] <文件.ly>...
