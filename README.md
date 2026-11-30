@@ -10,6 +10,8 @@ Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检�
 
 Windows x64 和 Linux x86-64 都可以用安装脚本获取最新发布版。脚本先校验 `SHA256SUMS`，再校验 SDK 内部文件清单；升级前先暂存旧版本，安装失败时恢复。若旧目录含有用户文件或修改过的 SDK 文件，会保留旧目录备份。无需管理员权限。
 
+已安装带自更新功能的 SDK 后，可运行 `lyra self-update --check` 查看可用更新，或运行 `lyra self-update` 更新当前 SDK。稳定版默认接收稳定更新，可用 `--prerelease` 选入预发布版。预发布 SDK 默认也接收预发布更新。Windows 会等当前 CLI 退出后应用更新，结果写入命令打印的日志。更新时请先关闭仍在使用该 SDK 的语言服务。
+
 **Windows x64：** 在 PowerShell 中下载并运行：
 
 ```powershell
@@ -128,6 +130,7 @@ Windows CI 固定使用 Clang 23.1.6 构建 Lyra，避免依赖 Runner 自带的
 
 ```text
 lyra --version
+lyra self-update [--check] [--prerelease]
 lyra new <目录> [--name <包名>] [--lib]
 lyra check|build|run|test <包目录> [--locked] [--offline] [--diagnostics=json]
 lyra doc <包目录> [--locked] [--offline] [-o <文件>]
@@ -139,6 +142,8 @@ lyra pack <目录> [-o <源码包>|--registry <本地目录>]
 lyra login|logout <注册中心 URL>
 lyra publish <目录> --registry <URL> [--metadata <JSON>] [--readme <Markdown>]
 lyra search [查询] --registry <URL>
+lyra yank|unyank <包名>@<版本> --registry <URL>
+lyra ban|unban <包名>[@<版本>] --registry <URL> [--reason <原因>]
 lyra lsp --stdio
 lyra fmt [--check] <文件.ly>...
 ```

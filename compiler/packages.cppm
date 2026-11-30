@@ -26,6 +26,7 @@ module;
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/raw_ostream.h>
 #include "json_metadata.hpp"
+#include "semver.hpp"
 
 export module lyra.packages;
 import lyra.platform;
@@ -329,48 +330,12 @@ Strings stringList(const json::Object& obj, string_view key, const string& where
     return items;
 }
 
-struct Version {
-    std::uint64_t major, minor, patch;
-    Strings pre;
-    string text;
-    std::strong_ordering compare(const Version& other) const {
-        if (auto result = major <=> other.major; result != 0) return result;
-        if (auto result = minor <=> other.minor; result != 0) return result;
-        if (auto result = patch <=> other.patch; result != 0) return result;
-        if (pre.empty() != other.pre.empty()) return pre.empty() <=> other.pre.empty();
-        for (std::size_t index = 0; index < std::min(pre.size(), other.pre.size()); ++index) {
-            const auto& left = pre[index]; const auto& right = other.pre[index];
-            bool ln = std::all_of(left.begin(), left.end(), digit), rn = std::all_of(right.begin(), right.end(), digit);
-            if (ln != rn) return rn <=> ln;
-            if (ln && left.size() != right.size()) return left.size() <=> right.size();
-            if (left != right) return left <=> right;
-        }
-        return pre.size() <=> other.pre.size();
-    }
-};
+using Version = SemVer;
 
 Version versionOf(const string& text) {
-    auto bad = [&] { invalid("无效 SemVer：" + text); };
-    if (text.size() > 192 || text.find('+') != string::npos) bad();
-    string_view core = text;
-    Strings pre;
-    if (auto separator = core.find('-'); separator != string_view::npos) {
-        pre = split(core.substr(separator + 1), '.');
-        core = core.substr(0, separator);
-        for (const auto& part : pre) {
-            if (part.empty() || !std::ranges::all_of(part, [](char ch) { return digit(ch) || (letter(ch) && ch != '_') || ch == '-'; })) bad();
-            if (part.size() > 1 && part.front() == '0' && std::ranges::all_of(part, digit)) bad();
-        }
-    }
-    auto parts = split(core, '.');
-    if (parts.size() != 3) bad();
-    auto number = [&](const string& part) {
-        std::uint64_t result = 0;
-        auto end = part.data() + part.size(); auto parsed = std::from_chars(part.data(), end, result);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || (part.size() > 1 && part.front() == '0')) bad();
-        return result;
-    };
-    return {number(parts[0]), number(parts[1]), number(parts[2]), std::move(pre), text};
+    auto result = parseSemVer(text);
+    if (!result) invalid("无效 SemVer：" + text);
+    return std::move(*result);
 }
 
 struct Range {

@@ -61,6 +61,9 @@ def pack(build, output, tag=None):
             raise ValueError("The SDK standard library differs from the checkout")
         if binary not in installed or not (stage / "share/lyra/licenses/third-party.md").is_file():
             raise ValueError("The SDK is missing its executable or third-party notices")
+        installer = Path("libexec/lyra") / ("install.ps1" if WINDOWS else "install.sh")
+        if installer not in installed:
+            raise ValueError("The SDK is missing its bundled installer")
         manifest = Path("share/lyra/sdk-sha256.txt")
         (stage / manifest).write_text("".join(f"{sha256(stage / path)}  {path.as_posix()}\n" for path in files), encoding="utf-8", newline="\n")
         archive = Path(staging) / artifact.name
