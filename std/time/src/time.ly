@@ -1,10 +1,10 @@
 extern fn lyraDateParse(value: String): Int;
-extern fn lyraDateTimeParse(value: String): CPtr;
-extern fn lyraTimeNow(): CPtr;
-extern fn lyraTimeValid(value: CPtr): Bool;
-extern fn lyraTimeSeconds(value: CPtr): Int;
-extern fn lyraTimeNanoseconds(value: CPtr): Int;
-extern fn lyraTimeOffset(value: CPtr): Int;
+extern fn lyraDateTimeParse(value: String): ManagedHandle;
+extern fn lyraTimeNow(): ManagedHandle;
+extern fn lyraTimeValid(value: ManagedHandle): Bool;
+extern fn lyraTimeSeconds(value: ManagedHandle): Int;
+extern fn lyraTimeNanoseconds(value: ManagedHandle): Int;
+extern fn lyraTimeOffset(value: ManagedHandle): Int;
 extern fn lyraTimeLocalDate(seconds: Int, offsetMinutes: Int): Int;
 extern fn lyraTimeFormat(seconds: Int, nanoseconds: Int, offsetMinutes: Int): String;
 extern fn lyraContextClock(): Int;
@@ -69,7 +69,7 @@ pub struct DateTime(val seconds: Int, val nanos: Int, val offset: Int) {
     pub fn toString(): String { lyraTimeFormat(unixSeconds, nanosecond, offsetMinutes) }
 }
 
-fn unpackTime(value: CPtr): DateTime {
+fn unpackTime(value: ManagedHandle): DateTime {
     DateTime(lyraTimeSeconds(value), lyraTimeNanoseconds(value), lyraTimeOffset(value))
 }
 

@@ -1,7 +1,7 @@
 extern fn lyraTextCopyRange(text: String, start: Int, end: Int): String;
-extern fn lyraTextParts(count: Int): CPtr;
-extern fn lyraTextPart(parts: CPtr, index: Int, text: String): Unit;
-extern fn lyraStringJoin(count: Int, parts: CPtr): String;
+extern fn lyraTextParts(count: Int): ManagedHandle;
+extern fn lyraTextPart(parts: ManagedHandle, index: Int, text: String): Unit;
+extern fn lyraStringJoin(count: Int, parts: ManagedHandle): String;
 extern fn lyraTextInsertAtScalars(text: String, inserted: String): String;
 extern fn lyraTextParseFloat(text: String, output: CPtr): Int;
 

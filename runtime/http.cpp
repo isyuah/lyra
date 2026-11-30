@@ -18,6 +18,7 @@
 #include <string_view>
 
 using namespace lyraRuntime::http;
+using lyraRuntime::gcWrite;
 using lyra::httpRoute::maxTarget;
 using lyra::httpRoute::split;
 
@@ -115,7 +116,7 @@ const void* decoded(std::string_view input, bool query) {
 
 Segment* pathSegments(std::string_view path) {
     auto count = static_cast<std::size_t>(std::ranges::count(path, '/')) + 1;
-    return static_cast<Segment*>(lyraGcAlloc(count * sizeof(Segment)));
+    return lyraGcAllocTyped<Segment, offsetof(Segment, text)>(count);
 }
 
 bool pathParts(RoutePattern& result, std::string_view input) {
@@ -132,12 +133,13 @@ bool pathParts(RoutePattern& result, std::string_view input) {
 
 bool parseTarget(Request* request, std::string_view target) {
     if (target.find('#') != target.npos) return false;
+    gcWrite(request);
     auto question = target.find('?');
     if (!pathParts(request->path, first(target, question))) return false;
     if (question == target.npos) return true;
     target.remove_prefix(question + 1);
     auto capacity = static_cast<std::size_t>(std::ranges::count(target, '&')) + 1;
-    request->query = static_cast<Field*>(lyraGcAlloc(capacity * sizeof(Field)));
+    request->query = fieldArray(capacity);
     return split(target, '&', [&](std::string_view field) {
         if (field.empty()) return true;
         auto equal = field.find('=');
@@ -186,7 +188,7 @@ int parseHeaders(const llhttp_t& parser, const RequestParser& parsed) {
     if (parser.http_major != 1 || parser.http_minor > 1) return EPROTO;
     if ((parser.flags & F_CONTENT_LENGTH) && parser.content_length > parsed.maxBodyBytes) return EMSGSIZE;
     auto& request = parsed.request;
-    if (parsed.headerCount) request.headers = static_cast<Field*>(lyraGcAlloc(parsed.headerCount * sizeof(Field)));
+    if (parsed.headerCount) request.headers = fieldArray(parsed.headerCount);
     bool host = false, expect = false;
     std::size_t start = 0;
     for (std::size_t index = 0; index < parsed.headerCount; ++index) {
@@ -211,6 +213,7 @@ int parseHeaders(const llhttp_t& parser, const RequestParser& parsed) {
 
 int setRequestHead(const llhttp_t& parser, const RequestParser& parsed) {
     if (parser.upgrade) return EPROTO;
+    gcWrite(&parsed.request);
     if (auto status = parseHeaders(parser, parsed)) return status;
     auto& request = parsed.request;
     auto& target = parsed.target;
@@ -247,7 +250,7 @@ int populateRequest(Request& request, std::string_view method, std::string_view 
     if (fields.size() > maxHeaderFields || target.size() > maxTarget) return EMSGSIZE;
     if (!validFieldName(method) || !target.starts_with('/') || !lyraUtf8Valid(target.data(), target.size()) ||
         !parseTarget(&request, target)) return EPROTO;
-    auto* headers = static_cast<Field*>(lyraGcAlloc(fields.size() * sizeof(Field)));
+    auto* headers = fieldArray(fields.size());
     bool host = false, expect = false;
     for (std::size_t index = 0; index < fields.size(); ++index) {
         const auto& field = fields[index];
@@ -284,7 +287,10 @@ int RequestParser::feed(std::string_view bytes) {
     total += consumed;
     if (total > maxWireBytes) return EMSGSIZE;
     if (code != HPE_OK && !paused) return error ? error : EPROTO;
-    if (complete && !request.streamingBody) request.body = lyraStringFromBytes(body.data(), body.size());
+    if (complete && !request.streamingBody) {
+        gcWrite(&request);
+        request.body = lyraStringFromBytes(body.data(), body.size());
+    }
     return 0;
 }
 
@@ -337,7 +343,7 @@ extern "C" uint8_t lyraHttpRouteMethodValid(const void* method) {
     return false;
 }
 extern "C" RoutePattern* lyraHttpRoutePattern(const void* route) {
-    auto* pattern = ::new (lyraGcAlloc(sizeof(RoutePattern))) RoutePattern{};
+    auto* pattern = ::new (lyraGcAllocTyped<RoutePattern, offsetof(RoutePattern, segments)>()) RoutePattern{};
     auto source = text(route);
     if (source.size() > maxTarget || !source.starts_with('/')) return pattern;
     pattern->segments = pathSegments(source.substr(1));
@@ -377,7 +383,7 @@ extern "C" uint8_t lyraHttpRouteMatch(const Request* req, const RoutePattern* ro
     return true;
 }
 
-extern "C" void lyraHttpRouteBind(Request* req, const RoutePattern* route) { req->route.store(route); }
+extern "C" void lyraHttpRouteBind(Request* req, const RoutePattern* route) { gcWrite(req); req->route.store(route); }
 
 extern "C" int64_t lyraHttpPathIndex(const Request* req, const void* name) {
     if (auto* route = req->route.load()) for (std::size_t index = 0; index < route->count; ++index) {
@@ -399,8 +405,8 @@ extern "C" uint8_t lyraHttpIntegerValid(const PathInteger* parsed) { return pars
 extern "C" int64_t lyraHttpIntegerValue(const PathInteger* parsed) { return parsed->value; }
 extern "C" ResponseFields* lyraHttpResponseHeaders(int64_t count) {
     if (count < 0 || count > static_cast<int64_t>(maxHeaderFields)) return nullptr;
-    auto* fields = count ? static_cast<Field*>(lyraGcAlloc(count * sizeof(Field))) : nullptr;
-    return ::new (lyraGcAlloc(sizeof(ResponseFields))) ResponseFields{fields, static_cast<std::size_t>(count), 0};
+    auto* fields = count ? fieldArray(count) : nullptr;
+    return ::new (lyraGcAllocTyped<ResponseFields, offsetof(ResponseFields, fields)>()) ResponseFields{fields, static_cast<std::size_t>(count), 0};
 }
 
 extern "C" int64_t lyraHttpResponseHeaderSet(ResponseFields* headers, int64_t index, const void* fieldName, const void* fieldValue) {
@@ -414,6 +420,7 @@ extern "C" int64_t lyraHttpResponseHeaderSet(ResponseFields* headers, int64_t in
     constexpr std::size_t delimiters = 4;
     if (remaining < delimiters || name.size() > remaining - delimiters || value.size() > remaining - delimiters - name.size()) return EMSGSIZE;
     headers->wireSize += name.size() + value.size() + delimiters;
+    gcWrite(headers->fields);
     headers->fields[index] = {fieldName, fieldValue};
     return 0;
 }

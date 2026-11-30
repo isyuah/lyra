@@ -48,6 +48,7 @@ struct SyncCase {
 
 [[gnu::noinline]] void publishToken(Shared& shared) {
     lyraMutexLock(shared.mutex);
+    lyraRuntime::gcWrite(&shared);
     shared.token = lyraStringFromBytes("shared root", 11);
     lyraMutexUnlock(shared.mutex);
 }
@@ -59,7 +60,9 @@ void collectDuringCriticalSection(Peer& peer) {
         lyraMutexLock(shared.mutex);
         publishToken(shared);
         const void *local = lyraStringFromBytes("worker root", 11);
+        lyraRuntime::GcNativeRoots roots(local);
         {
+            lyraRuntime::GcBlocking blocked;
             std::unique_lock gate(test.gate);
             test.tokenPublished = true;
             test.changed.notify_all();
@@ -90,7 +93,7 @@ void collectDuringCriticalSection(Peer& peer) {
 }
 
 void update(LyraTask *task, void *storage) {
-    auto& peer = *static_cast<Peer *>(storage);
+    auto& peer = **static_cast<Peer **>(storage);
     auto& test = *peer.test;
     {
         std::unique_lock gate(test.gate);
@@ -111,17 +114,25 @@ void update(LyraTask *task, void *storage) {
 }
 
 void runBoth(LyraTask *task, void *storage) {
-    auto& test = *static_cast<SyncCase *>(storage);
-    for (auto& peer : test.peers) lyraTaskParallel(task, lyraTaskCreate(update, &peer));
+    auto& test = **static_cast<SyncCase **>(storage);
+    for (auto& peer : test.peers) {
+        auto* payload = lyraGcAllocTyped<Peer*>();
+        *payload = &peer;
+        lyraTaskParallel(task, lyraTaskCreate(update, payload));
+    }
     lyraTaskComplete(task, nullptr);
 }
 
 }
 
 int main() {
-    auto *shared = ::new (lyraGcAlloc(sizeof(Shared))) Shared{lyraMutexCreate(), lyraAtomicIntCreate(0)};
+    auto* memory = lyraGcAllocTyped<Shared, offsetof(Shared, mutex), offsetof(Shared, atomic), offsetof(Shared, token)>();
+    auto *shared = ::new (memory) Shared{lyraMutexCreate(), lyraAtomicIntCreate(0)};
     SyncCase test{shared, {{&test, 0}, {&test, 1}}};
-    auto *root = lyraTaskCreate(runBoth, &test);
+    auto* payload = lyraGcAllocTyped<SyncCase*>();
+    *payload = &test;
+    auto *root = lyraTaskCreate(runBoth, payload);
+    lyraRuntime::GcNativeRoots roots(root, shared);
     check(lyraTaskRunRoot(root, nullptr) == 0 && lyraTaskState(root) == LYRA_TASK_COMPLETED, "parallel updates did not finish");
     constexpr auto total = 2 * updates;
     check(shared->count == total, "mutex lost a protected update");

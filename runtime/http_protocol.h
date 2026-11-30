@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "net.h"
+#include "managed.h"
 
 namespace lyraRuntime::http {
 
@@ -56,6 +57,16 @@ struct Request {
     std::size_t headerCount{};
     int32_t streamId{};
 };
+
+inline Field* fieldArray(std::size_t count) {
+    return lyraGcAllocTyped<Field, offsetof(Field, name), offsetof(Field, value)>(count);
+}
+
+inline Request* requestStorage() {
+    return lyraGcAllocTyped<Request, offsetof(Request, session), offsetof(Request, method), offsetof(Request, target),
+        offsetof(Request, body), offsetof(Request, path) + offsetof(RoutePattern, segments), offsetof(Request, query),
+        offsetof(Request, route), offsetof(Request, headers)>();
+}
 
 inline constexpr std::size_t maxHeaderFields = 100;
 inline constexpr int unsupportedExpectation = 1000004;

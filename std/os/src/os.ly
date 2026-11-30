@@ -1,11 +1,11 @@
 import std.io.{IoError, IoErrorKind}
 
 extern fn lyraIoArgCount(): Int;
-extern fn lyraIoArgument(index: Int): CPtr;
-extern fn lyraIoTextStatus(result: CPtr): Int;
+extern fn lyraIoArgument(index: Int): ManagedHandle;
+extern fn lyraIoTextStatus(result: ManagedHandle): Int;
 extern fn lyraIoInvalidUtf8(status: Int): Bool;
-extern fn lyraIoTextValue(result: CPtr): String;
-extern fn lyraOsEnv(name: String): CPtr;
+extern fn lyraIoTextValue(result: ManagedHandle): String;
+extern fn lyraOsEnv(name: String): ManagedHandle;
 extern fn lyraOsWindows(): Bool;
 extern fn lyraOsWaitSignal(kind: Int): Task<Int>;
 

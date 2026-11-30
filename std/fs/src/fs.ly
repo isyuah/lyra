@@ -2,25 +2,25 @@ import std.io.{IoError, IoErrorKind}
 pub import std.io.{TempFile, createTempFile}
 
 extern fn lyraFsPathJoin(base: String, segment: String): String;
-extern fn lyraFsListDir(path: String): CPtr;
-extern fn lyraFsDirStatus(directory: CPtr): Int;
-extern fn lyraFsDirCount(directory: CPtr): Int;
-extern fn lyraFsDirName(directory: CPtr, index: Int): String;
+extern fn lyraFsListDir(path: String): ManagedHandle;
+extern fn lyraFsDirStatus(directory: ManagedHandle): Int;
+extern fn lyraFsDirCount(directory: ManagedHandle): Int;
+extern fn lyraFsDirName(directory: ManagedHandle, index: Int): String;
 extern fn lyraFsMkdirAll(path: String): Int;
 extern fn lyraFsRemoveFile(path: String): Int;
 extern fn lyraFsAtomicWrite(path: String, content: Bytes): Int;
-extern fn lyraFsStat(path: String, follow: Bool): CPtr;
-extern fn lyraFsInfoStatus(info: CPtr): Int;
-extern fn lyraFsInfoKind(info: CPtr): Int;
-extern fn lyraFsInfoSize(info: CPtr): Int;
-extern fn lyraFsInfoModifiedSeconds(info: CPtr): Int;
-extern fn lyraFsInfoModifiedNanosecond(info: CPtr): Int;
+extern fn lyraFsStat(path: String, follow: Bool): ManagedHandle;
+extern fn lyraFsInfoStatus(info: ManagedHandle): Int;
+extern fn lyraFsInfoKind(info: ManagedHandle): Int;
+extern fn lyraFsInfoSize(info: ManagedHandle): Int;
+extern fn lyraFsInfoModifiedSeconds(info: ManagedHandle): Int;
+extern fn lyraFsInfoModifiedNanosecond(info: ManagedHandle): Int;
 extern fn lyraFsRename(from: String, to: String, replace: Bool): Int;
 extern fn lyraFsCopy(from: String, to: String, replace: Bool): Int;
 extern fn lyraFsRemoveDir(path: String): Int;
-extern fn lyraFsCwd(): CPtr;
-extern fn lyraIoTextStatus(result: CPtr): Int;
-extern fn lyraIoTextValue(result: CPtr): String;
+extern fn lyraFsCwd(): ManagedHandle;
+extern fn lyraIoTextStatus(result: ManagedHandle): Int;
+extern fn lyraIoTextValue(result: ManagedHandle): String;
 extern fn lyraIoInvalidUtf8(status: Int): Bool;
 
 /// `stat` 取样路径时识别的文件系统条目种类。

@@ -197,7 +197,11 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
     }
     link.push_back(objectText);
     for (const auto& library : libraries) link.push_back(pathText(library));
-    append(lib, {"liblyraRuntime.a", "libgc.a", "libuv.a", "libllhttp.a", "libjansson.a", "libsqlite3.a"});
+    append(lib, {"liblyraRuntime.a"});
+#ifndef LYRA_PRECISE_GC
+    append(lib, {"libgc.a"});
+#endif
+    append(lib, {"libuv.a", "libllhttp.a", "libjansson.a", "libsqlite3.a"});
     auto uses = [&](llvm::StringRef prefix) {
         return std::ranges::any_of(module, [&](const auto& fn) {
             return fn.isDeclaration() && !fn.use_empty() && fn.getName().starts_with(prefix);

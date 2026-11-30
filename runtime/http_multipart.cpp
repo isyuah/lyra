@@ -175,6 +175,7 @@ struct Buffer {
                 capacity = std::max(required, capacity * 2);
                 auto* expanded = static_cast<char*>(lyraGcAllocAtomic(capacity));
                 if (remaining) std::memcpy(expanded, data + begin, remaining);
+                lyraRuntime::gcWrite(&data);
                 data = expanded;
             } else if (remaining) std::memmove(data, data + begin, remaining);
             begin = 0;
@@ -289,7 +290,8 @@ struct Multipart {
 
     Step parseHeaders(std::string_view block) {
         std::array<Header, maxHeaderFields> headers;
-        auto* parsed = ::new (lyraGcAlloc(sizeof(Part))) Part{};
+        auto* memory = lyraGcAllocTyped<Part, offsetof(Part, name), offsetof(Part, filename), offsetof(Part, contentType), offsetof(Part, headers)>();
+        auto* parsed = ::new (memory) Part{};
         while (!block.empty()) {
             if (parsed->count == headers.size()) return fail(Step::HeaderLimit);
             auto lineEnd = block.find("\r\n");
@@ -308,9 +310,10 @@ struct Multipart {
             headers[parsed->count++] = {copy(key), copy(value)};
         }
         if (!parsed->name) return fail(Step::Malformed);
-        parsed->headers = static_cast<Header*>(lyraGcAlloc(parsed->count * sizeof(Header)));
+        parsed->headers = lyraGcAllocTyped<Header, offsetof(Header, name), offsetof(Header, value)>(parsed->count);
         std::copy_n(headers.begin(), parsed->count, parsed->headers);
         parsed->number = ++partCount;
+        lyraRuntime::gcWrite(this);
         part = parsed;
         partBytes = 0;
         phase = Phase::Body;
@@ -371,7 +374,10 @@ struct Multipart {
                 case Delimiter::Next: case Delimiter::Final: advance(result); return Step::End;
                 case Delimiter::Payload:
                     if (result.count > limit - partBytes) return fail(part->filename ? Step::FileLimit : Step::FieldLimit);
-                    if (!discard) chunk = copy(buffer.view().substr(0, result.count));
+                    if (!discard) {
+                        lyraRuntime::gcWrite(this);
+                        chunk = copy(buffer.view().substr(0, result.count));
+                    }
                     partBytes += result.count;
                     buffer.consume(result.count);
                     if (!discard) return Step::Bytes;
@@ -384,7 +390,8 @@ struct Multipart {
 }
 
 extern "C" Multipart* lyraMultipartCreate(const void* media, int64_t parts, int64_t headers, int64_t field, int64_t file, int64_t total) {
-    auto* reader = ::new (lyraGcAlloc(sizeof(Multipart))) Multipart{};
+    auto* memory = lyraGcAllocTyped<Multipart, offsetof(Multipart, buffer) + offsetof(Buffer, data), offsetof(Multipart, part), offsetof(Multipart, chunk)>();
+    auto* reader = ::new (memory) Multipart{};
     auto bytes = [](int64_t value) { return value >= 0 && value <= INT_MAX; };
     if (!bytes(parts) || headers < 1 || headers > 65536 || !bytes(field) || !bytes(file) || !bytes(total)) {
         reader->fail(Step::InvalidOptions);

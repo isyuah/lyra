@@ -1,9 +1,9 @@
-extern fn lyraContextCurrent(): CPtr;
-extern fn lyraContextWithTrace(context: CPtr, trace: String): CPtr;
-extern fn lyraContextWithTimeout(context: CPtr, milliseconds: Int): CPtr;
-extern fn lyraContextTrace(context: CPtr): String;
-extern fn lyraContextRemaining(context: CPtr): Int;
-extern fn lyraContextEnter(context: CPtr): Bool;
+extern fn lyraContextCurrent(): ManagedHandle;
+extern fn lyraContextWithTrace(context: ManagedHandle, trace: String): ManagedHandle;
+extern fn lyraContextWithTimeout(context: ManagedHandle, milliseconds: Int): ManagedHandle;
+extern fn lyraContextTrace(context: ManagedHandle): String;
+extern fn lyraContextRemaining(context: ManagedHandle): Int;
+extern fn lyraContextEnter(context: ManagedHandle): Bool;
 extern fn lyraTaskParallelism(): Int;
 
 /// 读取当前任务作用域的追踪标识；根作用域未设置时返回空字符串。

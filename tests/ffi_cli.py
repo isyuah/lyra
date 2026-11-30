@@ -212,6 +212,12 @@ fn main(): Unit {
                 self.assertEqual(diagnostic['code'], 'LYF0002', result.stderr)
                 self.assertEqual(diagnostic['range']['start']['offset'], source.index(marker))
 
+    def test_sdk_managed_handle_is_not_a_public_ffi_type(self):
+        self.main.write_text('extern fn hostHandle(): ManagedHandle;\nfn main(): Unit {}', encoding='utf-8')
+        result = self.command('check', self.root, '--diagnostics=json', success=False)
+        diagnostic, = json.loads(result.stderr)
+        self.assertEqual(diagnostic['code'], 'LYT0003', result.stderr)
+
     def test_relocated_sdk_imports_and_links_header_without_host_tools(self):
         sdk = self.root / 'SDK 搬迁'
         staged = self.root / 'staged'

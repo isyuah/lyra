@@ -1,19 +1,19 @@
-extern fn lyraTomlParse(source: String): CPtr;
-extern fn lyraTomlKind(node: CPtr): Int;
-extern fn lyraTomlSize(node: CPtr): Int;
-extern fn lyraTomlText(node: CPtr): String;
-extern fn lyraTomlInteger(node: CPtr): Int;
-extern fn lyraTomlFloat(node: CPtr): Float64;
+extern fn lyraTomlParse(source: String): ManagedHandle;
+extern fn lyraTomlKind(node: ManagedHandle): Int;
+extern fn lyraTomlSize(node: ManagedHandle): Int;
+extern fn lyraTomlText(node: ManagedHandle): String;
+extern fn lyraTomlInteger(node: ManagedHandle): Int;
+extern fn lyraTomlFloat(node: ManagedHandle): Float64;
 extern fn lyraTomlIsFinite(value: Float64): Bool;
-extern fn lyraTomlField(node: CPtr, key: String): CPtr;
-extern fn lyraTomlItem(node: CPtr, index: Int): CPtr;
-extern fn lyraTomlKey(node: CPtr, index: Int): String;
+extern fn lyraTomlField(node: ManagedHandle, key: String): ManagedHandle;
+extern fn lyraTomlItem(node: ManagedHandle, index: Int): ManagedHandle;
+extern fn lyraTomlKey(node: ManagedHandle, index: Int): String;
 extern fn lyraTomlQuote(value: String): String;
 extern fn lyraTomlFloat32Text(value: Float32): String;
 extern fn lyraTomlFloat64Text(value: Float64): String;
 
 /// 只读 TOML 节点，可检查表、数组、标量或缺失状态。
-pub struct TomlValue(val handle: CPtr,
+pub struct TomlValue(val handle: ManagedHandle,
     /// 组合解码时是否拒绝未知键；子节点沿用这个设置。
     pub val rejectsUnknownFields: Bool
 ) {

@@ -84,6 +84,7 @@ net::Socket connectTo(int64_t port) {
 
 int main() {
     auto* host = lyraStringFromBytes("127.0.0.1", 9);
+    lyraRuntime::GcNativeRoots hostRoot(host);
     const http::ServerOptions options{2, 5000, -1, 5000, 15000, 0, 5000, 8388608, 16777216, 5000, 1000};
     check(uv_os_setenv("LYRA_HTTP_REACTORS", "65") == 0, "cannot configure reactor count");
     auto* invalid = static_cast<http::Endpoint*>(lyraHttpListenWithTransport(host, 0, &options, nullptr, nullptr));
@@ -92,6 +93,7 @@ int main() {
 
     Gate gate;
     auto* listener = static_cast<http::Endpoint*>(lyraHttpListenWithTransport(host, 0, &options, &transport, &gate));
+    lyraRuntime::GcNativeRoots listenerRoot(listener);
     check(lyraHttpStatus(listener) == 0, "cannot start test listener");
     auto first = connectTo(lyraHttpPort(listener));
     gate.waitFor(1);

@@ -10,10 +10,13 @@ extern "C" const void* lyraTextCopyRange(const void* text, int64_t start, int64_
 }
 
 extern "C" const void** lyraTextParts(int64_t count) {
-    return static_cast<const void**>(lyraGcAlloc(static_cast<std::size_t>(count) * sizeof(void*)));
+    return lyraGcAllocRefs<const void*>(static_cast<std::size_t>(count));
 }
 
-extern "C" void lyraTextPart(const void** parts, int64_t index, const void* text) { parts[index] = text; }
+extern "C" void lyraTextPart(const void** parts, int64_t index, const void* text) {
+    lyraRuntime::gcWrite(parts);
+    parts[index] = text;
+}
 
 extern "C" const void* lyraTextInsertAtScalars(const void* text, const void* inserted) {
     std::string_view input(lyraStringBytes(text), lyraStringLength(text));

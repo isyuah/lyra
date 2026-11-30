@@ -24,6 +24,7 @@ template<class Visit>
 void traceStack(const LyraGcStackFrame* frame, const Visit& visit) {
     for (; frame; frame = frame->previous) {
         if (frame->asyncPc && *frame->asyncPc == LYRA_GC_FRAME_CLEANUP) continue;
+        if (frame->unclassified) reject("unsupported object layout", frame->unclassified);
         for (size_t index = 0; index < frame->count; ++index) {
             auto* location = frame->locations[index];
             if (!location) reject("unsupported object layout", "stack root");

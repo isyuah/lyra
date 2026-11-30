@@ -34,11 +34,12 @@ int64_t readCapture(const Value *value) {
 }
 
 [[gnu::noinline]] LyraGcRoot *makeGraph() {
-    auto *collection = static_cast<Collection *>(lyraGcAlloc(sizeof(Collection)));
+    auto *collection = lyraGcAllocTyped<Collection, offsetof(Collection, entries), offsetof(Collection, entries) + sizeof(Value *),
+        offsetof(Collection, closure), offsetof(Collection, bytes)>();
     check(!collection->entries[0] && !collection->entries[1] && !collection->closure && !collection->bytes, "traced allocation was not zeroed");
-    collection->entries[0] = static_cast<Value *>(lyraGcAlloc(sizeof(Value)));
+    collection->entries[0] = lyraGcAllocTyped<Value>();
     collection->entries[1] = collection->entries[0];
-    collection->closure = static_cast<Closure *>(lyraGcAlloc(sizeof(Closure)));
+    collection->closure = lyraGcAllocTyped<Closure, offsetof(Closure, capture)>();
     collection->closure->invoke = readCapture;
     collection->closure->capture = collection->entries[0];
     collection->closure->capture->number = 314;
@@ -50,13 +51,14 @@ int64_t readCapture(const Value *value) {
 }
 
 int main() {
-    auto *empty = lyraGcAlloc(0);
-    check(empty != lyraGcAlloc(0), "distinct empty objects must have distinct identities");
-    auto *local = static_cast<Value *>(lyraGcAlloc(sizeof(Value)));
+    auto *empty = lyraGcAllocAtomic(0);
+    check(empty != lyraGcAllocAtomic(0), "distinct empty objects must have distinct identities");
+    auto *local = lyraGcAllocTyped<Value>();
+    lyraRuntime::GcNativeRoots roots(local);
     local->number = 41;
     auto *root = makeGraph();
     for (int round = 0; round < 4; ++round) {
-        for (int index = 0; index < 4096; ++index) lyraGcAlloc(192);
+        for (int index = 0; index < 4096; ++index) lyraGcAllocAtomic(192);
         lyraGcCollect();
     }
     auto *collection = static_cast<Collection *>(lyraGcRootGet(root));

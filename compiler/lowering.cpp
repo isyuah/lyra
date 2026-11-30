@@ -4,10 +4,13 @@ module;
 #include <cstdint>
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/CallGraph.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/MathExtras.h>
@@ -171,6 +174,7 @@ struct Layouts {
             case Type::Bytes: return "Bytes";
             case Type::Never: return "Never";
             case Type::CPtr: return "CPtr";
+            case Type::ManagedHandle: return "ManagedHandle";
             case Type::CCallback: return "CCallback";
             case Type::Any: return "Any";
             case Type::Error: return "Error";
@@ -239,9 +243,7 @@ struct Layouts {
         if (fieldType == Type::Any) {
             any = value;
         } else {
-            auto allocate = module.getOrInsertFunction("lyraGcAlloc", pointer, emit.getInt64Ty());
-            auto* boxed = emit.CreateCall(allocate, {llvm::ConstantExpr::getSizeOf(fieldNative)});
-            emit.CreateStore(value, boxed);
+            auto* boxed = NativeLists{emit}.box(value, gcShape(emit, fieldType));
             any = llvm::UndefValue::get(anyType);
             any = emit.CreateInsertValue(any, typeToken(emit, fieldType), 0);
             any = emit.CreateInsertValue(any, boxed, 1);
@@ -342,7 +344,7 @@ struct Layouts {
         case Type::Bool: return builder.getInt1Ty();
         case Type::Char: return builder.getInt32Ty();
         case Type::Unit: case Type::Never: return builder.getInt8Ty();
-        case Type::String: case Type::Bytes: case Type::Task: case Type::CPtr: case Type::List: case Type::FrozenList: case Type::Exception: case Type::Closure: case Type::Error: case Type::TaskLocal: case Type::Channel: case Type::CCallback: return builder.getPtrTy();
+        case Type::String: case Type::Bytes: case Type::Task: case Type::CPtr: case Type::ManagedHandle: case Type::List: case Type::FrozenList: case Type::Exception: case Type::Closure: case Type::Error: case Type::TaskLocal: case Type::Channel: case Type::CCallback: return builder.getPtrTy();
         case Type::Variable: case Type::Projection: llvm_unreachable("abstract type reached LLVM lowering");
         case Type::Any: case Type::Dyn: return llvm::StructType::get(builder.getContext(), {builder.getPtrTy(), builder.getPtrTy()});
         case Type::IntRange: return llvm::StructType::get(builder.getContext(), {builder.getInt64Ty(), builder.getInt64Ty(), builder.getInt1Ty()});
@@ -364,11 +366,10 @@ struct Layouts {
     GcShape gcShape(Builder& builder, Type type) const {
         switch (type.kind) {
             case Type::Int: case Type::UInt: case Type::Real: case Type::Bool: case Type::Char:
-            case Type::Unit: case Type::Never: case Type::IntRange: return gcNoReferences();
-            case Type::CPtr: return std::nullopt;
+            case Type::Unit: case Type::Never: case Type::IntRange: case Type::CPtr: return gcNoReferences();
             case Type::String: case Type::Bytes: case Type::Task: case Type::List: case Type::FrozenList:
             case Type::Exception: case Type::Closure: case Type::Error: case Type::TaskLocal:
-            case Type::Channel: case Type::CCallback: return gcReference();
+            case Type::Channel: case Type::CCallback: case Type::ManagedHandle: return gcReference();
             case Type::Record: return reference(type) ? gcReference() : gcRecordShape(builder, type.id);
             case Type::Dyn: return gcReference();
             case Type::Any: case Type::Enum: case Type::Option: case Type::Result: {
@@ -406,11 +407,12 @@ struct Layouts {
         auto* type = native(emit, option);
         auto* empty = llvm::Constant::getNullValue(type);
         emit.SetInsertPoint(absent);
-        emit.CreateRet(NativeLists{emit}.box(empty));
+        auto shape = gcShape(emit, option);
+        emit.CreateRet(NativeLists{emit}.box(empty, shape));
         emit.SetInsertPoint(present);
         auto* payload = emit.CreateLoad(native(emit, program.sumTypes[option.id].success), boxed);
         auto* tagged = emit.CreateInsertValue(empty, emit.getTrue(), 0);
-        emit.CreateRet(NativeLists{emit}.box(emit.CreateInsertValue(tagged, payload, 1)));
+        emit.CreateRet(NativeLists{emit}.box(emit.CreateInsertValue(tagged, payload, 1), shape));
         return pack;
     }
 };
@@ -735,7 +737,7 @@ struct DebugInfo {
             case Type::Unit: cached = basic(8, llvm::dwarf::DW_ATE_unsigned); break;
             case Type::CPtr: cached = pointer(nullptr); break;
             case Type::String: case Type::Bytes: case Type::Task: case Type::List: case Type::FrozenList: case Type::Exception:
-            case Type::Closure: case Type::Error: case Type::TaskLocal: case Type::Channel: case Type::CCallback:
+            case Type::Closure: case Type::Error: case Type::TaskLocal: case Type::Channel: case Type::CCallback: case Type::ManagedHandle:
                 cached = pointer(builder.createForwardDecl(llvm::dwarf::DW_TAG_structure_type, name, unit->getFile(), unit->getFile(), 0));
                 break;
             default: cached = builder.createUnspecifiedType(name); break;
@@ -898,6 +900,7 @@ struct Emitter {
     }
 
     void pollCancellation(bool immediate = false, bool ifRecursive = false) {
+        gcSafePoint(builder);
         if (!layouts.cooperative || deferred()) return;
         auto poll = module.getOrInsertFunction("lyraCancellationPoll", builder.getInt32Ty(), builder.getInt32Ty());
         auto* result = builder.CreateCall(poll, {builder.getInt32(immediate)});
@@ -914,7 +917,7 @@ struct Emitter {
     }
 
     Value listItem(Value list, Value index, Span site) {
-        auto item = NativeLists{builder}.get(list, index, layouts.typeToken(builder, boundsError), errorSlot);
+        auto item = NativeLists{builder, &gc}.get(list, index, layouts.typeToken(builder, boundsError), errorSlot);
         gc.rememberReference(item);
         guardSlot(site);
         return item;
@@ -1085,7 +1088,7 @@ struct Emitter {
             auto tail = emit(bodyId());
             if (live()) leave(initializer() ? read(fn.syntax.parameters.size()) : deferred() ? unit() : tail);
         }
-        if (!asyncBody()) gcInstrumentRoots(*native, gc, cleanupHead);
+        if (!asyncBody()) gcInstrumentRoots(*native, gc, cleanupHead, nullptr, true);
     }
 
     llvm::DILocation* location(const Site& site) {
@@ -1144,7 +1147,13 @@ struct Emitter {
         Value result = builder.CreateInsertValue(llvm::Constant::getNullValue(layouts.native(builder, type)), tag, 0);
         if (values.empty()) return result;
         auto storage = layouts.payloads[type.id][index];
-        auto payload = asyncCell(builder, storage);
+        auto shape = gcNoReferences();
+        if constexpr (preciseRootsEnabled) {
+            const auto& fields = layouts.program.enums[type.id].payloads[index];
+            for (unsigned slot = 0; slot < fields.size(); ++slot) gcAddField(shape, layouts.dataLayout, storage, slot, layouts.gcShape(builder, fields[slot]));
+        }
+        auto payload = gcAllocate(builder, storage, shape, "enum payload");
+        gc.rememberReference(payload);
         for (unsigned slot = 0; slot < values.size(); ++slot) builder.CreateStore(values[slot], builder.CreateStructGEP(storage, payload, slot));
         return builder.CreateInsertValue(result, payload, 1);
     }
@@ -1240,13 +1249,19 @@ struct Emitter {
     Value boxAny(Value value, Type type) {
         if (type == Type::Any) return value;
         auto boxed = builder.CreateInsertValue(llvm::PoisonValue::get(layouts.native(builder, Type::Any)), layouts.typeToken(builder, type), 0);
-        return builder.CreateInsertValue(boxed, NativeLists{builder}.box(value), 1);
+        return builder.CreateInsertValue(boxed, box(value, type), 1);
     }
 
-    Value pointerCall(llvm::StringRef name, llvm::ArrayRef<Value> arguments) {
+    Value box(Value value, Type type) {
+        return NativeLists{builder, &gc}.box(value, layouts.gcShape(builder, type));
+    }
+
+    Value pointerCall(llvm::StringRef name, llvm::ArrayRef<Value> arguments, GcShape shape = gcReference()) {
         auto pointer = builder.getPtrTy();
         auto signature = llvm::FunctionType::get(pointer, std::vector<llvm::Type*>(arguments.size(), pointer), false);
-        return builder.CreateCall(module.getOrInsertFunction(name, signature), arguments);
+        auto* result = builder.CreateCall(module.getOrInsertFunction(name, signature), arguments);
+        gc.remember(result, std::move(shape));
+        return result;
     }
 
     Value wrapError(Value value, Type type, const ErrorDisplay& display, Value cause, Span site) {
@@ -1346,9 +1361,11 @@ struct Emitter {
             for (std::size_t slot = 0; slot < stored.fields.size(); ++slot) fields.push_back(emitConstant(stored.fields[slot], types[slot], emitted));
             result = makeVariant(type, variant->index, fields);
         } else if (type.kind == Type::FrozenList) {
-            NativeLists lists{builder};
+            NativeLists lists{builder, &gc};
             result = lists.create();
-            for (const auto& field : stored.fields) lists.add(result, emitConstant(field, layouts.program.listElements[type.id], emitted));
+            auto element = layouts.program.listElements[type.id];
+            auto shape = layouts.gcShape(builder, element);
+            for (const auto& field : stored.fields) lists.add(result, emitConstant(field, element, emitted), shape);
         } else {
             result = llvm::Constant::getNullValue(representation);
             auto types = type == Type::IntRange ? std::span<const Type>(rangeFields) : std::span<const Type>(layouts.program.aggregates[type.id].fields);
@@ -1509,8 +1526,10 @@ struct Emitter {
     }
 
     Value emitNode(ExprId id, const Blocking&) {
-        auto [code, cells] = closure(id, layouts.program.taskResults[rawType(id).id], ".worker");
-        return NativeExceptions{builder}.created(blockingTask(builder, code, cells), source, fn.syntax.expressions[id].span);
+        auto result = layouts.program.taskResults[rawType(id).id];
+        auto [code, cells] = closure(id, result, ".worker");
+        auto* task = blockingTask(builder, code, cells, layouts.gcShape(builder, result), gc);
+        return NativeExceptions{builder}.created(task, source, fn.syntax.expressions[id].span);
     }
 
     Value emitNode(ExprId id, const AsyncBlock& block) {
@@ -1535,19 +1554,20 @@ struct Emitter {
 
     Value emitNode(ExprId id, const Deferred&) {
         auto [code, cells] = closure(id, Type::Unit, ".defer");
-        pushCleanup(builder, cleanupHead, code, cells);
+        pushCleanup(builder, cleanupHead, code, cells, gc);
         return unit();
     }
 
     Value emitNode(ExprId id, const EmptyOption&) { return makeSum(rawType(id), SumTag::None); }
 
-    Value emitNode(ExprId, const ListLiteral& literal) {
-        NativeLists lists{builder};
+    Value emitNode(ExprId id, const ListLiteral& literal) {
+        NativeLists lists{builder, &gc};
         auto result = lists.create();
+        auto shape = layouts.gcShape(builder, layouts.program.listElements[rawType(id).id]);
         for (auto element : literal.elements) {
             auto value = emit(element);
             if (!live()) return unit();
-            lists.add(result, value);
+            lists.add(result, value, shape);
         }
         return result;
     }
@@ -1611,7 +1631,7 @@ struct Emitter {
                      Span site, Value listBase = nullptr, Value listOffset = nullptr) {
         if (auto* slot = std::get_if<PatternSlot>(&pattern.node)) bindings.emplace_back(slot->local, subject);
         else if (auto* rest = std::get_if<PatternListRest>(&pattern.node)) {
-            auto lists = NativeLists{builder};
+            auto lists = NativeLists{builder, &gc};
             auto sourceList = listBase ? listBase : subject;
             auto start = listOffset ? listOffset : builder.getInt64(0);
             bindings.emplace_back(rest->local, lists.slice(sourceList, start));
@@ -1683,7 +1703,7 @@ struct Emitter {
                     emitPattern(part, value, miss, bindings, site);
                 }
             } else if (auto* list = std::get_if<ListTag>(constructor)) {
-                auto lists = NativeLists{builder};
+                auto lists = NativeLists{builder, &gc};
                 auto snapshot = listBase ? listBase : lists.slice(subject, builder.getInt64(0));
                 auto offset = listOffset ? listOffset : builder.getInt64(0);
                 auto count = builder.CreateSub(lists.size(snapshot), offset);
@@ -1860,7 +1880,7 @@ struct Emitter {
             switch (static_cast<ErrorMember>(fn.expressions[id].target)) {
                 case ErrorMember::Message: return pointerCall("lyraErrorMessage", {object});
                 case ErrorMember::Original: {
-                    auto value = builder.CreateInsertValue(llvm::PoisonValue::get(layouts.native(builder, Type::Any)), pointerCall("lyraErrorType", {object}), 0);
+                    auto value = builder.CreateInsertValue(llvm::PoisonValue::get(layouts.native(builder, Type::Any)), pointerCall("lyraErrorType", {object}, gcNoReferences()), 0);
                     return builder.CreateInsertValue(value, pointerCall("lyraErrorValue", {object}), 1);
                 }
                 case ErrorMember::Cause: {
@@ -1963,7 +1983,7 @@ struct Emitter {
             if (!live()) return unit();
         }
         bool variadic = target && !target->syntax.parameters.empty() && target->syntax.parameters.back().variadic;
-        NativeLists lists{builder};
+        NativeLists lists{builder, &gc};
         if (variadic) {
             args.back() = lists.create();
             gc.rememberReference(args.back());
@@ -1983,7 +2003,7 @@ struct Emitter {
                     auto type = layouts.program.listElements[fn.expressions[call.arguments[index].value].type.id];
                     lists.extendAny(args[slot], value, layouts.typeToken(builder, type));
                 } else if (call.arguments[index].spread) lists.extend(args[slot], value);
-                else lists.add(args[slot], value);
+                else lists.add(args[slot], value, layouts.gcShape(builder, fn.expressions[argument.value].type));
             } else args[slot] = value;
         }
         auto materializeArguments = [&](std::size_t count) {
@@ -2027,11 +2047,11 @@ struct Emitter {
             }
             case Callee::CallbackRegister: {
                 const auto& shape = layouts.program.signatures[info.callableType->id];
-                auto* fallback = args.size() == 2 ? lists.box(args[1]) : nullPointer();
+                auto* fallback = args.size() == 2 ? box(args[1], shape.result) : nullPointer();
                 return emitCallback(builder, *info.callableType, shape, signature(shape), args[0], fallback);
             }
-            case Callee::CallbackContext: return pointerCall("lyraCallbackContext", {receiver});
-            case Callee::CallbackFunction: return pointerCall("lyraCallbackFunction", {receiver});
+            case Callee::CallbackContext: return pointerCall("lyraCallbackContext", {receiver}, gcNoReferences());
+            case Callee::CallbackFunction: return pointerCall("lyraCallbackFunction", {receiver}, gcNoReferences());
             case Callee::CallbackClose:
                 builder.CreateCall(module.getOrInsertFunction("lyraCallbackClose", builder.getVoidTy(), builder.getPtrTy()), {receiver});
                 return unit();
@@ -2048,7 +2068,7 @@ struct Emitter {
                 return channel;
             }
             case Callee::ChannelSend:
-                return NativeExceptions{builder}.created(pointerCall("lyraChannelSend", {receiver, lists.box(args[1])}), source, call.name.span);
+                return NativeExceptions{builder}.created(pointerCall("lyraChannelSend", {receiver, box(args[1], layouts.program.channelElements[fn.expressions[*call.receiver].type.id])}), source, call.name.span);
             case Callee::ChannelIterator: return receiver;
             case Callee::ChannelReceive: {
                 auto pack = layouts.channelPacker(builder, layouts.program.taskResults[rawType(id).id]);
@@ -2062,12 +2082,13 @@ struct Emitter {
                 Value status;
                 if (info.callee == Callee::ChannelTrySend) {
                     auto send = module.getOrInsertFunction("lyraChannelTrySend", flag, pointer, pointer);
-                    status = builder.CreateCall(send, {receiver, lists.box(args[1])});
+                    status = builder.CreateCall(send, {receiver, box(args[1], layouts.program.channelElements[fn.expressions[*call.receiver].type.id])});
                 } else {
                     auto receive = module.getOrInsertFunction("lyraChannelTryReceive", flag, pointer, pointer);
-                    auto box = temporary(builder, pointer, "channel.message");
-                    status = builder.CreateCall(receive, {receiver, box});
-                    result = builder.CreateInsertValue(result, builder.CreateLoad(pointer, box), 1);
+                    auto message = temporary(builder, pointer, "channel.message");
+                    gc.referenceSlot(message);
+                    status = builder.CreateCall(receive, {receiver, message});
+                    result = builder.CreateInsertValue(result, builder.CreateLoad(pointer, message), 1);
                 }
                 return builder.CreateInsertValue(result, builder.CreateZExt(status, builder.getInt32Ty()), 0);
             }
@@ -2078,8 +2099,12 @@ struct Emitter {
                 auto sleep = module.getOrInsertFunction("lyraTaskSleep", builder.getPtrTy(), builder.getInt64Ty());
                 return NativeExceptions{builder}.created(builder.CreateCall(sleep, args), source, call.name.span);
             }
-            case Callee::LocalKey: return asyncCell(builder, builder.getInt8Ty());
-            case Callee::WithLocal: return NativeExceptions{builder}.created(pointerCall("lyraTaskWithLocal", {args[0], NativeLists{builder}.box(args[1]), args[2]}), source, call.name.span);
+            case Callee::LocalKey: return gcAllocate(builder, builder.getInt8Ty(), gcNoReferences(), "task local key");
+            case Callee::WithLocal: {
+                auto key = call.arguments.front().value;
+                auto type = layouts.program.taskLocalValues[fn.expressions[key].type.id];
+                return NativeExceptions{builder}.created(pointerCall("lyraTaskWithLocal", {args[0], box(args[1], type), args[2]}), source, call.name.span);
+            }
             case Callee::LocalGet: {
                 auto context = pointerCall("lyraContextCurrent", {});
                 return boxedOption(rawType(id), pointerCall("lyraContextLocal", {context, receiver}));
@@ -2192,7 +2217,7 @@ struct Emitter {
             case Callee::TaskCancel:
                 builder.CreateCall(module.getOrInsertFunction("lyraTaskRequestCancel", builder.getVoidTy(), builder.getPtrTy()), args);
                 return unit();
-            case Callee::ListAdd: lists.add(args[0], args[1]); return unit();
+            case Callee::ListAdd: lists.add(args[0], args[1], layouts.gcShape(builder, layouts.program.listElements[fn.expressions[*call.receiver].type.id])); return unit();
             case Callee::ListSlice: case Callee::BytesSlice: {
                 auto symbol = info.callee == Callee::BytesSlice ? "lyraBytesSlice" : "lyraListSliceRange";
                 auto slice = lists.sliceRange(symbol, receiver, args[1], layouts.typeToken(builder, boundsError), errorSlot);
@@ -2374,7 +2399,7 @@ struct Emitter {
         if (operation.op == TypeOperator::InterfaceCast) {
             auto from = fn.expressions[operation.value].type;
             if (from == target) return value;
-            auto* data = NativeLists{builder}.box(value);
+            auto* data = box(value, from);
             auto* table = layouts.interfaceTable(builder, layouts.program.dynamicCasts[fn.expressions[id].target], functions);
             auto record = builder.CreateInsertValue(llvm::PoisonValue::get(layouts.native(builder, target)), data, 0);
             return builder.CreateInsertValue(record, table, 1);
@@ -2434,14 +2459,15 @@ struct Emitter {
                 right = type == Type::String || type == Type::Bytes ? concatenate(left, right) : arithmetic(compoundOperator(op), left, right, type, binary.site);
             }
             if (place.list) {
-                NativeLists lists{builder};
+                NativeLists lists{builder, &gc};
                 if (!place.fields.empty()) {
                     auto latest = listItem(place.list, place.index, place.site);
                     std::vector<unsigned> path;
                     for (const auto& field : place.fields) path.push_back(field.second);
-                    right = builder.CreateInsertValue(builder.CreateLoad(layouts.native(builder, place.element), latest), right, path);
+                    auto* previous = track(builder.CreateLoad(layouts.native(builder, place.element), latest), place.element);
+                    right = builder.CreateInsertValue(previous, right, path);
                 }
-                lists.set(place.list, place.index, right, layouts.typeToken(builder, boundsError), errorSlot);
+                lists.set(place.list, place.index, right, layouts.gcShape(builder, place.element), layouts.typeToken(builder, boundsError), errorSlot);
                 guardSlot(place.site);
             } else if (shared) sharedWrite(builder, right, materialize(place));
             else builder.CreateStore(right, materialize(place));
@@ -2736,6 +2762,21 @@ void keepRecursivePolls(llvm::Module& module, const std::vector<llvm::CallInst*>
     for (auto* function : changed) llvm::removeUnreachableBlocks(*function);
 }
 
+void gcInstrumentWrites(llvm::Module& module) {
+    if constexpr (preciseCollectorEnabled) for (auto& function : module) {
+        for (auto& instruction : llvm::make_early_inc_range(llvm::instructions(function))) {
+            Value address = nullptr;
+            if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction); store && gcMayContainReference(store->getValueOperand()->getType()))
+                address = store->getPointerOperand();
+            else if (auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(&instruction)) address = copy->getRawDest();
+            if (address && !llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(llvm::getUnderlyingObject(address))) {
+                Builder builder(&instruction);
+                gcWriteBarrier(builder, address);
+            }
+        }
+    }
+}
+
 }
 
 std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vector<Source>& sources,
@@ -2776,6 +2817,14 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
                                  : llvm::FunctionType::get(builder.getInt32Ty(), false);
     auto main = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, nativeEntry, *module);
     builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", main));
+    NativeGcValues entryRoots;
+    Value registration = nullptr;
+    if constexpr (preciseCollectorEnabled) registration = builder.CreateCall(module->getOrInsertFunction("lyraGcEnterWorker", builder.getInt32Ty()));
+    auto exit = [&](Value code) {
+        if constexpr (preciseCollectorEnabled)
+            builder.CreateCall(module->getOrInsertFunction("lyraGcLeaveWorker", builder.getVoidTy(), builder.getInt32Ty()), {registration});
+        builder.CreateRet(code);
+    };
     auto entry = program.entry.value();
     const auto& root = program.functions[entry];
     if (debug) {
@@ -2786,22 +2835,27 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
     }
     if (commandLine) builder.CreateCall(module->getOrInsertFunction("lyraIoSetArgs", builder.getVoidTy(), builder.getInt32Ty(), builder.getPtrTy()), {main->getArg(0), main->getArg(1)});
     if (root.syntax.isAsync) {
-        auto result = NativeExceptions{builder}.created(builder.CreateCall(functions[entry]), sources[root.syntax.file], root.syntax.name.span);
-        builder.CreateRet(asyncEntry(builder, result, layouts.typeToken(builder, taskCycleError), root.result == Type::Unit ? nullptr : layouts.native(builder, root.result),
+        auto* task = builder.CreateCall(functions[entry]);
+        entryRoots.rememberReference(task);
+        auto result = NativeExceptions{builder}.created(task, sources[root.syntax.file], root.syntax.name.span);
+        exit(asyncEntry(builder, result, layouts.typeToken(builder, taskCycleError), root.result == Type::Unit ? nullptr : layouts.native(builder, root.result),
             root.result.kind == Type::Result && program.sumTypes[root.result.id].failure == Type::Error));
     } else {
         auto slot = NativeExceptions{builder}.outcomeSlot();
+        entryRoots.referenceSlot(slot);
         auto result = builder.CreateCall(functions[entry], {slot});
         auto error = NativeExceptions{builder}.outcomeError(slot);
         auto failed = llvm::BasicBlock::Create(context, "failed", main), success = llvm::BasicBlock::Create(context, "success", main);
         builder.CreateCondBr(builder.CreateIsNotNull(error), failed, success);
         builder.SetInsertPoint(failed);
         NativeExceptions{builder}.report(error);
-        builder.CreateRet(builder.getInt32(1));
+        exit(builder.getInt32(1));
         builder.SetInsertPoint(success);
-        builder.CreateRet(root.result == Type::Int ? nativeExitCode(builder, result) : builder.getInt32(0));
+        exit(root.result == Type::Int ? nativeExitCode(builder, result) : builder.getInt32(0));
     }
+    if constexpr (preciseCollectorEnabled) gcInstrumentRoots(*main, entryRoots);
     keepRecursivePolls(*module, layouts.recursionPolls);
+    gcInstrumentWrites(*module);
     std::string reason;
     llvm::raw_string_ostream log(reason);
     if constexpr (!windows) for (auto& fn : *module) if (!fn.isDeclaration()) fn.setUWTableKind(llvm::UWTableKind::Async);

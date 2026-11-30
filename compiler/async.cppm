@@ -31,10 +31,6 @@ llvm::Value* cancellationRequested(Builder& builder, llvm::Value* task) {
     return builder.CreateIsNotNull(requested);
 }
 
-llvm::Value* allocate(Builder& builder, llvm::Type* type) {
-    return builder.CreateCall(runtime(builder, "lyraGcAlloc", builder.getPtrTy(), {builder.getInt64Ty()}), {llvm::ConstantExpr::getSizeOf(type)});
-}
-
 llvm::CallInst* marker(Builder& builder, llvm::StringRef name, llvm::Type* type, std::initializer_list<llvm::Value*> inputs) {
     auto& module = moduleAt(builder);
     std::vector<llvm::Type*> types;
@@ -122,8 +118,6 @@ export llvm::Value* asyncEntry(llvm::IRBuilder<>& builder, llvm::Value* coldRoot
     return exit;
 }
 
-export llvm::Value* asyncCell(llvm::IRBuilder<>& builder, llvm::Type* type) { return allocate(builder, type); }
-
 namespace {
 
 llvm::AllocaInst* scratch(Builder& builder, llvm::Type* type) {
@@ -166,11 +160,14 @@ export BlockingCode blockingCode(llvm::Function& owner, llvm::Type* result, std:
 
 namespace {
 
-std::pair<llvm::Value*, llvm::Value*> closureThunk(llvm::IRBuilder<>& builder, BlockingCode code, std::span<llvm::Value* const> cells, bool boxResult) {
+std::pair<llvm::Value*, llvm::Value*> closureThunk(llvm::IRBuilder<>& builder, BlockingCode code, std::span<llvm::Value* const> cells,
+        const GcShape* resultShape, NativeGcValues& roots) {
+    bool boxResult = resultShape != nullptr;
     auto* pointer = builder.getPtrTy();
     GcShape shape;
     if constexpr (preciseRootsEnabled) shape = gcPointerFields(moduleAt(builder).getDataLayout(), code.environment, 0);
     auto* captured = cells.empty() ? llvm::ConstantPointerNull::get(pointer) : gcAllocate(builder, code.environment, shape, "worker captures");
+    roots.rememberReference(captured);
     for (std::size_t index = 0; index < cells.size(); ++index) builder.CreateStore(cells[index], builder.CreateStructGEP(code.environment, captured, index));
     auto* thunk = llvm::Function::Create(llvm::FunctionType::get(pointer, std::vector<llvm::Type*>(boxResult ? 2 : 1, pointer), false), llvm::Function::InternalLinkage, code.body->getName() + ".call", &moduleAt(builder));
     Builder worker(llvm::BasicBlock::Create(builder.getContext(), "capture", thunk));
@@ -187,7 +184,7 @@ std::pair<llvm::Value*, llvm::Value*> closureThunk(llvm::IRBuilder<>& builder, B
         worker.SetInsertPoint(failure);
         worker.CreateRet(llvm::ConstantPointerNull::get(pointer));
         worker.SetInsertPoint(success);
-        auto* boxed = allocate(worker, value->getType());
+        auto* boxed = gcAllocate(worker, value->getType(), *resultShape, "blocking task result");
         worker.CreateStore(value, boxed);
         worker.CreateRet(boxed);
     } else worker.CreateRet(error);
@@ -196,10 +193,13 @@ std::pair<llvm::Value*, llvm::Value*> closureThunk(llvm::IRBuilder<>& builder, B
 
 }
 
-export llvm::Value* blockingTask(llvm::IRBuilder<>& builder, BlockingCode code, std::span<llvm::Value* const> cells) {
+export llvm::Value* blockingTask(llvm::IRBuilder<>& builder, BlockingCode code, std::span<llvm::Value* const> cells,
+        const GcShape& resultShape, NativeGcValues& roots) {
     auto* pointer = builder.getPtrTy();
-    auto [thunk, captured] = closureThunk(builder, code, cells, true);
-    return builder.CreateCall(runtime(builder, "lyraTaskBlocking", pointer, {pointer, pointer}), {thunk, captured});
+    auto [thunk, captured] = closureThunk(builder, code, cells, &resultShape, roots);
+    auto* task = builder.CreateCall(runtime(builder, "lyraTaskBlocking", pointer, {pointer, pointer}), {thunk, captured});
+    roots.rememberReference(task);
+    return task;
 }
 
 export llvm::AllocaInst* cleanupStack(llvm::IRBuilder<>& builder) {
@@ -208,9 +208,9 @@ export llvm::AllocaInst* cleanupStack(llvm::IRBuilder<>& builder) {
     return slot;
 }
 
-export void pushCleanup(llvm::IRBuilder<>& builder, llvm::Value* stack, BlockingCode code, std::span<llvm::Value* const> cells) {
+export void pushCleanup(llvm::IRBuilder<>& builder, llvm::Value* stack, BlockingCode code, std::span<llvm::Value* const> cells, NativeGcValues& roots) {
     auto* pointer = builder.getPtrTy();
-    auto [thunk, captured] = closureThunk(builder, code, cells, false);
+    auto [thunk, captured] = closureThunk(builder, code, cells, nullptr, roots);
     builder.CreateCall(runtime(builder, "lyraCleanupPush", builder.getVoidTy(), {pointer, pointer, pointer}), {stack, thunk, captured});
 }
 
@@ -324,6 +324,12 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     auto* cold = builder.CreateCall(runtime(builder, "lyraTaskCreate", pointer, {pointer, pointer}), {step, captured});
     if (cleanups) builder.CreateCall(runtime(builder, "lyraTaskSetCleanupOffset", noResult, {pointer, builder.getInt64Ty()}), {cold, builder.getInt64(cleanupOffset)});
     builder.CreateRet(cold);
+    if constexpr (preciseCollectorEnabled) {
+        NativeGcValues factoryRoots;
+        for (auto& parameter : factory.args()) factoryRoots.remember(&parameter, roots.shape(body.getArg(parameter.getArgNo()), abi));
+        factoryRoots.rememberReference(captured);
+        gcInstrumentRoots(factory, factoryRoots, nullptr, nullptr, true);
+    }
 
     auto* dispatch = llvm::BasicBlock::Create(context, "dispatch", step);
     auto* select = llvm::BasicBlock::Create(context, "resume", step);
@@ -418,6 +424,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         builder.SetInsertPoint(wait);
         auto* index = builder.getInt32(++state);
         branch->addCase(index, restore);
+        gcWriteBarrier(builder, pc);
         builder.CreateStore(index, pc);
         for (std::size_t slot = 0; slot < stackSlots.size(); ++slot) {
             auto* type = stackSlots[slot]->getAllocatedType();
@@ -498,7 +505,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         ret->eraseFromParent();
     }
     body.eraseFromParent();
-    gcInstrumentRoots(*step, roots, cleanupSlot, pc);
+    gcInstrumentRoots(*step, roots, cleanupSlot, pc, true);
 }
 
 }

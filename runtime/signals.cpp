@@ -21,11 +21,13 @@ struct SignalWait {
     bool closing{};
 
     static void closed(uv_handle_t* handle) {
+        lyraRuntime::GcCallbackScope gc;
         auto& wait = *static_cast<SignalWait*>(handle->data);
         if (--wait.open == 0) lyraNativeComplete(wait.operation, wait.result);
     }
 
     void close(int status) {
+        lyraRuntime::GcCallbackScope gc;
         std::lock_guard lock(signalLock);
         if (closing) return;
         closing = true;
@@ -39,6 +41,7 @@ struct SignalWait {
 
     bool start(LyraNativeAsync* task) {
         if (number == 0) { *result = -1; return false; }
+        lyraRuntime::gcWrite(this);
         operation = task;
         auto* loop = lyraNativeLoop(task);
         auto status = uv_async_init(loop, &interrupt, [](uv_async_t* handle) { static_cast<SignalWait*>(handle->data)->close(0); });
@@ -75,7 +78,7 @@ int signalNumber(std::int64_t kind) {
 
 extern "C" LyraTask* lyraOsWaitSignal(std::int64_t kind) {
     auto* result = static_cast<std::int64_t*>(lyraGcAllocAtomic(sizeof(std::int64_t)));
-    auto* wait = ::new (lyraGcAlloc(sizeof(SignalWait))) SignalWait{signalNumber(kind), result};
+    auto* wait = ::new (lyraGcAllocTyped<SignalWait, offsetof(SignalWait, result), offsetof(SignalWait, operation)>()) SignalWait{signalNumber(kind), result};
     return lyraTaskNative([](LyraNativeAsync* operation, void* data) { return static_cast<SignalWait*>(data)->start(operation); },
         [](void* data) { static_cast<SignalWait*>(data)->cancel(); }, wait, result);
 }

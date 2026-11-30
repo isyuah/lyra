@@ -72,7 +72,7 @@ struct Stream {
     std::optional<int> completion;
 
     explicit Stream(Request& request) : request(&request), root(lyraGcRootCreate(&request)) {
-        request.headers = static_cast<Field*>(lyraGcAlloc(sizeof(Field) * maxHeaderFields));
+        request.headers = fieldArray(maxHeaderFields);
         request.body = lyraStringFromBytes(nullptr, 0);
     }
 
@@ -187,7 +187,10 @@ struct Session::Impl {
     void announce(Stream& stream) {
         if (stream.ready || stream.error) return;
         stream.ready = stream.announce = true;
-        if (!stream.request->streamingBody) stream.request->body = lyraStringFromBytes(stream.body.data(), stream.body.size());
+        if (!stream.request->streamingBody) {
+            gcWrite(stream.request);
+            stream.request->body = lyraStringFromBytes(stream.body.data(), stream.body.size());
+        }
     }
 
     void finishInput(Stream& stream) {
@@ -329,6 +332,7 @@ struct Session::Impl {
         }
         if (stream->trailers) return 0;
         auto& request = *stream->request;
+        gcWrite(request.headers);
         request.headers[request.headerCount++] = {
             lyraStringFromBytes(key.data(), key.size()), lyraStringFromBytes(content.data(), content.size()),
         };

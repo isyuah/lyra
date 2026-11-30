@@ -18,7 +18,7 @@ export import lyra.syntax;
 
 export namespace lyra {
 struct Type {
-    enum Kind { Unit, Int, UInt, Real, Bool, String, Char, Bytes, Never, Record, Enum, Variable, Task, CPtr, Option, Result, List, Exception, Closure, Any, Dyn, Error, TaskLocal, Projection, IntRange, Channel, CCallback, FrozenList };
+    enum Kind { Unit, Int, UInt, Real, Bool, String, Char, Bytes, Never, Record, Enum, Variable, Task, CPtr, Option, Result, List, Exception, Closure, Any, Dyn, Error, TaskLocal, Projection, IntRange, Channel, CCallback, FrozenList, ManagedHandle };
     Kind kind;
     std::size_t id{};
     constexpr Type(Kind kind = Unit, std::size_t id = 0) : kind(kind), id(id) {}
@@ -32,6 +32,9 @@ inline constexpr Type arithmeticError{Type::Exception, 3};
 inline constexpr Type taskCycleError{Type::Exception, 4};
 inline constexpr Type unwrapError{Type::Exception, 5};
 inline constexpr const char* coreModule = "$std/core";
+inline bool isSdkManagedHandle(const Source& source, std::string_view name) {
+    return name == "ManagedHandle" && source.moduleId.starts_with("$std/");
+}
 inline constexpr std::string_view builtinExceptionNames[] = {"Exception", "ChannelClosed", "BoundsError", "ArithmeticError", "TaskCycleError", "UnwrapError"};
 inline constexpr std::size_t firstDeclaredException = sizeof(builtinExceptionNames) / sizeof(builtinExceptionNames[0]);
 inline std::optional<Type> builtinException(std::string_view name) {

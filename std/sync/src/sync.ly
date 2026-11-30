@@ -1,15 +1,15 @@
-extern fn lyraMutexCreate(): CPtr;
-extern fn lyraMutexLock(mutex: CPtr): Unit;
-extern fn lyraMutexUnlock(mutex: CPtr): Unit;
-extern fn lyraAtomicIntCreate(value: Int): CPtr;
-extern fn lyraAtomicIntLoad(number: CPtr): Int;
-extern fn lyraAtomicIntStore(number: CPtr, value: Int): Unit;
-extern fn lyraAtomicIntFetchAdd(number: CPtr, amount: Int): Int;
-extern fn lyraAtomicIntCompareExchange(number: CPtr, expected: Int, replacement: Int): Bool;
+extern fn lyraMutexCreate(): ManagedHandle;
+extern fn lyraMutexLock(mutex: ManagedHandle): Unit;
+extern fn lyraMutexUnlock(mutex: ManagedHandle): Unit;
+extern fn lyraAtomicIntCreate(value: Int): ManagedHandle;
+extern fn lyraAtomicIntLoad(number: ManagedHandle): Int;
+extern fn lyraAtomicIntStore(number: ManagedHandle, value: Int): Unit;
+extern fn lyraAtomicIntFetchAdd(number: ManagedHandle, amount: Int): Int;
+extern fn lyraAtomicIntCompareExchange(number: ManagedHandle, expected: Int, replacement: Int): Bool;
 
 /// 可重入互斥锁，使用 `withLock` 管理持锁区间。
 pub class Mutex {
-    val handle: CPtr
+    val handle: ManagedHandle
     /// 创建一把独立、未持有的锁。
     pub init() { this.handle = lyraMutexCreate() }
 }
@@ -41,7 +41,7 @@ pub class Locked<T> {
 
 /// 顺序一致的有符号 64 位原子整数，可在多个执行域间共享。
 pub class AtomicInt {
-    val handle: CPtr
+    val handle: ManagedHandle
     /// 创建独立的原子整数，默认从 `0` 开始。
     pub init(value: Int = 0) { this.handle = lyraAtomicIntCreate(value) }
     /// 原子读取当前值。

@@ -1,12 +1,12 @@
 import std.collections.{HashMap, hashMap}
 
-extern fn lyraJsonNull(): CPtr;
-extern fn lyraJsonBool(value: Bool): CPtr;
-extern fn lyraJsonInt(value: Int): CPtr;
-extern fn lyraJsonFloat(value: Float64): CPtr;
-extern fn lyraJsonString(value: String): CPtr;
-extern fn lyraJsonContainer(size: Int, object: Bool): CPtr;
-extern fn lyraJsonSetEntry(container: CPtr, index: Int, key: String, value: CPtr): Unit;
+extern fn lyraJsonNull(): ManagedHandle;
+extern fn lyraJsonBool(value: Bool): ManagedHandle;
+extern fn lyraJsonInt(value: Int): ManagedHandle;
+extern fn lyraJsonFloat(value: Float64): ManagedHandle;
+extern fn lyraJsonString(value: String): ManagedHandle;
+extern fn lyraJsonContainer(size: Int, object: Bool): ManagedHandle;
+extern fn lyraJsonSetEntry(container: ManagedHandle, index: Int, key: String, value: ManagedHandle): Unit;
 
 /// 创建显式 JSON `null`，不同于字段缺失。
 pub fn jsonNull(): JsonValue { JsonValue(lyraJsonNull(), true) }

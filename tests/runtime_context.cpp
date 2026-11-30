@@ -52,7 +52,7 @@ void scoped(LyraTask *self, void *storage) {
     if (!work->expected) {
         traceIs("A");
         auto *base = lyraContextWithTrace(lyraContextCurrent(), text("B"));
-        auto *value = static_cast<int *>(lyraGcAlloc(sizeof(int)));
+        auto *value = lyraGcAllocTyped<int>();
         *value = 73;
         auto *local = lyraContextWithLocal(base, &key, value);
         auto *deadline = lyraContextWithTimeout(local, 60000);
@@ -91,7 +91,7 @@ void expires(LyraTask *self, void *storage) {
     }
 }
 
-int *number(int value) { return ::new (lyraGcAlloc(sizeof(int))) int(value); }
+int *number(int value) { return ::new (lyraGcAllocTyped<int>()) int(value); }
 
 [[gnu::noinline]] LyraTask *withLocal(const void *identity, int value, LyraTask *body) {
     return lyraTaskWithLocal(identity, number(value), body);
@@ -156,13 +156,13 @@ void localRoot(LyraTask *self, void *storage) {
 
 void checkExistingBody(LyraDomain *domain) {
     auto *origin = lyraDomainCreate();
-    bool parked{};
+    auto* parked = lyraGcAllocTyped<bool>();
     auto *body = lyraTaskCreate([](LyraTask *task, void *storage) {
         auto& parked = *static_cast<bool *>(storage);
         check(!lyraContextLocal(lyraContextCurrent(), &key), "already active body received an unrelated local");
         if (parked) lyraTaskComplete(task, nullptr);
         else { parked = true; lyraTaskSuspend(task); }
-    }, &parked);
+    }, parked);
     lyraTaskStart(origin, body);
     lyraDomainRun(origin);
     auto *scope = withLocal(&key, 73, body);
@@ -184,21 +184,25 @@ void checkExistingBody(LyraDomain *domain) {
 }
 
 int main() {
+    lyraGcImmortal(&key);
     check(!lyraContextCurrent() && !lyraContextEnter(nullptr), "sync caller has an active task");
     auto *domain = lyraDomainCreate();
-    ScopeCase scopes{};
-    auto *entry = lyraTaskCreate(root, &scopes);
+    auto *scopes = lyraGcAllocTyped<ScopeCase, offsetof(ScopeCase, expected), offsetof(ScopeCase, cold)>();
+    auto *entry = lyraTaskCreate(root, scopes);
+    lyraRuntime::GcNativeRoots entryRoots(scopes, entry);
     lyraTaskStart(domain, entry);
     lyraDomainRun(domain);
-    check(lyraTaskState(entry) == LYRA_TASK_COMPLETED && scopes.workerReturned, "scoped worker run failed");
+    check(lyraTaskState(entry) == LYRA_TASK_COMPLETED && scopes->workerReturned, "scoped worker run failed");
     check(!lyraContextCurrent(), "event loop leaked task context");
-    ExpiryCase timer{};
-    auto *bound = lyraTaskCreate(expires, &timer);
+    auto *bound = lyraTaskCreate(expires, lyraGcAllocTyped<ExpiryCase>());
     lyraTaskStart(domain, bound);
     lyraDomainRun(domain);
     check(lyraTaskState(bound) == LYRA_TASK_CANCELLED, "deadline did not terminate task");
-    LocalCase local{lyraGcAlloc(1)};
-    auto *locals = lyraTaskCreate(localRoot, &local);
+    auto *local = lyraGcAllocTyped<LocalCase, offsetof(LocalCase, identity), offsetof(LocalCase, scope),
+        offsetof(LocalCase, failing), offsetof(LocalCase, failure)>();
+    local->identity = lyraGcAllocAtomic(1);
+    auto *locals = lyraTaskCreate(localRoot, local);
+    lyraRuntime::GcNativeRoots localRoots(locals);
     lyraTaskStart(domain, locals);
     lyraDomainRun(domain);
     check(lyraTaskState(locals) == LYRA_TASK_COMPLETED, "scoped locals did not complete");

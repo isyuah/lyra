@@ -12,6 +12,7 @@ export module lyra.foreign;
 import lyra.check;
 import lyra.closures;
 import lyra.exceptions;
+import lyra.gc_layout;
 import lyra.numbers;
 
 export namespace lyra {
@@ -27,8 +28,8 @@ bool callbackAbiType(Type type) { return numericType(type) || type == Type::Bool
 
 namespace {
 
-bool abiType(Type type) {
-    return callbackAbiType(type) || type == Type::String || type == Type::Bytes;
+bool managedAbiType(Type type) {
+    return type == Type::String || type == Type::Bytes || type == Type::ManagedHandle;
 }
 
 llvm::Type* cType(Type type, llvm::IRBuilder<>& builder) {
@@ -37,7 +38,7 @@ llvm::Type* cType(Type type, llvm::IRBuilder<>& builder) {
         case Type::Real: return numberWidth(type) == 32 ? builder.getFloatTy() : builder.getDoubleTy();
         case Type::Bool: return builder.getInt8Ty();
         case Type::Unit: return builder.getVoidTy();
-        case Type::CPtr: case Type::String: case Type::Bytes: case Type::Task: return builder.getPtrTy();
+        case Type::CPtr: case Type::String: case Type::Bytes: case Type::ManagedHandle: case Type::Task: return builder.getPtrTy();
         default: llvm_unreachable("unsupported foreign ABI type");
     }
 }
@@ -52,20 +53,20 @@ void validateForeign(const CheckedFunction& fn, const CheckedModule& program, co
     const auto& symbol = *fn.syntax.foreignSymbol;
     struct SdkBinding { std::string_view module, symbol; std::vector<Type> parameters; Type result; bool task; };
     static const std::vector<SdkBinding> bindings{
-        {"$std/http", "lyraHttpAcceptAsync", {Type::CPtr, Type::Int, Type::Bool, Type::Bool}, Type::CPtr, true},
-        {"$std/http", "lyraHttpReadBodyAsync", {Type::CPtr}, Type::CPtr, true},
-        {"$std/http", "lyraHttpRespondAsync", {Type::CPtr, Type::Int, Type::String, Type::Bytes, Type::CPtr}, Type::Int, true},
-        {"$std/http", "lyraHttpStartStreamAsync", {Type::CPtr, Type::Int, Type::String, Type::CPtr}, Type::Int, true},
-        {"$std/http", "lyraHttpWriteStreamAsync", {Type::CPtr, Type::Bytes, Type::Bool}, Type::Int, true},
-        {"$std/http", "lyraHttpWaitDisconnectAsync", {Type::CPtr, Type::Int}, Type::Int, true},
-        {"$std/http", "lyraHttpRequestCloseAsync", {Type::CPtr}, Type::Unit, true},
-        {"$std/http", "lyraHttpListenerCloseAsync", {Type::CPtr}, Type::Unit, true},
-        {"$std/http", "lyraHttpListenerScopeAsync", {Type::CPtr}, Type::Unit, true},
-        {"$std/http", "lyraHttpKeepListener", {Type::CPtr}, Type::Unit, false},
-        {"$std/httpClient", "lyraHttpClientSendAsync", {Type::CPtr}, Type::CPtr, true},
-        {"$std/httpClient", "lyraHttpClientOpenAsync", {Type::CPtr}, Type::CPtr, true},
-        {"$std/httpClient", "lyraHttpClientReadAsync", {Type::CPtr}, Type::CPtr, true},
-        {"$std/httpClient", "lyraHttpClientCloseAsync", {Type::CPtr}, Type::CPtr, true},
+        {"$std/http", "lyraHttpAcceptAsync", {Type::ManagedHandle, Type::Int, Type::Bool, Type::Bool}, Type::ManagedHandle, true},
+        {"$std/http", "lyraHttpReadBodyAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/http", "lyraHttpRespondAsync", {Type::ManagedHandle, Type::Int, Type::String, Type::Bytes, Type::ManagedHandle}, Type::Int, true},
+        {"$std/http", "lyraHttpStartStreamAsync", {Type::ManagedHandle, Type::Int, Type::String, Type::ManagedHandle}, Type::Int, true},
+        {"$std/http", "lyraHttpWriteStreamAsync", {Type::ManagedHandle, Type::Bytes, Type::Bool}, Type::Int, true},
+        {"$std/http", "lyraHttpWaitDisconnectAsync", {Type::ManagedHandle, Type::Int}, Type::Int, true},
+        {"$std/http", "lyraHttpRequestCloseAsync", {Type::ManagedHandle}, Type::Unit, true},
+        {"$std/http", "lyraHttpListenerCloseAsync", {Type::ManagedHandle}, Type::Unit, true},
+        {"$std/http", "lyraHttpListenerScopeAsync", {Type::ManagedHandle}, Type::Unit, true},
+        {"$std/http", "lyraHttpKeepListener", {Type::ManagedHandle}, Type::Unit, false},
+        {"$std/httpClient", "lyraHttpClientSendAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/httpClient", "lyraHttpClientOpenAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/httpClient", "lyraHttpClientReadAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/httpClient", "lyraHttpClientCloseAsync", {Type::ManagedHandle}, Type::ManagedHandle, true},
         {"$std/os", "lyraOsWaitSignal", {Type::Int}, Type::Int, true},
     };
     if (auto binding = std::ranges::find(bindings, symbol.text, &SdkBinding::symbol); binding != bindings.end()) {
@@ -79,6 +80,9 @@ void validateForeign(const CheckedFunction& fn, const CheckedModule& program, co
         return;
     }
     if (symbol.text == "main" || symbol.text == "wmain" || symbol.text.starts_with("llvm.")) throw at(source, symbol.span, "LYF0001", "不能绑定此保留 C 符号：" + symbol.text);
+    auto abiType = [&](Type type) {
+        return callbackAbiType(type) || (managedAbiType(type) && (type != Type::ManagedHandle || source.moduleId.starts_with("$std/")));
+    };
     for (std::size_t slot = 0; slot < fn.syntax.parameters.size(); ++slot) {
         if (!abiType(fn.locals[slot].type)) throw at(source, fn.syntax.parameters[slot].type.span, "LYF0001", "extern 形参只支持数值、Bool、String 或 Bytes 句柄，以及 CPtr");
     }
@@ -107,12 +111,15 @@ void emitForeign(const CheckedFunction& fn, const Source& source, llvm::Function
     std::vector<llvm::Type*> parameters;
     std::vector<llvm::Value*> values;
     std::vector<llvm::AllocaInst*> borrowedRoots;
+    NativeGcValues roots;
     for (auto& argument : wrapper.args()) {
         auto type = fn.locals[argument.getArgNo()].type;
         auto raw = cType(type, builder);
         parameters.push_back(raw);
         values.push_back(type == Type::Bool ? builder.CreateZExt(&argument, raw) : &argument);
-        if (type == Type::String || type == Type::Bytes) {
+        if constexpr (preciseRootsEnabled) {
+            roots.remember(&argument, managedAbiType(type) ? gcReference() : gcNoReferences());
+        } else if (managedAbiType(type)) {
             auto root = builder.CreateAlloca(raw, nullptr, "borrowed.buffer");
             builder.CreateStore(&argument, root, true);
             borrowedRoots.push_back(root);
@@ -123,6 +130,8 @@ void emitForeign(const CheckedFunction& fn, const Source& source, llvm::Function
     if (auto previous = module.getFunction(symbol.text); previous && previous->getFunctionType() != signature) throw at(source, symbol.span, "LYF0001", "此符号的 C ABI 签名冲突：" + symbol.text);
     auto foreign = llvm::cast<llvm::Function>(module.getOrInsertFunction(symbol.text, signature).getCallee());
     auto result = builder.CreateCall(foreign, values);
+    if constexpr (preciseCollectorEnabled) if (!source.moduleId.starts_with("$std/"))
+        result->addFnAttr(llvm::Attribute::get(builder.getContext(), "lyra.gc.blocking"));
     for (unsigned slot = 0; slot < parameters.size(); ++slot) if (auto attr = extension(fn.locals[slot].type); attr != llvm::Attribute::None) {
         foreign->addParamAttr(slot, attr);
         result->addParamAttr(slot, attr);
@@ -132,6 +141,7 @@ void emitForeign(const CheckedFunction& fn, const Source& source, llvm::Function
     if (fn.result == Type::Unit) builder.CreateRet(builder.getInt8(0));
     else if (fn.result == Type::Bool) builder.CreateRet(builder.CreateIsNotNull(result));
     else builder.CreateRet(result);
+    gcInstrumentRoots(wrapper, roots);
 }
 
 llvm::Value* emitCallback(llvm::IRBuilder<>& builder, Type type, const FunctionShape& shape,

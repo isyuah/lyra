@@ -26,7 +26,7 @@ LyraMutex *lyraMutexCreate() {
 }
 
 void lyraMutexLock(LyraMutex *mutex) {
-    uv_mutex_lock(&mutex->handle);
+    { lyraRuntime::GcBlocking gc; uv_mutex_lock(&mutex->handle); }
     lyraCancellationShieldEnter();
     lyraGcKeepAlive(mutex);
 }

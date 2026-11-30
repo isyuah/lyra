@@ -13,7 +13,9 @@ typedef struct LyraCleanup LyraCleanup;
 typedef const LyraException *(*LyraCleanupCall)(void *environment);
 typedef void (*LyraGcFinalizer)(void *object, void *data);
 
+#ifndef LYRA_PRECISE_GC
 void *lyraGcAlloc(size_t bytes);
+#endif
 void *lyraGcAllocAtomic(size_t bytes);
 void lyraGcCollect(void);
 void lyraGcKeepAlive(const void *object);
@@ -25,12 +27,91 @@ void lyraCleanupPush(LyraCleanup **stack, LyraCleanupCall call, void *environmen
 const LyraException *lyraCleanupUntil(LyraCleanup **stack, const LyraCleanup *mark, const LyraException *primary);
 int lyraGcEnterWorker(void);
 void lyraGcLeaveWorker(int registration);
+#ifdef LYRA_PRECISE_GC
+void lyraGcPoll(void);
+int lyraGcBlockEnter(void);
+void lyraGcBlockLeave(int suspended);
+void lyraGcWriteBarrier(const void *address);
+#endif
 void lyraCancellationShieldEnter(void);
 void lyraCancellationShieldLeave(void);
 int lyraCancellationShielded(void);
 
 #ifdef __cplusplus
 }
+
+#include <array>
+#include <type_traits>
+#include "precise_roots.h"
+
+void *lyraGcAllocArray(const LyraGcLayout *layout, size_t count);
+void lyraGcImmortal(const void *value);
+
+namespace lyraRuntime {
+
+struct GcBlocking {
+#ifdef LYRA_PRECISE_GC
+    int suspended = lyraGcBlockEnter();
+    ~GcBlocking() { lyraGcBlockLeave(suspended); }
+#endif
+};
+
+struct GcCallbackScope {
+#ifdef LYRA_PRECISE_GC
+    int registration = lyraGcEnterWorker();
+    ~GcCallbackScope() { lyraGcLeaveWorker(registration); }
+#endif
+};
+
+template<class... Pointers>
+class GcNativeRoots {
+public:
+    explicit GcNativeRoots(Pointers&... pointers) {
+#ifdef LYRA_PRECISE_GC
+        locations = {&pointers...};
+        lyraGcPushRoots(&frame, locations.data(), locations.size(), nullptr, nullptr);
+#else
+        ((void)pointers, ...);
+#endif
+    }
+
+#ifdef LYRA_PRECISE_GC
+    ~GcNativeRoots() { lyraGcPopRoots(&frame); }
+#endif
+    GcNativeRoots(const GcNativeRoots&) = delete;
+    GcNativeRoots& operator=(const GcNativeRoots&) = delete;
+
+private:
+#ifdef LYRA_PRECISE_GC
+    LyraGcStackFrame frame;
+    std::array<const void*, sizeof...(Pointers)> locations;
+#endif
+};
+
+inline void gcWrite(const void* address) {
+#ifdef LYRA_PRECISE_GC
+    lyraGcWriteBarrier(address);
+#else
+    (void)address;
+#endif
+}
+
+}
+
+template<class Value, size_t... Offsets>
+Value *lyraGcAllocTyped(size_t count = 1) {
+    static_assert(((Offsets + sizeof(void *) <= sizeof(Value)) && ...));
+    static constexpr std::array<size_t, sizeof...(Offsets)> offsets{Offsets...};
+    static constexpr LyraGcLayout layout{sizeof(Value), offsets.size(), offsets.data(), __PRETTY_FUNCTION__, LYRA_GC_LAYOUT_OBJECT, nullptr};
+    return static_cast<Value *>(lyraGcAllocArray(&layout, count));
+}
+
+template<class Pointer>
+Pointer *lyraGcAllocRefs(size_t count = 1) {
+    static_assert(std::is_pointer_v<Pointer>);
+    return lyraGcAllocTyped<Pointer, 0>(count);
+}
+
 #endif
 
 #endif

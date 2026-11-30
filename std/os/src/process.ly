@@ -1,11 +1,11 @@
-extern fn lyraProcessArgs(count: Int): CPtr;
-extern fn lyraProcessArg(args: CPtr, index: Int, value: String): Unit;
-extern fn lyraProcessRun(args: CPtr, count: Int, cwd: String, timeoutMs: Int, maxBytes: Int, input: Bytes): CPtr;
-extern fn lyraProcessStatus(result: CPtr): Int;
-extern fn lyraProcessExitCode(result: CPtr): Int;
-extern fn lyraProcessSignal(result: CPtr): Int;
-extern fn lyraProcessStdout(result: CPtr): Bytes;
-extern fn lyraProcessStderr(result: CPtr): Bytes;
+extern fn lyraProcessArgs(count: Int): ManagedHandle;
+extern fn lyraProcessArg(args: ManagedHandle, index: Int, value: String): Unit;
+extern fn lyraProcessRun(args: ManagedHandle, count: Int, cwd: String, timeoutMs: Int, maxBytes: Int, input: Bytes): ManagedHandle;
+extern fn lyraProcessStatus(result: ManagedHandle): Int;
+extern fn lyraProcessExitCode(result: ManagedHandle): Int;
+extern fn lyraProcessSignal(result: ManagedHandle): Int;
+extern fn lyraProcessStdout(result: ManagedHandle): Bytes;
+extern fn lyraProcessStderr(result: ManagedHandle): Bytes;
 
 /// 子进程的运行时限、I/O 预算和运行目录。
 pub struct ProcessOptions(
@@ -43,7 +43,7 @@ pub enum ProcessError {
     System(Int),
 }
 
-async fn collectProcess(arguments: CPtr, count: Int, options: ProcessOptions): Result<ProcessResult, ProcessError> {
+async fn collectProcess(arguments: ManagedHandle, count: Int, options: ProcessOptions): Result<ProcessResult, ProcessError> {
     val result = await blocking { lyraProcessRun(arguments, count, options.cwd ?? "", options.timeoutMs, options.maxOutputBytes, options.stdin) }
     match lyraProcessStatus(result) {
         0 => {

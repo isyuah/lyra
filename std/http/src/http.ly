@@ -3,59 +3,59 @@ import std.json.{JsonCodec}
 import std.sync.{Locked}
 import std.task.{withTimeout}
 
-extern fn lyraHttpListen(host: String, port: Int, options: CPtr): CPtr;
-extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool): CPtr;
-extern fn lyraHttpStatus(server: CPtr): Int;
-extern fn lyraHttpStatusDetail(server: CPtr): String;
+extern fn lyraHttpListen(host: String, port: Int, options: ManagedHandle): ManagedHandle;
+extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool): ManagedHandle;
+extern fn lyraHttpStatus(server: ManagedHandle): Int;
+extern fn lyraHttpStatusDetail(server: ManagedHandle): String;
 extern fn lyraHttpErrorKind(status: Int): Int;
-extern fn lyraHttpPort(server: CPtr): Int;
-extern fn lyraHttpCapacity(server: CPtr): Int;
-extern fn lyraHttpGraceMs(server: CPtr): Int;
-extern fn lyraHttpBeginDrain(server: CPtr): Unit;
-extern fn lyraHttpStop(server: CPtr): Unit;
-extern fn lyraHttpListenerCloseAsync(server: CPtr): Task<Unit>;
-extern fn lyraHttpListenerScopeAsync(server: CPtr): Task<Unit>;
-extern fn lyraHttpKeepListener(server: CPtr): Unit;
-extern fn lyraHttpAcceptAsync(server: CPtr, timeoutMs: Int, scoped: Bool, reportRejections: Bool): Task<CPtr>;
-extern fn lyraHttpRequestStatus(request: CPtr): Int;
-extern fn lyraHttpMethod(request: CPtr): String;
-extern fn lyraHttpTarget(request: CPtr): String;
-extern fn lyraHttpBody(request: CPtr): Bytes;
-extern fn lyraHttpBodyStreaming(request: CPtr): Bool;
-extern fn lyraHttpReadBodyAsync(request: CPtr): Task<CPtr>;
-extern fn lyraHttpBodyReadStatus(result: CPtr): Int;
-extern fn lyraHttpBodyReadHasBytes(result: CPtr): Bool;
-extern fn lyraHttpBodyReadBytes(result: CPtr): Bytes;
-extern fn lyraHttpDisconnected(request: CPtr): Bool;
-extern fn lyraHttpWaitDisconnectAsync(request: CPtr, timeoutMs: Int): Task<Int>;
-extern fn lyraHttpClaim(request: CPtr): Int;
-extern fn lyraHttpDrop(request: CPtr): Unit;
-extern fn lyraHttpRequestCloseAsync(request: CPtr): Task<Unit>;
-extern fn lyraHttpResponseHeaders(count: Int): CPtr;
-extern fn lyraHttpResponseHeaderSet(headers: CPtr, index: Int, name: String, value: String): Int;
-extern fn lyraHttpRespondAsync(request: CPtr, code: Int, mediaType: String, body: Bytes, headers: CPtr): Task<Int>;
-extern fn lyraHttpStartStreamAsync(request: CPtr, code: Int, mediaType: String, headers: CPtr): Task<Int>;
-extern fn lyraHttpWriteStreamAsync(request: CPtr, body: Bytes, final: Bool): Task<Int>;
+extern fn lyraHttpPort(server: ManagedHandle): Int;
+extern fn lyraHttpCapacity(server: ManagedHandle): Int;
+extern fn lyraHttpGraceMs(server: ManagedHandle): Int;
+extern fn lyraHttpBeginDrain(server: ManagedHandle): Unit;
+extern fn lyraHttpStop(server: ManagedHandle): Unit;
+extern fn lyraHttpListenerCloseAsync(server: ManagedHandle): Task<Unit>;
+extern fn lyraHttpListenerScopeAsync(server: ManagedHandle): Task<Unit>;
+extern fn lyraHttpKeepListener(server: ManagedHandle): Unit;
+extern fn lyraHttpAcceptAsync(server: ManagedHandle, timeoutMs: Int, scoped: Bool, reportRejections: Bool): Task<ManagedHandle>;
+extern fn lyraHttpRequestStatus(request: ManagedHandle): Int;
+extern fn lyraHttpMethod(request: ManagedHandle): String;
+extern fn lyraHttpTarget(request: ManagedHandle): String;
+extern fn lyraHttpBody(request: ManagedHandle): Bytes;
+extern fn lyraHttpBodyStreaming(request: ManagedHandle): Bool;
+extern fn lyraHttpReadBodyAsync(request: ManagedHandle): Task<ManagedHandle>;
+extern fn lyraHttpBodyReadStatus(result: ManagedHandle): Int;
+extern fn lyraHttpBodyReadHasBytes(result: ManagedHandle): Bool;
+extern fn lyraHttpBodyReadBytes(result: ManagedHandle): Bytes;
+extern fn lyraHttpDisconnected(request: ManagedHandle): Bool;
+extern fn lyraHttpWaitDisconnectAsync(request: ManagedHandle, timeoutMs: Int): Task<Int>;
+extern fn lyraHttpClaim(request: ManagedHandle): Int;
+extern fn lyraHttpDrop(request: ManagedHandle): Unit;
+extern fn lyraHttpRequestCloseAsync(request: ManagedHandle): Task<Unit>;
+extern fn lyraHttpResponseHeaders(count: Int): ManagedHandle;
+extern fn lyraHttpResponseHeaderSet(headers: ManagedHandle, index: Int, name: String, value: String): Int;
+extern fn lyraHttpRespondAsync(request: ManagedHandle, code: Int, mediaType: String, body: Bytes, headers: ManagedHandle): Task<Int>;
+extern fn lyraHttpStartStreamAsync(request: ManagedHandle, code: Int, mediaType: String, headers: ManagedHandle): Task<Int>;
+extern fn lyraHttpWriteStreamAsync(request: ManagedHandle, body: Bytes, final: Bool): Task<Int>;
 extern fn lyraHttpRouteMethodValid(method: String): Bool;
-extern fn lyraHttpRoutePattern(route: String): CPtr;
-extern fn lyraHttpRouteValid(route: CPtr): Bool;
-extern fn lyraHttpRouteSameShape(left: CPtr, right: CPtr): Bool;
-extern fn lyraHttpRouteMoreSpecific(left: CPtr, right: CPtr): Bool;
-extern fn lyraHttpRouteMatch(request: CPtr, route: CPtr): Bool;
-extern fn lyraHttpRouteBind(request: CPtr, route: CPtr): Unit;
-extern fn lyraHttpPathIndex(request: CPtr, name: String): Int;
-extern fn lyraHttpPathValue(request: CPtr, index: Int): String;
-extern fn lyraHttpParseInt(value: String): CPtr;
-extern fn lyraHttpIntegerValid(parsed: CPtr): Bool;
-extern fn lyraHttpIntegerValue(parsed: CPtr): Int;
-extern fn lyraHttpQueryCount(request: CPtr): Int;
-extern fn lyraHttpQueryName(request: CPtr, index: Int): String;
-extern fn lyraHttpQueryValue(request: CPtr, index: Int): String;
-extern fn lyraHttpHeaderCount(request: CPtr): Int;
-extern fn lyraHttpHeaderMatches(request: CPtr, index: Int, name: String): Bool;
-extern fn lyraHttpHeaderValue(request: CPtr, index: Int): String;
-extern fn lyraHttpCookie(request: CPtr, name: String): CPtr;
-extern fn lyraHttpCookieValue(value: CPtr): String;
+extern fn lyraHttpRoutePattern(route: String): ManagedHandle;
+extern fn lyraHttpRouteValid(route: ManagedHandle): Bool;
+extern fn lyraHttpRouteSameShape(left: ManagedHandle, right: ManagedHandle): Bool;
+extern fn lyraHttpRouteMoreSpecific(left: ManagedHandle, right: ManagedHandle): Bool;
+extern fn lyraHttpRouteMatch(request: ManagedHandle, route: ManagedHandle): Bool;
+extern fn lyraHttpRouteBind(request: ManagedHandle, route: ManagedHandle): Unit;
+extern fn lyraHttpPathIndex(request: ManagedHandle, name: String): Int;
+extern fn lyraHttpPathValue(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpParseInt(value: String): ManagedHandle;
+extern fn lyraHttpIntegerValid(parsed: ManagedHandle): Bool;
+extern fn lyraHttpIntegerValue(parsed: ManagedHandle): Int;
+extern fn lyraHttpQueryCount(request: ManagedHandle): Int;
+extern fn lyraHttpQueryName(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpQueryValue(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpHeaderCount(request: ManagedHandle): Int;
+extern fn lyraHttpHeaderMatches(request: ManagedHandle, index: Int, name: String): Bool;
+extern fn lyraHttpHeaderValue(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpCookie(request: ManagedHandle, name: String): ManagedHandle;
+extern fn lyraHttpCookieValue(value: ManagedHandle): String;
 
 /// 服务端监听、传输、解析和请求读取的失败类别。
 pub enum HttpErrorKind {
@@ -168,7 +168,7 @@ pub struct HttpServerOptions(
     pub val enableHttp2: Bool = true,
 )
 
-fn serverOptions(options: HttpServerOptions): CPtr {
+fn serverOptions(options: HttpServerOptions): ManagedHandle {
     val idle = match options.idleReadTimeoutMs {
         None => -1,
         Some(milliseconds) => if milliseconds < 1 { 0 } else { milliseconds },
@@ -180,15 +180,15 @@ fn serverOptions(options: HttpServerOptions): CPtr {
     lyraHttpOptions(options.capacity, options.requestTimeoutMs, idle, options.writeTimeoutMs, options.handshakeTimeoutMs, options.graceMs, options.claimTimeoutMs, options.maxBodyBytes, options.maxRequestBytes, options.keepAliveTimeoutMs, maxRequests, options.streamRequestBody, options.enableHttp2)
 }
 
-fn acceptResult(request: CPtr): Result<Request, HttpError> {
+fn acceptResult(request: ManagedHandle): Result<Request, HttpError> {
     val status = lyraHttpRequestStatus(request)
     if status == 0 { Ok(Request(request)) } else { Err(httpError("accept", status)) }
 }
 
 /// 已绑定的 HTTP 或 HTTPS 监听器，供手动接收请求或交给 `Router.serve`。
 pub class Listener {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 返回实际绑定的端口，亦可用于查询由 `port: 0` 分配的端口。
     pub fn port(): Int { lyraHttpPort(handle) }
@@ -229,7 +229,7 @@ pub class ResponseWriter {
     pub async fn write(content: Bytes): Result<Unit, HttpError> { await sink(content) }
 }
 
-async fn writeResponseChunk(handle: CPtr, content: Bytes): Result<Unit, HttpError> {
+async fn writeResponseChunk(handle: ManagedHandle, content: Bytes): Result<Unit, HttpError> {
     val status = await lyraHttpWriteStreamAsync(handle, content, false)
     if status == 0 { Ok({}) } else { Err(httpError("response.write", status)) }
 }
@@ -276,8 +276,8 @@ pub struct Response(
 
 /// 一个服务端请求，包含路由绑定、首部、正文和响应生命周期。
 pub class Request {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 返回客户端发送的 HTTP 方法。
     pub fn method(): String { lyraHttpMethod(handle) }
@@ -402,7 +402,7 @@ pub class Request {
     pub async fn closeAndWait(): Unit { await lyraHttpRequestCloseAsync(handle) }
 }
 
-fn listenerResult(handle: CPtr, operation: String): Result<Listener, HttpError> {
+fn listenerResult(handle: ManagedHandle, operation: String): Result<Listener, HttpError> {
     val status = lyraHttpStatus(handle)
     if status == 0 { Ok(Listener(handle)) } else { Err(httpError(operation, status, lyraHttpStatusDetail(handle))) }
 }
@@ -424,7 +424,7 @@ pub struct RouteRegistration(
     pub val origin: String = "manual registration"
 )
 
-struct Route(val registration: RouteRegistration, val pattern: CPtr)
+struct Route(val registration: RouteRegistration, val pattern: ManagedHandle)
 
 fn describeRoute(route: RouteRegistration): String { "${route.method} ${route.path} (${route.origin})" }
 

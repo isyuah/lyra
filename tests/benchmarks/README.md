@@ -44,7 +44,8 @@ python3 tests/benchmarks/managed_gc.py build/release/bin/lyra --output build/ben
 
 也可以直接给编译好的 Lyra 应用设置 `LYRA_GC_STATS=1`。应用用到 GC 时，会在正常退出时向 stderr 写一行以 `LYRA_GC_STATS ` 开头的 JSON；未开启时不采样。这个开关不主动触发收集，也不改变收集策略。
 
-- `allocatedBytes` 是 BDWGC 的累计分配字节数；`heapBytes` 和 `heapFreeBytes` 是退出时的 GC 堆快照，不含已归还给系统的页。`heapFreeBytes` 是空闲字节的下界，不用两者相减当作精确存活对象大小。
+- `allocatedBytes` 是累计分配字节数；`heapBytes` 和 `heapFreeBytes` 是退出时的 GC 堆快照，不含已归还给系统的页。BDWGC 按自己的分配大小记账，精确后端按对象实际大小记账。`heapFreeBytes` 不用来推算存活对象大小。
+- `minorCollections`、`majorCollections`、`promotedBytes` 和 `reclaimedBytes` 由精确后端报告，分别统计小回收、整堆回收、晋升和回收字节。
 - `collections` 是初始化后的收集周期数。`pauseNs` 单独统计从开始暂停线程到恢复线程的窗口，记总耗时、最长停顿以及最近至多 4096 窗口的 p50/p95/p99。没有停顿时样本数为 0。
 - `peakRssBytes` 是整个应用进程的峰值常驻内存（Windows 为峰值 Working Set），与 GC 堆快照是不同指标。
 

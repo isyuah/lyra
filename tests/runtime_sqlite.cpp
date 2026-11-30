@@ -97,6 +97,7 @@ void queryAndCleanup() {
     closeConnection(connection);
     closeConnection(alias);
     check(lyraSqlitePrepare(alias, text("SELECT 1"), &missing, &error) == LYRA_SQLITE_CLOSED, "connection alias used stale handle");
+    lyraRuntime::GcNativeRoots roots(prepareError.message, stepError.message, name, other, empty);
     lyraGcCollect();
     check(prepareError.code != 0 && strcmp(prepareError.operation, "prepare") == 0 && lyraStringLength(prepareError.message) > 0, "lost copied SQLite cause after close");
     check(stepError.code != 0 && strcmp(stepError.operation, "next") == 0 && lyraStringLength(stepError.message) > 0, "lost step failure after cleanup");
@@ -130,6 +131,7 @@ void nativeQuery(void *storage) {
     check(lyraSqliteTransactionPrepare(job->transaction, text("SELECT 'Ada'"), &job->statement, &error) == LYRA_SQLITE_OK, "transaction prepare failed");
     auto *gate = job->gate;
     {
+        lyraRuntime::GcBlocking blocked;
         std::unique_lock lock(gate->mutex);
         gate->atQuery = true;
         gate->changed.notify_one();
@@ -185,12 +187,14 @@ int main() {
     queryAndCleanup();
     auto *domain = lyraDomainCreate();
     Gate gate;
-    auto *job = static_cast<Job *>(lyraGcAlloc(sizeof(Job)));
+    auto *job = lyraGcAllocTyped<Job, offsetof(Job, connection), offsetof(Job, transaction), offsetof(Job, statement), offsetof(Job, name)>();
     job->gate = &gate;
     auto *query = lyraTaskCreate(queryTask, job);
-    Disconnect event{job, query};
+    auto* event = lyraGcAllocTyped<Disconnect, offsetof(Disconnect, job), offsetof(Disconnect, query)>();
+    *event = {job, query};
+    lyraRuntime::GcNativeRoots roots(job, query);
     lyraTaskStart(domain, query);
-    lyraTaskStart(domain, lyraTaskCreate(disconnectTask, &event));
+    lyraTaskStart(domain, lyraTaskCreate(disconnectTask, event));
     lyraDomainRun(domain);
     check(lyraTaskState(query) == LYRA_TASK_CANCELLED && job->closed, "cancelled task did not finish after safe close");
     LyraSqliteError error;

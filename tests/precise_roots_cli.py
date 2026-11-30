@@ -31,7 +31,7 @@ class PreciseRoots(unittest.TestCase):
         self.environment = {**os.environ, 'LYRA_CACHE': str(self.package / 'cache')}
 
     def run_source(self, program, lines=(), rejection=None):
-        (self.package / 'src/main.ly').write_text(CHECKPOINT + program, encoding='utf-8')
+        (self.package / 'src/main.ly').write_text(program + CHECKPOINT, encoding='utf-8')
         for mode in ([], ['--release'], ['--release', '--debug-info']):
             with self.subTest(mode=mode):
                 app = executable(self.package / 'probe')
@@ -126,25 +126,64 @@ async fn main(): Unit {
 }
 ''', ['42', 'true'])
 
-    def test_opaque_foreign_pointer_layout_fails_closed(self):
+    def test_unmanaged_pointer_across_await_is_not_a_root(self):
         self.run_source('''
 async fn main(): Unit {
     val address = lyraTestGcDecoy()
-    val native = CPtr.nullPtr()
-    await checkpoint(address)
+    val native = unsafe {
+        val buffer = CPtr.alloc(8)
+        defer buffer.free()
+        buffer.writeUInt64(0, address)
+        buffer.readCPtr(0)
+    }
+    print(await checkpoint(address))
     print(native.isNull())
 }
-''', rejection='unsupported object layout')
+''', ['0', 'false'])
 
-    def test_unregistered_runtime_object_fails_closed(self):
+    def test_list_reaches_boxed_enums_but_not_removed_elements(self):
         self.run_source('''
+class Cell(val number: Int)
+enum Item { Word(UInt64), Pair(Cell, Cell) }
 async fn main(): Unit {
     val address = lyraTestGcDecoy()
-    val list = [1, 2, 3]
-    await checkpoint(address)
+    val list: List<Any> = [Item.Word(address), Item.Pair(Cell(11), Cell(12)), Cell(13)]
+    list.removeAt(2);
+    print(await checkpoint(address))
     print(list.size)
 }
-''', rejection='unregistered object layout')
+''', ['2', '2'])
+
+    def test_sdk_handles_keep_json_and_toml_trees_live(self):
+        self.run_source('''
+import std.json.{parseJson}
+import std.toml.{parseToml}
+async fn main(): Unit {
+    val address = lyraTestGcDecoy()
+    val json = parseJson("{\\"nodes\\":[{\\"number\\":19}]}").unwrap()
+    val toml = parseToml("[node]\\nnumber = 23").unwrap()
+    print(await checkpoint(address))
+    print(json.field("nodes").item(0).field("number").readInt("number").unwrap() +
+        toml.field("node").field("number").readInt("number").unwrap())
+}
+''', ['0', '42'])
+
+    def test_channel_waits_and_blocking_results_retain_payloads(self):
+        self.run_source('''
+class Cell(val number: Int)
+async fn main(): Unit {
+    val address = lyraTestGcDecoy()
+    val channel = Channel<Cell>(1)
+    val sending = channel.send(Cell(20))
+    print(lyraTestGcTrace(address))
+    await sending
+    val worker = blocking { Cell(22) }
+    await worker;
+    val reachable = await checkpoint(address)
+    print((await channel.receive()).unwrap().number + (await worker).number)
+    print(reachable)
+}
+''', ['1', '42', '2'])
 
     def test_each_resume_point_has_its_own_live_slots(self):
         self.run_source('''

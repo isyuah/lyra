@@ -1,8 +1,7 @@
 #include "precise_roots.h"
+#include "gc_trace.h"
 #include "managed.h"
 
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -11,9 +10,12 @@
 
 namespace {
 
+using namespace lyraRuntime::gc;
+
 struct Layouts {
+    struct Allocation { const LyraGcLayout *layout; size_t count; };
     std::mutex mutex;
-    std::unordered_map<const void *, const LyraGcLayout *> byAddress;
+    std::unordered_map<const void *, Allocation> byAddress;
 };
 
 thread_local LyraGcStackFrame *stackRoots;
@@ -21,24 +23,6 @@ thread_local LyraGcStackFrame *stackRoots;
 Layouts& layouts() {
     static Layouts registry;
     return registry;
-}
-
-void remember(const void *object, const LyraGcLayout *layout) {
-    auto& registry = layouts();
-    std::lock_guard lock(registry.mutex);
-    registry.byAddress.insert_or_assign(object, layout);
-}
-
-[[noreturn]] void reject(const char *message, const char *from) {
-    std::fprintf(stderr, "Lyra precise roots: %s (%s)\n", message, from);
-    std::fflush(stderr);
-    std::_Exit(EXIT_FAILURE);
-}
-
-const void *readReference(const void *address) {
-    const void *value;
-    std::memcpy(&value, address, sizeof(value));
-    return value;
 }
 
 }
@@ -49,18 +33,23 @@ void lyraGcForgetLayout(const void *object) {
     registry.byAddress.erase(object);
 }
 
-void *lyraGcAllocDescribed(const LyraGcLayout *layout) {
-    auto *object = lyraGcAlloc(layout->size);
-    remember(object, layout);
-    return object;
+void lyraGcDescribeArray(const void *object, const LyraGcLayout *layout, size_t count) {
+    auto& registry = layouts();
+    std::lock_guard lock(registry.mutex);
+    registry.byAddress.insert_or_assign(object, Layouts::Allocation{layout, count});
+}
+
+void lyraGcDescribeAtomic(const void *object) {
+    static const LyraGcLayout layout{0, 0, nullptr, "atomic", LYRA_GC_LAYOUT_OBJECT, nullptr};
+    lyraGcDescribeStatic(object, &layout);
 }
 
 void lyraGcDescribeStatic(const void *object, const LyraGcLayout *layout) {
-    remember(object, layout);
+    lyraGcDescribeArray(object, layout, 1);
 }
 
-void lyraGcPushRoots(LyraGcStackFrame *frame, const void *const *locations, size_t count, const uint32_t *asyncPc) {
-    *frame = {stackRoots, locations, count, asyncPc};
+void lyraGcPushRoots(LyraGcStackFrame *frame, const void *const *locations, size_t count, const uint32_t *asyncPc, const char *unclassified) {
+    *frame = {stackRoots, locations, count, asyncPc, unclassified};
     stackRoots = frame;
 }
 
@@ -74,7 +63,7 @@ void lyraGcFinishFrame(void *frame) {
     auto& registry = layouts();
     std::lock_guard lock(registry.mutex);
     auto found = registry.byAddress.find(frame);
-    if (found == registry.byAddress.end() || found->second->kind != LYRA_GC_LAYOUT_FRAME) return;
+    if (found == registry.byAddress.end() || found->second.layout->kind != LYRA_GC_LAYOUT_FRAME) return;
     uint32_t pc = LYRA_GC_FRAME_CLEANUP;
     std::memcpy(frame, &pc, sizeof(pc));
 }
@@ -94,14 +83,8 @@ int64_t lyraGcTraceClasses(const void *task, uint64_t decoy) {
 
     struct Edge { const void *object; const char *from; };
     std::vector<Edge> pending{{task, "Task root"}};
-    for (auto *frame = stackRoots; frame; frame = frame->previous) {
-        if (frame->asyncPc && *frame->asyncPc == LYRA_GC_FRAME_CLEANUP) continue;
-        for (size_t index = 0; index < frame->count; ++index) {
-            auto *location = frame->locations[index];
-            if (!location) reject("unsupported object layout", "stack root");
-            pending.push_back({readReference(location), "stack root"});
-        }
-    }
+    auto visit = [&](const void *object, const char *from) { pending.push_back({object, from}); };
+    traceStack(stackRoots, visit);
     std::unordered_set<const void *> seen;
     int64_t classes = 0;
     while (!pending.empty()) {
@@ -111,25 +94,9 @@ int64_t lyraGcTraceClasses(const void *task, uint64_t decoy) {
         if (object == ignored) reject("followed an address-shaped integer", from);
         auto found = registry.byAddress.find(object);
         if (found == registry.byAddress.end()) reject("unregistered object layout", from);
-        const auto *layout = found->second;
-        if (layout->kind == LYRA_GC_LAYOUT_FRAME) {
-            uint32_t pc;
-            std::memcpy(&pc, object, sizeof(pc));
-            if (pc == LYRA_GC_FRAME_RUNNING) continue;
-            const auto& frame = *layout->frame;
-            if (pc == LYRA_GC_FRAME_CLEANUP) layout = frame.cleanup;
-            else {
-                if (pc >= frame.stateCount) reject("invalid async resume point", layout->name);
-                layout = frame.states[pc];
-            }
-        }
-        if (layout->kind == LYRA_GC_LAYOUT_OPAQUE) reject("unsupported object layout", layout->name);
+        auto [layout, count] = found->second;
         classes += layout->kind == LYRA_GC_LAYOUT_CLASS;
-        for (size_t index = 0; index < layout->referenceCount; ++index) {
-            auto offset = layout->referenceOffsets[index];
-            if (offset > layout->size || sizeof(void *) > layout->size - offset) reject("invalid reference offset", layout->name);
-            pending.push_back({readReference(static_cast<const unsigned char *>(object) + offset), layout->name});
-        }
+        traceObject(object, layout, count, visit);
     }
     return classes;
 }

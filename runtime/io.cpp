@@ -129,6 +129,7 @@ std::FILE* openFile(const void* path, FileMode mode) {
 
 template <typename Operation>
 int streamOutput(Operation perform) {
+    lyraRuntime::GcBlocking blocked;
     [[maybe_unused]] lyraRuntime::SuppressSigpipe signal;
     return perform();
 }
@@ -294,24 +295,22 @@ TempStream openTemp(Path directory, Path prefix) {
     return {0, lyraStringFromBytes(path, std::strlen(path)), stream};
 }
 
-LyraIoText* readLine(std::FILE* stream, int64_t maximum) {
+int readLine(std::FILE* stream, int64_t maximum, ByteBuffer& line) {
     if (maximum <= 0 || static_cast<uint64_t>(maximum) >= std::numeric_limits<std::size_t>::max())
-        return lyraIoDecode(nullptr, 0, fileInvalid);
+        return fileInvalid;
     const auto limit = static_cast<std::size_t>(maximum);
-    ByteBuffer line;
     bool overflow = false;
     for (;;) {
         errno = 0;
         const auto next = std::fgetc(stream);
         if (next == EOF) {
-            if (std::ferror(stream)) return lyraIoDecode(nullptr, 0, systemStatus());
-            if (overflow || line.length > limit) return lyraIoDecode(nullptr, 0, fileLineTooLong);
-            return lyraIoDecode(line.data, line.length, line.length ? 0 : fileEof);
+            if (std::ferror(stream)) return systemStatus();
+            if (overflow || line.length > limit) return fileLineTooLong;
+            return line.length ? 0 : fileEof;
         }
         if (next == '\n') {
             if (line.length && line.data[line.length - 1] == '\r') --line.length;
-            if (overflow || line.length > limit) return lyraIoDecode(nullptr, 0, fileLineTooLong);
-            return lyraIoDecode(line.data, line.length, 0);
+            return overflow || line.length > limit ? fileLineTooLong : 0;
         }
         const auto byte = static_cast<char>(next);
         if (!overflow) overflow = !line.append(&byte, 1, limit + 1);
@@ -319,6 +318,8 @@ LyraIoText* readLine(std::FILE* stream, int64_t maximum) {
 }
 
 int readAll(const void* path, ByteBuffer& data) {
+    lyraRuntime::GcNativeRoots roots(path);
+    lyraRuntime::GcBlocking blocked;
     if (!validPath(pathView(path))) return fileInvalid;
     auto file = openFile(path, FileMode::Read);
     if (!file) return systemStatus();
@@ -336,6 +337,8 @@ int readAll(const void* path, ByteBuffer& data) {
 }
 
 int writeAll(const void* path, const void* content) {
+    lyraRuntime::GcNativeRoots roots(path, content);
+    lyraRuntime::GcBlocking blocked;
     if (!validPath(pathView(path))) return fileInvalid;
     auto file = openFile(path, FileMode::Write);
     if (!file) return systemStatus();
@@ -345,17 +348,17 @@ int writeAll(const void* path, const void* content) {
 }
 
 LyraIoBytes* bytes(const char* data, std::size_t size, int status) {
-    auto out = static_cast<LyraIoBytes*>(lyraGcAlloc(sizeof(LyraIoBytes)));
+    auto out = lyraGcAllocTyped<LyraIoBytes, offsetof(LyraIoBytes, value)>();
     *out = {status, status ? nullptr : lyraStringFromBytes(data, size)};
     return out;
 }
 
 LyraIoFile* wrapFile(std::FILE* stream, bool writing) {
-    return ::new (lyraGcAlloc(sizeof(LyraIoFile))) LyraIoFile{{}, stream, writing};
+    return ::new (lyraGcAllocTyped<LyraIoFile>()) LyraIoFile{{}, stream, writing};
 }
 
 LyraIoPosition* position(int status, int64_t offset = 0) {
-    auto* result = static_cast<LyraIoPosition*>(lyraGcAlloc(sizeof(LyraIoPosition)));
+    auto* result = lyraGcAllocTyped<LyraIoPosition>();
     *result = {status, offset};
     return result;
 }
@@ -365,7 +368,7 @@ LyraIoPosition* position(int status, int64_t offset = 0) {
 LyraIoText* lyraIoDecode(const char* data, std::size_t size, int status) {
     if (status == 0 && !lyraUtf8Valid(data, size)) status = EILSEQ;
     auto value = lyraStringFromBytes(data, status == 0 ? size : 0);
-    auto out = static_cast<LyraIoText*>(lyraGcAlloc(sizeof(LyraIoText)));
+    auto out = lyraGcAllocTyped<LyraIoText, offsetof(LyraIoText, value)>();
     out->status = status;
     out->value = value;
     return out;
@@ -379,8 +382,14 @@ LyraIoText* lyraIoReadLine(int64_t maximum) {
     static uv_once_t initialized = UV_ONCE_INIT;
     static uv_mutex_t input;
     uv_once(&initialized, [] { lyraRuntime::initMutex(input); });
-    lyraRuntime::Lock lock(input);
-    return readLine(stdin, maximum);
+    ByteBuffer line;
+    int status;
+    {
+        lyraRuntime::GcBlocking blocked;
+        lyraRuntime::Lock lock(input);
+        status = readLine(stdin, maximum, line);
+    }
+    return lyraIoDecode(line.data, line.length, status);
 }
 
 LyraIoText* lyraIoReadFile(const void* path) {
@@ -406,7 +415,7 @@ LyraIoFileOpen* lyraIoFileOpen(const void* path, int64_t mode) {
     const auto valid = validPath(pathView(path));
     auto stream = valid ? openFile(path, operation) : nullptr;
     auto status = stream ? 0 : valid ? systemStatus() : fileInvalid;
-    auto result = static_cast<LyraIoFileOpen*>(lyraGcAlloc(sizeof(LyraIoFileOpen)));
+    auto result = lyraGcAllocTyped<LyraIoFileOpen, offsetof(LyraIoFileOpen, file)>();
     *result = {status, stream ? wrapFile(stream, operation != FileMode::Read) : nullptr};
     return result;
 }
@@ -420,16 +429,26 @@ LyraIoBytes* lyraIoFileRead(LyraIoFile* file, int64_t maximum) {
     if (maximum <= 0) return bytes(nullptr, 0, fileInvalid);
     char buffer[65536];
     auto limit = maximum < static_cast<int64_t>(sizeof(buffer)) ? static_cast<std::size_t>(maximum) : sizeof(buffer);
-    errno = 0;
-    auto count = std::fread(buffer, 1, limit, file->stream);
-    if (std::ferror(file->stream)) return bytes(nullptr, 0, systemStatus());
-    return bytes(buffer, count, count ? 0 : fileEof);
+    lyraRuntime::GcNativeRoots roots(file);
+    int status;
+    std::size_t count;
+    {
+        lyraRuntime::GcBlocking blocked;
+        errno = 0;
+        count = std::fread(buffer, 1, limit, file->stream);
+        status = std::ferror(file->stream) ? systemStatus() : count ? 0 : fileEof;
+    }
+    return bytes(buffer, count, status);
 }
 
 extern "C" LyraIoText* lyraIoFileReadLine(LyraIoFile* file, int64_t maximum) {
     FileLease lease(*file);
     if (auto status = lease.access(false)) return lyraIoDecode(nullptr, 0, status);
-    return readLine(file->stream, maximum);
+    lyraRuntime::GcNativeRoots roots(file);
+    ByteBuffer line;
+    int status;
+    { lyraRuntime::GcBlocking blocked; status = readLine(file->stream, maximum, line); }
+    return lyraIoDecode(line.data, line.length, status);
 }
 
 extern "C" LyraIoPosition* lyraIoFileSeek(LyraIoFile* file, int64_t offset, int64_t origin) {
@@ -500,7 +519,7 @@ extern "C" const void* lyraFsPathJoin(const void* base, const void* segment) {
 }
 
 extern "C" LyraFsDirectory* lyraFsListDir(const void* path) {
-    auto* result = static_cast<LyraFsDirectory*>(lyraGcAlloc(sizeof(LyraFsDirectory)));
+    auto* result = lyraGcAllocTyped<LyraFsDirectory, offsetof(LyraFsDirectory, names)>();
     *result = {};
     const auto source = pathView(path);
     if (!validPath(source)) { result->status = fileInvalid; return result; }
@@ -510,7 +529,7 @@ extern "C" LyraFsDirectory* lyraFsListDir(const void* path) {
     const auto count = uv_fs_scandir(nullptr, &scan.request, name.data, 0, nullptr);
     if (count < 0) { result->status = fsStatus(count); return result; }
     if (count == 0) return result;
-    result->names = static_cast<const void**>(lyraGcAlloc(static_cast<std::size_t>(count) * sizeof(*result->names)));
+    result->names = lyraGcAllocRefs<const void*>(static_cast<std::size_t>(count));
     for (int index = 0; index < count; ++index) {
         uv_dirent_t entry;
         if (const auto status = uv_fs_scandir_next(&scan.request, &entry); status < 0) {
@@ -641,7 +660,7 @@ extern "C" LyraIoText* lyraFsCwd() {
 
 extern "C" LyraFsTempFile* lyraFsCreateTempFile(const void* directory, const void* prefix) {
     const auto temp = openTemp(pathView(directory), pathView(prefix));
-    auto* result = static_cast<LyraFsTempFile*>(lyraGcAlloc(sizeof(LyraFsTempFile)));
+    auto* result = lyraGcAllocTyped<LyraFsTempFile, offsetof(LyraFsTempFile, path), offsetof(LyraFsTempFile, file)>();
     *result = {temp.status, temp.path, temp.stream ? wrapFile(temp.stream, true) : nullptr};
     return result;
 }

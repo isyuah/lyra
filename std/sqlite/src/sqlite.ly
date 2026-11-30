@@ -1,34 +1,34 @@
-extern fn lyraDbOpen(path: String, readOnly: Bool): CPtr;
-extern fn lyraDbPrepare(db: CPtr, sql: String): CPtr;
-extern fn lyraDbExec(db: CPtr, sql: String): CPtr;
-extern fn lyraDbLastInsertRowid(db: CPtr): CPtr;
-extern fn lyraDbBegin(db: CPtr): CPtr;
-extern fn lyraDbFinish(scope: CPtr, commit: Bool): CPtr;
-extern fn lyraDbTransactionPrepare(scope: CPtr, sql: String): CPtr;
-extern fn lyraDbTransactionExec(scope: CPtr, sql: String): CPtr;
-extern fn lyraDbTransactionLastInsertRowid(scope: CPtr): CPtr;
-extern fn lyraDbClose(db: CPtr): CPtr;
-extern fn lyraDbFinalize(cursor: CPtr): CPtr;
-extern fn lyraDbNext(cursor: CPtr): CPtr;
-extern fn lyraDbBindInt(cursor: CPtr, position: Int, number: Int): CPtr;
-extern fn lyraDbBindText(cursor: CPtr, position: Int, text: String): CPtr;
-extern fn lyraDbBindFloat(cursor: CPtr, position: Int, value: Float64): CPtr;
-extern fn lyraDbBindBlob(cursor: CPtr, position: Int, value: Bytes): CPtr;
-extern fn lyraDbBindNull(cursor: CPtr, position: Int): CPtr;
-extern fn lyraDbIntAt(cursor: CPtr, column: Int): CPtr;
-extern fn lyraDbTextAt(cursor: CPtr, column: Int): CPtr;
-extern fn lyraDbFloatAt(cursor: CPtr, column: Int): CPtr;
-extern fn lyraDbBlobAt(cursor: CPtr, column: Int): CPtr;
-extern fn lyraDbStatus(result: CPtr): Int;
-extern fn lyraDbCode(result: CPtr): Int;
-extern fn lyraDbNumber(result: CPtr): Int;
-extern fn lyraDbFloat(result: CPtr): Float64;
-extern fn lyraDbText(result: CPtr): String;
-extern fn lyraDbBlob(result: CPtr): Bytes;
-extern fn lyraDbMessage(result: CPtr): String;
-extern fn lyraDbOperation(result: CPtr): String;
-extern fn lyraDbHasCleanup(result: CPtr): Bool;
-extern fn lyraDbCleanup(result: CPtr): CPtr;
+extern fn lyraDbOpen(path: String, readOnly: Bool): ManagedHandle;
+extern fn lyraDbPrepare(db: ManagedHandle, sql: String): ManagedHandle;
+extern fn lyraDbExec(db: ManagedHandle, sql: String): ManagedHandle;
+extern fn lyraDbLastInsertRowid(db: ManagedHandle): ManagedHandle;
+extern fn lyraDbBegin(db: ManagedHandle): ManagedHandle;
+extern fn lyraDbFinish(scope: ManagedHandle, commit: Bool): ManagedHandle;
+extern fn lyraDbTransactionPrepare(scope: ManagedHandle, sql: String): ManagedHandle;
+extern fn lyraDbTransactionExec(scope: ManagedHandle, sql: String): ManagedHandle;
+extern fn lyraDbTransactionLastInsertRowid(scope: ManagedHandle): ManagedHandle;
+extern fn lyraDbClose(db: ManagedHandle): ManagedHandle;
+extern fn lyraDbFinalize(cursor: ManagedHandle): ManagedHandle;
+extern fn lyraDbNext(cursor: ManagedHandle): ManagedHandle;
+extern fn lyraDbBindInt(cursor: ManagedHandle, position: Int, number: Int): ManagedHandle;
+extern fn lyraDbBindText(cursor: ManagedHandle, position: Int, text: String): ManagedHandle;
+extern fn lyraDbBindFloat(cursor: ManagedHandle, position: Int, value: Float64): ManagedHandle;
+extern fn lyraDbBindBlob(cursor: ManagedHandle, position: Int, value: Bytes): ManagedHandle;
+extern fn lyraDbBindNull(cursor: ManagedHandle, position: Int): ManagedHandle;
+extern fn lyraDbIntAt(cursor: ManagedHandle, column: Int): ManagedHandle;
+extern fn lyraDbTextAt(cursor: ManagedHandle, column: Int): ManagedHandle;
+extern fn lyraDbFloatAt(cursor: ManagedHandle, column: Int): ManagedHandle;
+extern fn lyraDbBlobAt(cursor: ManagedHandle, column: Int): ManagedHandle;
+extern fn lyraDbStatus(result: ManagedHandle): Int;
+extern fn lyraDbCode(result: ManagedHandle): Int;
+extern fn lyraDbNumber(result: ManagedHandle): Int;
+extern fn lyraDbFloat(result: ManagedHandle): Float64;
+extern fn lyraDbText(result: ManagedHandle): String;
+extern fn lyraDbBlob(result: ManagedHandle): Bytes;
+extern fn lyraDbMessage(result: ManagedHandle): String;
+extern fn lyraDbOperation(result: ManagedHandle): String;
+extern fn lyraDbHasCleanup(result: ManagedHandle): Bool;
+extern fn lyraDbCleanup(result: ManagedHandle): ManagedHandle;
 
 /// 连接、语句或 SQLite 操作的失败分类。
 pub enum DbErrorKind {
@@ -71,7 +71,7 @@ pub exception Busy
 /// 除句柄占用以外的 SQLite 清理失败。
 pub exception CloseError
 
-fn dbError(result: CPtr): DbError {
+fn dbError(result: ManagedHandle): DbError {
     val kind = match lyraDbStatus(result) {
         4 => DbErrorKind.Busy,
         5 => DbErrorKind.Closed,
@@ -82,19 +82,19 @@ fn dbError(result: CPtr): DbError {
     DbError(kind, lyraDbCode(result), lyraDbOperation(result), lyraDbMessage(result))
 }
 
-fn command(result: CPtr): Result<Unit, DbError> {
+fn command(result: ManagedHandle): Result<Unit, DbError> {
     if lyraDbStatus(result) == 0 { Ok({}) } else { Err(dbError(result)) }
 }
 
-fn statement(result: CPtr): Result<Statement, DbError> {
+fn statement(result: ManagedHandle): Result<Statement, DbError> {
     if lyraDbStatus(result) == 0 { Ok(Statement(result)) } else { Err(dbError(result)) }
 }
 
-fn rowid(result: CPtr): Result<Int, DbError> {
+fn rowid(result: ManagedHandle): Result<Int, DbError> {
     if lyraDbStatus(result) == 0 { Ok(lyraDbNumber(result)) } else { Err(dbError(result)) }
 }
 
-fn checkClose(result: CPtr): Unit {
+fn checkClose(result: ManagedHandle): Unit {
     val status = lyraDbStatus(result)
     if status == 0 { return }
     val message = lyraDbOperation(result) + ": " + lyraDbMessage(result)
@@ -104,8 +104,8 @@ fn checkClose(result: CPtr): Unit {
 
 /// 同步 SQLite 连接。异步应用应将查询和清理一起放入同一个 `blocking` 作用域。
 pub class Connection {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 准备一条语句；用 `Statement` 绑定参数、逐行执行并显式关闭。
     pub fn prepare(sql: String): Result<Statement, DbError> { statement(lyraDbPrepare(handle, sql)) }
@@ -133,8 +133,8 @@ pub class Connection {
 
 /// 连接独占事务的操作入口，仅在回调线程与事务存续期间有效。
 pub class Transaction {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 准备一条事务内语句；若不提前关闭，事务结束时会一并清理。
     pub fn prepare(sql: String): Result<Statement, DbError> { statement(lyraDbTransactionPrepare(handle, sql)) }
@@ -146,8 +146,8 @@ pub class Transaction {
 
 /// 独立的预编译语句与行游标。参数从 `1` 开始编号，结果列从 `0` 开始。
 pub class Statement {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 在指定的一基占位符绑定 SQLite `INTEGER`。
     pub fn bindInt(position: Int, value: Int): Result<Unit, DbError> { command(lyraDbBindInt(handle, position, value)) }

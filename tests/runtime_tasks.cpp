@@ -44,7 +44,8 @@ void produce(LyraTask *self, void *storage) {
     auto *frame = static_cast<ProducerFrame *>(storage);
     if (!frame->captured) {
         ++*frame->executions;
-        frame->captured = static_cast<Counter *>(lyraGcAlloc(sizeof(Counter)));
+        lyraRuntime::gcWrite(frame);
+        frame->captured = lyraGcAllocTyped<Counter>();
         frame->captured->count = 173;
         lyraTaskSuspend(self);
     } else if (frame->shouldFail) {
@@ -55,7 +56,7 @@ void produce(LyraTask *self, void *storage) {
 }
 
 LyraTask *producer(unsigned *executions, bool shouldFail) {
-    auto *frame = static_cast<ProducerFrame *>(lyraGcAlloc(sizeof(ProducerFrame)));
+    auto *frame = lyraGcAllocTyped<ProducerFrame, offsetof(ProducerFrame, captured)>();
     frame->executions = executions;
     frame->shouldFail = shouldFail;
     return lyraTaskCreate(produce, frame);
@@ -85,7 +86,7 @@ void observe(LyraTask *self, void *storage) {
 }
 
 LyraTask *observer(LyraTask *target, unsigned *cleanups) {
-    auto *frame = static_cast<WaitFrame *>(lyraGcAlloc(sizeof(WaitFrame)));
+    auto *frame = lyraGcAllocTyped<WaitFrame, offsetof(WaitFrame, target)>();
     frame->target = target;
     frame->cleanups = cleanups;
     return lyraTaskCreate(observe, frame);
@@ -113,7 +114,7 @@ void spawnThenIncrement(LyraTask *self, void *storage) {
 
 void collectUnderPressure() {
     for (int round = 0; round < 3; ++round) {
-        for (int index = 0; index < 2048; ++index) lyraGcAlloc(256);
+        for (int index = 0; index < 2048; ++index) lyraGcAllocAtomic(256);
         lyraGcCollect();
     }
 }
@@ -131,7 +132,8 @@ struct ParkedFrame {
 void park(LyraTask *self, void *storage) {
     auto *frame = static_cast<ParkedFrame *>(storage);
     if (!frame->soleReference) {
-        frame->soleReference = static_cast<Counter *>(lyraGcAlloc(sizeof(Counter)));
+        lyraRuntime::gcWrite(frame);
+        frame->soleReference = lyraGcAllocTyped<Counter>();
         frame->soleReference->count = 794;
         lyraTaskSuspend(self);
     } else {
@@ -141,7 +143,7 @@ void park(LyraTask *self, void *storage) {
 }
 
 [[gnu::noinline]] void handOff(LyraDomain *domain, NativeTicket *ticket) {
-    auto *frame = static_cast<ParkedFrame *>(lyraGcAlloc(sizeof(ParkedFrame)));
+    auto *frame = lyraGcAllocTyped<ParkedFrame, offsetof(ParkedFrame, soleReference)>();
     frame->ticket = ticket;
     ticket->task = lyraTaskCreate(park, frame);
     lyraTaskStart(domain, ticket->task);
@@ -156,8 +158,14 @@ struct NativeGate {
     bool closed = false;
 };
 
+struct BlockingFrame {
+    NativeGate *gate;
+    bool submitted;
+};
+
 void nativeCall(void *storage) {
-    auto *gate = static_cast<NativeGate *>(storage);
+    auto *gate = static_cast<BlockingFrame *>(storage)->gate;
+    lyraRuntime::GcBlocking blocked;
     std::unique_lock lock(gate->mutex);
     gate->entered = true;
     gate->changed.notify_one();
@@ -166,16 +174,11 @@ void nativeCall(void *storage) {
     gate->returned = true;
 }
 
-struct BlockingFrame {
-    NativeGate *gate;
-    bool submitted;
-};
-
 void callThenClose(LyraTask *self, void *storage) {
     auto *frame = static_cast<BlockingFrame *>(storage);
     if (!frame->submitted) {
         frame->submitted = true;
-        lyraTaskBlock(self, nativeCall, frame->gate);
+        lyraTaskBlock(self, nativeCall, frame);
         return;
     }
     check(lyraTaskCancelRequested(self), "native cancellation request was lost");
@@ -250,19 +253,21 @@ struct ParallelCase {
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id caller, peers[2];
-    ParallelPeer frames[2];
     LyraTask *children[2]{};
-    unsigned arrived{}, sameDomainSteps{}, initialLocal{}, laterLocal{};
+    unsigned *initialLocal{}, *laterLocal{};
+    unsigned arrived{}, sameDomainSteps{};
     bool mayComplete{}, resumed{};
 };
 
 void rendezvous(LyraTask *self, void *storage) {
     auto *peer = static_cast<ParallelPeer *>(storage);
     auto& test = *peer->test;
-    auto *answer = static_cast<Counter *>(lyraGcAlloc(sizeof(Counter)));
+    auto *answer = lyraGcAllocTyped<Counter>();
+    lyraRuntime::GcNativeRoots roots(answer);
     answer->count = 90 + peer->index;
-    check(lyraContextLocal(lyraContextCurrent(), &test) == &test.initialLocal, "parallel task did not capture its activation context");
+    check(lyraContextLocal(lyraContextCurrent(), &test) == test.initialLocal, "parallel task did not capture its activation context");
     {
+        lyraRuntime::GcBlocking blocked;
         std::unique_lock lock(test.mutex);
         test.peers[peer->index] = std::this_thread::get_id();
         ++test.arrived;
@@ -288,12 +293,13 @@ void parallelRendezvous(LyraTask *self, void *storage) {
     auto& test = *static_cast<ParallelCase *>(storage);
     if (!test.children[0]) {
         test.caller = std::this_thread::get_id();
-        check(lyraContextEnter(lyraContextWithLocal(lyraContextCurrent(), &test, &test.initialLocal)), "cannot install activation context");
+        check(lyraContextEnter(lyraContextWithLocal(lyraContextCurrent(), &test, test.initialLocal)), "cannot install activation context");
         for (unsigned index = 0; index < 2; ++index) {
-            test.frames[index] = {&test, index};
-            test.children[index] = lyraTaskParallel(self, lyraTaskCreate(rendezvous, &test.frames[index]));
+            auto* frame = lyraGcAllocTyped<ParallelPeer, offsetof(ParallelPeer, test)>();
+            *frame = {&test, index};
+            test.children[index] = lyraTaskParallel(self, lyraTaskCreate(rendezvous, frame));
         }
-        check(lyraContextEnter(lyraContextWithLocal(lyraContextCurrent(), &test, &test.laterLocal)), "cannot replace parent context");
+        check(lyraContextEnter(lyraContextWithLocal(lyraContextCurrent(), &test, test.laterLocal)), "cannot replace parent context");
         lyraTaskSpawn(self, lyraTaskCreate(openRendezvous, &test));
         {
             std::unique_lock lock(test.mutex);
@@ -308,7 +314,7 @@ void parallelRendezvous(LyraTask *self, void *storage) {
         return;
     }
     check(std::this_thread::get_id() == test.caller && test.sameDomainSteps == 1, "parallel completion resumed outside the waiter's domain");
-    check(lyraContextLocal(lyraContextCurrent(), &test) == &test.laterLocal, "cross-domain resume changed the waiter's context");
+    check(lyraContextLocal(lyraContextCurrent(), &test) == test.laterLocal, "cross-domain resume changed the waiter's context");
     for (unsigned index = 0; index < 2; ++index) {
         auto *target = test.children[index];
         const LyraException *error;
@@ -329,7 +335,7 @@ void nestedDomain(LyraTask *self, void *storage) {
     auto& frame = *static_cast<NestedDomain *>(storage);
     if (frame.depth) {
         if (!frame.child) {
-            auto *child = static_cast<NestedDomain *>(lyraGcAlloc(sizeof(NestedDomain)));
+            auto *child = lyraGcAllocTyped<NestedDomain, offsetof(NestedDomain, child)>();
             *child = {frame.depth - 1, nullptr};
             frame.child = lyraTaskParallel(self, lyraTaskCreate(nestedDomain, child));
         }
@@ -356,6 +362,7 @@ void occupyWorker(LyraTask *self, void *storage) {
         lyraTaskComplete(child, nullptr);
     }, storage));
     {
+        lyraRuntime::GcBlocking blocked;
         std::unique_lock lock(test.mutex);
         test.occupiedWorker = std::this_thread::get_id();
         test.changed.notify_all();
@@ -375,7 +382,8 @@ void scheduleSteal(LyraTask *self, void *storage) {
     }
     for (unsigned index = 0; index < 2; ++index) lyraTaskParallel(self, lyraTaskCreate([](LyraTask *child, void *storage) {
         auto& test = *static_cast<StealCase *>(storage);
-        auto *value = static_cast<Counter *>(lyraGcAlloc(sizeof(Counter)));
+        auto *value = lyraGcAllocTyped<Counter>();
+        lyraRuntime::GcNativeRoots roots(value);
         value->count = 73;
         collectUnderPressure();
         check(value->count == 73, "a managed value was lost on a Worker during stealing");
@@ -392,7 +400,7 @@ void scheduleSteal(LyraTask *self, void *storage) {
 
 struct ParallelNative {
     NativeGate gate;
-    BlockingFrame work{&gate, false};
+    BlockingFrame* work;
     LyraTask *owner{}, *child{};
     LyraCleanup *cleanups{};
     std::thread::id caller;
@@ -409,7 +417,7 @@ void joinNative(LyraTask *self, void *storage) {
         test.cleaned = true;
         return nullptr;
     }, &test);
-    test.child = lyraTaskParallel(self, lyraTaskCreate(callThenClose, &test.work));
+    test.child = lyraTaskParallel(self, lyraTaskCreate(callThenClose, test.work));
     {
         std::unique_lock lock(test.gate.mutex);
         test.gate.changed.wait(lock, [&] { return test.gate.entered; });
@@ -466,14 +474,21 @@ void parallelFailureGroup(LyraTask *self, void *storage) {
 }
 
 void checkParallel(LyraDomain *origin) {
-    ParallelCase rendezvous{};
-    auto *parent = lyraTaskCreate(parallelRendezvous, &rendezvous);
+    auto* parallelStorage = lyraGcAllocTyped<ParallelCase, offsetof(ParallelCase, children), offsetof(ParallelCase, children) + sizeof(LyraTask*),
+        offsetof(ParallelCase, initialLocal), offsetof(ParallelCase, laterLocal)>();
+    auto* rendezvous = ::new (parallelStorage) ParallelCase{};
+    rendezvous->initialLocal = lyraGcAllocTyped<unsigned>();
+    rendezvous->laterLocal = lyraGcAllocTyped<unsigned>();
+    auto *parent = lyraTaskCreate(parallelRendezvous, rendezvous);
+    lyraRuntime::GcNativeRoots parallelRoots(rendezvous, parent);
     lyraTaskStart(origin, parent);
     lyraDomainRun(origin);
-    check(rendezvous.resumed && lyraTaskState(parent) == LYRA_TASK_COMPLETED, "parallel rendezvous did not finish");
+    check(rendezvous->resumed && lyraTaskState(parent) == LYRA_TASK_COMPLETED, "parallel rendezvous did not finish");
+    rendezvous->~ParallelCase();
+    rendezvous = nullptr;
 
     auto *deep = lyraTaskCreate([](LyraTask *self, void *) {
-        auto *frame = static_cast<NestedDomain *>(lyraGcAlloc(sizeof(NestedDomain)));
+        auto *frame = lyraGcAllocTyped<NestedDomain, offsetof(NestedDomain, child)>();
         *frame = {8, nullptr};
         lyraTaskParallel(self, lyraTaskCreate(nestedDomain, frame));
         lyraTaskComplete(self, nullptr);
@@ -482,13 +497,19 @@ void checkParallel(LyraDomain *origin) {
     lyraDomainRun(origin);
     check(lyraTaskState(deep) == LYRA_TASK_COMPLETED, "nested awaits consumed all available workers");
 
-    StealCase steal;
-    auto *balanced = lyraTaskCreate(scheduleSteal, &steal);
+    auto* steal = ::new (lyraGcAllocTyped<StealCase>()) StealCase{};
+    auto *balanced = lyraTaskCreate(scheduleSteal, steal);
+    lyraRuntime::GcNativeRoots stealRoots(steal, balanced);
     lyraTaskStart(origin, balanced);
     lyraDomainRun(origin);
-    check(lyraTaskState(balanced) == LYRA_TASK_COMPLETED && steal.completed == 2, "stealing lost a ready domain");
+    check(lyraTaskState(balanced) == LYRA_TASK_COMPLETED && steal->completed == 2, "stealing lost a ready domain");
+    steal->~StealCase();
+    steal = nullptr;
 
-    ParallelNative native;
+    auto* nativeStorage = lyraGcAllocTyped<ParallelNative, offsetof(ParallelNative, work), offsetof(ParallelNative, owner),
+        offsetof(ParallelNative, child), offsetof(ParallelNative, cleanups)>();
+    auto& native = *::new (nativeStorage) ParallelNative{};
+    native.work = ::new (lyraGcAllocTyped<BlockingFrame>()) BlockingFrame{&native.gate, false};
     native.owner = lyraTaskCreate(joinNative, &native);
     lyraTaskSetCleanupOffset(native.owner, offsetof(ParallelNative, cleanups));
     lyraTaskStart(origin, native.owner);
@@ -496,26 +517,32 @@ void checkParallel(LyraDomain *origin) {
     lyraDomainRun(origin);
     check(native.cleaned && lyraTaskState(native.owner) == LYRA_TASK_CANCELLED && lyraTaskState(native.child) == LYRA_TASK_CANCELLED,
           "parallel native cancellation did not complete cleanup");
+    native.~ParallelNative();
 
-    ParallelFailure failure{};
+    auto* failureStorage = lyraGcAllocTyped<ParallelFailure, offsetof(ParallelFailure, causes),
+        offsetof(ParallelFailure, causes) + sizeof(LyraException*)>();
+    auto& failure = *::new (failureStorage) ParallelFailure{};
     failure.causes[0] = lyraExceptionCreate(lyraStringFromBytes("first", 5));
     failure.causes[1] = lyraExceptionCreate(lyraStringFromBytes("second", 6));
     auto *failed = lyraTaskCreate(parallelFailureGroup, &failure);
     lyraTaskStart(origin, failed);
     lyraDomainRun(origin);
     checkFailures(failed, failure.causes[0], failure.causes[1]);
+    failure.~ParallelFailure();
 }
 
 void checkChannels(LyraDomain* origin, LyraDomain* other) {
-    int initial{11}, removed{22}, last{33};
+    auto* initial = ::new (lyraGcAllocTyped<int>()) int(11);
+    auto* removed = ::new (lyraGcAllocTyped<int>()) int(22);
+    auto* last = ::new (lyraGcAllocTyped<int>()) int(33);
     unsigned closedType{};
     const LyraException* error{};
     auto* buffered = lyraChannelCreate(1, &closedType, &error);
     auto receive = [](LyraChannel* channel) { return lyraChannelReceive(channel, [](void* value) { return value; }); };
     auto start = [](LyraDomain* domain, LyraTask* task) { lyraTaskStart(domain, task); return task; };
-    start(origin, lyraChannelSend(buffered, &initial));
-    auto* abandoned = start(origin, lyraChannelSend(buffered, &removed));
-    auto* waiting = start(origin, lyraChannelSend(buffered, &last));
+    start(origin, lyraChannelSend(buffered, initial));
+    auto* abandoned = start(origin, lyraChannelSend(buffered, removed));
+    auto* waiting = start(origin, lyraChannelSend(buffered, last));
     lyraDomainRun(origin);
     check(lyraTaskState(abandoned) == LYRA_TASK_SUSPENDED && lyraTaskState(waiting) == LYRA_TASK_SUSPENDED,
         "full channel did not apply backpressure");
@@ -523,15 +550,15 @@ void checkChannels(LyraDomain* origin, LyraDomain* other) {
     auto* first = start(other, receive(buffered));
     lyraDomainRun(other);
     lyraDomainRun(origin);
-    check(lyraTaskState(abandoned) == LYRA_TASK_CANCELLED && lyraTaskState(waiting) == LYRA_TASK_COMPLETED && lyraTaskOutcome(first) == &initial,
+    check(lyraTaskState(abandoned) == LYRA_TASK_CANCELLED && lyraTaskState(waiting) == LYRA_TASK_COMPLETED && lyraTaskOutcome(first) == initial,
         "cancelling a sender lost a buffered value or admitted the wrong waiting sender");
     lyraChannelClose(buffered);
     lyraChannelClose(buffered);
     auto* second = start(origin, receive(buffered));
     auto* empty = start(origin, receive(buffered));
-    auto* rejected = start(origin, lyraChannelSend(buffered, &removed));
+    auto* rejected = start(origin, lyraChannelSend(buffered, removed));
     lyraDomainRun(origin);
-    check(lyraTaskOutcome(second) == &last && lyraTaskOutcome(empty) == nullptr, "closed channel did not drain in FIFO order");
+    check(lyraTaskOutcome(second) == last && lyraTaskOutcome(empty) == nullptr, "closed channel did not drain in FIFO order");
     check(lyraTaskState(rejected) == LYRA_TASK_FAILED && lyraExceptionType(lyraTaskException(rejected)) == &closedType,
         "sending to a closed channel did not report the typed exception");
 
@@ -548,27 +575,28 @@ void checkChannels(LyraDomain* origin, LyraDomain* other) {
     check(lyraTaskState(cancelled) == LYRA_TASK_SUSPENDED, "select did not wait for a matching message");
     lyraTaskRequestCancel(cancelled);
     auto* committed = selectReceive();
+    lyraRuntime::GcNativeRoots roots(initial, removed, last, firstChannel, secondChannel, cancelled, committed);
     lyraDomainRun(origin);
     lyraGcCollect();
-    auto* sender = start(other, lyraChannelSend(secondChannel, &last));
+    auto* sender = start(other, lyraChannelSend(secondChannel, last));
     lyraDomainRun(other);
     check(lyraTaskState(cancelled) == LYRA_TASK_CANCELLED && lyraTaskState(sender) == LYRA_TASK_COMPLETED &&
         lyraTaskState(committed) == LYRA_TASK_READY, "a cancelled select stole the rendezvous");
     lyraTaskRequestCancel(committed);
     lyraDomainRun(origin);
     auto* choice = static_cast<LyraSelection*>(lyraTaskOutcome(committed));
-    check(choice->arm == 1 && choice->outcome == &last, "a committed receive lost its message before its domain resumed");
-    sender = start(other, lyraChannelSend(firstChannel, &initial));
+    check(choice->arm == 1 && choice->outcome == last, "a committed receive lost its message before its domain resumed");
+    sender = start(other, lyraChannelSend(firstChannel, initial));
     lyraDomainRun(other);
     check(lyraTaskState(sender) == LYRA_TASK_SUSPENDED, "losing select arm stayed in the receive queue");
     first = start(origin, receive(firstChannel));
     lyraDomainRun(origin);
     lyraDomainRun(other);
-    check(lyraTaskOutcome(first) == &initial && lyraTaskState(sender) == LYRA_TASK_COMPLETED, "rendezvous duplicated or discarded a message");
+    check(lyraTaskOutcome(first) == initial && lyraTaskState(sender) == LYRA_TASK_COMPLETED, "rendezvous duplicated or discarded a message");
 
     auto* conflicting = lyraTaskSelect(2);
     lyraTaskSelectArm(conflicting, 0, receive(firstChannel));
-    lyraTaskSelectArm(conflicting, 1, lyraChannelSend(firstChannel, &removed));
+    lyraTaskSelectArm(conflicting, 1, lyraChannelSend(firstChannel, removed));
     start(origin, conflicting);
     lyraDomainRun(origin);
     check(lyraTaskState(conflicting) == LYRA_TASK_SUSPENDED, "a select exchanged a message with its own losing arm");
@@ -580,13 +608,13 @@ void checkChannels(LyraDomain* origin, LyraDomain* other) {
     auto* direct = lyraChannelCreate(0, &closedType, &error);
     auto* receiver = start(origin, receive(direct));
     lyraDomainRun(origin);
-    check(lyraChannelTrySend(direct, &initial) == LYRA_CHANNEL_READY, "trySend did not match a waiting receiver");
+    check(lyraChannelTrySend(direct, initial) == LYRA_CHANNEL_READY, "trySend did not match a waiting receiver");
     lyraDomainRun(origin);
-    check(lyraTaskOutcome(receiver) == &initial, "trySend lost the rendezvous value");
-    sender = start(other, lyraChannelSend(direct, &last));
+    check(lyraTaskOutcome(receiver) == initial, "trySend lost the rendezvous value");
+    sender = start(other, lyraChannelSend(direct, last));
     lyraDomainRun(other);
     void* received = nullptr;
-    check(lyraChannelTryReceive(direct, &received) == LYRA_CHANNEL_READY && received == &last,
+    check(lyraChannelTryReceive(direct, &received) == LYRA_CHANNEL_READY && received == last,
         "tryReceive did not match a waiting sender");
     lyraDomainRun(other);
     check(lyraTaskState(sender) == LYRA_TASK_COMPLETED, "tryReceive did not resume the sender");
@@ -594,19 +622,19 @@ void checkChannels(LyraDomain* origin, LyraDomain* other) {
 
 void checkSingleWorker() {
     check(uv_os_setenv("LYRA_PARALLEL_WORKERS", "1") == 0, "cannot set parallel Worker limit");
-    auto caller = std::this_thread::get_id();
+    auto* caller = ::new (lyraGcAllocTyped<std::thread::id>()) std::thread::id(std::this_thread::get_id());
     auto *root = lyraTaskCreate([](LyraTask *self, void *storage) {
         auto *worker = lyraTaskCreate([](LyraTask *self, void *storage) {
             auto& caller = *static_cast<std::thread::id *>(storage);
             check(std::this_thread::get_id() != caller, "configured Worker ran on the root executor");
-            auto *frame = static_cast<NestedDomain *>(lyraGcAlloc(sizeof(NestedDomain)));
+            auto *frame = lyraGcAllocTyped<NestedDomain, offsetof(NestedDomain, child)>();
             *frame = {8, nullptr};
             lyraTaskParallel(self, lyraTaskCreate(nestedDomain, frame));
             lyraTaskComplete(self, nullptr);
         }, storage);
         lyraTaskParallel(self, worker);
         lyraTaskComplete(self, nullptr);
-    }, &caller);
+    }, caller);
     check(lyraTaskRunRoot(root, nullptr) == 0, "nested parallel work deadlocked with one Worker");
 }
 
@@ -628,6 +656,7 @@ int main(int argc, char **argv) {
     auto *local = observer(target, &cleanups);
     auto *remote = observer(target, &cleanups);
     auto *abandonedWait = observer(target, &cleanups);
+    lyraRuntime::GcNativeRoots initialRoots(target, local, remote, abandonedWait);
     check(executions == 0 && lyraTaskState(target) == LYRA_TASK_COLD, "creating a task executed its body");
 
     lyraTaskStart(origin, local);
@@ -665,12 +694,12 @@ int main(int argc, char **argv) {
     lyraDomainRun(origin);
     check(lyraTaskState(failedWaiter) == LYRA_TASK_FAILED && lyraTaskException(failedWaiter) == lyraTaskException(failure), "await lost the failure identity");
 
-    unsigned counter = 0;
-    auto *sibling = lyraTaskCreate(increment, &counter);
-    SpawnFrame serial{origin, sibling, &counter};
-    lyraTaskStart(origin, lyraTaskCreate(spawnThenIncrement, &serial));
+    auto* counter = lyraGcAllocTyped<unsigned>();
+    auto *sibling = lyraTaskCreate(increment, counter);
+    auto* serial = ::new (lyraGcAllocTyped<SpawnFrame, offsetof(SpawnFrame, sibling), offsetof(SpawnFrame, counter)>()) SpawnFrame{origin, sibling, counter};
+    lyraTaskStart(origin, lyraTaskCreate(spawnThenIncrement, serial));
     lyraDomainRun(origin);
-    check(counter == 2, "two serial tasks did not both update the counter");
+    check(*counter == 2, "two serial tasks did not both update the counter");
 
     auto *selfCancel = lyraTaskCreate([](LyraTask *self, void *) {
         lyraTaskRequestCancel(self);
@@ -699,14 +728,16 @@ int main(int argc, char **argv) {
     free(ticket);
 
     NativeGate gate;
-    BlockingFrame blocking{&gate, false};
-    auto *call = lyraTaskCreate(callThenClose, &blocking);
-    CancellationFrame cancellation{call, &gate};
+    auto* blocking = ::new (lyraGcAllocTyped<BlockingFrame>()) BlockingFrame{&gate, false};
+    auto *call = lyraTaskCreate(callThenClose, blocking);
+    auto* cancellation = ::new (lyraGcAllocTyped<CancellationFrame, offsetof(CancellationFrame, target)>()) CancellationFrame{call, &gate};
     lyraTaskStart(origin, call);
-    lyraTaskStart(origin, lyraTaskCreate(cancelDuringCall, &cancellation));
+    lyraTaskStart(origin, lyraTaskCreate(cancelDuringCall, cancellation));
     lyraDomainRun(origin);
     check(gate.closed && lyraTaskState(call) == LYRA_TASK_CANCELLED, "native cleanup did not complete cancellation");
-    GroupCase group{};
+    auto* groupMemory = lyraGcAllocTyped<GroupCase, offsetof(GroupCase, early), offsetof(GroupCase, causes),
+        offsetof(GroupCase, causes) + sizeof(LyraException*), offsetof(GroupCase, cleanups)>();
+    auto& group = *::new (groupMemory) GroupCase{};
     group.causes[0] = lyraExceptionCreate(lyraStringFromBytes("first", 5));
     group.causes[1] = lyraExceptionCreate(lyraStringFromBytes("second", 6));
     auto *parent = lyraTaskCreate(failGroup, &group);

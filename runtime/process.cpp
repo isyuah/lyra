@@ -134,6 +134,7 @@ void writeInput(Process& process) {
 }
 
 void tick(uv_timer_t* timer) {
+    lyraRuntime::GcCallbackScope gc;
     auto& process = *static_cast<Process*>(timer->data);
     if (lyraBlockingCancelled()) fail(process, cancelled);
     else if (uv_now(&process.loop) >= process.deadline) fail(process, timedOut);
@@ -201,12 +202,12 @@ void run(Process& process, char** argv, const char* cwd, std::uint64_t timeout) 
     if (status) fail(process, -status);
     [[maybe_unused]] lyraRuntime::SuppressSigpipe signal;
     if (!status) writeInput(process);
-    uv_run(&process.loop, UV_RUN_DEFAULT);
+    { lyraRuntime::GcBlocking blocked; uv_run(&process.loop, UV_RUN_DEFAULT); }
     if (uv_loop_close(&process.loop) != 0) std::abort();
 }
 
 const ProcessResult* save(ProcessResult result) {
-    auto* stored = static_cast<ProcessResult*>(lyraGcAlloc(sizeof(ProcessResult)));
+    auto* stored = lyraGcAllocTyped<ProcessResult, offsetof(ProcessResult, output), offsetof(ProcessResult, errors)>();
     *stored = result;
     return stored;
 }
@@ -214,10 +215,13 @@ const ProcessResult* save(ProcessResult result) {
 }
 
 extern "C" const void** lyraProcessArgs(std::int64_t count) {
-    return static_cast<const void**>(lyraGcAlloc(static_cast<std::size_t>(count) * sizeof(void*)));
+    return lyraGcAllocRefs<const void*>(static_cast<std::size_t>(count));
 }
 
-extern "C" void lyraProcessArg(const void** args, std::int64_t index, const void* value) { args[index] = value; }
+extern "C" void lyraProcessArg(const void** args, std::int64_t index, const void* value) {
+    lyraRuntime::gcWrite(args);
+    args[index] = value;
+}
 
 extern "C" const ProcessResult* lyraProcessRun(const void* const* args, std::int64_t count, const void* cwdValue,
                                                  std::int64_t timeout, std::int64_t maxBytes, const void* input) {

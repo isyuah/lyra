@@ -89,7 +89,7 @@ struct Transfer {
 
 struct Job {
     const Request* request;
-    const Response* result{};
+    const Response** result;
     LyraNativeAsync* task{};
     Clock::time_point deadline{};
     CURL* active{};
@@ -102,17 +102,28 @@ struct Job {
 
 struct StreamOperation {
     Job* job;
+    const Response** result;
     LyraNativeAsync* task{};
-    const Response* result{};
 };
 
 LyraTask* closeStreamTask(Job& job);
 const Response* received(long status, const Transfer& transfer, Job* stream = nullptr);
 
-template<class Value> Value* gcArray(size_t count) {
-    if (count == 0) return nullptr;
-    if (count > std::numeric_limits<size_t>::max() / sizeof(Value)) std::abort();
-    return static_cast<Value*>(lyraGcAlloc(count * sizeof(Value)));
+Field* headerArray(size_t count) {
+    return count ? lyraGcAllocTyped<Field, offsetof(Field, name), offsetof(Field, value)>(count) : nullptr;
+}
+
+Response* responseStorage() {
+    return lyraGcAllocTyped<Response, offsetof(Response, headers), offsetof(Response, body), offsetof(Response, stream)>();
+}
+
+Job* jobStorage() {
+    return lyraGcAllocTyped<Job, offsetof(Job, request), offsetof(Job, result), offsetof(Job, task), offsetof(Job, chunk), offsetof(Job, reader)>();
+}
+
+void setResponse(const Response** slot, const Response* response) {
+    lyraRuntime::gcWrite(slot);
+    *slot = response;
 }
 
 std::string_view bytes(const void* value) { return {lyraStringBytes(value), lyraStringLength(value)}; }
@@ -205,8 +216,8 @@ void acceptHead(Transfer& transfer) {
     transfer.discardBody = transfer.followRedirects && redirect(transfer.status) &&
         std::ranges::any_of(transfer.headers, [](const auto& field) { return sameAscii(field.first, "Location"); });
     if (transfer.discardBody) return;
-    job.result = received(transfer.status, transfer, &job);
-    if (lyraNativeTryComplete(job.task, &job.result, closeStreamTask(job))) job.task = nullptr;
+    setResponse(job.result, received(transfer.status, transfer, &job));
+    if (lyraNativeTryComplete(job.task, job.result, closeStreamTask(job))) job.task = nullptr;
 }
 
 size_t headerCallback(char* bytes, size_t width, size_t items, void* context) {
@@ -256,7 +267,10 @@ size_t bodyCallback(char* bytes, size_t width, size_t items, void* context) {
     }
     if (!transfer.consume(count)) return 0;
     if (!transfer.job.streaming) transfer.body.append(bytes, count);
-    else if (!transfer.discardBody && count) transfer.job.chunk = lyraBytes({bytes, count});
+    else if (!transfer.discardBody && count) {
+        lyraRuntime::gcWrite(&transfer.job);
+        transfer.job.chunk = lyraBytes({bytes, count});
+    }
     return count;
 }
 
@@ -338,18 +352,18 @@ Failure configure(CURL* easy, CURLU* url, const Request& request, const std::str
 }
 
 const Response* failed(Failure failure) {
-    auto* output = gcArray<Response>(1);
+    auto* output = responseStorage();
     *output = Response{failure};
     return output;
 }
 
 const Response* received(long status, const Transfer& transfer, Job* stream) {
-    auto* fields = gcArray<Field>(transfer.headers.size());
+    auto* fields = headerArray(transfer.headers.size());
     for (size_t index = 0; index < transfer.headers.size(); ++index) {
         const auto& [name, value] = transfer.headers[index];
         fields[index] = Field{lyraBytes(name), lyraBytes(value)};
     }
-    auto* output = gcArray<Response>(1);
+    auto* output = responseStorage();
     *output = Response{{}, status, fields, transfer.headers.size(), stream ? nullptr : lyraBytes(transfer.body), stream};
     return output;
 }
@@ -460,6 +474,7 @@ class ClientLoop {
         if (action & CURL_POLL_IN) events |= UV_READABLE;
         if (action & CURL_POLL_OUT) events |= UV_WRITABLE;
         return uv_poll_start(&found->second->poll, events, [](uv_poll_t* handle, int status, int ready) {
+            lyraRuntime::GcCallbackScope gc;
             const auto& active = *static_cast<Watch*>(handle->data);
             int events = status < 0 ? CURL_CSELECT_ERR : 0;
             if (ready & UV_READABLE) events |= CURL_CSELECT_IN;
@@ -472,6 +487,7 @@ class ClientLoop {
         if (delay < 0) return uv_timer_stop(&timer) == 0 ? 0 : -1;
         uv_update_time(&loop);
         return uv_timer_start(&timer, [](uv_timer_t* timer) {
+            lyraRuntime::GcCallbackScope gc;
             static_cast<ClientLoop*>(timer->data)->advance(CURL_SOCKET_TIMEOUT, 0);
         }, static_cast<uint64_t>(delay), 0) == 0 ? 0 : -1;
     }
@@ -487,7 +503,7 @@ class ClientLoop {
             return {Status::Network, startedLoop};
         }
         if (!multi) { uv_loop_close(&loop); curl_global_cleanup(); return {Status::Network, CURLE_OUT_OF_MEMORY}; }
-        auto opened = uv_async_init(&loop, &wake, [](auto* handle) { static_cast<ClientLoop*>(handle->data)->dispatch(); });
+        auto opened = uv_async_init(&loop, &wake, [](auto* handle) { lyraRuntime::GcCallbackScope gc; static_cast<ClientLoop*>(handle->data)->dispatch(); });
         bool wakeOpen = opened == 0;
         if (!opened) opened = uv_timer_init(&loop, &timer);
         bool timerOpen = opened == 0;
@@ -511,7 +527,7 @@ class ClientLoop {
             auto& owner = *static_cast<ClientLoop*>(argument);
             const auto registration = lyraGcEnterWorker();
             [[maybe_unused]] lyraRuntime::SuppressSigpipe ignoreSigpipe;
-            uv_run(&owner.loop, UV_RUN_DEFAULT);
+            { lyraRuntime::GcBlocking gc; uv_run(&owner.loop, UV_RUN_DEFAULT); }
             if (uv_loop_close(&owner.loop) != 0) std::abort();
             lyraGcLeaveWorker(registration);
         }, this);
@@ -562,8 +578,8 @@ class ClientLoop {
     }
 
     void finishRead(StreamOperation& operation, const Response* result) {
-        operation.result = result;
-        lyraNativeComplete(std::exchange(operation.task, nullptr), &operation.result);
+        setResponse(operation.result, result);
+        lyraNativeComplete(std::exchange(operation.task, nullptr), operation.result);
     }
 
     bool deliver(Job& job) {
@@ -571,7 +587,7 @@ class ClientLoop {
         if (!reader || (!job.chunk && !job.closed)) return false;
         job.reader = nullptr;
         if (job.chunk) {
-            auto* result = gcArray<Response>(1);
+            auto* result = responseStorage();
             *result = Response{.body = std::exchange(job.chunk, nullptr)};
             finishRead(*reader, result);
         } else finishRead(*reader, failed(job.terminal));
@@ -587,8 +603,8 @@ class ClientLoop {
             --outstanding;
         }
         if (task) {
-            job.result = response;
-            lyraNativeComplete(task, &job.result);
+            setResponse(job.result, response);
+            lyraNativeComplete(task, job.result);
         }
         deliver(job);
     }
@@ -623,6 +639,7 @@ class ClientLoop {
     void read(StreamOperation& operation) {
         auto& job = *operation.job;
         if (job.reader) { finishRead(operation, failed({Status::Busy})); return; }
+        lyraRuntime::gcWrite(&job);
         job.reader = &operation;
         if (deliver(job)) resume(job);
     }
@@ -727,18 +744,19 @@ public:
     bool submit(LyraNativeAsync* task, Job& job) {
         job.deadline = Clock::now() + milliseconds(job.request->timeoutMs);
         std::call_once(once, [&] { startup = open(); });
-        if (startup.status != Status::Ok) { job.result = failed(startup); return false; }
+        if (startup.status != Status::Ok) { setResponse(job.result, failed(startup)); return false; }
         {
             std::lock_guard lock(mutex);
             if (outstanding < maxJobs) {
                 ++outstanding;
+                lyraRuntime::gcWrite(&job);
                 job.task = task;
                 inbox.push_back({&job, nullptr, lyraGcRootCreate(&job), CommandKind::Start});
                 notify();
                 return true;
             }
         }
-        job.result = failed({Status::Busy});
+        setResponse(job.result, failed({Status::Busy}));
         return false;
     }
 
@@ -750,7 +768,7 @@ public:
 
     bool submit(StreamOperation& operation, bool closing) {
         std::lock_guard lock(mutex);
-        if (!closing && pendingOperations >= maxJobs) { operation.result = failed({Status::Busy}); return false; }
+        if (!closing && pendingOperations >= maxJobs) { setResponse(operation.result, failed({Status::Busy})); return false; }
         if (!closing) ++pendingOperations;
         inbox.push_back({operation.job, &operation, lyraGcRootCreate(&operation), closing ? CommandKind::Close : CommandKind::Read});
         notify();
@@ -764,19 +782,22 @@ ClientLoop& clientLoop() {
 }
 
 LyraTask* streamTask(Job& job, bool closing) {
-    auto* operation = ::new (lyraGcAlloc(sizeof(StreamOperation))) StreamOperation{&job};
+    auto* memory = lyraGcAllocTyped<StreamOperation, offsetof(StreamOperation, job), offsetof(StreamOperation, task), offsetof(StreamOperation, result)>();
+    auto* operation = ::new (memory) StreamOperation{&job, lyraGcAllocRefs<const Response*>()};
     if (closing) {
         return lyraTaskNative([](LyraNativeAsync* task, void* data) {
             auto& operation = *static_cast<StreamOperation*>(data);
+            lyraRuntime::gcWrite(&operation);
             operation.task = task;
             return clientLoop().submit(operation, true);
-        }, nullptr, operation, &operation->result);
+        }, nullptr, operation, operation->result);
     }
     return lyraTaskNative([](LyraNativeAsync* task, void* data) {
         auto& operation = *static_cast<StreamOperation*>(data);
+        lyraRuntime::gcWrite(&operation);
         operation.task = task;
         return clientLoop().submit(operation, false);
-    }, [](void* data) { clientLoop().requestCancel(*static_cast<StreamOperation*>(data)->job); }, operation, &operation->result);
+    }, [](void* data) { clientLoop().requestCancel(*static_cast<StreamOperation*>(data)->job); }, operation, operation->result);
 }
 
 LyraTask* closeStreamTask(Job& job) { return streamTask(job, true); }
@@ -786,26 +807,28 @@ LyraTask* closeStreamTask(Job& job) { return streamTask(job, true); }
 extern "C" Request* lyraHttpClientPrepare(const void* method, const void* url, const void* body, const void* proxy, const void* caPem,
                                           int64_t connectTimeoutMs, int64_t timeoutMs, int64_t maxResponseBytes, int64_t maxRedirects,
                                           uint8_t hasBody, uint8_t hasProxy, uint8_t hasCa, int64_t count) {
-    auto* request = gcArray<Request>(1);
+    auto* request = lyraGcAllocTyped<Request, offsetof(Request, method), offsetof(Request, url), offsetof(Request, body),
+        offsetof(Request, proxy), offsetof(Request, caPem), offsetof(Request, headers)>();
     auto size = static_cast<size_t>(count);
     *request = {method, url, body, proxy, caPem, connectTimeoutMs, timeoutMs, maxResponseBytes, maxRedirects,
-        hasBody != 0, hasProxy != 0, hasCa != 0, gcArray<Field>(size), size};
+        hasBody != 0, hasProxy != 0, hasCa != 0, headerArray(size), size};
     return request;
 }
 
 extern "C" void lyraHttpClientSetHeader(Request* request, int64_t index, const void* name, const void* value) {
+    lyraRuntime::gcWrite(request->headers);
     request->headers[index] = {name, value};
 }
 
 extern "C" LyraTask* lyraHttpClientSendAsync(const Request* request) {
-    auto* job = ::new (lyraGcAlloc(sizeof(Job))) Job{request};
+    auto* job = ::new (jobStorage()) Job{request, lyraGcAllocRefs<const Response*>()};
     return lyraTaskNative([](LyraNativeAsync* task, void* data) { return clientLoop().submit(task, *static_cast<Job*>(data)); },
-        [](void* data) { clientLoop().requestCancel(*static_cast<Job*>(data)); }, job, &job->result);
+        [](void* data) { clientLoop().requestCancel(*static_cast<Job*>(data)); }, job, job->result);
 }
 extern "C" LyraTask* lyraHttpClientOpenAsync(const Request* request) {
-    auto* job = ::new (lyraGcAlloc(sizeof(Job))) Job{.request = request, .streaming = true};
+    auto* job = ::new (jobStorage()) Job{.request = request, .result = lyraGcAllocRefs<const Response*>(), .streaming = true};
     return lyraTaskNative([](LyraNativeAsync* task, void* data) { return clientLoop().submit(task, *static_cast<Job*>(data)); },
-        [](void* data) { clientLoop().requestCancel(*static_cast<Job*>(data)); }, job, &job->result);
+        [](void* data) { clientLoop().requestCancel(*static_cast<Job*>(data)); }, job, job->result);
 }
 extern "C" LyraTask* lyraHttpClientReadAsync(const Response* response) { return streamTask(*response->stream, false); }
 extern "C" LyraTask* lyraHttpClientCloseAsync(const Response* response) { return closeStreamTask(*response->stream); }

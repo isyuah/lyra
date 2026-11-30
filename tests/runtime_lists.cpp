@@ -12,7 +12,7 @@ void check(bool value, const char* message) {
 }
 
 const int* box(int value) {
-    auto* object = static_cast<int*>(lyraGcAlloc(sizeof(value)));
+    auto* object = lyraGcAllocTyped<int>();
     *object = value;
     return object;
 }
@@ -29,6 +29,7 @@ int load(const LyraList* list, int index) {
 int main() {
     auto* first = lyraListCreate();
     auto* second = lyraListCreate();
+    lyraRuntime::GcNativeRoots roots(first, second);
     lyraListAdd(first, box(5));
     lyraListExtend(second, first);
     const LyraException* error;

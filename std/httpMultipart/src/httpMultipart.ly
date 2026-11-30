@@ -1,24 +1,24 @@
 import std.http.{Header, HttpError, Request}
 
-extern fn lyraMultipartCreate(media: String, parts: Int, headers: Int, field: Int, file: Int, total: Int): CPtr;
-extern fn lyraMultipartStatus(reader: CPtr): Int;
-extern fn lyraMultipartEnter(reader: CPtr): Bool;
-extern fn lyraMultipartLeave(reader: CPtr): Unit;
-extern fn lyraMultipartFeed(reader: CPtr, bytes: Bytes): Unit;
-extern fn lyraMultipartFinish(reader: CPtr): Unit;
-extern fn lyraMultipartNext(reader: CPtr): Int;
-extern fn lyraMultipartRead(reader: CPtr, number: Int, discard: Bool): Int;
-extern fn lyraMultipartPart(reader: CPtr): CPtr;
-extern fn lyraMultipartChunk(reader: CPtr): Bytes;
-extern fn lyraMultipartPartNumber(part: CPtr): Int;
-extern fn lyraMultipartPartName(part: CPtr): String;
-extern fn lyraMultipartHasFilename(part: CPtr): Bool;
-extern fn lyraMultipartFilename(part: CPtr): String;
-extern fn lyraMultipartHasContentType(part: CPtr): Bool;
-extern fn lyraMultipartContentType(part: CPtr): String;
-extern fn lyraMultipartHeaderCount(part: CPtr): Int;
-extern fn lyraMultipartHeaderName(part: CPtr, index: Int): String;
-extern fn lyraMultipartHeaderValue(part: CPtr, index: Int): String;
+extern fn lyraMultipartCreate(media: String, parts: Int, headers: Int, field: Int, file: Int, total: Int): ManagedHandle;
+extern fn lyraMultipartStatus(reader: ManagedHandle): Int;
+extern fn lyraMultipartEnter(reader: ManagedHandle): Bool;
+extern fn lyraMultipartLeave(reader: ManagedHandle): Unit;
+extern fn lyraMultipartFeed(reader: ManagedHandle, bytes: Bytes): Unit;
+extern fn lyraMultipartFinish(reader: ManagedHandle): Unit;
+extern fn lyraMultipartNext(reader: ManagedHandle): Int;
+extern fn lyraMultipartRead(reader: ManagedHandle, number: Int, discard: Bool): Int;
+extern fn lyraMultipartPart(reader: ManagedHandle): ManagedHandle;
+extern fn lyraMultipartChunk(reader: ManagedHandle): Bytes;
+extern fn lyraMultipartPartNumber(part: ManagedHandle): Int;
+extern fn lyraMultipartPartName(part: ManagedHandle): String;
+extern fn lyraMultipartHasFilename(part: ManagedHandle): Bool;
+extern fn lyraMultipartFilename(part: ManagedHandle): String;
+extern fn lyraMultipartHasContentType(part: ManagedHandle): Bool;
+extern fn lyraMultipartContentType(part: ManagedHandle): String;
+extern fn lyraMultipartHeaderCount(part: ManagedHandle): Int;
+extern fn lyraMultipartHeaderName(part: ManagedHandle, index: Int): String;
+extern fn lyraMultipartHeaderValue(part: ManagedHandle, index: Int): String;
 
 /// 指出触发 `TooLarge` 的具体 multipart 限制。
 pub enum MultipartLimit {
@@ -122,7 +122,7 @@ fn multipartError(code: Int): MultipartError {
     })
 }
 
-async fn supplyMultipartInput(handle: CPtr, request: Request): Result<Unit, MultipartError> {
+async fn supplyMultipartInput(handle: ManagedHandle, request: Request): Result<Unit, MultipartError> {
     match await request.readBody() {
         Ok(Some(bytes)) => { lyraMultipartFeed(handle, bytes); Ok({}) },
         Ok(None) => { lyraMultipartFinish(handle); Ok({}) },
@@ -133,9 +133,9 @@ async fn supplyMultipartInput(handle: CPtr, request: Request): Result<Unit, Mult
 /// 按顺序解析流式表单，一次读一个分项，不缓存整份上传。
 pub class MultipartReader {
     val request: Request
-    val handle: CPtr
+    val handle: ManagedHandle
 
-    init(request: Request, handle: CPtr) { this.request = request; this.handle = handle }
+    init(request: Request, handle: ManagedHandle) { this.request = request; this.handle = handle }
 
     /// 校验流式请求的媒体类型和边界，不预读正文；同一请求只创建一个读取器，不混用原始正文读取。
     pub static fn fromRequest(request: Request, options: MultipartOptions = MultipartOptions()): Result<MultipartReader, MultipartError> {

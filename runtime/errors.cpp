@@ -16,6 +16,10 @@ struct Error {
     const LyraList* suppressed;
 };
 
+Error* allocateError() {
+    return lyraGcAllocTyped<Error, offsetof(Error, value), offsetof(Error, message), offsetof(Error, cause), offsetof(Error, suppressed)>();
+}
+
 LyraList* copySuppressed(const Error* error) {
     auto* copy = lyraListCreate();
     if (error->suppressed) lyraListExtend(copy, error->suppressed);
@@ -25,7 +29,7 @@ LyraList* copySuppressed(const Error* error) {
 }
 
 extern "C" const Error* lyraErrorCreate(const void* type, const void* value, const void* message, const Error* cause) {
-    return ::new (lyraGcAlloc(sizeof(Error))) Error{type, value, message, cause, nullptr};
+    return ::new (allocateError()) Error{type, value, message, cause, nullptr};
 }
 
 extern "C" const void* lyraErrorType(const Error* error) { return error->type; }
@@ -36,8 +40,8 @@ extern "C" LyraList* lyraErrorSuppressed(const Error* error) { return copySuppre
 
 extern "C" const Error* lyraErrorSuppress(const Error* error, const Error* additional) {
     auto* list = copySuppressed(error);
-    lyraListAdd(list, ::new (lyraGcAlloc(sizeof(additional))) const Error*(additional));
-    auto* result = ::new (lyraGcAlloc(sizeof(Error))) Error(*error);
+    lyraListAdd(list, ::new (lyraGcAllocRefs<const Error*>()) const Error*(additional));
+    auto* result = ::new (allocateError()) Error(*error);
     result->suppressed = list;
     return result;
 }
@@ -46,7 +50,7 @@ extern "C" const Error* lyraErrorAttachCause(const Error* error, const Error* ca
     if (!cause) return error;
     for (auto* current = error; current; current = current->cause) if (current == cause) return error;
     if (error->cause) return lyraErrorSuppress(error, cause);
-    auto* result = ::new (lyraGcAlloc(sizeof(Error))) Error(*error);
+    auto* result = ::new (allocateError()) Error(*error);
     result->cause = cause;
     return result;
 }
@@ -54,7 +58,7 @@ extern "C" const Error* lyraErrorAttachCause(const Error* error, const Error* ca
 extern "C" int lyraErrorReport(const Error* error) {
     struct Line { const Error* error; const char* label; const Line* next; };
     auto push = [](const Error* value, const char* label, const Line* next) {
-        return ::new (lyraGcAlloc(sizeof(Line))) Line{value, label, next};
+        return ::new (lyraGcAllocTyped<Line, offsetof(Line, error), offsetof(Line, next)>()) Line{value, label, next};
     };
     const Line first{error, "Error: ", nullptr};
     for (const Line* pending = &first; pending;) {

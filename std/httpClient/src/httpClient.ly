@@ -1,19 +1,19 @@
 extern fn lyraHttpClientPrepare(method: String, url: String, body: Bytes, proxy: String, caPem: Bytes,
     connectTimeoutMs: Int, timeoutMs: Int, maxResponseBytes: Int, maxRedirects: Int,
-    hasBody: Bool, hasProxy: Bool, hasCa: Bool, count: Int): CPtr;
-extern fn lyraHttpClientSetHeader(request: CPtr, index: Int, name: String, value: String): Unit;
-extern fn lyraHttpClientSendAsync(request: CPtr): Task<CPtr>;
-extern fn lyraHttpClientOpenAsync(request: CPtr): Task<CPtr>;
-extern fn lyraHttpClientReadAsync(response: CPtr): Task<CPtr>;
-extern fn lyraHttpClientCloseAsync(response: CPtr): Task<CPtr>;
-extern fn lyraHttpClientHasBody(response: CPtr): Bool;
-extern fn lyraHttpClientErrorKind(response: CPtr): Int;
-extern fn lyraHttpClientErrorCode(response: CPtr): Int;
-extern fn lyraHttpClientStatus(response: CPtr): Int;
-extern fn lyraHttpClientHeaderCount(response: CPtr): Int;
-extern fn lyraHttpClientHeaderName(response: CPtr, index: Int): String;
-extern fn lyraHttpClientHeaderValue(response: CPtr, index: Int): Bytes;
-extern fn lyraHttpClientBody(response: CPtr): Bytes;
+    hasBody: Bool, hasProxy: Bool, hasCa: Bool, count: Int): ManagedHandle;
+extern fn lyraHttpClientSetHeader(request: ManagedHandle, index: Int, name: String, value: String): Unit;
+extern fn lyraHttpClientSendAsync(request: ManagedHandle): Task<ManagedHandle>;
+extern fn lyraHttpClientOpenAsync(request: ManagedHandle): Task<ManagedHandle>;
+extern fn lyraHttpClientReadAsync(response: ManagedHandle): Task<ManagedHandle>;
+extern fn lyraHttpClientCloseAsync(response: ManagedHandle): Task<ManagedHandle>;
+extern fn lyraHttpClientHasBody(response: ManagedHandle): Bool;
+extern fn lyraHttpClientErrorKind(response: ManagedHandle): Int;
+extern fn lyraHttpClientErrorCode(response: ManagedHandle): Int;
+extern fn lyraHttpClientStatus(response: ManagedHandle): Int;
+extern fn lyraHttpClientHeaderCount(response: ManagedHandle): Int;
+extern fn lyraHttpClientHeaderName(response: ManagedHandle, index: Int): String;
+extern fn lyraHttpClientHeaderValue(response: ManagedHandle, index: Int): Bytes;
+extern fn lyraHttpClientBody(response: ManagedHandle): Bytes;
 extern fn lyraHttpClientHeaderMatches(first: String, second: String): Bool;
 
 /// 客户端请求或读取流的失败类别；HTTP `4xx` 和 `5xx` 本身仍是正常响应。
@@ -130,13 +130,13 @@ pub struct ClientResponse(
 
 /// 只在 `withHttpResponse` 消费回调内有效的响应流，按需读取正文。
 pub class ClientStream {
-    val handle: CPtr
+    val handle: ManagedHandle
     /// 在打开流时已收到的最终 HTTP 状态码。
     pub val status: Int
     /// 最终响应的只读首部快照，保留出现顺序和重复字段。
     pub val headers: FrozenList<ClientHeader>
 
-    init(handle: CPtr, status: Int, headers: FrozenList<ClientHeader>) {
+    init(handle: ManagedHandle, status: Int, headers: FrozenList<ClientHeader>) {
         this.handle = handle
         this.status = status
         this.headers = headers
@@ -156,7 +156,7 @@ pub class ClientStream {
     pub async fn close(): Unit { val _ = await lyraHttpClientCloseAsync(handle) }
 }
 
-fn responseHeaders(response: CPtr): FrozenList<ClientHeader> {
+fn responseHeaders(response: ManagedHandle): FrozenList<ClientHeader> {
     val headers: List<ClientHeader> = []
     for index in 0..<lyraHttpClientHeaderCount(response) {
         headers.add(ClientHeader(lyraHttpClientHeaderName(response, index), lyraHttpClientHeaderValue(response, index)))
@@ -164,7 +164,7 @@ fn responseHeaders(response: CPtr): FrozenList<ClientHeader> {
     FrozenList(headers)
 }
 
-fn responseError(response: CPtr): HttpClientError {
+fn responseError(response: ManagedHandle): HttpClientError {
     val status = lyraHttpClientErrorKind(response)
     val kind = match status {
         1 => HttpClientErrorKind.InvalidRequest,
@@ -182,7 +182,7 @@ fn responseError(response: CPtr): HttpClientError {
     HttpClientError(kind, lyraHttpClientErrorCode(response))
 }
 
-fn prepareRequest(method: String, url: String, headers: List<HttpHeader>, body: Bytes?, options: HttpClientOptions): Result<CPtr, HttpClientError> {
+fn prepareRequest(method: String, url: String, headers: List<HttpHeader>, body: Bytes?, options: HttpClientOptions): Result<ManagedHandle, HttpClientError> {
     if options.timeoutMs < 1 || options.timeoutMs > 2147483647 {
         return Err(HttpClientError(HttpClientErrorKind.InvalidRequest, 0))
     }

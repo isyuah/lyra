@@ -15,8 +15,8 @@ struct Location { const char* file; std::uint64_t line, column; };
 struct Frame { const char* role; Location location; const Frame* previous; };
 struct Failures { const LyraException* error; const Failures* previous; std::size_t count; };
 
-template<class Item, class... Args> Item* managed(Args&&... args) {
-    return ::new (lyraGcAlloc(sizeof(Item))) Item{std::forward<Args>(args)...};
+template<class Item, std::size_t... Offsets, class... Args> Item* managed(Args&&... args) {
+    return ::new (lyraGcAllocTyped<Item, Offsets...>()) Item{std::forward<Args>(args)...};
 }
 
 void location(FILE* stream, Location point) {
@@ -39,8 +39,14 @@ struct LyraException {
 
 namespace {
 
+template<class... Args> LyraException* exception(Args&&... args) {
+    return managed<LyraException, offsetof(LyraException, message), offsetof(LyraException, trace), offsetof(LyraException, suppressed),
+        offsetof(LyraException, tasks), offsetof(LyraException, cleanups), offsetof(LyraException, identity), offsetof(LyraException, native),
+        offsetof(LyraException, failure)>(std::forward<Args>(args)...);
+}
+
 LyraException* createException(const void* message, const void* type, const char* name) {
-    auto* error = managed<LyraException>(message, type, name);
+    auto* error = exception(message, type, name);
     error->identity = error;
     return error;
 }
@@ -48,11 +54,11 @@ LyraException* createException(const void* message, const void* type, const char
 std::size_t failureCount(const Failures* list) { return list ? list->count : 0; }
 
 const Failures* append(const Failures* list, const LyraException* error) {
-    return managed<Failures>(error, list, failureCount(list) + 1);
+    return managed<Failures, offsetof(Failures, error), offsetof(Failures, previous)>(error, list, failureCount(list) + 1);
 }
 
 const LyraException* record(const LyraException* primary, const LyraException* failure, const Failures* LyraException::* category) {
-    auto* result = managed<LyraException>(*(primary ? primary : failure));
+    auto* result = exception(*(primary ? primary : failure));
     if (primary) result->suppressed = append(primary->suppressed, failure);
     else result->tasks = result->cleanups = nullptr;
     result->*category = append(result->*category, failure);
@@ -63,10 +69,10 @@ LyraList* snapshot(const Failures* entries) {
     auto* result = lyraListCreate();
     if (!entries) return result;
     auto count = entries->count;
-    auto** ordered = static_cast<const LyraException**>(lyraGcAlloc(count * sizeof(const LyraException*)));
+    auto** ordered = lyraGcAllocRefs<const LyraException*>(count);
     for (auto entry = entries; entry; entry = entry->previous) ordered[entry->count - 1] = entry->error;
     for (std::size_t index = 0; index < count; ++index)
-        lyraListAdd(result, ::new (lyraGcAlloc(sizeof(*ordered))) const LyraException*(ordered[index]));
+        lyraListAdd(result, ::new (lyraGcAllocRefs<const LyraException*>()) const LyraException*(ordered[index]));
     return result;
 }
 
@@ -99,15 +105,15 @@ int lyraExceptionSame(const LyraException* left, const LyraException* right) { r
 
 const LyraException* lyraExceptionRaise(const LyraException* error, const char* file, std::uint64_t line, std::uint64_t column) {
     if (error->origin.file) return error;
-    auto located = managed<LyraException>(*error);
+    auto located = exception(*error);
     located->origin = {file, line, column};
     located->native = lyraRuntime::captureBacktrace();
     return located;
 }
 
 const LyraException* lyraExceptionFrame(const LyraException* error, const char* role, const char* file, std::uint64_t line, std::uint64_t column) {
-    auto traced = managed<LyraException>(*error);
-    traced->trace = managed<Frame>(role, Location{file, line, column}, error->trace);
+    auto traced = exception(*error);
+    traced->trace = managed<Frame, offsetof(Frame, previous)>(role, Location{file, line, column}, error->trace);
     return traced;
 }
 
@@ -137,12 +143,14 @@ void lyraExceptionWrite(const LyraException* error, FILE* stream) {
         std::fputc('\n', stream);
         if (item->origin.file) { std::fputs("  throw at ", stream); location(stream, item->origin); std::fputc('\n', stream); }
         const Trace* trace = nullptr;
-        for (auto frame = item->trace; frame; frame = frame->previous) trace = managed<Trace>(frame, trace);
+        for (auto frame = item->trace; frame; frame = frame->previous)
+            trace = managed<Trace, offsetof(Trace, frame), offsetof(Trace, next)>(frame, trace);
         for (; trace; trace = trace->next) {
             std::fprintf(stream, "  %s at ", trace->frame->role); location(stream, trace->frame->location); std::fputc('\n', stream);
         }
         if (item->native) lyraRuntime::writeBacktrace(*item->native, stream);
-        for (auto extra = item->suppressed; extra; extra = extra->previous) pending = managed<Pending>(extra->error, pending);
+        for (auto extra = item->suppressed; extra; extra = extra->previous)
+            pending = managed<Pending, offsetof(Pending, error), offsetof(Pending, next)>(extra->error, pending);
     }
 }
 

@@ -42,6 +42,7 @@ int main() {
     auto first = raised("cleanup-new", 21), second = raised("cleanup-old", 32);
     auto trace = lyraExceptionFrame(primary, "await", "awaiting.ly", 15, 2);
     auto after = lyraExceptionAddCleanupFailure(lyraExceptionAddCleanupFailure(trace, first), second);
+    lyraRuntime::GcNativeRoots roots(primary, first, after);
     lyraGcCollect();
     check(lyraExceptionSuppressedCount(primary) == 0 && lyraExceptionSuppressedCount(after) == 2, "another observer's failure was mutated");
     check(lyraExceptionRaise(after, "rethrown.ly", 66, 1) == after, "rethrow replaced the original throw site");

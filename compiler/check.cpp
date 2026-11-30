@@ -128,6 +128,7 @@ std::string typeName(const CheckedModule& module, Type type, bool canonical) {
             return canonical || separator == full.npos ? full : full.substr(separator + 2);
         }
         case Type::CPtr: return "CPtr";
+        case Type::ManagedHandle: return "ManagedHandle";
         case Type::CCallback: return "CCallback";
         case Type::Any: return "Any";
         case Type::Error: return "Error";
@@ -855,7 +856,7 @@ struct Symbols {
                 case Type::Option: return child(module.sumTypes[type.id].success, "Some");
                 case Type::Result:
                     return child(module.sumTypes[type.id].success, "Ok") && child(module.sumTypes[type.id].failure, "Err");
-                case Type::Task: case Type::List: case Type::CPtr:
+                case Type::Task: case Type::List: case Type::CPtr: case Type::ManagedHandle:
                 case Type::TaskLocal: case Type::Exception: case Type::Channel:
                     if (equality) return true;
                     break;
@@ -992,8 +993,10 @@ struct Symbols {
             emit("close", Callee::CallbackClose, Type::Unit,
                 "释放回调登记，可重复调用。必须先在 C 端停止并等所有回调返回，不能在该回调内部关闭。", {}, {}, MemberContext::Unsafe);
         }
-        if (type == Type::CPtr) {
+        if (type == Type::CPtr || type == Type::ManagedHandle) {
             emit("isNull", Callee::PtrIsNull, Type::Bool, "检查是否为空指针，不访问指向的内存。");
+        }
+        if (type == Type::CPtr) {
             emit("free", Callee::PtrFree, Type::Unit, "释放由同一 C 分配器分配的基址；不可释放借用指针或偏移地址，也不能重复释放。", {}, {}, MemberContext::Unsafe);
             emit("offset", Callee::PtrOffset, Type::CPtr, "按有符号字节数偏移指针，不读写和不检查边界；不可用来释放原分配。", {"bytes"}, {Type::Int}, MemberContext::Unsafe);
         }
@@ -1629,6 +1632,7 @@ struct Symbols {
             if (found != parameters.end()) return lookup(static_cast<std::size_t>(found - parameters.begin()));
             if (auto type = numberType(form.name)) return type;
             if (form.name == "$never") return Type::Never;
+            if (isSdkManagedHandle(source, form.name)) return Type::ManagedHandle;
             for (const auto& item : scalarTypes) if (form.name == typeName(module, item.type)) return item.type;
             if (auto exception = builtinException(form.name)) return *exception;
             if (auto exception = exceptionTypes.find(form.name); exception != exceptionTypes.end()) return Type{Type::Exception, exception->second + firstDeclaredException};

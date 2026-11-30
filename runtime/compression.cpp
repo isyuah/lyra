@@ -25,7 +25,7 @@ struct GzipResult {
 };
 
 const GzipResult* result(Status status = Status::Ok, const void* value = nullptr, int code = 0) {
-    return ::new (lyraGcAlloc(sizeof(GzipResult))) GzipResult{status, code, value};
+    return ::new (lyraGcAllocTyped<GzipResult, offsetof(GzipResult, value)>()) GzipResult{status, code, value};
 }
 
 struct Stream {
@@ -42,18 +42,16 @@ struct Stream {
     }
 };
 
-struct Encoder : Stream {
-    using Stream::Stream;
+struct Encoder {
+    Stream stream;
 
     void close() {
-        if (std::exchange(active, false)) deflateEnd(&native);
+        if (std::exchange(stream.active, false)) deflateEnd(&stream.native);
     }
 };
 
-struct Decoder : Stream {
-    Decoder(uInt inputLimit, uInt outputChunk, int64_t remaining)
-        : Stream(inputLimit, outputChunk), remaining(remaining) {}
-
+struct Decoder {
+    Stream stream;
     int64_t remaining;
     const void* input{};
     std::size_t offset{};
@@ -66,7 +64,7 @@ struct Decoder : Stream {
 
     void close() {
         releaseInput();
-        if (std::exchange(active, false)) inflateEnd(&native);
+        if (std::exchange(stream.active, false)) inflateEnd(&stream.native);
     }
 };
 
@@ -90,7 +88,7 @@ bool validChunk(int64_t bytes) { return bytes > 0 && bytes <= maxChunkBytes; }
 
 template <class Codec>
 void enable(Codec& codec) {
-    codec.active = true;
+    codec.stream.active = true;
     lyraGcFinalizeUnordered(&codec, [](void* object, void*) {
         static_cast<Codec*>(object)->close();
     });
@@ -98,7 +96,7 @@ void enable(Codec& codec) {
 
 template <class Codec>
 int64_t close(Codec& codec) {
-    const Lease lease(codec);
+    const Lease lease(codec.stream);
     if (!lease.held) return static_cast<int64_t>(Status::Busy);
     codec.close();
     return static_cast<int64_t>(Status::Ok);
@@ -147,19 +145,19 @@ const GzipResult* output(const Bytef* data, uInt size) {
 }
 
 const GzipResult* encode(Encoder& encoder, const void* input, std::size_t offset, std::size_t size, int flush) {
-    const Lease lease(encoder);
+    const Lease lease(encoder.stream);
     if (auto status = lease.status(); status != Status::Ok) return result(status);
     if (input) {
         const auto available = lyraStringLength(input);
         if (offset > available || size > available - offset) return result(Status::Invalid);
     }
-    if (size > encoder.inputLimit) return result(Status::InputTooLarge);
+    if (size > encoder.stream.inputLimit) return result(Status::InputTooLarge);
     if (!size && flush == Z_NO_FLUSH) return output(nullptr, 0);
 
-    const auto capacity = encoder.outputChunk + flushHeadroom;
+    const auto capacity = encoder.stream.outputChunk + flushHeadroom;
     auto destination = buffer(capacity);
     if (!destination) return result(Status::Native, nullptr, Z_MEM_ERROR);
-    auto& stream = encoder.native;
+    auto& stream = encoder.stream.native;
     stream.next_in = input ? const_cast<Bytef*>(bytes(input) + offset) : nullptr;
     stream.avail_in = static_cast<uInt>(size);
     stream.next_out = destination.get();
@@ -167,9 +165,9 @@ const GzipResult* encode(Encoder& encoder, const void* input, std::size_t offset
     const auto code = deflate(&stream, flush);
     const auto pending = stream.avail_in;
     const auto produced = capacity - stream.avail_out;
-    encoder.clearBuffers();
+    encoder.stream.clearBuffers();
     lyraGcKeepAlive(input);
-    if (produced > encoder.outputChunk) {
+    if (produced > encoder.stream.outputChunk) {
         encoder.close();
         return result(Status::OutputTooLarge);
     }
@@ -184,14 +182,14 @@ const GzipResult* encode(Encoder& encoder, const void* input, std::size_t offset
 }
 
 const GzipResult* decode(Decoder& decoder) {
-    const Lease lease(decoder);
+    const Lease lease(decoder.stream);
     if (auto status = lease.status(); status != Status::Ok) return result(status);
     if (!decoder.input) return result();
 
-    const auto capacity = decoder.remaining < decoder.outputChunk ? static_cast<uInt>(decoder.remaining) + 1 : decoder.outputChunk;
+    const auto capacity = decoder.remaining < decoder.stream.outputChunk ? static_cast<uInt>(decoder.remaining) + 1 : decoder.stream.outputChunk;
     auto destination = buffer(capacity);
     if (!destination) return result(Status::Native, nullptr, Z_MEM_ERROR);
-    auto& stream = decoder.native;
+    auto& stream = decoder.stream.native;
     const auto inputSize = lyraStringLength(decoder.input);
 
     while (true) {
@@ -211,7 +209,7 @@ const GzipResult* decode(Decoder& decoder) {
         const auto code = inflate(&stream, Z_NO_FLUSH);
         decoder.offset += available - stream.avail_in;
         const auto produced = capacity - stream.avail_out;
-        decoder.clearBuffers();
+        decoder.stream.clearBuffers();
 
         if (code == Z_DATA_ERROR || code == Z_NEED_DICT) {
             decoder.close();
@@ -246,8 +244,8 @@ const GzipResult* decode(Decoder& decoder) {
 extern "C" const GzipResult* lyraGzipEncoderOpen(int64_t level, int64_t maxInputChunkBytes, int64_t maxOutputChunkBytes) {
     if (level < Z_DEFAULT_COMPRESSION || level > Z_BEST_COMPRESSION || !validChunk(maxInputChunkBytes) || !validChunk(maxOutputChunkBytes))
         return result(Status::Invalid);
-    auto* encoder = ::new (lyraGcAllocAtomic(sizeof(Encoder))) Encoder(static_cast<uInt>(maxInputChunkBytes), static_cast<uInt>(maxOutputChunkBytes));
-    const auto code = deflateInit2(&encoder->native, static_cast<int>(level), Z_DEFLATED, gzipWindowBits, 8, Z_DEFAULT_STRATEGY);
+    auto* encoder = ::new (lyraGcAllocAtomic(sizeof(Encoder))) Encoder{Stream(static_cast<uInt>(maxInputChunkBytes), static_cast<uInt>(maxOutputChunkBytes))};
+    const auto code = deflateInit2(&encoder->stream.native, static_cast<int>(level), Z_DEFLATED, gzipWindowBits, 8, Z_DEFAULT_STRATEGY);
     if (code != Z_OK) return result(Status::Native, nullptr, code);
     enable(*encoder);
     return result(Status::Ok, encoder);
@@ -267,27 +265,28 @@ extern "C" int64_t lyraGzipEncoderClose(Encoder* encoder) { return close(*encode
 
 extern "C" const GzipResult* lyraGzipDecoderOpen(int64_t maxOutputBytes, int64_t maxInputChunkBytes, int64_t outputChunkBytes) {
     if (maxOutputBytes < 0 || !validChunk(maxInputChunkBytes) || !validChunk(outputChunkBytes)) return result(Status::Invalid);
-    auto* decoder = ::new (lyraGcAlloc(sizeof(Decoder))) Decoder(static_cast<uInt>(maxInputChunkBytes), static_cast<uInt>(outputChunkBytes), maxOutputBytes);
-    const auto code = inflateInit2(&decoder->native, gzipWindowBits);
+    auto* decoder = ::new (lyraGcAllocTyped<Decoder, offsetof(Decoder, input)>())
+        Decoder{Stream(static_cast<uInt>(maxInputChunkBytes), static_cast<uInt>(outputChunkBytes)), maxOutputBytes};
+    const auto code = inflateInit2(&decoder->stream.native, gzipWindowBits);
     if (code != Z_OK) return result(Status::Native, nullptr, code);
     enable(*decoder);
     return result(Status::Ok, decoder);
 }
 
 extern "C" int64_t lyraGzipDecoderPush(Decoder* decoder, const void* bytes) {
-    const Lease lease(*decoder);
+    const Lease lease(decoder->stream);
     if (auto status = lease.status(); status != Status::Ok) return static_cast<int64_t>(status);
     if (decoder->input) return static_cast<int64_t>(Status::Busy);
     const auto size = lyraStringLength(bytes);
-    if (size > decoder->inputLimit) return static_cast<int64_t>(Status::InputTooLarge);
-    if (size) decoder->input = bytes;
+    if (size > decoder->stream.inputLimit) return static_cast<int64_t>(Status::InputTooLarge);
+    if (size) { lyraRuntime::gcWrite(decoder); decoder->input = bytes; }
     return static_cast<int64_t>(Status::Ok);
 }
 
 extern "C" const GzipResult* lyraGzipDecoderRead(Decoder* decoder) { return decode(*decoder); }
 
 extern "C" int64_t lyraGzipDecoderFinish(Decoder* decoder) {
-    const Lease lease(*decoder);
+    const Lease lease(decoder->stream);
     if (auto status = lease.status(); status != Status::Ok) return static_cast<int64_t>(status);
     if (decoder->input) return static_cast<int64_t>(Status::Busy);
     const auto status = decoder->memberComplete ? Status::Ok : Status::Truncated;

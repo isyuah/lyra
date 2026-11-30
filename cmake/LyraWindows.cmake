@@ -42,16 +42,20 @@ function(lyra_stage_windows_sdk)
         INSTALL_DIR "${CMAKE_BINARY_DIR}"
         CMAKE_ARGS "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" "-DCMAKE_C_COMPILER=${cc}" "-DCMAKE_CXX_COMPILER=${cxx}"
             "-DCMAKE_PREFIX_PATH=${LYRA_WINDOWS_TARGET_PORTS}" "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
-            "-DBUILD_TESTING=${BUILD_TESTING}" "-DLYRA_TEST_PRECISE_ROOTS=${LYRA_TEST_PRECISE_ROOTS}" "-DLYRA_LLHTTP_SOURCE_DIR=${LYRA_LLHTTP_SOURCE_DIR}"
+            "-DBUILD_TESTING=${BUILD_TESTING}" "-DLYRA_TEST_PRECISE_ROOTS=${LYRA_TEST_PRECISE_ROOTS}" "-DLYRA_PRECISE_GC=${LYRA_PRECISE_GC}" "-DLYRA_LLHTTP_SOURCE_DIR=${LYRA_LLHTTP_SOURCE_DIR}"
             "-DLYRA_LLHTTP_OFFLINE=${LYRA_LLHTTP_OFFLINE}" "-DFETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17=${FETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17}"
             "-DFETCHCONTENT_FULLY_DISCONNECTED=${FETCHCONTENT_FULLY_DISCONNECTED}" "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
         BUILD_ALWAYS TRUE)
-    foreach(archive IN ITEMS liblyraRuntime.a libllhttp.a libgc.a libuv.a libjansson.a libsqlite3.a
+    foreach(archive IN ITEMS liblyraRuntime.a libllhttp.a libuv.a libjansson.a libsqlite3.a
             liblyraHttpClient.a liblyraHttpTls.a liblyraCompression.a libcurl.a libcares.a libnghttp2.a libssl.a libcrypto.a libzs.a)
         install(FILES "${CMAKE_BINARY_DIR}/lib/${archive}" DESTINATION lib)
     endforeach()
     install(PROGRAMS "${CMAKE_BINARY_DIR}/libexec/lyra/lyra-registry-download.exe" DESTINATION libexec/lyra)
-    foreach(port IN ITEMS bdwgc libuv jansson sqlite3 llhttp tomlc17 curl c-ares nghttp2 openssl zlib)
+    if(NOT LYRA_PRECISE_GC)
+        install(FILES "${CMAKE_BINARY_DIR}/lib/libgc.a" DESTINATION lib)
+        install(DIRECTORY "${CMAKE_BINARY_DIR}/share/lyra/licenses/bdwgc" DESTINATION share/lyra/licenses)
+    endif()
+    foreach(port IN ITEMS libuv jansson sqlite3 llhttp tomlc17 curl c-ares nghttp2 openssl zlib)
         install(DIRECTORY "${CMAKE_BINARY_DIR}/share/lyra/licenses/${port}" DESTINATION share/lyra/licenses)
     endforeach()
 endfunction()

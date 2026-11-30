@@ -10,6 +10,7 @@ module;
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/Support/raw_ostream.h>
 #include <optional>
 #include <string>
 #include <utility>
@@ -20,10 +21,15 @@ export module lyra.gc_layout;
 
 export namespace lyra {
 
-#ifdef LYRA_TEST_PRECISE_ROOTS
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
 inline constexpr bool preciseRootsEnabled = true;
 #else
 inline constexpr bool preciseRootsEnabled = false;
+#endif
+#ifdef LYRA_PRECISE_GC
+inline constexpr bool preciseCollectorEnabled = true;
+#else
+inline constexpr bool preciseCollectorEnabled = false;
 #endif
 
 using GcShape = std::optional<std::vector<std::uint64_t>>;
@@ -200,7 +206,7 @@ public:
                 for (unsigned index = 0; index < call->arg_size(); ++index)
                     if (auto* output = callOutput(*call, index)) memory(roots, call->getArgOperand(index), output, true);
                 if (cleanup) memory(roots, cleanup, llvm::PointerType::getUnqual(function.getContext()), true);
-                if (roots.any()) emit(*call, describe(roots));
+                if (roots.any() || preciseCollectorEnabled) emit(*call, describe(roots));
             }
         }
     }
@@ -369,6 +375,20 @@ export void setGcFrameRunning(llvm::IRBuilder<>& builder, llvm::Value* pc) {
     if constexpr (preciseRootsEnabled) builder.CreateStore(builder.getInt32(LYRA_GC_FRAME_RUNNING), pc);
 }
 
+export void gcSafePoint(llvm::IRBuilder<>& builder) {
+    if constexpr (preciseCollectorEnabled) {
+        auto& module = *builder.GetInsertBlock()->getModule();
+        builder.CreateCall(module.getOrInsertFunction("lyraGcPoll", builder.getVoidTy()));
+    }
+}
+
+export void gcWriteBarrier(llvm::IRBuilder<>& builder, llvm::Value* address) {
+    if constexpr (preciseCollectorEnabled) {
+        auto& module = *builder.GetInsertBlock()->getModule();
+        builder.CreateCall(module.getOrInsertFunction("lyraGcWriteBarrier", builder.getVoidTy(), builder.getPtrTy()), {address});
+    }
+}
+
 export llvm::Value* gcAllocateFrame(llvm::IRBuilder<>& builder, llvm::StructType* type, llvm::ArrayRef<GcShape> states, const GcShape& cleanup) {
     if constexpr (preciseRootsEnabled) {
         auto& module = *builder.GetInsertBlock()->getModule();
@@ -390,15 +410,23 @@ export llvm::Value* gcAllocateFrame(llvm::IRBuilder<>& builder, llvm::StructType
     return gcAllocate(builder, type, std::nullopt, {});
 }
 
-export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& values, llvm::Value* cleanup = nullptr, llvm::Value* pc = nullptr) {
+export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& values, llvm::Value* cleanup = nullptr, llvm::Value* pc = nullptr,
+        bool pollAllocations = false) {
     if constexpr (preciseRootsEnabled) {
         if (function.empty()) return;
-        struct Site { llvm::CallInst* call; std::vector<GcLocation> roots; };
+        struct Site { llvm::CallInst* call; std::vector<GcLocation> roots; bool poll, blocked; };
         std::vector<Site> sites;
         std::size_t capacity = 0;
         GcLiveness{function, values}.atCalls(cleanup, [&](llvm::CallInst& call, std::vector<GcLocation> roots) {
+            bool poll = false, blocked = false;
+            if constexpr (preciseCollectorEnabled) {
+                const auto* callee = call.getCalledFunction();
+                poll = pollAllocations && callee && callee->getName() == "lyraGcAllocDescribed";
+                blocked = call.hasFnAttr("lyra.gc.blocking");
+            }
+            if (roots.empty() && !poll && !blocked) return;
             capacity = std::max(capacity, roots.size());
-            sites.push_back({&call, std::move(roots)});
+            sites.push_back({&call, std::move(roots), poll, blocked});
         });
         if (sites.empty()) return;
 
@@ -407,11 +435,11 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
         llvm::IRBuilder<> entry(&block, block.getFirstInsertionPt());
         auto* pointer = entry.getPtrTy();
         auto* size = entry.getInt64Ty();
-        auto* frameType = llvm::StructType::get(entry.getContext(), {pointer, pointer, size, pointer});
+        auto* frameType = llvm::StructType::get(entry.getContext(), {pointer, pointer, size, pointer, pointer});
         auto* frame = entry.CreateAlloca(frameType, nullptr, "gc.roots");
         auto* array = llvm::ArrayType::get(pointer, capacity);
         auto* addresses = entry.CreateAlloca(array, nullptr, "gc.addresses");
-        auto push = module.getOrInsertFunction("lyraGcPushRoots", entry.getVoidTy(), pointer, pointer, size, pointer);
+        auto push = module.getOrInsertFunction("lyraGcPushRoots", entry.getVoidTy(), pointer, pointer, size, pointer, pointer);
         auto pop = module.getOrInsertFunction("lyraGcPopRoots", entry.getVoidTy(), pointer);
         auto* null = llvm::ConstantPointerNull::get(pointer);
         llvm::DenseMap<llvm::Value*, llvm::AllocaInst*> spills;
@@ -420,6 +448,7 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
             llvm::IRBuilder<> builder(site.call);
             llvm::DenseSet<llvm::Value*> saved;
             unsigned index = 0;
+            llvm::Value* unclassified = null;
             for (const auto& root : site.roots) {
                 llvm::Value* address = null;
                 if (root.offset) {
@@ -436,12 +465,24 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
                         if (saved.insert(root.value).second) builder.CreateStore(root.value, address);
                     }
                     if (*root.offset) address = builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), address, *root.offset);
+                } else if (unclassified == null) {
+                    std::string description;
+                    llvm::raw_string_ostream text(description);
+                    text << function.getName() << " -> ";
+                    site.call->getCalledOperand()->printAsOperand(text, false);
+                    text << ": ";
+                    root.value->printAsOperand(text, false);
+                    unclassified = builder.CreateGlobalStringPtr(description);
                 }
                 builder.CreateStore(address, builder.CreateConstInBoundsGEP2_64(array, addresses, 0, index++));
             }
-            builder.CreateCall(push, {frame, addresses, builder.getInt64(site.roots.size()), pc ? pc : null});
+            if (!site.roots.empty()) builder.CreateCall(push, {frame, addresses, builder.getInt64(site.roots.size()), pc ? pc : null, unclassified});
+            if (site.poll) gcSafePoint(builder);
+            llvm::Value* suspended = nullptr;
+            if (site.blocked) suspended = builder.CreateCall(module.getOrInsertFunction("lyraGcBlockEnter", entry.getInt32Ty()));
             builder.SetInsertPoint(site.call->getNextNode());
-            builder.CreateCall(pop, {frame});
+            if (suspended) builder.CreateCall(module.getOrInsertFunction("lyraGcBlockLeave", entry.getVoidTy(), entry.getInt32Ty()), {suspended});
+            if (!site.roots.empty()) builder.CreateCall(pop, {frame});
         }
     }
 }

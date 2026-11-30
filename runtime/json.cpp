@@ -26,7 +26,7 @@ struct Node {
 };
 
 Node* node(Kind kind) {
-    auto* value = static_cast<Node*>(lyraGcAlloc(sizeof(Node)));
+    auto* value = lyraGcAllocTyped<Node, offsetof(Node, text), offsetof(Node, entries)>();
     *value = {kind, {0}, nullptr, 0, nullptr};
     return value;
 }
@@ -60,7 +60,7 @@ Node* convert(json_t* json, unsigned depth) {
         bool object = json_is_object(json);
         value->kind = object ? Kind::Object : Kind::Array;
         value->size = object ? json_object_size(json) : json_array_size(json);
-        if (value->size) value->entries = static_cast<Entry*>(lyraGcAlloc(value->size * sizeof(Entry)));
+        if (value->size) value->entries = lyraGcAllocTyped<Entry, offsetof(Entry, key), offsetof(Entry, value)>(value->size);
         auto* field = object ? json_object_iter(json) : nullptr;
         for (std::size_t index = 0; index < value->size; ++index) {
             auto* child = convert(object ? json_object_iter_value(field) : json_array_get(json, index), depth + 1);
@@ -146,11 +146,12 @@ const Node* lyraJsonString(const void* text) { return textNode(Kind::Text, text)
 Node* lyraJsonContainer(std::int64_t size, std::uint8_t object) {
     auto* value = node(object ? Kind::Object : Kind::Array);
     value->size = static_cast<std::size_t>(size);
-    if (value->size) value->entries = static_cast<Entry*>(lyraGcAlloc(value->size * sizeof(Entry)));
+    if (value->size) value->entries = lyraGcAllocTyped<Entry, offsetof(Entry, key), offsetof(Entry, value)>(value->size);
     return value;
 }
 
 void lyraJsonSetEntry(Node* container, std::int64_t index, const void* key, const Node* value) {
+    lyraRuntime::gcWrite(container->entries);
     container->entries[index] = {key, value};
 }
 

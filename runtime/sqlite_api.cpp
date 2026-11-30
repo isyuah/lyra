@@ -21,7 +21,11 @@ struct Reply {
     const Reply* cleanup{};
 };
 
-Reply* reply() { return ::new (lyraGcAlloc(sizeof(Reply))) Reply{}; }
+Reply* reply() {
+    auto* memory = lyraGcAllocTyped<Reply, offsetof(Reply, error) + offsetof(LyraSqliteError, message), offsetof(Reply, connection),
+        offsetof(Reply, statement), offsetof(Reply, transaction), offsetof(Reply, text), offsetof(Reply, cleanup)>();
+    return ::new (memory) Reply{};
+}
 
 }
 

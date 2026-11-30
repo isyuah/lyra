@@ -1,23 +1,23 @@
-extern fn lyraJsonParse(text: String): CPtr;
-extern fn lyraJsonEncode(value: CPtr, pretty: Bool): CPtr;
-extern fn lyraJsonKind(value: CPtr): Int;
-extern fn lyraJsonSize(value: CPtr): Int;
-extern fn lyraJsonNumber(value: CPtr): Int;
-extern fn lyraJsonReal(value: CPtr): Float64;
+extern fn lyraJsonParse(text: String): ManagedHandle;
+extern fn lyraJsonEncode(value: ManagedHandle, pretty: Bool): ManagedHandle;
+extern fn lyraJsonKind(value: ManagedHandle): Int;
+extern fn lyraJsonSize(value: ManagedHandle): Int;
+extern fn lyraJsonNumber(value: ManagedHandle): Int;
+extern fn lyraJsonReal(value: ManagedHandle): Float64;
 extern fn lyraJsonIsFinite(value: Float64): Bool;
 extern fn lyraJsonFloat32Text(value: Float32): String;
 extern fn lyraJsonFloat64Text(value: Float64): String;
-extern fn lyraJsonText(value: CPtr): String;
-extern fn lyraJsonKey(value: CPtr, index: Int): String;
-extern fn lyraJsonIndex(value: CPtr, index: Int): CPtr;
-extern fn lyraJsonFieldAt(value: CPtr, index: Int): CPtr;
-extern fn lyraJsonField(value: CPtr, key: String): CPtr;
+extern fn lyraJsonText(value: ManagedHandle): String;
+extern fn lyraJsonKey(value: ManagedHandle, index: Int): String;
+extern fn lyraJsonIndex(value: ManagedHandle, index: Int): ManagedHandle;
+extern fn lyraJsonFieldAt(value: ManagedHandle, index: Int): ManagedHandle;
+extern fn lyraJsonField(value: ManagedHandle, key: String): ManagedHandle;
 extern fn lyraJsonQuote(text: String): String;
 extern fn lyraJsonSimpleKey(key: String): Bool;
 extern fn lyraJsonIntText(value: Int): String;
 
 /// 只读 JSON 节点。缺失节点和显式 JSON `null` 是两种不同状态。
-pub struct JsonValue(val handle: CPtr,
+pub struct JsonValue(val handle: ManagedHandle,
     /// 组合解码时是否拒绝未声明字段；子节点继承此设置。
     pub val rejectsUnknownFields: Bool
 ) {

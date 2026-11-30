@@ -31,6 +31,7 @@ typedef struct LyraGcStackFrame {
     const void *const *locations;
     size_t count;
     const uint32_t *asyncPc;
+    const char *unclassified;
 } LyraGcStackFrame;
 
 #ifdef __cplusplus
@@ -39,7 +40,7 @@ extern "C" {
 
 void *lyraGcAllocDescribed(const LyraGcLayout *layout);
 void lyraGcDescribeStatic(const void *object, const LyraGcLayout *layout);
-void lyraGcPushRoots(LyraGcStackFrame *frame, const void *const *locations, size_t count, const uint32_t *asyncPc);
+void lyraGcPushRoots(LyraGcStackFrame *frame, const void *const *locations, size_t count, const uint32_t *asyncPc, const char *unclassified);
 void lyraGcPopRoots(LyraGcStackFrame *frame);
 uint64_t lyraTestGcDecoy(void);
 int64_t lyraTestGcTrace(uint64_t decoy);
@@ -48,6 +49,8 @@ int64_t lyraTestGcTrace(uint64_t decoy);
 }
 
 void lyraGcForgetLayout(const void *object);
+void lyraGcDescribeArray(const void *object, const LyraGcLayout *layout, size_t count);
+void lyraGcDescribeAtomic(const void *object);
 void lyraGcFinishFrame(void *frame);
 int64_t lyraGcTraceClasses(const void *task, uint64_t decoy);
 #endif

@@ -20,7 +20,8 @@ struct LyraContext {
 
 namespace {
 LyraContext *derived(const LyraContext *parent) {
-    return ::new (lyraGcAlloc(sizeof(LyraContext))) LyraContext(parent ? *parent : LyraContext{nullptr, -1, nullptr});
+    return ::new (lyraGcAllocTyped<LyraContext, offsetof(LyraContext, trace), offsetof(LyraContext, locals)>())
+        LyraContext(parent ? *parent : LyraContext{nullptr, -1, nullptr});
 }
 }
 
@@ -41,7 +42,8 @@ const LyraContext *lyraContextWithTimeout(const LyraContext *context, int64_t mi
 
 const LyraContext *lyraContextWithLocal(const LyraContext *context, const void *key, void *value) {
     auto *scope = derived(context);
-    scope->locals = ::new (lyraGcAlloc(sizeof(ContextLocal))) ContextLocal{key, value, scope->locals};
+    auto *memory = lyraGcAllocTyped<ContextLocal, offsetof(ContextLocal, key), offsetof(ContextLocal, value), offsetof(ContextLocal, next)>();
+    scope->locals = ::new (memory) ContextLocal{key, value, scope->locals};
     return scope;
 }
 

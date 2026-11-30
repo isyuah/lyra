@@ -1,25 +1,25 @@
-extern fn lyraIoReadLine(maximum: Int): CPtr;
-extern fn lyraIoReadFile(path: String): CPtr;
-extern fn lyraIoTextStatus(result: CPtr): Int;
+extern fn lyraIoReadLine(maximum: Int): ManagedHandle;
+extern fn lyraIoReadFile(path: String): ManagedHandle;
+extern fn lyraIoTextStatus(result: ManagedHandle): Int;
 extern fn lyraIoInvalidUtf8(status: Int): Bool;
-extern fn lyraIoTextValue(result: CPtr): String;
+extern fn lyraIoTextValue(result: ManagedHandle): String;
 extern fn lyraIoWriteFile(path: String, content: String): Int;
 extern fn lyraIoWriteError(content: String): Int;
-extern fn lyraIoReadBytes(path: String): CPtr;
+extern fn lyraIoReadBytes(path: String): ManagedHandle;
 extern fn lyraIoWriteBytes(path: String, content: Bytes): Int;
-extern fn lyraIoBytesStatus(result: CPtr): Int;
-extern fn lyraIoBytesValue(result: CPtr): Bytes;
-extern fn lyraIoFileOpen(path: String, mode: Int): CPtr;
-extern fn lyraIoFileOpenStatus(result: CPtr): Int;
-extern fn lyraIoFileOpened(result: CPtr): CPtr;
-extern fn lyraIoFileRead(file: CPtr, maximum: Int): CPtr;
-extern fn lyraIoFileReadLine(file: CPtr, maximum: Int): CPtr;
-extern fn lyraIoFileSeek(file: CPtr, offset: Int, origin: Int): CPtr;
-extern fn lyraIoPositionStatus(result: CPtr): Int;
-extern fn lyraIoPositionValue(result: CPtr): Int;
-extern fn lyraIoFileWrite(file: CPtr, content: Bytes): Int;
-extern fn lyraIoFileFlush(file: CPtr): Int;
-extern fn lyraIoFileClose(file: CPtr): Int;
+extern fn lyraIoBytesStatus(result: ManagedHandle): Int;
+extern fn lyraIoBytesValue(result: ManagedHandle): Bytes;
+extern fn lyraIoFileOpen(path: String, mode: Int): ManagedHandle;
+extern fn lyraIoFileOpenStatus(result: ManagedHandle): Int;
+extern fn lyraIoFileOpened(result: ManagedHandle): ManagedHandle;
+extern fn lyraIoFileRead(file: ManagedHandle, maximum: Int): ManagedHandle;
+extern fn lyraIoFileReadLine(file: ManagedHandle, maximum: Int): ManagedHandle;
+extern fn lyraIoFileSeek(file: ManagedHandle, offset: Int, origin: Int): ManagedHandle;
+extern fn lyraIoPositionStatus(result: ManagedHandle): Int;
+extern fn lyraIoPositionValue(result: ManagedHandle): Int;
+extern fn lyraIoFileWrite(file: ManagedHandle, content: Bytes): Int;
+extern fn lyraIoFileFlush(file: ManagedHandle): Int;
+extern fn lyraIoFileClose(file: ManagedHandle): Int;
 
 /// I/O 操作失败的类别；文件结尾用 `Ok(None)` 表示，不是错误。
 pub enum IoErrorKind {
@@ -81,7 +81,7 @@ fn written(operation: String, status: Int): Result<Unit, IoError> {
 
 const defaultLineBytes: Int = 1048576
 
-fn textLine(result: CPtr): Result<String?, IoError> {
+fn textLine(result: ManagedHandle): Result<String?, IoError> {
     match lyraIoTextStatus(result) {
         0 => Ok(Some(lyraIoTextValue(result))),
         -1 => Ok(None),
@@ -158,7 +158,7 @@ pub enum SeekOrigin {
 }
 
 /// 同步文件句柄，多个引用共享位置和关闭状态；使用 `withRead` 等方法可自动清理。
-pub class File(val handle: CPtr) {
+pub class File(val handle: ManagedHandle) {
     /// 打开已存在的文件供二进制读取。
     pub static fn openRead(path: String): Result<File, IoError> { openFile(path, 0, "openRead") }
     /// 打开文件供写入；不存在则创建，已存在则截断。

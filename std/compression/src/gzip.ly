@@ -1,18 +1,18 @@
-extern fn lyraGzipEncoderOpen(level: Int, maxInputChunkBytes: Int, maxOutputChunkBytes: Int): CPtr;
-extern fn lyraGzipEncode(encoder: CPtr, content: Bytes, flush: Bool): CPtr;
-extern fn lyraGzipEncodeRange(encoder: CPtr, content: Bytes, start: Int, end: Int, flush: Bool): CPtr;
-extern fn lyraGzipEncoderFinish(encoder: CPtr): CPtr;
-extern fn lyraGzipEncoderClose(encoder: CPtr): Int;
-extern fn lyraGzipDecoderOpen(maxOutputBytes: Int, maxInputChunkBytes: Int, outputChunkBytes: Int): CPtr;
-extern fn lyraGzipDecoderPush(decoder: CPtr, content: Bytes): Int;
-extern fn lyraGzipDecoderRead(decoder: CPtr): CPtr;
-extern fn lyraGzipDecoderFinish(decoder: CPtr): Int;
-extern fn lyraGzipDecoderClose(decoder: CPtr): Int;
-extern fn lyraGzipResultStatus(result: CPtr): Int;
-extern fn lyraGzipResultCode(result: CPtr): Int;
-extern fn lyraGzipResultHandle(result: CPtr): CPtr;
-extern fn lyraGzipResultBytes(result: CPtr): Bytes;
-extern fn lyraGzipResultHasBytes(result: CPtr): Bool;
+extern fn lyraGzipEncoderOpen(level: Int, maxInputChunkBytes: Int, maxOutputChunkBytes: Int): ManagedHandle;
+extern fn lyraGzipEncode(encoder: ManagedHandle, content: Bytes, flush: Bool): ManagedHandle;
+extern fn lyraGzipEncodeRange(encoder: ManagedHandle, content: Bytes, start: Int, end: Int, flush: Bool): ManagedHandle;
+extern fn lyraGzipEncoderFinish(encoder: ManagedHandle): ManagedHandle;
+extern fn lyraGzipEncoderClose(encoder: ManagedHandle): Int;
+extern fn lyraGzipDecoderOpen(maxOutputBytes: Int, maxInputChunkBytes: Int, outputChunkBytes: Int): ManagedHandle;
+extern fn lyraGzipDecoderPush(decoder: ManagedHandle, content: Bytes): Int;
+extern fn lyraGzipDecoderRead(decoder: ManagedHandle): ManagedHandle;
+extern fn lyraGzipDecoderFinish(decoder: ManagedHandle): Int;
+extern fn lyraGzipDecoderClose(decoder: ManagedHandle): Int;
+extern fn lyraGzipResultStatus(result: ManagedHandle): Int;
+extern fn lyraGzipResultCode(result: ManagedHandle): Int;
+extern fn lyraGzipResultHandle(result: ManagedHandle): ManagedHandle;
+extern fn lyraGzipResultBytes(result: ManagedHandle): Bytes;
+extern fn lyraGzipResultHasBytes(result: ManagedHandle): Bool;
 
 /// 增量 gzip 压缩或解压失败的类别。
 pub enum GzipErrorKind {
@@ -75,15 +75,15 @@ fn accepted(operation: String, status: Int): Result<Unit, GzipError> {
     if status == 0 { Ok({}) } else { Err(gzipError(operation, status)) }
 }
 
-fn checkedResult(operation: String, result: CPtr): Result<CPtr, GzipError> {
+fn checkedResult(operation: String, result: ManagedHandle): Result<ManagedHandle, GzipError> {
     val status = lyraGzipResultStatus(result)
     if status == 0 { Ok(result) } else { Err(gzipError(operation, status, lyraGzipResultCode(result))) }
 }
 
 /// 按顺序把字节块压缩成一个 gzip 成员；调用方须依次保存每次返回的字节。
 pub class GzipEncoder {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 创建编码器，级别 `-1` 使用 zlib 默认值，`0`–`9` 指定级别；输入和输出上限按单次调用计算。
     pub static fn open(level: Int = -1, maxInputChunkBytes: Int = 65536, maxOutputChunkBytes: Int = 262144): Result<GzipEncoder, GzipError> {
@@ -115,8 +115,8 @@ pub class GzipEncoder {
 
 /// 增量解压一个或多个拼接的 gzip 成员，所有成员共享一个解压字节预算。
 pub class GzipDecoder {
-    val handle: CPtr
-    init(handle: CPtr) { this.handle = handle }
+    val handle: ManagedHandle
+    init(handle: ManagedHandle) { this.handle = handle }
 
     /// 设置累计解压上限和单次输入、输出块大小；累计上限为 `0` 时只允许空输出。
     pub static fn open(maxOutputBytes: Int = 8388608, maxInputChunkBytes: Int = 65536, outputChunkBytes: Int = 16384): Result<GzipDecoder, GzipError> {

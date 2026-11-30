@@ -4,8 +4,8 @@
 
 ## M2：谁保活对象？
 
-- `lyraGcAlloc(bytes)` 返回清零、按机器字扫描引用的内存。字段含受管理引用的对象、闭包捕获区、数组和异步帧使用它。`lyraGcAllocAtomic(bytes)` 用于纯字节数据，不扫描引用，也不保证清零。零字节对象仍有独立身份。普通分配失败是致命错误。
-- 第一次在主线程使用时初始化 BDWGC，不需修改整数程序的 `main`。受管理的阻塞池入口在调用期间注册线程栈；显式并行的执行器从启动到退出保持注册。两者都只撤销本次建立的注册。任意外部 C 线程反向调用 Lyra 不是已开放的语言能力。对象地址目前不移动，这不是语言的永久地址保证。
+- `lyraGcAllocTyped<T, Offsets...>(count)` 为原生对象或连续数组登记托管引用字段的偏移，`lyraGcAllocRefs<Pointer>(count)` 专用于引用数组。`lyraGcAlloc(bytes)` 是 BDWGC 的无布局分配入口；`lyraGcAllocAtomic(bytes)` 用于不含托管引用的对象和字节区。带布局的分配清零，原子分配不保证清零。零字节对象仍有独立身份。普通分配失败是致命错误。
+- 默认构建第一次在主线程分配时初始化 BDWGC。阻塞池、并行执行器和 `CCallback` 入口登记调用线程；`CCallback.close()` 前，调用方须停止并等待该登记的原生调用。两种后端都不搬移对象。
 - 普通 C `malloc` 区域不是 GC 根。要在原生容器内长期持有对象，用 `lyraGcRootCreate(value)` 创建被扫描的强根；`lyraGcRootGet(root)` 取回对象，`lyraGcRootDrop(root)` 解除保活。丢弃根不表示立即回收，更不负责关闭外部资源。
 - 原生模块通过 `lyraGcKeepAlive` 保活借用期的所有者，通过 `lyraGcFinalizeUnordered` 登记无序终结器；收集器头文件只在 `managed.cpp` 使用。
 
@@ -13,9 +13,9 @@
 
 ### 精确根探针（仅测试）
 
-`LYRA_TEST_PRECISE_ROOTS=ON` 给类、闭包、捕获槽、异步帧和异步函数结果盒附带布局描述。引用字段由 Lyra 类型和值来源决定，偏移由目标 `DataLayout` 计算。探针从当前线程显式登记的栈根和单执行器的 Task 图出发，不把登记表或原生栈当作根。同步调用和正在运行的异步 `step` 按活跃性登记槽地址及 SSA 临时值；传入 `ref` 或结果槽时登记实际位置，因此被调用者改写后可以读到新值。
+`LYRA_TEST_PRECISE_ROOTS=ON` 给生成代码的类、闭包、枚举载荷、装箱值和异步帧附带布局描述，并读取运行时的原生对象布局。引用字段由 Lyra 类型和值来源决定，偏移由目标 `DataLayout` 计算。探针从当前线程显式登记的栈根和单执行器的 Task 图出发，不把登记表或原生栈当作根。同步调用和正在运行的异步 `step` 按活跃性登记槽地址及 SSA 临时值；传入 `ref` 或结果槽时登记实际位置，因此被调用者改写后可以读到新值。
 
-冷任务只扫描已求值的参数；挂起任务按恢复点扫描接下来仍会读到的引用槽，包括重试 `await` 的目标；只剩收尾时，帧只保留 `defer` 链。跨 `await` 的赋值和 `in/ref` 实参保留原求值位置，按帧槽或托管基址及字段偏移重建地址，不重复求值接收者。`CPtr` 和来源不明的地址不推断为引用，探针遇到活跃但不可描述的布局或未登记对象就报错。BDWGC 仍负责实际回收；原生回调根、跨执行器停顿、写屏障和移动不在探针范围内。
+冷任务只扫描已求值的参数；挂起任务按恢复点扫描接下来仍会读到的引用槽，包括重试 `await` 的目标；只剩收尾时，帧只保留 `defer` 链。跨 `await` 的赋值和 `in/ref` 实参保留原求值位置，按帧槽或托管基址及字段偏移重建地址，不重复求值接收者。SDK 内部用 `ManagedHandle` 表示原生实现分配的托管对象，C ABI 仍传指针；真正的 `CPtr` 不参与追踪。探针遇到活跃但不可描述的布局或未登记对象就报错。应用程序仍用 BDWGC 回收；探针不停止其他线程，也不遍历并发运行的原生队列。
 
 在 Linux 使用 `dev`，在 Windows 使用 `windows-dev`，按平常方式设置工具链，但使用独立的构建目录：
 
@@ -26,6 +26,22 @@ ctest --test-dir build/precise-roots -R '^precise-roots$' --output-on-failure
 ```
 
 [探针用例](../tests/precise_roots_cli.py)使用隔离的 `LYRA_CACHE`，分别以 Debug、`--release` 和 `--release --debug-info` 构建 Lyra 程序。用例核对同步调用和异步恢复点的可达对象数、读写槽与地址重建、`defer` 收尾，以及等于真实对象地址的整数不被访问。探针构建不用于发版。
+
+### 非移动精确分代 GC（实验性）
+
+用单独的构建目录启用 `LYRA_PRECISE_GC=ON`，不要同时启用 `LYRA_TEST_PRECISE_ROOTS`。这个构建收集真实对象，不链接或打包 BDWGC，也不扫描 C/C++ 栈。发布构建仍默认使用 BDWGC。
+
+```sh
+cmake --preset dev -B build/precise-gc -DLYRA_PRECISE_GC=ON
+cmake --build build/precise-gc
+ctest --test-dir build/precise-gc --output-on-failure
+```
+
+Windows 用 `windows-dev` preset。小对象在同尺寸页中分配，存活两次小回收后原地晋升；超过 8 KiB 的对象直接进老代。小回收从显式根和写屏障记录的老对象标记年轻对象，`gcCollect()` 扫描整堆。终结器的对象及引用图在任务恢复后仍保活，终结器在停顿外执行，结束后解除保活。
+
+- 编译器只在显式安全点请求回收；原生分配可在短临界区内使用，不会在分配中停车。原生代码修改托管引用时先用 `gcWrite` 记录目标地址，包括对象内部的字段与写入引用的批量复制。
+- 原生代码跨阻塞调用保活的托管值用 `GcNativeRoots` 登记。`GcBlocking` 只包围不访问托管图的等待或对已保活缓冲区的借用；需要重新访问托管对象的 libuv 或 C 回调用 `GcCallbackScope` 进入。长寿命的原生队列用 `lyraGcRootCreate` 持有托管基址，不能把原生地址或托管对象内部地址登记为根。
+- `LYRA_GC_STRESS=1` 将分配触发阈值降到 4 KiB；`LYRA_GC_VERIFY_YOUNG=1` 用整堆可达图交叉检查小回收，漏记老→年轻引用时直接失败。`LYRA_GC_FULL_ONLY=1` 可独立验证整堆回收；开启交叉检查时仍使用两代。
 
 ## M5：生成的状态机怎样挂起和恢复？
 
@@ -95,7 +111,7 @@ async fn main(): Result<Unit, String> {
 
 ### 原生阻塞工作
 
-`lyraTaskBlock(self, work, nativeData)` 将同步 C 回调交给 libuv 进程级有界线程池，当前任务挂起，同域仍能执行其他步骤。存有 GC 引用的工作载荷须用 `lyraGcAlloc` 分配；运行时在操作期间保活载荷并注册 Worker，允许原生封装分配对象、复制结果（如 [SQLite 文本](sqlite.md)）。普通 `malloc` 载荷内部仍不扫描。工作线程不调用 Task API；不要同时无同步地修改同一个 C/C++ 字段。被接纳的工作运行中收到取消时，仍等 C 返回才在所属域恢复清理；提交前已经取消则不发起工作。可以用 `UV_THREADPOOL_SIZE=1` 重跑测试，验证不需要额外 Worker 解围。
+`lyraTaskBlock(self, work, nativeData)` 将同步 C 回调交给 libuv 进程级有界线程池，当前任务挂起，同域仍能执行其他步骤。工作载荷须用带布局的托管分配；运行时在操作期间保活载荷并注册 Worker，允许原生封装分配对象、复制结果（如 [SQLite 文本](sqlite.md)）。普通 `malloc` 载荷内部不扫描。工作线程不调用 Task API；不要同时无同步地修改同一个 C/C++ 字段。被接纳的工作运行中收到取消时，仍等 C 返回才在所属域恢复清理；提交前已经取消则不发起工作。可以用 `UV_THREADPOOL_SIZE=1` 重跑测试，验证不需要额外 Worker 解围。
 
 ### 事件驱动的原生工作
 

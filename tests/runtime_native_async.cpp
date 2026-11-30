@@ -21,20 +21,23 @@ struct Gate {
     bool cancelled{};
 
     LyraTask* task() {
+        auto* gatePointer = lyraGcAllocTyped<Gate*>();
+        *gatePointer = this;
         return lyraTaskNative([](LyraNativeAsync* operation, void* data) {
-            auto& gate = *static_cast<Gate*>(data);
+            auto& gate = **static_cast<Gate**>(data);
             std::lock_guard lock(gate.mutex);
             gate.operation = operation;
             gate.changed.notify_one();
             return true;
         }, [](void* data) {
-            auto& gate = *static_cast<Gate*>(data);
+            auto& gate = **static_cast<Gate**>(data);
             std::lock_guard lock(gate.mutex);
             gate.cancelled = true;
-        }, this);
+        }, gatePointer);
     }
 
     LyraNativeAsync* wait() {
+        lyraRuntime::GcBlocking blocked;
         std::unique_lock lock(mutex);
         changed.wait(lock, [&] { return operation != nullptr; });
         return operation;
@@ -61,6 +64,7 @@ int main() {
 
     Gate pending;
     auto* cancelled = pending.task();
+    lyraRuntime::GcNativeRoots cancelledRoot(cancelled);
     lyraTaskStart(domain, cancelled);
     std::thread cancel([&] {
         auto registration = lyraGcEnterWorker();
@@ -75,12 +79,13 @@ int main() {
         lyraGcLeaveWorker(registration);
     });
     lyraDomainRun(domain);
-    cancel.join();
+    { lyraRuntime::GcBlocking blocked; cancel.join(); }
     check(lyraTaskState(cancelled) == LYRA_TASK_CANCELLED, "native acknowledgement did not resume its domain");
 
     Gate acquire, release;
     auto* acquisition = acquire.task();
     auto* owner = lyraTaskCreate(awaitAcquisition, acquisition);
+    lyraRuntime::GcNativeRoots taskRoots(owner, acquisition);
     lyraTaskStart(domain, owner);
     std::thread complete([&] {
         auto registration = lyraGcEnterWorker();
@@ -94,7 +99,7 @@ int main() {
         lyraGcLeaveWorker(registration);
     });
     lyraDomainRun(domain);
-    complete.join();
+    { lyraRuntime::GcBlocking blocked; complete.join(); }
     check(lyraTaskState(acquisition) == LYRA_TASK_COMPLETED && lyraTaskState(owner) == LYRA_TASK_CANCELLED,
         "completion winner or cleanup-dependent terminal state was lost");
     lyraDomainDestroy(domain);

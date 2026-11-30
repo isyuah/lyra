@@ -1,7 +1,7 @@
-extern fn lyraFsCreateTempFile(directory: String, prefix: String): CPtr;
-extern fn lyraFsTempStatus(result: CPtr): Int;
-extern fn lyraFsTempPath(result: CPtr): String;
-extern fn lyraFsTempHandle(result: CPtr): CPtr;
+extern fn lyraFsCreateTempFile(directory: String, prefix: String): ManagedHandle;
+extern fn lyraFsTempStatus(result: ManagedHandle): Int;
+extern fn lyraFsTempPath(result: ManagedHandle): String;
+extern fn lyraFsTempHandle(result: ManagedHandle): ManagedHandle;
 
 /// 已独占创建并打开的临时文件。调用方负责关闭句柄和删除路径。
 pub struct TempFile(

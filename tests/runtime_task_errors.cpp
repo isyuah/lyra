@@ -60,7 +60,8 @@ void owner(LyraTask *self, void *storage) {
 }
 
 void ownership(LyraDomain *origin, LyraDomain *other, bool spawnFirst, bool late, bool outcome = false) {
-    Group group{};
+    auto* memory = lyraGcAllocTyped<Group, offsetof(Group, target), offsetof(Group, sibling), offsetof(Group, error)>();
+    auto& group = *::new (memory) Group{};
     group.spawnFirst = spawnFirst;
     group.late = late;
     group.outcome = outcome;
@@ -144,15 +145,17 @@ struct Exit {
 
 void exiting(LyraTask *self, void *storage) {
     auto *run = static_cast<Exit *>(storage);
-    lyraCleanupPush(&run->stack, clean, &run->first);
-    lyraCleanupPush(&run->stack, clean, &run->last);
+    lyraCleanupPush(&run->stack, [](void* storage) { return clean(&static_cast<Exit*>(storage)->first); }, run);
+    lyraCleanupPush(&run->stack, [](void* storage) { return clean(&static_cast<Exit*>(storage)->last); }, run);
     if (run->intended == LYRA_TASK_COMPLETED) lyraTaskComplete(self, nullptr);
     else if (run->intended == LYRA_TASK_FAILED) lyraTaskFail(self, run->primary);
     else { lyraTaskRequestCancel(self); lyraTaskFinishCancelled(self); }
 }
 
 void unwind(LyraDomain *domain, LyraTaskState intended) {
-    Exit run{intended};
+    auto* memory = lyraGcAllocTyped<Exit, offsetof(Exit, stack), offsetof(Exit, primary),
+        offsetof(Exit, last) + offsetof(Cleanup, failure), offsetof(Exit, first) + offsetof(Cleanup, failure)>();
+    auto& run = *::new (memory) Exit{intended};
     auto *task = lyraTaskCreate(exiting, &run);
     lyraTaskSetCleanupOffset(task, offsetof(Exit, stack));
     lyraTaskCreatedAt(task, "caller.ly", 7, 11);
@@ -202,7 +205,9 @@ int main() {
     unwind(origin, LYRA_TASK_COMPLETED);
     unwind(origin, LYRA_TASK_FAILED);
     unwind(origin, LYRA_TASK_CANCELLED);
-    PeerFailure peers{};
+    auto* memory = lyraGcAllocTyped<PeerFailure, offsetof(PeerFailure, victim), offsetof(PeerFailure, stack),
+        offsetof(PeerFailure, failure), offsetof(PeerFailure, cleanup)>();
+    auto& peers = *::new (memory) PeerFailure{};
     auto *group = lyraTaskCreate(failingPeer, &peers);
     lyraTaskStart(origin, group);
     lyraDomainRun(origin);

@@ -1,10 +1,9 @@
 #include "managed.h"
-#ifdef LYRA_TEST_PRECISE_ROOTS
-#include "precise_roots.h"
-#endif
 
+#ifndef LYRA_PRECISE_GC
 #define GC_THREADS
 #include <gc/gc.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <inttypes.h>
@@ -16,9 +15,11 @@
 
 #include "strings.h"
 
+#ifndef LYRA_PRECISE_GC
 struct LyraGcRoot {
     void *value;
 };
+#endif
 
 struct LyraCleanup {
     LyraCleanupCall call;
@@ -36,8 +37,10 @@ struct LyraCallback {
 
 namespace {
 
-uv_once_t initialization = UV_ONCE_INIT;
 thread_local unsigned cancellationShields;
+
+#ifndef LYRA_PRECISE_GC
+uv_once_t initialization = UV_ONCE_INIT;
 
 void *requireMemory(void *memory) {
     if (!memory) {
@@ -117,9 +120,11 @@ void initialize() {
         GC_set_on_collection_event(recordGcEvent);
     }
 }
+#endif
 
 }
 
+#ifndef LYRA_PRECISE_GC
 void *lyraGcAlloc(size_t bytes) {
     uv_once(&initialization, initialize);
     return managedMemory(GC_MALLOC(bytes ? bytes : 1));
@@ -127,7 +132,30 @@ void *lyraGcAlloc(size_t bytes) {
 
 void *lyraGcAllocAtomic(size_t bytes) {
     uv_once(&initialization, initialize);
-    return managedMemory(GC_MALLOC_ATOMIC(bytes ? bytes : 1));
+    auto *memory = requireMemory(GC_MALLOC_ATOMIC(bytes ? bytes : 1));
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    lyraGcDescribeAtomic(memory);
+#endif
+    return memory;
+}
+
+void *lyraGcAllocArray(const LyraGcLayout *layout, size_t count) {
+    if (layout->size && count > SIZE_MAX / layout->size) abort();
+    auto *object = lyraGcAlloc(layout->size * count);
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    lyraGcDescribeArray(object, layout, count);
+#endif
+    return object;
+}
+
+void *lyraGcAllocDescribed(const LyraGcLayout *layout) { return lyraGcAllocArray(layout, 1); }
+
+void lyraGcImmortal(const void *value) {
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    lyraGcDescribeAtomic(value);
+#else
+    (void)value;
+#endif
 }
 
 void lyraGcCollect() {
@@ -155,22 +183,20 @@ void *lyraGcRootGet(const LyraGcRoot *root) {
 void lyraGcRootDrop(LyraGcRoot *root) {
     GC_FREE(root);
 }
+#endif
 
 void lyraCleanupPush(LyraCleanup **stack, LyraCleanupCall call, void *environment) {
-#ifdef LYRA_TEST_PRECISE_ROOTS
-    static const size_t offsets[]{offsetof(LyraCleanup, environment), offsetof(LyraCleanup, next)};
-    static const LyraGcLayout layout{sizeof(LyraCleanup), 2, offsets, "cleanup", LYRA_GC_LAYOUT_OBJECT, nullptr};
-    auto *memory = lyraGcAllocDescribed(&layout);
-#else
-    auto *memory = lyraGcAlloc(sizeof(LyraCleanup));
-#endif
+    auto *memory = lyraGcAllocTyped<LyraCleanup, offsetof(LyraCleanup, environment), offsetof(LyraCleanup, next)>();
+    lyraRuntime::gcWrite(stack);
     *stack = ::new (memory) LyraCleanup{call, environment, *stack};
 }
 
 const LyraException *lyraCleanupUntil(LyraCleanup **stack, const LyraCleanup *mark, const LyraException *primary) {
     lyraCancellationShieldEnter();
+    lyraRuntime::GcNativeRoots roots(mark, primary);
     while (*stack != mark) {
         auto *top = *stack;
+        lyraRuntime::GcNativeRoots current(top);
         *stack = top->next;
         if (auto *failure = top->call(top->environment)) primary = lyraExceptionAddCleanupFailure(primary, failure);
     }
@@ -185,6 +211,7 @@ void lyraCancellationShieldLeave() {
 }
 int lyraCancellationShielded() { return cancellationShields != 0; }
 
+#ifndef LYRA_PRECISE_GC
 int lyraGcEnterWorker() {
     if (GC_thread_is_registered()) return 0;
     GC_stack_base base;
@@ -198,6 +225,7 @@ int lyraGcEnterWorker() {
 void lyraGcLeaveWorker(int registration) {
     if (registration && GC_unregister_my_thread() != GC_SUCCESS) abort();
 }
+#endif
 
 extern "C" void* lyraPtrAllocate(int64_t bytes, const LyraException** error) {
     if (bytes >= 0) {
@@ -209,7 +237,8 @@ extern "C" void* lyraPtrAllocate(int64_t bytes, const LyraException** error) {
 }
 
 extern "C" LyraCallback* lyraCallbackRegister(void* closure, void* function, void* fallback) {
-    auto* callback = ::new (lyraGcAlloc(sizeof(LyraCallback))) LyraCallback{closure, function, fallback};
+    auto* memory = lyraGcAllocTyped<LyraCallback, offsetof(LyraCallback, closure), offsetof(LyraCallback, fallback), offsetof(LyraCallback, error)>();
+    auto* callback = ::new (memory) LyraCallback{closure, function, fallback};
     callback->root.store(lyraGcRootCreate(callback));
     return callback;
 }
@@ -228,6 +257,7 @@ extern "C" void lyraCallbackClose(LyraCallback* callback) {
 
 extern "C" void lyraCallbackRecordError(LyraCallback* callback, const LyraException* error) {
     const LyraException* pending = nullptr;
+    lyraRuntime::gcWrite(callback);
     callback->error.compare_exchange_strong(pending, error);
 }
 

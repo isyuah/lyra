@@ -19,7 +19,8 @@ struct Node {
 };
 
 Node* node(Kind kind) {
-    auto* value = static_cast<Node*>(lyraGcAlloc(sizeof(Node)));
+    auto* value = kind == Kind::Table || kind == Kind::Array || kind == Kind::Text || kind == Kind::Error
+        ? lyraGcAllocTyped<Node, offsetof(Node, data)>() : lyraGcAllocTyped<Node>();
     *value = {kind, {}, 0};
     return value;
 }
@@ -39,7 +40,7 @@ const Node* copy(const toml_datum_t& item, unsigned depth) {
             bool table = item.type == TOML_TABLE;
             auto* value = node(table ? Kind::Table : Kind::Array);
             value->size = table ? item.u.tab.size : item.u.arr.size;
-            if (value->size) value->data.entries = static_cast<Entry*>(lyraGcAlloc(value->size * sizeof(Entry)));
+            if (value->size) value->data.entries = lyraGcAllocTyped<Entry, offsetof(Entry, key), offsetof(Entry, value)>(value->size);
             for (std::size_t index = 0; index < value->size; ++index) {
                 const auto* child = copy(table ? item.u.tab.value[index] : item.u.arr.elem[index], depth + 1);
                 if (child->kind == Kind::Error) return child;

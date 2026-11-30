@@ -37,8 +37,8 @@ extern "C" const void* lyraReflectFieldNames(const void* type) {
     if (!info) return names;
     for (std::int64_t index = 0; index < info->fieldCount; ++index) {
         auto name = lyraStringFromBytes(info->fields[index].name, std::strlen(info->fields[index].name));
-        auto* boxed = lyraGcAlloc(sizeof(name));
-        std::memcpy(boxed, &name, sizeof(name));
+        auto* boxed = lyraGcAllocRefs<const void*>();
+        *boxed = name;
         lyraListAdd(names, boxed);
     }
     return names;

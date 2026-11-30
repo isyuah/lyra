@@ -1,0 +1,85 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from platform_cli import executable
+
+
+COMPILER = Path(sys.argv.pop(1)).resolve()
+SOURCE = '''
+class Cell(var next: Cell?, val text: String)
+
+fn replace(ref target: Cell?, child: Cell): Unit { target = Some(child) }
+
+fn churn(): Int {
+    var total = 0
+    for index in 0..<512 {
+        val temporary = Cell(None, "number " + index.toString())
+        total += temporary.text.byteSize
+    }
+    total
+}
+
+async fn main(): Unit {
+    val holder = Cell(None, "parent")
+    val list = [holder]
+    print(churn())
+    replace(ref holder.next, Cell(None, "child"))
+    list.add(Cell(None, "list"))
+    val pipe = Channel<Cell>(1)
+    val worker = parallel {
+        val message = Cell(None, "parallel")
+        await pipe.send(message)
+        gcCollect()
+        message
+    }
+    val native = blocking {
+        val value = Cell(None, "blocking")
+        gcCollect()
+        value
+    }
+    val message = (await pipe.receive()).unwrap()
+    defer print(holder.next.unwrap().text)
+    print(churn())
+    print(message.text)
+    print((await worker).text)
+    print((await native).text)
+    gcCollect()
+    print(list[1].text)
+}
+'''
+
+
+class PreciseGc(unittest.TestCase):
+    def test_real_collections_preserve_live_data_and_reclaim_dead_allocations(self):
+        with tempfile.TemporaryDirectory(prefix='lyra-precise-gc-') as workspace:
+            root = Path(workspace)
+            (root / 'src').mkdir()
+            (root / 'src/main.ly').write_text(SOURCE, encoding='utf-8')
+            (root / 'lyra.json5').write_text('{name:"test/preciseGc",version:"1.0.0"}', encoding='utf-8')
+            environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache'), 'LYRA_GC_STATS': '1', 'LYRA_GC_STRESS': '1',
+                           'LYRA_GC_VERIFY_YOUNG': '1', 'LYRA_PARALLEL_WORKERS': '2'}
+            for mode in ([], ['--release'], ['--release', '--debug-info']):
+                with self.subTest(mode=mode):
+                    app = executable(root / 'program')
+                    built = subprocess.run([COMPILER, 'build', root, *mode, '-o', app], env=environment,
+                                           capture_output=True, text=True, encoding='utf-8', timeout=45)
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    run = subprocess.run([app], env=environment, capture_output=True, text=True, encoding='utf-8', timeout=25)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.stdout.splitlines(), ['5010', '5010', 'parallel', 'parallel', 'blocking', 'list', 'child'])
+                    stats_line, = run.stderr.splitlines()
+                    self.assertTrue(stats_line.startswith('LYRA_GC_STATS '), stats_line)
+                    stats = json.loads(stats_line.removeprefix('LYRA_GC_STATS '))
+                    self.assertGreaterEqual(stats['majorCollections'], 3)
+                    self.assertGreater(stats['minorCollections'], 1)
+                    self.assertGreater(stats['promotedBytes'], 0)
+                    self.assertGreater(stats['reclaimedBytes'], 4096)
+
+
+if __name__ == '__main__':
+    unittest.main()

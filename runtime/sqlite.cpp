@@ -134,13 +134,17 @@ LyraSqliteStatus prepare(const Lease &lease, const void *sql, LyraSqliteStatemen
     sqlite3_stmt *raw;
     auto status = prepareRaw(lease, sql, &raw, error, "prepare");
     if (status != LYRA_SQLITE_OK) return status;
-    auto *statement = ::new (lyraGcAlloc(sizeof(LyraSqliteStatement))) LyraSqliteStatement{};
+    auto *memory = lyraGcAllocTyped<LyraSqliteStatement, offsetof(LyraSqliteStatement, owner), offsetof(LyraSqliteStatement, transaction),
+        offsetof(LyraSqliteStatement, previous), offsetof(LyraSqliteStatement, next),
+        offsetof(LyraSqliteStatement, failure) + offsetof(LyraSqliteIssue, error) + offsetof(LyraSqliteError, message)>();
+    auto *statement = ::new (memory) LyraSqliteStatement{};
     statement->owner = lease.connection;
     statement->raw = raw;
     statement->transaction = lease.transaction;
     if (auto *transaction = lease.transaction) {
         statement->next = transaction->statements;
-        if (statement->next) statement->next->previous = statement;
+        if (statement->next) { lyraRuntime::gcWrite(statement->next); statement->next->previous = statement; }
+        lyraRuntime::gcWrite(transaction);
         transaction->statements = statement;
     }
     *output = statement;
@@ -171,9 +175,9 @@ LyraSqliteStatus finalize(LyraSqliteStatement *statement, LyraSqliteError *error
     const int code = sqlite3_finalize(statement->raw);
     statement->raw = nullptr;
     if (auto *transaction = statement->transaction) {
-        if (statement->previous) statement->previous->next = statement->next;
-        else transaction->statements = statement->next;
-        if (statement->next) statement->next->previous = statement->previous;
+        if (statement->previous) { lyraRuntime::gcWrite(statement->previous); statement->previous->next = statement->next; }
+        else { lyraRuntime::gcWrite(transaction); transaction->statements = statement->next; }
+        if (statement->next) { lyraRuntime::gcWrite(statement->next); statement->next->previous = statement->previous; }
         statement->previous = statement->next = nullptr;
     }
     return code == SQLITE_OK || statement->cursor == Cursor::Failed ? LYRA_SQLITE_OK
@@ -202,7 +206,7 @@ LyraSqliteStatus lyraSqliteOpen(const void *path, int readOnly, LyraSqliteConnec
         sqlite3_close(raw);
         return status;
     }
-    auto *connection = ::new (lyraGcAlloc(sizeof(LyraSqliteConnection))) LyraSqliteConnection{};
+    auto *connection = ::new (lyraGcAllocTyped<LyraSqliteConnection>()) LyraSqliteConnection{};
     connection->raw = raw;
     *output = connection;
     return LYRA_SQLITE_OK;
@@ -233,7 +237,8 @@ LyraSqliteStatus lyraSqliteBegin(LyraSqliteConnection *connection, LyraSqliteTra
     auto code = sqlite3_exec(raw, "BEGIN", nullptr, nullptr, nullptr);
     if (code != SQLITE_OK) return database(error, "begin", raw, code);
     if (sqlite3_set_authorizer(raw, denyTransactionControl, nullptr) != SQLITE_OK) std::abort();
-    *output = ::new (lyraGcAlloc(sizeof(LyraSqliteTransaction))) LyraSqliteTransaction{connection, &currentThread};
+    auto *memory = lyraGcAllocTyped<LyraSqliteTransaction, offsetof(LyraSqliteTransaction, owner), offsetof(LyraSqliteTransaction, statements)>();
+    *output = ::new (memory) LyraSqliteTransaction{connection, &currentThread};
     lease.release = false;
     return LYRA_SQLITE_OK;
 }
@@ -345,6 +350,7 @@ LyraSqliteStatus lyraSqliteNext(LyraSqliteStatement *statement, LyraSqliteError 
     }
     statement->cursor = Cursor::Failed;
     auto failed = database(error, "next", statement->owner->raw, code);
+    lyraRuntime::gcWrite(statement);
     statement->failure = {failed, *error};
     return failed;
 }

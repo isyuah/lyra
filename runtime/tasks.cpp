@@ -4,9 +4,6 @@
 #include "lists.h"
 #include "managed.h"
 #include "native_async.h"
-#ifdef LYRA_TEST_PRECISE_ROOTS
-#include "precise_roots.h"
-#endif
 #include "strings.h"
 
 #include <algorithm>
@@ -16,6 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <uv.h>
+
+using lyraRuntime::GcBlocking;
+using lyraRuntime::GcCallbackScope;
+using lyraRuntime::gcWrite;
 
 struct Executor;
 struct ReadyDomains;
@@ -230,6 +231,7 @@ void initExecutor(Executor& executor, bool worker) {
     require(uv_loop_init(&executor.loop) == 0, "cannot initialize event loop");
     require(uv_idle_init(&executor.loop, &executor.idle) == 0, "cannot initialize ready queue");
     require(uv_async_init(&executor.loop, &executor.inbox, [](uv_async_t *inbox) {
+        GcCallbackScope gc;
         TaskLock lock;
         auto& executor = *static_cast<Executor *>(inbox->data);
         if (executor.stopping) closeExecutor(executor);
@@ -243,7 +245,7 @@ void workExecutor(void *storage) {
     auto& executor = *static_cast<Executor *>(storage);
     auto registration = lyraGcEnterWorker();
     currentExecutor = &executor;
-    uv_run(&executor.loop, UV_RUN_DEFAULT);
+    { GcBlocking gc; uv_run(&executor.loop, UV_RUN_DEFAULT); }
     require(uv_loop_close(&executor.loop) == 0, "worker event loop has unclosed handles");
     currentExecutor = nullptr;
     lyraGcLeaveWorker(registration);
@@ -354,6 +356,7 @@ LyraDomain *nextDomain(Executor& executor) {
 }
 
 void dispatch(uv_idle_t *idle) {
+    GcCallbackScope gc;
     TaskLock lock;
     auto& executor = *static_cast<Executor *>(idle->data);
     auto *domain = nextDomain(executor);
@@ -373,7 +376,7 @@ void dispatch(uv_idle_t *idle) {
     else {
         if (!executor.worker) ++executor.steps;
         if (task->cancelRequested && task->firstChild) {
-#ifdef LYRA_TEST_PRECISE_ROOTS
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
             lyraGcFinishFrame(task->frame);
 #endif
             task->state = LYRA_TASK_SUSPENDED;
@@ -397,7 +400,7 @@ void dispatch(uv_idle_t *idle) {
 void enqueue(LyraTask *task) {
     auto& domain = *task->domain;
     task->state = LYRA_TASK_READY;
-    if (domain.last) domain.last->nextReady = task;
+    if (domain.last) { gcWrite(domain.last); domain.last->nextReady = task; }
     else domain.first = task;
     domain.last = task;
     schedule(domain);
@@ -419,6 +422,7 @@ void detachChoices(WaitSet& set) {
 
 void commitChoice(WaitChoice& choice, void *result = nullptr, bool rejected = false) {
     auto& set = *choice.set;
+    gcWrite(&set);
     set.winner = &choice;
     set.result = result;
     set.rejected = rejected;
@@ -453,12 +457,14 @@ WaitChoice *peer(ChannelQueue& queue, int64_t now) {
 void pushMessage(LyraChannel& channel, void *value) {
     if (channel.count == channel.allocated) {
         auto slots = std::min(channel.capacity, std::max<size_t>(4, channel.allocated * 2));
-        auto **items = static_cast<void **>(lyraGcAlloc(slots * sizeof(void *)));
+        auto **items = lyraGcAllocRefs<void *>(slots);
         for (size_t index = 0; index < channel.count; ++index) items[index] = channel.items[(channel.head + index) % channel.allocated];
+        gcWrite(&channel);
         channel.items = items;
         channel.allocated = slots;
         channel.head = 0;
     }
+    gcWrite(channel.items);
     channel.items[(channel.head + channel.count++) % channel.allocated] = value;
 }
 
@@ -521,6 +527,7 @@ void attachChoice(WaitChoice& choice) {
 }
 
 void timerReady(uv_timer_t *timer) {
+    GcCallbackScope gc;
     TaskLock lock;
     auto& set = *static_cast<WaitTimer *>(timer->data)->set;
     if (set.winner || cancelled(set.task)) return;
@@ -547,6 +554,7 @@ void startTimer(WaitSet& set) {
 void stopTimer(WaitTimer *timer) {
     uv_timer_stop(&timer->handle);
     uv_close(reinterpret_cast<uv_handle_t *>(&timer->handle), [](uv_handle_t *handle) {
+        GcCallbackScope gc;
         auto *closing = static_cast<WaitTimer *>(handle->data);
         auto *domain = closing->domain;
         free(closing);
@@ -584,22 +592,25 @@ void waitStep(LyraTask *task, void *storage) {
         constexpr char message[] = "send on closed channel";
         auto *error = lyraExceptionCreateTyped(lyraStringFromBytes(message, sizeof(message) - 1), choice.channel->closedType, "ChannelClosed");
         const auto *source = choice.source ? choice.source : task;
+        gcWrite(task);
         task->error = source->createdFile ? lyraExceptionRaise(error, source->createdFile, source->createdLine, source->createdColumn) : error;
         finish(lock, task, LYRA_TASK_FAILED, nullptr);
         return;
     }
     static unsigned char unit{};
+    if (!choice.pack) lyraGcImmortal(&unit);
     void *result = choice.pack ? choice.pack(set.result) : &unit;
-    if (set.selecting) result = ::new (lyraGcAlloc(sizeof(LyraSelection))) LyraSelection{
+    if (set.selecting) result = ::new (lyraGcAllocTyped<LyraSelection, offsetof(LyraSelection, outcome)>()) LyraSelection{
         static_cast<uint64_t>(set.winner - set.choices), result};
     finish(lock, task, LYRA_TASK_COMPLETED, result);
 }
 
 WaitSet& makeWait(size_t count, bool selecting) {
-    auto *set = ::new (lyraGcAlloc(sizeof(WaitSet))) WaitSet{};
+    auto *set = ::new (lyraGcAllocTyped<WaitSet, offsetof(WaitSet, task), offsetof(WaitSet, choices), offsetof(WaitSet, result)>()) WaitSet{};
     set->count = count;
     set->selecting = selecting;
-    set->choices = static_cast<WaitChoice *>(lyraGcAlloc(count * sizeof(WaitChoice)));
+    set->choices = lyraGcAllocTyped<WaitChoice, offsetof(WaitChoice, channel), offsetof(WaitChoice, boxed),
+        offsetof(WaitChoice, source), offsetof(WaitChoice, set)>(count);
     set->task = lyraTaskCreate(waitStep, set);
     set->task->wait = set;
     return *set;
@@ -628,6 +639,7 @@ void runBlocking(uv_work_t *work) {
 }
 
 void finishBlocking(uv_work_t *work, int status) {
+    GcCallbackScope gc;
     require(status == 0 || status == UV_ECANCELED, "native work did not finish");
     auto *request = static_cast<BlockingRequest *>(work->data);
     auto *task = request->task;
@@ -643,6 +655,7 @@ void detachWaiter(LyraTask *waiter) {
     transferLease(waiter->domain, waiter->waitingOn->domain, false);
     auto **link = &waiter->waitingOn->firstWaiter;
     while (*link != waiter) link = &(*link)->nextWaiter;
+    gcWrite(link);
     *link = waiter->nextWaiter;
     waiter->waitingOn = nullptr;
     waiter->nextWaiter = nullptr;
@@ -652,6 +665,7 @@ void startTask(LyraDomain *domain, LyraTask *task) {
     if (task->state != LYRA_TASK_COLD) return;
     task->activeRoot = lyraGcRootCreate(task);
     task->domain = domain;
+    gcWrite(task);
     task->context = task->owner && !task->nativeShielded ? task->owner->context : nullptr;
     task->deadline.store(lyraContextDeadline(task->context), std::memory_order_relaxed);
     ++domain->live;
@@ -660,16 +674,18 @@ void startTask(LyraDomain *domain, LyraTask *task) {
 
 void startChild(LyraTask *owner, LyraTask *child, bool reportToGroup, LyraDomain *domain) {
     if (child->state != LYRA_TASK_COLD) return;
+    gcWrite(child);
+    gcWrite(owner);
     child->owner = owner;
     child->reportToGroup = reportToGroup;
     child->ordinal = owner->nextOrdinal++;
     child->previousChild = owner->lastChild;
-    if (owner->lastChild) owner->lastChild->nextChild = child;
+    if (owner->lastChild) { gcWrite(owner->lastChild); owner->lastChild->nextChild = child; }
     else owner->firstChild = child;
     owner->lastChild = child;
     if (!child->nativeShielded && (owner->cancelRequested || owner->failures)) {
         child->cancelRequested = true;
-#ifdef LYRA_TEST_PRECISE_ROOTS
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
         lyraGcFinishFrame(child->frame);
 #endif
     }
@@ -680,7 +696,8 @@ void startChild(LyraTask *owner, LyraTask *child, bool reportToGroup, LyraDomain
 void addFailure(Failure *&head, size_t ordinal, const LyraException *cause) {
     auto **slot = &head;
     while (*slot && (*slot)->ordinal <= ordinal) slot = &(*slot)->next;
-    *slot = ::new (lyraGcAlloc(sizeof(Failure))) Failure{ordinal, cause, *slot};
+    gcWrite(slot);
+    *slot = ::new (lyraGcAllocTyped<Failure, offsetof(Failure, cause), offsetof(Failure, next)>()) Failure{ordinal, cause, *slot};
 }
 
 void stopDeadline(LyraTask *task) {
@@ -688,6 +705,7 @@ void stopDeadline(LyraTask *task) {
         task->deadlineWatch = nullptr;
         uv_timer_stop(&watch->timer);
         uv_close(reinterpret_cast<uv_handle_t *>(&watch->timer), [](uv_handle_t *handle) {
+            GcCallbackScope gc;
             auto *closing = static_cast<DeadlineWatch *>(handle->data);
             auto *domain = closing->domain;
             free(closing);
@@ -708,6 +726,7 @@ void armDeadline(LyraTask *task, int64_t remaining) {
     task->deadlineWatch = watch;
     uv_update_time(&loop);
     require(uv_timer_start(&watch->timer, [](uv_timer_t *timer) {
+        GcCallbackScope gc;
         lyraTaskRequestCancel(static_cast<DeadlineWatch *>(timer->data)->task);
     }, static_cast<uint64_t>(remaining), 0) == 0, "cannot schedule deadline");
     ++task->domain->loopUsers;
@@ -749,7 +768,8 @@ const LyraException *cycleError(LyraTask *task, const char *message) {
 
 void finish(TaskLock& lock, LyraTask *task, LyraTaskState state, void *outcome) {
     require(task->state == LYRA_TASK_RUNNING, "only a running task can finish");
-#ifdef LYRA_TEST_PRECISE_ROOTS
+    gcWrite(task);
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
     lyraGcFinishFrame(task->frame);
 #endif
     if (state == LYRA_TASK_COMPLETED && task->firstChild && closesWaitCycle(task)) {
@@ -794,6 +814,7 @@ void publish(TaskLock& lock, LyraTask *task) {
     if (terminal == LYRA_TASK_COMPLETED && task->cancelRequested) terminal = LYRA_TASK_CANCELLED;
     if (primary) {
         if (terminal != LYRA_TASK_CANCELLED) terminal = LYRA_TASK_FAILED;
+        gcWrite(task);
         task->error = task->createdFile ? lyraExceptionFrame(primary, "created", task->createdFile, task->createdLine, task->createdColumn) : primary;
     }
     if (terminal != LYRA_TASK_COMPLETED) task->outcome = nullptr;
@@ -812,9 +833,10 @@ void publish(TaskLock& lock, LyraTask *task) {
     auto *domain = task->domain;
     if (auto *parent = task->owner) {
         transferLease(parent->domain, domain, false);
-        if (task->previousChild) task->previousChild->nextChild = task->nextChild;
+        gcWrite(parent);
+        if (task->previousChild) { gcWrite(task->previousChild); task->previousChild->nextChild = task->nextChild; }
         else parent->firstChild = task->nextChild;
-        if (task->nextChild) task->nextChild->previousChild = task->previousChild;
+        if (task->nextChild) { gcWrite(task->nextChild); task->nextChild->previousChild = task->previousChild; }
         else parent->lastChild = task->previousChild;
         task->owner = task->nextChild = task->previousChild = nullptr;
         if (task->state == LYRA_TASK_FAILED && task->reportToGroup) {
@@ -841,7 +863,7 @@ void requestCancel(LyraTask *task) {
         if (!isTerminal(current) && !current->cancelRequested && !current->nativeShielded &&
             !(current->wait && current->wait->winner) && !(current->native && current->native->state == LyraNativeAsync::State::Done)) {
             current->cancelRequested = true;
-#ifdef LYRA_TEST_PRECISE_ROOTS
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
             if (current->state != LYRA_TASK_RUNNING) lyraGcFinishFrame(current->frame);
 #endif
             if (current->joining && current->pendingState == LYRA_TASK_COMPLETED) current->pendingState = LYRA_TASK_CANCELLED;
@@ -865,7 +887,7 @@ void requestCancel(LyraTask *task) {
 LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target) {
     require(waiter->state == LYRA_TASK_RUNNING, "only a running task can await");
     if (waiter->cancelRequested) {
-#ifdef LYRA_TEST_PRECISE_ROOTS
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
         lyraGcFinishFrame(waiter->frame);
 #endif
         enqueue(waiter);
@@ -876,6 +898,8 @@ LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target) {
     if (target->state == LYRA_TASK_CANCELLED) return LYRA_AWAIT_CANCELLED;
     if (closesWaitCycle(waiter, target)) return LYRA_AWAIT_CYCLE;
     startChild(waiter, target, false, waiter->domain);
+    gcWrite(waiter);
+    gcWrite(target);
     if (target->owner == waiter) target->reportToGroup = false;
     waiter->nextWaiter = target->firstWaiter;
     target->firstWaiter = waiter;
@@ -894,7 +918,9 @@ struct BlockingClosure {
 
 void runClosure(void *storage) {
     auto *closure = static_cast<BlockingClosure *>(storage);
-    closure->result = closure->body(closure->environment, &closure->outcome);
+    auto *result = closure->body(closure->environment, &closure->outcome);
+    gcWrite(closure);
+    closure->result = result;
 }
 
 void blockingStep(LyraTask *self, void *storage) {
@@ -909,7 +935,9 @@ void attachNativeCleanup(LyraTask *owner, LyraTask *cleanup) {
     require(owner && cleanup->native && !cleanup->nativeShielded && cleanup->state == LYRA_TASK_COLD,
         "invalid native cleanup task");
     cleanup->nativeShielded = true;
-    owner->nativeCleanups = ::new (lyraGcAlloc(sizeof(NativeCleanup))) NativeCleanup{cleanup, owner->nativeCleanups};
+    gcWrite(owner);
+    auto *memory = lyraGcAllocTyped<NativeCleanup, offsetof(NativeCleanup, task), offsetof(NativeCleanup, next)>();
+    owner->nativeCleanups = ::new (memory) NativeCleanup{cleanup, owner->nativeCleanups};
 }
 
 void readyNative(LyraNativeAsync& operation, void *boxed) {
@@ -917,6 +945,7 @@ void readyNative(LyraNativeAsync& operation, void *boxed) {
     require(operation.state == LyraNativeAsync::State::Pending && task->state == LYRA_TASK_SUSPENDED,
         "native operation already completed");
     operation.state = LyraNativeAsync::State::Done;
+    gcWrite(task);
     task->outcome = boxed;
     auto& domain = *task->domain;
     --domain.loopUsers;
@@ -977,6 +1006,7 @@ uint8_t lyraContextEnter(const LyraContext *context) {
     auto deadline = lyraContextDeadline(context);
     auto previous = lyraContextDeadline(currentTask->context);
     if (previous >= 0 && (deadline < 0 || previous < deadline)) return false;
+    gcWrite(currentTask);
     currentTask->context = context;
     currentTask->deadline.store(deadline, std::memory_order_relaxed);
     if (deadline != previous) {
@@ -1006,7 +1036,7 @@ size_t lyraDomainRun(LyraDomain *domain) {
         refresh(executor);
     }
     currentExecutor = &executor;
-    uv_run(&executor.loop, UV_RUN_DEFAULT);
+    { GcBlocking gc; uv_run(&executor.loop, UV_RUN_DEFAULT); }
     currentExecutor = nullptr;
     TaskLock lock;
     auto steps = executor.steps;
@@ -1027,33 +1057,27 @@ void lyraDomainDestroy(LyraDomain *domain) {
         closeExecutor(*executor);
     }
     if (auto *pool = executor->pool) {
+        GcBlocking gc;
         for (size_t index = 0; index < pool->workerCount; ++index)
             require(uv_thread_join(&pool->workers[index].thread) == 0, "cannot join parallel executor");
         free(pool->workers);
         free(pool);
     }
-    uv_run(&executor->loop, UV_RUN_DEFAULT);
+    { GcBlocking gc; uv_run(&executor->loop, UV_RUN_DEFAULT); }
     require(uv_loop_close(&executor->loop) == 0, "event loop has unclosed handles");
     free(executor);
     free(domain);
 }
 
 LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame) {
-#ifdef LYRA_TEST_PRECISE_ROOTS
-    static const size_t offsets[]{
+    auto *memory = lyraGcAllocTyped<LyraTask,
         offsetof(LyraTask, frame), offsetof(LyraTask, outcome), offsetof(LyraTask, error),
         offsetof(LyraTask, nextReady), offsetof(LyraTask, firstWaiter), offsetof(LyraTask, nextWaiter),
         offsetof(LyraTask, waitingOn), offsetof(LyraTask, nextWaitSearch), offsetof(LyraTask, wait),
         offsetof(LyraTask, owner), offsetof(LyraTask, firstChild), offsetof(LyraTask, lastChild),
         offsetof(LyraTask, previousChild), offsetof(LyraTask, nextChild), offsetof(LyraTask, failures),
-        offsetof(LyraTask, cancelledCleanups), offsetof(LyraTask, context), offsetof(LyraTask, deadlineWatch),
-        offsetof(LyraTask, blocking), offsetof(LyraTask, native), offsetof(LyraTask, nativeCleanups)
-    };
-    static const LyraGcLayout layout{sizeof(LyraTask), sizeof(offsets) / sizeof(offsets[0]), offsets, "Task", LYRA_GC_LAYOUT_OBJECT, nullptr};
-    auto *memory = lyraGcAllocDescribed(&layout);
-#else
-    auto *memory = lyraGcAlloc(sizeof(LyraTask));
-#endif
+        offsetof(LyraTask, cancelledCleanups), offsetof(LyraTask, context),
+        offsetof(LyraTask, native), offsetof(LyraTask, nativeCleanups)>();
     auto *task = ::new (memory) LyraTask{};
     task->step = step;
     task->frame = frame;
@@ -1071,7 +1095,8 @@ int64_t lyraTestGcTrace(uint64_t decoy) {
 #endif
 
 LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void *data, void *rejected) {
-    auto *operation = ::new (lyraGcAlloc(sizeof(LyraNativeAsync))) LyraNativeAsync{submit, cancel, data, rejected, nullptr, LyraNativeAsync::State::Cold};
+    auto *memory = lyraGcAllocTyped<LyraNativeAsync, offsetof(LyraNativeAsync, data), offsetof(LyraNativeAsync, rejected), offsetof(LyraNativeAsync, task)>();
+    auto *operation = ::new (memory) LyraNativeAsync{submit, cancel, data, rejected, nullptr, LyraNativeAsync::State::Cold};
     auto *task = lyraTaskCreate(nativeStep, operation);
     task->native = operation;
     operation->task = task;
@@ -1104,7 +1129,7 @@ LyraChannel *lyraChannelCreate(int64_t capacity, const void *closedType, const L
         *error = lyraExceptionCreate(lyraStringFromBytes(message, sizeof(message) - 1));
         return nullptr;
     }
-    auto *channel = ::new (lyraGcAlloc(sizeof(LyraChannel))) LyraChannel{};
+    auto *channel = ::new (lyraGcAllocTyped<LyraChannel, offsetof(LyraChannel, items)>()) LyraChannel{};
     channel->capacity = static_cast<size_t>(capacity);
     channel->closedType = closedType;
     return channel;
@@ -1157,6 +1182,7 @@ LyraTask *lyraTaskSelect(size_t arms) { return makeWait(arms, true).task; }
 
 void lyraTaskSelectArm(LyraTask *select, size_t index, const LyraTask *operation) {
     auto& choice = select->wait->choices[index];
+    gcWrite(&choice);
     choice = operation->wait->choices[0];
     choice.set = select->wait;
     choice.source = operation;
@@ -1175,18 +1201,22 @@ void lyraTaskCreatedAt(LyraTask *task, const char *file, uint64_t line, uint64_t
 }
 
 LyraTask *lyraTaskBlocking(LyraBlockingBody body, void *environment) {
-    auto *closure = ::new (lyraGcAlloc(sizeof(BlockingClosure))) BlockingClosure{body, environment, nullptr, {}, false};
+    auto *memory = lyraGcAllocTyped<BlockingClosure, offsetof(BlockingClosure, environment), offsetof(BlockingClosure, result),
+        offsetof(BlockingClosure, outcome) + offsetof(LyraCallOutcome, error)>();
+    auto *closure = ::new (memory) BlockingClosure{body, environment, nullptr, {}, false};
     return lyraTaskCreate(blockingStep, closure);
 }
 
 LyraTask *lyraTaskWithLocal(const void *key, void *boxed, LyraTask *body) {
-    auto *scope = ::new (lyraGcAlloc(sizeof(LocalScope))) LocalScope{key, boxed, body, false};
+    auto *memory = lyraGcAllocTyped<LocalScope, offsetof(LocalScope, key), offsetof(LocalScope, boxed), offsetof(LocalScope, body)>();
+    auto *scope = ::new (memory) LocalScope{key, boxed, body, false};
     return lyraTaskCreate(localScopeStep, scope);
 }
 
 void lyraTaskSharedCopy(void *destination, const void *source, size_t bytes) {
     uv_once(&sharedInitialized, [] { lyraRuntime::initMutex(sharedAccess); });
     lyraRuntime::Lock lock(sharedAccess);
+    gcWrite(destination);
     memcpy(destination, source, bytes);
 }
 
@@ -1220,6 +1250,7 @@ LyraTask *lyraTaskParallel(LyraTask *parent, LyraTask *target) {
 }
 
 int lyraTaskRunRoot(LyraTask *task, const void *cycleErrorType) {
+    lyraRuntime::GcNativeRoots roots(task);
     auto *domain = lyraDomainCreate();
     domain->cycleErrorType = cycleErrorType;
     lyraTaskStart(domain, task);
@@ -1246,6 +1277,7 @@ LyraAwaitStatus lyraTaskAwaitValue(LyraTask *waiter, LyraTask *target, const Lyr
             finish(lock, waiter, LYRA_TASK_FAILED, nullptr);
             return LYRA_AWAIT_PENDING;
         }
+        gcWrite(waiter);
         waiter->error = target->error;
         requestCancel(waiter);
         finish(lock, waiter, LYRA_TASK_CANCELLED, nullptr);
@@ -1304,6 +1336,7 @@ void lyraTaskComplete(LyraTask *task, void *value) {
 
 void lyraTaskFail(LyraTask *task, const LyraException *error) {
     TaskLock lock;
+    gcWrite(task);
     task->error = error;
     finish(lock, task, LYRA_TASK_FAILED, nullptr);
 }
@@ -1343,7 +1376,10 @@ void lyraTaskFinishCancelled(LyraTask *task) { lyraTaskFinishCancelledWithFailur
 void lyraTaskFinishCancelledWithFailure(LyraTask *task, const LyraException *cleanup) {
     TaskLock lock;
     require(task->cancelRequested, "task has no cancellation request");
-    if (cleanup) task->error = task->error ? lyraExceptionAddCleanupFailure(task->error, cleanup) : cleanup;
+    if (cleanup) {
+        gcWrite(task);
+        task->error = task->error ? lyraExceptionAddCleanupFailure(task->error, cleanup) : cleanup;
+    }
     finish(lock, task, LYRA_TASK_CANCELLED, nullptr);
 }
 
