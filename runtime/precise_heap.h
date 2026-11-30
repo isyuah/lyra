@@ -10,6 +10,8 @@ namespace lyraRuntime {
 
 class PreciseHeap {
 public:
+    static constexpr size_t largeObjectBytes = 64 * 1024;
+
     enum class Collection { Young, Full };
 
     struct Finalizer {

@@ -60,7 +60,7 @@ void promotionAndInteriorWritesKeepYoungObjects() {
 
 void largeObjectsStartTenured() {
     PreciseHeap heap;
-    constexpr size_t count = 3072;
+    constexpr size_t count = PreciseHeap::largeObjectBytes / sizeof(Node);
     auto* array = static_cast<Node*>(heap.allocate(nodeLayout, count));
     auto* child = static_cast<Node*>(heap.allocate(nodeLayout));
     array[count - 1].child = child;

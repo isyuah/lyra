@@ -28,18 +28,21 @@ using Pages = std::list<std::unique_ptr<Page>>;
 
 struct Slot {
     Page* page;
-    void* address;
     const LyraGcLayout* layout{};
-    size_t size{}, count{};
     LyraGcFinalizer finalizer{};
+    uint16_t inlineCount{};
     uint8_t age{}, mark{};
     bool remembered{};
+
+    void* address() const;
+    size_t count() const;
+    size_t size() const { return std::max<size_t>(1, layout->size * count()); }
 };
 
 struct Page {
     std::byte* memory;
     size_t bytes, stride, bucket;
-    size_t occupied{}, virgin{};
+    size_t occupied{}, virgin{}, wideCount{};
     std::vector<Slot> slots;
     std::vector<size_t> recycled;
     Pages::iterator owner;
@@ -49,7 +52,7 @@ struct Page {
         : memory(static_cast<std::byte*>(::operator new(bytes, pageAlignment, std::nothrow))),
           bytes(bytes), stride(stride), bucket(bucket), slots(bytes / stride) {
         if (!memory) gc::reject("managed allocation failed", "heap");
-        for (size_t index = 0; index < slots.size(); ++index) slots[index] = {this, memory + index * stride};
+        for (auto& slot : slots) slot.page = this;
     }
 
     ~Page() { ::operator delete(memory, pageAlignment); }
@@ -57,6 +60,9 @@ struct Page {
     bool full() const { return occupied == slots.size(); }
     uintptr_t base() const { return reinterpret_cast<uintptr_t>(memory); }
 };
+
+void* Slot::address() const { return page->memory + (this - page->slots.data()) * page->stride; }
+size_t Slot::count() const { return page->large() ? page->wideCount : inlineCount; }
 
 uintptr_t pageOf(uintptr_t address) { return address & ~(static_cast<uintptr_t>(granularity) - 1); }
 
@@ -80,12 +86,12 @@ struct PreciseHeap::State {
         auto index = offset / page.stride;
         if (index >= page.slots.size()) return nullptr;
         auto& slot = page.slots[index];
-        return slot.layout && offset % page.stride < slot.size ? &slot : nullptr;
+        return slot.layout && offset % page.stride < slot.size() ? &slot : nullptr;
     }
 
     Slot& base(const void* object, const char* from) const {
         auto* slot = containing(object);
-        if (!slot || slot->address != object) gc::reject("unregistered object layout", from);
+        if (!slot || slot->address() != object) gc::reject("unregistered object layout", from);
         return *slot;
     }
 
@@ -159,11 +165,11 @@ struct PreciseHeap::State {
             gc::traceObject(object, layout, count, [&](const void* child, const char* from) { push(child, from); });
         }
 
-        void scan(const Slot& slot) { scan(slot.address, slot.layout, slot.count); }
+        void scan(const Slot& slot) { scan(slot.address(), slot.layout, slot.count()); }
 
         void roots(std::span<const void* const> roots) {
             for (auto* root : roots) push(root, "heap root");
-            for (auto* slot : heap.finalizing) push(slot->address, "pending finalizer");
+            for (auto* slot : heap.finalizing) push(slot->address(), "pending finalizer");
             for (const auto& [object, layout] : heap.statics) scan(object, layout, 1);
         }
 
@@ -185,7 +191,7 @@ struct PreciseHeap::State {
     void pruneRemembered() {
         std::erase_if(remembered, [&](Slot* slot) {
             bool stillYoung = false;
-            if (slot->layout) gc::traceObject(slot->address, slot->layout, slot->count, [&](const void* address, const char* from) {
+            if (slot->layout) gc::traceObject(slot->address(), slot->layout, slot->count(), [&](const void* address, const char* from) {
                 if (address && !statics.contains(address)) stillYoung |= base(address, from).age != old;
             });
             slot->remembered = stillYoung;
@@ -204,18 +210,19 @@ void* PreciseHeap::allocate(const LyraGcLayout& layout, size_t count) {
     auto size = std::max<size_t>(1, layout.size * count);
     auto& slot = state->reserve(size);
     slot.layout = &layout;
-    slot.size = size;
-    slot.count = count;
+    if (slot.page->large()) slot.page->wideCount = count;
+    else slot.inlineCount = layout.size ? static_cast<uint16_t>(count) : 0;
     slot.finalizer = nullptr;
     slot.mark = 0;
-    slot.age = slot.page->large() ? old : 0;
+    slot.age = size >= largeObjectBytes ? old : 0;
     slot.remembered = false;
-    std::memset(slot.address, 0, size);
+    auto* object = slot.address();
+    std::memset(object, 0, size);
     if (slot.age == old) {
         state->tenured.push_back(&slot);
         state->remember(slot);
     } else state->young.push_back(&slot);
-    return slot.address;
+    return object;
 }
 
 void* PreciseHeap::allocateAtomic(size_t bytes) {
@@ -260,10 +267,10 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
     Cycle cycle;
     auto queue = [&](const std::vector<Slot*>& candidates) {
         for (auto* slot : candidates) if (!(slot->mark & liveBit) && slot->finalizer) {
-            cycle.finalizers.push_back({slot->address, slot->finalizer});
+            cycle.finalizers.push_back({slot->address(), slot->finalizer});
             state->finalizing.insert(slot);
             slot->finalizer = nullptr;
-            mark.push(slot->address, "new finalizer");
+            mark.push(slot->address(), "new finalizer");
         }
     };
     if (!onlyYoung) queue(state->tenured);
@@ -275,13 +282,13 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
     auto sweep = [&](std::vector<Slot*>& candidates) {
         std::erase_if(candidates, [&](Slot* slot) {
             if (!(slot->mark & liveBit)) {
-                cycle.reclaimedBytes += slot->size;
+                cycle.reclaimedBytes += slot->size();
                 state->release(*slot, empty);
                 return true;
             }
             slot->mark = 0;
             if (onlyYoung && ++slot->age == old) {
-                cycle.promotedBytes += slot->size;
+                cycle.promotedBytes += slot->size();
                 state->tenured.push_back(slot);
                 state->remember(*slot);
                 return true;

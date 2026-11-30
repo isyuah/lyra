@@ -37,7 +37,7 @@ cmake --build build/precise-gc
 ctest --test-dir build/precise-gc --output-on-failure
 ```
 
-Windows 用 `windows-dev` preset。小对象在同尺寸页中分配，存活两次小回收后原地晋升；超过 8 KiB 的对象直接进老代。小回收从显式根和写屏障记录的老对象标记年轻对象，`gcCollect()` 扫描整堆。终结器的对象及引用图在任务恢复后仍保活，终结器在停顿外执行，结束后解除保活。
+Windows 用 `windows-dev` preset。小对象在同尺寸页中分配，存活两次小回收后原地晋升；达到 64 KiB 的对象直接进老代。小回收从显式根和写屏障记录的老对象标记年轻对象，`gcCollect()` 扫描整堆。终结器的对象及引用图在任务恢复后仍保活，终结器在停顿外执行，结束后解除保活。
 
 - 编译器只在显式安全点请求回收；原生分配可在短临界区内使用，不会在分配中停车。原生代码修改托管引用时先用 `gcWrite` 记录目标地址，包括对象内部的字段与写入引用的批量复制。
 - 原生代码跨阻塞调用保活的托管值用 `GcNativeRoots` 登记。`GcBlocking` 只包围不访问托管图的等待或对已保活缓冲区的借用；需要重新访问托管对象的 libuv 或 C 回调用 `GcCallbackScope` 进入。长寿命的原生队列用 `lyraGcRootCreate` 持有托管基址，不能把原生地址或托管对象内部地址登记为根。

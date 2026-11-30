@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <uv.h>
 
 struct LyraGcRoot { void* value; };
@@ -25,6 +26,9 @@ bool enabled(const char* setting) {
 
 struct Mutator {
     LyraGcStackFrame* roots{};
+    std::array<std::pair<const void*, const LyraGcLayout*>, 128> recentStatics{};
+    const void* lastYoung{};
+    size_t lastYoungBytes{};
     bool enrolled{}, active{};
     ~Mutator();
 };
@@ -43,7 +47,7 @@ struct World {
     std::unordered_set<LyraGcRoot*> roots;
     std::atomic<bool> requested{}, due{};
     size_t pendingBytes{}, sinceFull{};
-    size_t nurseryBudget = 4 * 1024 * 1024;
+    size_t nurseryBudget = 1024 * 1024;
     size_t majorBudget = 16 * 1024 * 1024;
     const bool stress = enabled("LYRA_GC_STRESS");
     const bool verify = enabled("LYRA_GC_VERIFY_YOUNG");
@@ -97,6 +101,7 @@ void report() {
 }
 
 void deactivate(World& state) {
+    thread.lastYoungBytes = 0;
     thread.active = false;
     if (state.requested.load(std::memory_order_relaxed)) state.changed.notify_all();
 }
@@ -120,6 +125,7 @@ void requireActive(World& state, std::unique_lock<std::mutex>& lock) {
 void detach(World& state, Mutator& mutator) {
     if (mutator.roots) reject("unbalanced root frame", "thread exit");
     std::erase(state.mutators, &mutator);
+    mutator.lastYoungBytes = 0;
     mutator.active = mutator.enrolled = false;
     state.changed.notify_all();
 }
@@ -182,6 +188,14 @@ void collect(bool forceFull) {
     }
 }
 
+void noteAllocation(World& state, const void* object, size_t bytes) {
+    state.account(bytes);
+    if (bytes < PreciseHeap::largeObjectBytes) {
+        thread.lastYoung = object;
+        thread.lastYoungBytes = bytes;
+    }
+}
+
 }
 
 void* lyraGcAllocArray(const LyraGcLayout* layout, size_t count) {
@@ -189,7 +203,7 @@ void* lyraGcAllocArray(const LyraGcLayout* layout, size_t count) {
     std::unique_lock lock(state.mutex);
     requireActive(state, lock);
     auto* object = state.heap.allocate(*layout, count);
-    state.account(std::max<size_t>(1, layout->size * count));
+    noteAllocation(state, object, std::max<size_t>(1, layout->size * count));
     return object;
 }
 
@@ -200,14 +214,18 @@ void* lyraGcAllocAtomic(size_t bytes) {
     std::unique_lock lock(state.mutex);
     requireActive(state, lock);
     auto* object = state.heap.allocateAtomic(bytes);
-    state.account(std::max<size_t>(1, bytes));
+    noteAllocation(state, object, std::max<size_t>(1, bytes));
     return object;
 }
 
 void lyraGcDescribeStatic(const void* object, const LyraGcLayout* layout) {
+    auto index = (reinterpret_cast<uintptr_t>(object) >> 3) % thread.recentStatics.size();
+    auto entry = std::pair{object, layout};
+    if (thread.recentStatics[index] == entry) return;
     auto& state = world();
     std::lock_guard lock(state.mutex);
     state.heap.describeStatic(object, *layout);
+    thread.recentStatics[index] = entry;
 }
 
 void lyraGcImmortal(const void* value) {
@@ -290,6 +308,7 @@ void lyraGcRootDrop(LyraGcRoot* root) {
 }
 
 void lyraGcWriteBarrier(const void* address) {
+    if (reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(thread.lastYoung) < thread.lastYoungBytes) return;
     auto& state = world();
     if (!state.generations) return;
     std::lock_guard lock(state.mutex);
