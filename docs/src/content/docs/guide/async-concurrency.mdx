@@ -57,7 +57,7 @@ before blocking
 42
 ```
 
-`blocking { ... }` 返回一个 Task，把同步工作交给有界线程池；`await` 等待它完成。文件读写、SQLite 调用这类同步 API 应该放进 `blocking`，不要直接占住当前执行域。
+`blocking { ... }` 返回一个 Task，把同步工作交给有界线程池；`await` 等待它完成。同步文件读写或同步数据库驱动调用应放进 `blocking`，让当前执行域继续调度其他任务。
 
 ## 执行域、任务组与并行
 
@@ -227,7 +227,7 @@ async fn main(): Result<Unit,String> {
 - 调用 `async fn` 不会执行函数体；忘记 `await` 或 `spawn` 会得到“丢弃 Task”的警告。
 - 重复 `await` 不会重新运行任务；它复用第一次的结果。
 - `spawn` 是同一串行域，不是并行。需要跨域并行时写 `parallel` 或 `parallelFor`。
-- 在异步代码里直接做同步文件或 SQLite 操作会占住执行域；放进 `blocking`。
+- 在异步代码里直接调用同步文件或数据库 API 会占住执行域；放进 `blocking`。
 - `for await` 退出不会关闭通道；关闭责任在发送方或明确的所有者。
 - 取消不是强停；同步 C 调用不会被强行打断，必须让它安全收尾。
 

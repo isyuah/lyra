@@ -102,6 +102,32 @@ reader
 
 实现类型用 `type Item = ...` 提供关联类型，泛型代码用 `T.Item` 引用它。约束也可以写 `T: Reader<Item=String>`，把关联类型固定成 `String`；如果 trait 有多个关联类型，`dyn` 值必须全部绑定，例如 `dyn Reader<Index=Int, Item=String>`。
 
+## 运算符重载与全序
+
+值类型可以用 `fn operator +` 等声明实现运算符。下面的 `Addable` 用运算符签名约束泛型函数的操作数类型。
+
+```lyra
+trait Addable { fn operator +(rhs: Self): Self }
+
+struct Steps(val count: Int) {
+    fn operator +(rhs: Self): Self { Steps(count + rhs.count) }
+}
+
+fn twice<T: Addable>(value: T): T { value + value }
+
+fn main(): Unit {
+    print(twice(Steps(3)).count)
+    print(Steps(1) < Steps(2))
+}
+```
+
+```output
+6
+true
+```
+
+`Steps` 的字段 `Int` 满足 `Ord`，因此 `Steps` 按字段顺序自动获得全序。`<`、`<=`、`>`、`>=` 使用 `Ord`，`==` 和 `!=` 沿用 `Eq`。索引读写、区间和可调用值也可以定义运算符。[运算符声明与全序规则](https://github.com/isyuah/lyra/blob/main/rfc/operator-overloading.md)
+
 ## dyn：显式接口值
 
 泛型是静态分派；`dyn Trait` 是运行时接口值，适合把不同具体类型放进同一个列表。转换必须显式写 `as dyn`。

@@ -219,7 +219,7 @@ fn copyFile(source: String, destination: String): Result<Unit, IoError> {
 }
 ```
 
-I/O 是同步的。异步服务里需要读文件或访问 SQLite 时，把整段同步工作放进 `await blocking { ... }`，不要把阻塞调用直接放在执行域里。
+异步服务调用同步文件接口或同步数据库驱动时，把整段同步工作放进 `await blocking { ... }`。使用 `std.io` 的异步流接口时，可以直接 `await` 对应操作。
 
 ## 常见坑
 

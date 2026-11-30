@@ -11,19 +11,30 @@ description: 用 lyra new 建立项目，跑通 check、run 和 test。
 
 ```bash
 # Linux x86-64
-tar -xzf lyra-0.1.0-alpha.1-ubuntu22.04-x86_64.tar.gz
-export PATH="$PWD/lyra-0.1.0-alpha.1-ubuntu22.04-x86_64/bin:$PATH"
+tar -xzf lyra-0.1.0-alpha.2-ubuntu22.04-x86_64.tar.gz
+export PATH="$PWD/lyra-0.1.0-alpha.2-ubuntu22.04-x86_64/bin:$PATH"
 lyra --version
 ```
 
 ```powershell
 # Windows x64（普通 PowerShell 即可）
-Expand-Archive lyra-0.1.0-alpha.1-windows-x64.zip -DestinationPath .
-$lyra = Resolve-Path 'lyra-0.1.0-alpha.1-windows-x64/bin/lyra.exe'
+Expand-Archive lyra-0.1.0-alpha.2-windows-x64.zip -DestinationPath .
+$lyra = Resolve-Path 'lyra-0.1.0-alpha.2-windows-x64/bin/lyra.exe'
 & $lyra --version
 ```
 
 后文统一写 `lyra`；如果你没有把 SDK 的 `bin` 加入 `PATH`，换成实际的可执行文件路径即可。
+
+## 更新已安装的 SDK
+
+从 `0.1.0-alpha.1` 升级时，先用安装脚本更新一次。新版可用 `lyra self-update` 查看并安装后续更新。[Windows 和 Linux 安装脚本](https://github.com/isyuah/lyra#安装或更新-sdk)
+
+```bash
+lyra self-update --check
+lyra self-update
+```
+
+预发布 SDK 默认接收后续预发布版。稳定 SDK 可加 `--prerelease` 查看或安装预发布版。Windows 会在当前 CLI 退出后应用更新，进度和结果写入命令给出的日志。升级前先关闭仍在使用该 SDK 的语言服务。
 
 ## 创建项目
 

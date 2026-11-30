@@ -46,8 +46,8 @@ sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 **Windows x64：** 解压 Lyra SDK 即可，在普通 PowerShell 中运行。无需安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable，也不需要 Developer PowerShell：
 
 ```powershell
-Expand-Archive lyra-0.1.0-alpha.1-windows-x64.zip -DestinationPath .
-$lyra = Resolve-Path 'lyra-0.1.0-alpha.1-windows-x64/bin/lyra.exe'
+Expand-Archive lyra-0.1.0-alpha.2-windows-x64.zip -DestinationPath .
+$lyra = Resolve-Path 'lyra-0.1.0-alpha.2-windows-x64/bin/lyra.exe'
 & $lyra new hello
 & $lyra lock hello --offline
 & $lyra test hello --locked --offline
@@ -57,8 +57,8 @@ $lyra = Resolve-Path 'lyra-0.1.0-alpha.1-windows-x64/bin/lyra.exe'
 **Ubuntu 22.04 x86-64：** 解压 Lyra SDK 即可，无需另装 LLVM、Clang 或链接器。发布包以 Ubuntu 22.04 的 glibc 为基线；`bin/lyra` 启动器会为编译器设置 SDK 内 LLVM 库的搜索路径：
 
 ```sh
-tar -xzf lyra-0.1.0-alpha.1-ubuntu22.04-x86_64.tar.gz
-export PATH="$PWD/lyra-0.1.0-alpha.1-ubuntu22.04-x86_64/bin:$PATH"
+tar -xzf lyra-0.1.0-alpha.2-ubuntu22.04-x86_64.tar.gz
+export PATH="$PWD/lyra-0.1.0-alpha.2-ubuntu22.04-x86_64/bin:$PATH"
 lyra new hello
 lyra lock hello --offline
 lyra test hello --locked --offline
@@ -101,6 +101,8 @@ examples/compiler-smoke/pass/build/release/app
 
 维护者可用 `python tools/package_sdk.py build/windows-release` 或 `python3 tools/package_sdk.py build/release` 打包已构建的 SDK。脚本安装到新的临时前缀，校验文件清单，在 `build/dist/` 生成带目标和 Git 版本的制品，并附文件 SHA-256 清单；同名制品已存在时不会覆盖。Linux 的 Ubuntu 22.04 发行包应在 Ubuntu 22.04 环境构建。
 
+预编译 SDK 默认使用 BDWGC。从源码构建时可启用 `-DLYRA_PRECISE_GC=ON`，选择实验性的非移动精确分代 GC。配置和验证命令见[运行时文档](runtime/managed-tasks.md#非移动精确分代-gc实验性)。
+
 ### 试跑一个完整项目
 
 从仓库根目录执行。下面先原生编译并运行库的 Lyra 测试，再运行依赖它的 CLI；不需要启动包中心。
@@ -115,11 +117,11 @@ printf '%s\n' '{"station":"东区","delta":7}' '{"station":"西区","delta":-2}'
 
 ## 发布 SDK
 
-在 `main` 提交 `VERSION` 后，推送同名的 `v` 前缀 tag。例如当前版本是 `0.1.0-alpha.1`：
+在 `main` 提交 `VERSION` 后，推送同名的 `v` 前缀 tag。例如当前版本是 `0.1.0-alpha.2`：
 
 ```sh
-git tag -a v0.1.0-alpha.1 -m "Lyra 0.1.0-alpha.1"
-git push origin v0.1.0-alpha.1
+git tag -a v0.1.0-alpha.2 -m "Lyra 0.1.0-alpha.2"
+git push origin v0.1.0-alpha.2
 ```
 
 GitHub Actions 校验 tag 和该提交的 `VERSION` 一致，在 Windows x64 与 Ubuntu 22.04 x86-64 分别验收 Debug、Release 和可搬迁 SDK，并测试两端的安装与覆盖升级；全部通过后才将安装脚本、Windows ZIP、Ubuntu TAR.GZ 和 `SHA256SUMS` 发到同一 GitHub Release。带预发布后缀的版本标记为 Pre-release。分支和 PR 只跑验收；在 Actions 手动选择 `package_sdk` 可验证出包并下载临时制品，不会发布。

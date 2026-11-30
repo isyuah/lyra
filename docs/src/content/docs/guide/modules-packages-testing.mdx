@@ -101,12 +101,25 @@ lyra lock demo/app
 
 `lyra lock` 读取清单和注册中心元数据，在 workspace 根生成 `lyra.lock`，记录整张依赖图、来源、确切版本和内容摘要。准备离线构建时，先运行 `lyra fetch demo/app --locked` 下载并校验制品。将锁文件提交到版本控制。
 
+从 `0.1.0-alpha.1` 迁移时，把 workspace 和各成员的 `lyra.json5` 转成 `lyra.json`。字段名和字符串使用双引号，移除注释和尾逗号。将旧 `lyra.lock` 移出 workspace 后，用 `lyra lock` 生成 v2 锁文件并核对依赖解析结果。
+
 `--locked` 要求锁与清单一致。`--offline` 使用本地路径和缓存，包括最后获取的撤回和封禁状态。两者可以一起用。
 
 ```bash
 lyra run demo/app --release --locked --offline
 lyra test demo/app --locked --offline
 ```
+
+## 使用注册中心
+
+Lyra 的包管理器支持 Pumpkin 注册中心 v1 协议。把示例地址换成项目使用的注册中心，即可保存默认中心并搜索包。
+
+```bash
+lyra config set registry https://registry.example
+lyra search config --sort recent --limit 20
+```
+
+搜索支持按关键词、许可证和发布者筛选。清单的 `registry` 字段记录依赖来源，`lyra lock` 固定解析结果。发布源码包时，先用 `lyra login` 登录，再运行 `lyra publish demo/config`。发布前应把本地 `path` 依赖换成注册中心来源。[完整包管理命令和发布元数据](https://github.com/isyuah/lyra/blob/main/compiler/packages.md)
 
 ## 测试
 
