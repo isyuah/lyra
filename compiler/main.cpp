@@ -31,6 +31,7 @@ import lyra.modules;
 import lyra.native_packages;
 import lyra.packages;
 import lyra.platform;
+import lyra.self_update;
 
 namespace fs = std::filesystem;
 namespace json = llvm::json;
@@ -38,6 +39,7 @@ using namespace lyra;
 
 namespace {
 constexpr auto usage = "lyra --help | --version\n"
+                       "lyra self-update [--check] [--prerelease]\n"
                        "lyra lsp --stdio\n"
                        "lyra fmt [--check] <文件.ly>...\n"
                        "lyra doc (<包目录> [--locked] [--offline] | --stdlib) [-o <文件>] [--diagnostics=json]\n"
@@ -311,7 +313,10 @@ int run(std::vector<std::string_view> args) {
             return importC(args, json);
         }
         int code;
-        if (args[0] == "fmt") {
+        if (args[0] == "self-update") {
+            if (forwards) throw Diagnostic{"LYC0001", usage};
+            code = selfUpdate(std::span(args).subspan(1), LYRA_TOOLCHAIN_VERSION);
+        } else if (args[0] == "fmt") {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = format(args);
         } else if (args[0] == "doc") {

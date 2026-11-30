@@ -10,6 +10,8 @@ Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检�
 
 Windows x64 和 Linux x86-64 都可以用安装脚本获取最新发布版。脚本先校验 `SHA256SUMS`，再校验 SDK 内部文件清单；升级前先暂存旧版本，安装失败时恢复。若旧目录含有用户文件或修改过的 SDK 文件，会保留旧目录备份。无需管理员权限。
 
+已安装带自更新功能的 SDK 后，可运行 `lyra self-update --check` 查看可用更新，或运行 `lyra self-update` 更新当前 SDK。稳定版默认接收稳定更新，可用 `--prerelease` 选入预发布版。预发布 SDK 默认也接收预发布更新。Windows 会等当前 CLI 退出后应用更新，结果写入命令打印的日志。更新时请先关闭仍在使用该 SDK 的语言服务。
+
 **Windows x64：** 在 PowerShell 中下载并运行：
 
 ```powershell
