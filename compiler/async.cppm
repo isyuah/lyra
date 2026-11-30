@@ -321,7 +321,8 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     }
     auto* captured = gcAllocateFrame(builder, frameType, frameStates, cleanupShape);
     for (auto& parameter : factory.args()) builder.CreateStore(&parameter, builder.CreateStructGEP(frameType, captured, 1 + parameter.getArgNo()));
-    auto* cold = builder.CreateCall(runtime(builder, "lyraTaskCreate", pointer, {pointer, pointer}), {step, captured});
+    auto* cold = builder.CreateCall(runtime(builder, preciseRootsEnabled ? "lyraTaskCreateDescribed" : "lyraTaskCreate", pointer,
+        {pointer, pointer}), {step, captured});
     if (cleanups) builder.CreateCall(runtime(builder, "lyraTaskSetCleanupOffset", noResult, {pointer, builder.getInt64Ty()}), {cold, builder.getInt64(cleanupOffset)});
     builder.CreateRet(cold);
     if constexpr (preciseCollectorEnabled) {

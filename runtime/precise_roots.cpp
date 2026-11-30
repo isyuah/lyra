@@ -58,16 +58,6 @@ void lyraGcPopRoots(LyraGcStackFrame *frame) {
     stackRoots = frame->previous;
 }
 
-void lyraGcFinishFrame(void *frame) {
-    if (!frame) return;
-    auto& registry = layouts();
-    std::lock_guard lock(registry.mutex);
-    auto found = registry.byAddress.find(frame);
-    if (found == registry.byAddress.end() || found->second.layout->kind != LYRA_GC_LAYOUT_FRAME) return;
-    uint32_t pc = LYRA_GC_FRAME_CLEANUP;
-    std::memcpy(frame, &pc, sizeof(pc));
-}
-
 uint64_t lyraTestGcDecoy() {
     static const LyraGcLayout layout{sizeof(uint64_t), 0, nullptr, "decoy", LYRA_GC_LAYOUT_OBJECT, nullptr};
     static auto *const decoy = lyraGcRootCreate(lyraGcAllocDescribed(&layout));

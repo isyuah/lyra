@@ -116,6 +116,9 @@ struct LyraTask {
     LyraNativeAsync *native;
     NativeCleanup *nativeCleanups;
     bool joining, resumeAfterChildren, nativeShielded;
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
+    bool describedFrame;
+#endif
 };
 
 struct DeadlineWatch { uv_timer_t timer; LyraTask *task; LyraDomain *domain; };
@@ -176,6 +179,15 @@ void require(bool condition, const char *error) {
         abort();
     }
 }
+
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
+void finishDescribedFrame(LyraTask *task) {
+    if (!task->describedFrame) return;
+    gcWrite(task->frame);
+    auto pc = uint32_t{LYRA_GC_FRAME_CLEANUP};
+    memcpy(task->frame, &pc, sizeof(pc));
+}
+#endif
 
 class TaskLock {
 public:
@@ -377,7 +389,7 @@ void dispatch(uv_idle_t *idle) {
         if (!executor.worker) ++executor.steps;
         if (task->cancelRequested && task->firstChild) {
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
-            lyraGcFinishFrame(task->frame);
+            finishDescribedFrame(task);
 #endif
             task->state = LYRA_TASK_SUSPENDED;
             task->resumeAfterChildren = true;
@@ -686,7 +698,7 @@ void startChild(LyraTask *owner, LyraTask *child, bool reportToGroup, LyraDomain
     if (!child->nativeShielded && (owner->cancelRequested || owner->failures)) {
         child->cancelRequested = true;
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
-        lyraGcFinishFrame(child->frame);
+        finishDescribedFrame(child);
 #endif
     }
     transferLease(owner->domain, domain, true);
@@ -770,7 +782,7 @@ void finish(TaskLock& lock, LyraTask *task, LyraTaskState state, void *outcome) 
     require(task->state == LYRA_TASK_RUNNING, "only a running task can finish");
     gcWrite(task);
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
-    lyraGcFinishFrame(task->frame);
+    finishDescribedFrame(task);
 #endif
     if (state == LYRA_TASK_COMPLETED && task->firstChild && closesWaitCycle(task)) {
         task->error = cycleError(task, "joining child tasks would create a task wait cycle");
@@ -864,7 +876,7 @@ void requestCancel(LyraTask *task) {
             !(current->wait && current->wait->winner) && !(current->native && current->native->state == LyraNativeAsync::State::Done)) {
             current->cancelRequested = true;
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
-            if (current->state != LYRA_TASK_RUNNING) lyraGcFinishFrame(current->frame);
+            if (current->state != LYRA_TASK_RUNNING) finishDescribedFrame(current);
 #endif
             if (current->joining && current->pendingState == LYRA_TASK_COMPLETED) current->pendingState = LYRA_TASK_CANCELLED;
             if (current->blocking) uv_cancel(reinterpret_cast<uv_req_t *>(&current->blocking->request));
@@ -888,7 +900,7 @@ LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target) {
     require(waiter->state == LYRA_TASK_RUNNING, "only a running task can await");
     if (waiter->cancelRequested) {
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
-        lyraGcFinishFrame(waiter->frame);
+        finishDescribedFrame(waiter);
 #endif
         enqueue(waiter);
         return LYRA_AWAIT_PENDING;
@@ -1084,6 +1096,14 @@ LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame) {
     task->state = LYRA_TASK_COLD;
     return task;
 }
+
+#if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
+extern "C" LyraTask *lyraTaskCreateDescribed(LyraTaskStep step, void *frame) {
+    auto *task = lyraTaskCreate(step, frame);
+    task->describedFrame = true;
+    return task;
+}
+#endif
 
 #ifdef LYRA_TEST_PRECISE_ROOTS
 int64_t lyraTestGcTrace(uint64_t decoy) {

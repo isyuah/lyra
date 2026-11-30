@@ -8,38 +8,104 @@
 #include <cinttypes>
 #include <mutex>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <uv.h>
 
-struct LyraGcRoot { void* value; };
+struct LyraGcRoot {
+    void* value;
+    LyraGcRoot* previous{};
+    LyraGcRoot* next{};
+};
 
 namespace {
 
 using lyraRuntime::PreciseHeap;
 using namespace lyraRuntime::gc;
 
-constexpr size_t nurseryMin = 1024 * 1024;
-constexpr size_t nurseryMax = 4 * nurseryMin;
+constexpr size_t mebibyte = 1024 * 1024;
+constexpr size_t allocationBatchBytes = 4 * 1024;
+constexpr size_t stressBudgetBytes = 4096, stressBatchBytes = stressBudgetBytes / 8;
 
 bool enabled(const char* setting) {
     auto* value = std::getenv(setting);
     return value && std::string_view(value) == "1";
 }
 
+size_t processHeapTarget() {
+    auto memory = uv_get_total_memory();
+    auto constrained = uv_get_constrained_memory();
+    if (constrained && constrained != UINT64_MAX) memory = memory ? std::min(memory, constrained) : constrained;
+    return memory ? std::max<size_t>(8 * mebibyte, memory / 2) : SIZE_MAX;
+}
+
+struct Pacer {
+    static constexpr size_t nurseryMin = mebibyte, nurseryMax = 16 * mebibyte;
+    static constexpr size_t initialHeapTarget = 64 * mebibyte;
+    static constexpr size_t minimumOldGrowth = 8 * mebibyte;
+    static constexpr uint64_t youngInterval = 40'000'000, pauseTarget = 4'000'000;
+
+    const size_t processTarget = processHeapTarget();
+    size_t nurseryBudget = nurseryMin, oldGrowthBudget = minimumOldGrowth;
+    size_t heapTarget = std::min(initialHeapTarget, processTarget);
+    size_t spentYoung{}, spentOld{}, oldGrowth{};
+    uint64_t lastResume = uv_hrtime();
+    double allocationRate{};
+
+    void charge(size_t bytes, bool tenured) {
+        if (tenured) {
+            spentOld += bytes;
+            oldGrowth += bytes;
+        } else spentYoung += bytes;
+    }
+
+    bool majorDue(size_t heapBytes) const { return oldGrowth >= oldGrowthBudget || heapBytes >= heapTarget; }
+
+    bool due(size_t heapBytes, bool stress) const {
+        return majorDue(heapBytes) || (stress ? spentYoung + spentOld >= stressBudgetBytes : spentYoung >= nurseryBudget);
+    }
+
+    void finish(const PreciseHeap::Cycle& cycle, bool full, size_t heapBytes, uint64_t start, uint64_t end) {
+        if (full) {
+            oldGrowth = 0;
+            oldGrowthBudget = std::max(minimumOldGrowth, cycle.oldLiveCharge / 2);
+            auto growth = std::max(initialHeapTarget / 4, heapBytes / 2);
+            heapTarget = std::min(processTarget, std::max(initialHeapTarget, heapBytes + growth));
+            heapTarget = std::max(heapTarget, heapBytes + 2 * mebibyte);
+        } else oldGrowth += cycle.promotedCharge;
+
+        auto rate = static_cast<double>(spentYoung) / std::max<uint64_t>(1, start - lastResume);
+        allocationRate = allocationRate ? allocationRate * 0.6 + rate * 0.4 : rate;
+        auto headroom = heapBytes < heapTarget ? (heapTarget - heapBytes) / 2 : 0;
+        auto limit = std::clamp(headroom, nurseryMin, nurseryMax);
+        auto desired = std::clamp(allocationRate * youngInterval, static_cast<double>(nurseryMin), static_cast<double>(limit));
+        if (!full && end - start > pauseTarget && spentYoung) {
+            auto survivors = static_cast<double>(cycle.youngSurvivorCharge);
+            auto pauseBound = (spentYoung + survivors) * pauseTarget / (end - start) - survivors;
+            desired = std::min(desired, std::max(static_cast<double>(nurseryMin), pauseBound));
+        }
+        nurseryBudget = std::min(static_cast<size_t>(desired), nurseryBudget + nurseryBudget / 2);
+        spentYoung = spentOld = 0;
+        lastResume = end;
+    }
+};
+
 struct Mutator {
     LyraGcStackFrame* roots{};
+    PreciseHeap::Cache cache;
     std::array<std::pair<const void*, const LyraGcLayout*>, 128> recentStatics{};
     std::array<const void*, 128> dirty{};
     size_t dirtyCount{};
     const void* lastYoung{};
     size_t lastYoungBytes{};
-    bool enrolled{}, active{};
+    std::atomic<uint64_t> allocated{}, allocations{};
+    std::atomic<bool> active{};
+    bool enrolled{}, profiling{}, generations = true;
     ~Mutator();
 };
 
 struct Profile {
     uint64_t allocated{}, reclaimed{}, promoted{}, minor{}, major{}, totalPause{}, maxPause{};
+    uint64_t allocations{}, slowAllocations{}, rendezvousNs{}, prepareNs{}, youngHeapNs{}, fullHeapNs{};
     size_t pauses{};
     std::array<uint64_t, 4096> samples{};
 };
@@ -49,11 +115,11 @@ struct World {
     std::mutex mutex;
     std::condition_variable changed;
     std::vector<Mutator*> mutators;
-    std::unordered_set<LyraGcRoot*> roots;
+    std::mutex rootsMutex;
+    LyraGcRoot* roots{};
+    std::vector<const void*> stackRoots;
     std::atomic<bool> requested{}, due{};
-    size_t pendingBytes{}, sinceFull{};
-    size_t nurseryBudget = nurseryMin;
-    size_t majorBudget = 16 * 1024 * 1024;
+    Pacer pacer;
     const bool stress = enabled("LYRA_GC_STRESS");
     const bool verify = enabled("LYRA_GC_VERIFY_YOUNG");
     const bool generations = verify || !enabled("LYRA_GC_FULL_ONLY");
@@ -61,14 +127,7 @@ struct World {
     Profile profile;
 
     bool stopped() const {
-        return std::ranges::none_of(mutators, &Mutator::active);
-    }
-
-    void account(size_t bytes) {
-        if (profileEnabled) profile.allocated += bytes;
-        pendingBytes += bytes;
-        sinceFull += bytes;
-        if (pendingBytes >= (stress ? 4096 : nurseryBudget)) due.store(true, std::memory_order_relaxed);
+        return std::ranges::none_of(mutators, [](const Mutator* mutator) { return mutator->active.load(); });
     }
 };
 
@@ -89,6 +148,12 @@ void report() {
     auto& state = world();
     std::lock_guard lock(state.mutex);
     auto& profile = state.profile;
+    auto allocated = profile.allocated;
+    auto allocations = profile.allocations;
+    for (auto* mutator : state.mutators) {
+        allocated += mutator->allocated.load(std::memory_order_relaxed);
+        allocations += mutator->allocations.load(std::memory_order_relaxed);
+    }
     auto count = std::min(profile.pauses, profile.samples.size());
     std::sort(profile.samples.begin(), profile.samples.begin() + count);
     auto percentile = [&](size_t rank) { return count ? profile.samples[(count * rank + 99) / 100 - 1] : 0; };
@@ -99,10 +164,16 @@ void report() {
         ",\"collections\":%zu,\"minorCollections\":%" PRIu64 ",\"majorCollections\":%" PRIu64
         ",\"promotedBytes\":%" PRIu64 ",\"reclaimedBytes\":%" PRIu64 ",\"peakRssBytes\":%s"
         ",\"pauseNs\":{\"count\":%zu,\"samples\":%zu,\"total\":%" PRIu64 ",\"max\":%" PRIu64
-        ",\"p50\":%" PRIu64 ",\"p95\":%" PRIu64 ",\"p99\":%" PRIu64 "}}\n",
-        profile.allocated, state.heap.reservedBytes(), state.heap.reservedBytes() - (profile.allocated - profile.reclaimed),
+        ",\"p50\":%" PRIu64 ",\"p95\":%" PRIu64 ",\"p99\":%" PRIu64 "}"
+        ",\"allocation\":{\"count\":%" PRIu64 ",\"cached\":%" PRIu64 ",\"slow\":%" PRIu64 "}"
+        ",\"pausePhaseNs\":{\"rendezvous\":%" PRIu64 ",\"prepare\":%" PRIu64 ",\"youngHeap\":%" PRIu64 ",\"fullHeap\":%" PRIu64 "}"
+        ",\"pacing\":{\"nurseryBudgetBytes\":%zu,\"oldGrowthBudgetBytes\":%zu,\"spanBytes\":%zu,\"heapTargetBytes\":%zu}}\n",
+        allocated, state.heap.reservedBytes(), state.heap.reservedBytes() - (allocated - profile.reclaimed),
         profile.pauses, profile.minor, profile.major, profile.promoted, profile.reclaimed, peakRss,
-        profile.pauses, count, profile.totalPause, profile.maxPause, percentile(50), percentile(95), percentile(99));
+        profile.pauses, count, profile.totalPause, profile.maxPause, percentile(50), percentile(95), percentile(99),
+        allocations, allocations - profile.slowAllocations, profile.slowAllocations, profile.rendezvousNs,
+        profile.prepareNs, profile.youngHeapNs, profile.fullHeapNs, state.pacer.nurseryBudget, state.pacer.oldGrowthBudget,
+        state.heap.spanBytes(), state.pacer.heapTarget);
 }
 
 void flushWrites(World& state, Mutator& mutator) {
@@ -110,35 +181,58 @@ void flushWrites(World& state, Mutator& mutator) {
     mutator.dirtyCount = 0;
 }
 
-void deactivate(World& state) {
-    flushWrites(state, thread);
+void park() {
     thread.lastYoungBytes = 0;
-    thread.active = false;
-    if (state.requested.load(std::memory_order_relaxed)) state.changed.notify_all();
+    thread.active.store(false);
 }
 
 void activate(World& state, std::unique_lock<std::mutex>& lock) {
     state.changed.wait(lock, [&] { return !state.requested.load(std::memory_order_relaxed); });
-    thread.active = true;
+    thread.active.store(true);
+}
+
+void deactivate(World& state) {
+    park();
+    if (state.requested.load()) {
+        std::lock_guard lock(state.mutex);
+        state.changed.notify_all();
+    }
+}
+
+void activate(World& state) {
+    thread.active.store(true);
+    if (!state.requested.load()) return;
+    std::unique_lock lock(state.mutex);
+    park();
+    state.changed.notify_all();
+    activate(state, lock);
 }
 
 void enroll(World& state, std::unique_lock<std::mutex>& lock) {
     state.mutators.push_back(&thread);
+    thread.profiling = state.profileEnabled;
+    thread.generations = state.generations;
     thread.enrolled = true;
     activate(state, lock);
 }
 
 void requireActive(World& state, std::unique_lock<std::mutex>& lock) {
     if (!thread.enrolled) enroll(state, lock);
-    else if (!thread.active) reject("managed access from a blocked thread", "runtime");
+    else if (!thread.active.load(std::memory_order_relaxed)) reject("managed access from a blocked thread", "runtime");
 }
 
 void detach(World& state, Mutator& mutator) {
     if (mutator.roots) reject("unbalanced root frame", "thread exit");
     flushWrites(state, mutator);
+    state.pacer.spentYoung -= state.heap.release(mutator.cache);
+    if (state.profileEnabled) {
+        state.profile.allocated += mutator.allocated.exchange(0, std::memory_order_relaxed);
+        state.profile.allocations += mutator.allocations.exchange(0, std::memory_order_relaxed);
+    }
     std::erase(state.mutators, &mutator);
     mutator.lastYoungBytes = 0;
-    mutator.active = mutator.enrolled = false;
+    mutator.active.store(false, std::memory_order_relaxed);
+    mutator.enrolled = false;
     state.changed.notify_all();
 }
 
@@ -154,32 +248,40 @@ void collect(bool forceFull) {
     std::unique_lock lock(state.mutex);
     requireActive(state, lock);
     while (state.requested.load(std::memory_order_relaxed)) {
-        deactivate(state);
+        park();
+        state.changed.notify_all();
         activate(state, lock);
         if (!forceFull && !state.due.load(std::memory_order_relaxed)) return;
     }
     if (!forceFull && !state.due.load(std::memory_order_relaxed)) return;
-    auto start = state.profileEnabled ? uv_hrtime() : 0;
-    state.requested.store(true, std::memory_order_release);
-    deactivate(state);
+    auto start = uv_hrtime();
+    state.requested.store(true);
+    park();
     state.changed.wait(lock, [&] { return state.stopped(); });
 
-    std::vector<const void*> roots;
+    auto stopped = state.profileEnabled ? uv_hrtime() : 0;
+    bool full = forceFull || !state.generations || state.pacer.majorDue(state.heap.spanBytes());
+    auto& roots = state.stackRoots;
+    roots.clear();
     auto visit = [&](const void* root, const char*) { if (root) roots.push_back(root); };
-    for (auto* root : state.roots) visit(root->value, "strong root");
-    for (auto* mutator : state.mutators) traceStack(mutator->roots, visit);
-
-    bool full = forceFull || !state.generations || state.sinceFull >= state.majorBudget;
-    auto cycle = state.heap.collect(full ? PreciseHeap::Collection::Full : PreciseHeap::Collection::Young, roots, state.verify);
-    state.nurseryBudget = std::max(nurseryMin, 2 * std::min(cycle.youngSurvivorBytes, nurseryMax / 2));
-    if (full) {
-        state.sinceFull = 0;
-        state.majorBudget = std::max<size_t>(16 * 1024 * 1024, state.heap.reservedBytes());
+    std::unique_lock rootsLock(state.rootsMutex);
+    for (auto* root = state.roots; root; root = root->next) visit(root->value, "strong root");
+    for (auto* mutator : state.mutators) {
+        state.pacer.spentYoung -= state.heap.release(mutator->cache);
+        if (full) mutator->dirtyCount = 0;
+        else flushWrites(state, *mutator);
+        traceStack(mutator->roots, visit);
     }
-    state.pendingBytes = 0;
+
+    auto prepared = state.profileEnabled ? uv_hrtime() : 0;
+    auto cycle = state.heap.collect(full ? PreciseHeap::Collection::Full : PreciseHeap::Collection::Young, roots,
+        state.verify, state.profileEnabled);
+    rootsLock.unlock();
+    auto finished = uv_hrtime();
+    state.pacer.finish(cycle, full, state.heap.spanBytes(), start, finished);
     state.due.store(false, std::memory_order_relaxed);
-    state.requested.store(false, std::memory_order_release);
-    thread.active = true;
+    thread.active.store(true);
+    state.requested.store(false);
     state.changed.notify_all();
 
     if (state.profileEnabled) {
@@ -190,6 +292,9 @@ void collect(bool forceFull) {
         profile.maxPause = std::max(profile.maxPause, elapsed);
         profile.reclaimed += cycle.reclaimedBytes;
         profile.promoted += cycle.promotedBytes;
+        profile.rendezvousNs += stopped - start;
+        profile.prepareNs += prepared - stopped;
+        (full ? profile.fullHeapNs : profile.youngHeapNs) += finished - prepared;
         if (full) ++profile.major; else ++profile.minor;
     }
     lock.unlock();
@@ -201,35 +306,44 @@ void collect(bool forceFull) {
     }
 }
 
-void noteAllocation(World& state, const void* object, size_t bytes) {
-    state.account(bytes);
-    if (bytes < PreciseHeap::largeObjectBytes) {
-        thread.lastYoung = object;
-        thread.lastYoungBytes = bytes;
+void* noteAllocation(Mutator& mutator, const PreciseHeap::Request& request, void* object) {
+    if (mutator.profiling) {
+        mutator.allocated.store(mutator.allocated.load(std::memory_order_relaxed) + request.bytes, std::memory_order_relaxed);
+        mutator.allocations.store(mutator.allocations.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
+    if (!request.tenured()) {
+        mutator.lastYoung = object;
+        mutator.lastYoungBytes = request.bytes;
+    }
+    return object;
 }
 
-}
-
-void* lyraGcAllocArray(const LyraGcLayout* layout, size_t count) {
+[[gnu::noinline]] void* refill(Mutator& mutator, const PreciseHeap::Request& request) {
     auto& state = world();
     std::unique_lock lock(state.mutex);
     requireActive(state, lock);
-    auto* object = state.heap.allocate(*layout, count);
-    noteAllocation(state, object, std::max<size_t>(1, layout->size * count));
-    return object;
+    auto allocation = state.heap.allocate(request, &mutator.cache, state.stress ? stressBatchBytes : allocationBatchBytes);
+    state.pacer.charge(allocation.chargedBytes, request.tenured());
+    if (state.pacer.due(state.heap.spanBytes(), state.stress)) state.due.store(true, std::memory_order_relaxed);
+    if (state.profileEnabled) ++state.profile.slowAllocations;
+    return noteAllocation(mutator, request, allocation.object);
 }
+
+void* allocate(const PreciseHeap::Request& request) {
+    auto& mutator = thread;
+    if (mutator.active.load(std::memory_order_relaxed)) {
+        if (auto* object = mutator.cache.take(request)) return noteAllocation(mutator, request, object);
+    }
+    return refill(mutator, request);
+}
+
+}
+
+void* lyraGcAllocArray(const LyraGcLayout* layout, size_t count) { return allocate({*layout, count}); }
 
 void* lyraGcAllocDescribed(const LyraGcLayout* layout) { return lyraGcAllocArray(layout, 1); }
 
-void* lyraGcAllocAtomic(size_t bytes) {
-    auto& state = world();
-    std::unique_lock lock(state.mutex);
-    requireActive(state, lock);
-    auto* object = state.heap.allocateAtomic(bytes);
-    noteAllocation(state, object, std::max<size_t>(1, bytes));
-    return object;
-}
+void* lyraGcAllocAtomic(size_t bytes) { return allocate(PreciseHeap::Request::atomic(bytes)); }
 
 void lyraGcDescribeStatic(const void* object, const LyraGcLayout* layout) {
     auto index = (reinterpret_cast<uintptr_t>(object) >> 3) % thread.recentStatics.size();
@@ -257,10 +371,10 @@ void lyraGcPopRoots(LyraGcStackFrame* frame) {
 }
 
 int lyraGcEnterWorker() {
-    if (thread.active) return 0;
+    if (thread.active.load(std::memory_order_relaxed)) return 0;
     auto& state = world();
+    if (thread.enrolled) { activate(state); return 2; }
     std::unique_lock lock(state.mutex);
-    if (thread.enrolled) { activate(state, lock); return 2; }
     enroll(state, lock);
     return 1;
 }
@@ -268,24 +382,19 @@ int lyraGcEnterWorker() {
 void lyraGcLeaveWorker(int registration) {
     if (!registration) return;
     auto& state = world();
+    if (registration == 2) { deactivate(state); return; }
     std::lock_guard lock(state.mutex);
-    if (registration == 2) deactivate(state);
-    else detach(state, thread);
+    detach(state, thread);
 }
 
 int lyraGcBlockEnter() {
-    if (!thread.active) return 0;
-    auto& state = world();
-    std::lock_guard lock(state.mutex);
-    deactivate(state);
+    if (!thread.active.load(std::memory_order_relaxed)) return 0;
+    deactivate(world());
     return 1;
 }
 
 void lyraGcBlockLeave(int suspended) {
-    if (!suspended) return;
-    auto& state = world();
-    std::unique_lock lock(state.mutex);
-    activate(state, lock);
+    if (suspended) activate(world());
 }
 
 void lyraGcPoll() {
@@ -305,36 +414,36 @@ void lyraGcFinalizeUnordered(void* object, LyraGcFinalizer finalize) {
 
 LyraGcRoot* lyraGcRootCreate(void* value) {
     auto& state = world();
-    std::lock_guard lock(state.mutex);
     auto* root = new LyraGcRoot{value};
-    state.roots.insert(root);
+    std::lock_guard lock(state.rootsMutex);
+    root->next = std::exchange(state.roots, root);
+    if (root->next) root->next->previous = root;
     return root;
 }
 
 void* lyraGcRootGet(const LyraGcRoot* root) { return root->value; }
 
 void lyraGcRootDrop(LyraGcRoot* root) {
+    if (!root) return;
     auto& state = world();
-    std::lock_guard lock(state.mutex);
-    state.roots.erase(root);
+    {
+        std::lock_guard lock(state.rootsMutex);
+        if (root->previous) root->previous->next = root->next;
+        else state.roots = root->next;
+        if (root->next) root->next->previous = root->previous;
+    }
     delete root;
 }
 
 void lyraGcWriteBarrier(const void* address) {
-    if (reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(thread.lastYoung) < thread.lastYoungBytes) return;
-    auto& state = world();
-    if (!state.generations) return;
-    if (thread.dirtyCount && thread.dirty[thread.dirtyCount - 1] == address) return;
-    if (thread.dirtyCount == thread.dirty.size()) {
+    auto& mutator = thread;
+    if (!mutator.generations ||
+        reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(mutator.lastYoung) < mutator.lastYoungBytes) return;
+    if (mutator.dirtyCount && mutator.dirty[mutator.dirtyCount - 1] == address) return;
+    if (mutator.dirtyCount == mutator.dirty.size()) {
+        auto& state = world();
         std::lock_guard lock(state.mutex);
-        flushWrites(state, thread);
+        flushWrites(state, mutator);
     }
-    thread.dirty[thread.dirtyCount++] = address;
-}
-
-void lyraGcFinishFrame(void* frame) {
-    if (!frame) return;
-    auto& state = world();
-    std::lock_guard lock(state.mutex);
-    state.heap.finishFrame(frame);
+    mutator.dirty[mutator.dirtyCount++] = address;
 }

@@ -2,308 +2,463 @@
 #include "gc_trace.h"
 
 #include <algorithm>
-#include <array>
+#include <bit>
 #include <cstddef>
-#include <cstdint>
-#include <list>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace lyraRuntime {
 namespace {
 
-constexpr size_t pageBytes = 32 * 1024;
+constexpr size_t spanSize = 32 * 1024;
 constexpr size_t granularity = 4 * 1024;
-constexpr auto pageAlignment = std::align_val_t(granularity);
+constexpr auto spanAlignment = std::align_val_t(granularity);
+constexpr size_t wordSlots = 64;
 constexpr std::array<size_t, 32> sizeClasses{
     16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
     640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
 };
-constexpr uint8_t old = 2;
-constexpr uint8_t liveBit = 1, verifyBit = 2;
+static_assert(spanSize / sizeClasses.front() / wordSlots <= 32);
 
-struct Page;
-using Pages = std::list<std::unique_ptr<Page>>;
+constexpr auto classesBySize = [] {
+    std::array<uint8_t, sizeClasses.back() / 16> result{};
+    for (size_t index = 0, bucket = 0; index < result.size(); ++index) {
+        if ((index + 1) * 16 > sizeClasses[bucket]) ++bucket;
+        result[index] = static_cast<uint8_t>(bucket);
+    }
+    return result;
+}();
 
-struct Slot {
-    Page* page;
-    const LyraGcLayout* layout{};
-    LyraGcFinalizer finalizer{};
-    uint16_t inlineCount{};
-    uint8_t age{}, mark{};
-    bool remembered{};
+uint64_t lowBits(size_t count) { return count == wordSlots ? UINT64_MAX : (uint64_t{1} << count) - 1; }
 
-    void* address() const;
-    size_t count() const;
-    size_t size() const { return std::max<size_t>(1, layout->size * count()); }
-};
+void eachBit(uint64_t bits, const auto& visit) {
+    while (bits) {
+        auto index = std::countr_zero(bits);
+        visit(static_cast<size_t>(index), uint64_t{1} << index);
+        bits &= bits - 1;
+    }
+}
 
-struct Page {
+bool traces(const LyraGcLayout& layout) {
+    return layout.referenceCount || layout.kind == LYRA_GC_LAYOUT_FRAME || layout.kind == LYRA_GC_LAYOUT_OPAQUE;
+}
+
+uintptr_t blockOf(uintptr_t address) { return address & ~(static_cast<uintptr_t>(granularity) - 1); }
+
+}
+
+namespace gc {
+
+struct Span {
+    struct Slot { const LyraGcLayout* layout{}; uint16_t count{}; };
+    struct Word { uint64_t used{}, young{}, aged{}, marked{}, checked{}, remembered{}, pending{}; };
+
     std::byte* memory;
     size_t bytes, stride, bucket;
-    size_t occupied{}, virgin{}, wideCount{};
+    size_t position{}, availableIndex = SIZE_MAX, freeWord{}, used{}, young{}, wideCount{};
+    uint32_t pendingWords{}, rememberedWords{};
+    bool listedYoung{}, listedRemembered{};
     std::vector<Slot> slots;
-    std::vector<size_t> recycled;
-    Pages::iterator owner;
-    std::list<Page*>::iterator writable;
+    std::vector<Word> words;
 
-    Page(size_t bytes, size_t stride, size_t bucket)
-        : memory(static_cast<std::byte*>(::operator new(bytes, pageAlignment, std::nothrow))),
-          bytes(bytes), stride(stride), bucket(bucket), slots(bytes / stride) {
-        if (!memory) gc::reject("managed allocation failed", "heap");
-        for (auto& slot : slots) slot.page = this;
+    Span(size_t bytes, size_t stride, size_t bucket)
+        : memory(static_cast<std::byte*>(::operator new(bytes, spanAlignment, std::nothrow))),
+          bytes(bytes), stride(stride), bucket(bucket), slots(bytes / stride), words((slots.size() + wordSlots - 1) / wordSlots) {
+        if (!memory) reject("managed allocation failed", "heap");
     }
 
-    ~Page() { ::operator delete(memory, pageAlignment); }
-    bool large() const { return bucket == sizeClasses.size(); }
-    bool full() const { return occupied == slots.size(); }
+    ~Span() { ::operator delete(memory, spanAlignment); }
+    bool dedicated() const { return bucket == sizeClasses.size(); }
     uintptr_t base() const { return reinterpret_cast<uintptr_t>(memory); }
+    void* address(size_t index) const { return memory + index * stride; }
+    size_t count(size_t index) const { return dedicated() ? wideCount : slots[index].count; }
+    size_t payload(size_t index) const { return std::max<size_t>(1, slots[index].layout->size * count(index)); }
+    size_t footprint() const { return bytes + sizeof(Span) + slots.size() * sizeof(Slot) + words.size() * sizeof(Word); }
+    uint64_t valid(size_t block) const { return lowBits(std::min(wordSlots, slots.size() - block * wordSlots)); }
+
+    void* initialize(size_t index, const PreciseHeap::Request& request) {
+        slots[index].layout = &request.layout;
+        if (dedicated()) wideCount = request.count;
+        else slots[index].count = request.layout.size ? static_cast<uint16_t>(request.count) : 0;
+        auto* object = address(index);
+        std::memset(object, 0, request.bytes);
+        return object;
+    }
 };
 
-void* Slot::address() const { return page->memory + (this - page->slots.data()) * page->stride; }
-size_t Slot::count() const { return page->large() ? page->wideCount : inlineCount; }
+}
 
-uintptr_t pageOf(uintptr_t address) { return address & ~(static_cast<uintptr_t>(granularity) - 1); }
+namespace {
+
+using gc::Span;
+
+struct Object {
+    Span* span{};
+    size_t index{};
+
+    size_t block() const { return index / wordSlots; }
+    uint64_t bit() const { return uint64_t{1} << (index % wordSlots); }
+    Span::Word& word() const { return span->words[block()]; }
+    bool young() const { return word().young & bit(); }
+    const LyraGcLayout& layout() const { return *span->slots[index].layout; }
+    void* address() const { return span->address(index); }
+};
 
 }
 
 struct PreciseHeap::State {
-    Pages pages;
-    std::array<std::list<Page*>, sizeClasses.size()> available;
-    std::unordered_map<uintptr_t, Page*> ownership;
+    std::vector<std::unique_ptr<Span>> spans;
+    std::array<std::vector<Span*>, sizeClassCount> available;
+    std::array<Span*, sizeClassCount> spares{};
+    std::unordered_map<uintptr_t, Span*> ownership;
+    std::array<Span*, 128> recent{};
     std::unordered_map<const void*, const LyraGcLayout*> statics;
-    std::vector<Slot*> young, tenured, remembered;
-    std::unordered_set<Slot*> finalizing;
-    size_t reserved{};
+    std::unordered_map<void*, LyraGcFinalizer> finalizers;
+    std::unordered_set<void*> finalizing;
+    std::vector<Span*> nursery, remembered, work, empty;
+    std::vector<Span::Word*> checked;
+    size_t reserved{}, footprint{};
 
-    Slot* containing(const void* address) const {
+    Span*& recentSpan(uintptr_t block) { return recent[(block / granularity) % recent.size()]; }
+
+    Object find(const void* address) {
         auto raw = reinterpret_cast<uintptr_t>(address);
-        auto found = ownership.find(pageOf(raw));
-        if (found == ownership.end()) return nullptr;
-        auto& page = *found->second;
-        auto offset = raw - page.base();
-        auto index = offset / page.stride;
-        if (index >= page.slots.size()) return nullptr;
-        auto& slot = page.slots[index];
-        return slot.layout && offset % page.stride < slot.size() ? &slot : nullptr;
-    }
-
-    Slot& base(const void* object, const char* from) const {
-        auto* slot = containing(object);
-        if (!slot || slot->address() != object) gc::reject("unregistered object layout", from);
-        return *slot;
-    }
-
-    void makeAvailable(Page& page) {
-        auto& list = available[page.bucket];
-        page.writable = list.insert(list.begin(), &page);
-    }
-
-    Page& addPage(size_t bucket, size_t size) {
-        bool large = bucket == sizeClasses.size();
-        if (size > SIZE_MAX - (granularity - 1)) gc::reject("managed allocation is too large", "heap");
-        auto bytes = large ? ((size + granularity - 1) / granularity) * granularity : pageBytes;
-        auto position = pages.insert(pages.end(), std::make_unique<Page>(bytes, large ? bytes : sizeClasses[bucket], bucket));
-        auto& page = **position;
-        page.owner = position;
-        for (size_t offset = 0; offset < bytes; offset += granularity) ownership.emplace(page.base() + offset, &page);
-        reserved += bytes;
-        if (!large) makeAvailable(page);
-        return page;
-    }
-
-    Slot& reserve(size_t size) {
-        auto bucket = static_cast<size_t>(std::ranges::lower_bound(sizeClasses, size) - sizeClasses.begin());
-        auto& page = bucket == sizeClasses.size() || available[bucket].empty() ? addPage(bucket, size) : *available[bucket].front();
-        size_t index;
-        if (page.recycled.empty()) index = page.virgin++;
-        else { index = page.recycled.back(); page.recycled.pop_back(); }
-        ++page.occupied;
-        if (!page.large() && page.full()) available[bucket].erase(page.writable);
-        return page.slots[index];
-    }
-
-    void remember(Slot& slot) {
-        if (!slot.remembered && (slot.layout->referenceCount || slot.layout->kind == LYRA_GC_LAYOUT_FRAME)) {
-            slot.remembered = true;
-            remembered.push_back(&slot);
+        auto block = blockOf(raw);
+        auto& span = recentSpan(block);
+        if (!span || raw - span->base() >= span->bytes) {
+            auto found = ownership.find(block);
+            if (found == ownership.end()) return {};
+            span = found->second;
         }
+        auto index = (raw - span->base()) / span->stride;
+        if (index >= span->slots.size()) return {};
+        Object object{span, index};
+        return object.word().used & object.bit() ? object : Object{};
     }
 
-    void release(Slot& slot, std::vector<Page*>& empty) {
-        auto& page = *slot.page;
-        if (!page.large() && page.full()) makeAvailable(page);
-        page.recycled.push_back(static_cast<size_t>(&slot - page.slots.data()));
-        slot.layout = nullptr;
-        if (--page.occupied == 0) empty.push_back(&page);
+    Object base(const void* address, const char* from) {
+        auto object = find(address);
+        if (!object.span || object.address() != address) gc::reject("unregistered object layout", from);
+        return object;
     }
 
-    void discardPage(Page& page) {
-        if (!page.large()) available[page.bucket].erase(page.writable);
-        for (size_t offset = 0; offset < page.bytes; offset += granularity) ownership.erase(page.base() + offset);
-        reserved -= page.bytes;
-        pages.erase(page.owner);
+    void makeAvailable(Span& span) {
+        auto& list = available[span.bucket];
+        span.availableIndex = list.size();
+        list.push_back(&span);
+    }
+
+    void removeAvailable(Span& span) {
+        auto& list = available[span.bucket];
+        list[span.availableIndex] = list.back();
+        list.back()->availableIndex = span.availableIndex;
+        list.pop_back();
+        span.availableIndex = SIZE_MAX;
+    }
+
+    Span& addSpan(size_t bucket, size_t size) {
+        bool dedicated = bucket == sizeClasses.size();
+        if (size > SIZE_MAX - (granularity - 1)) gc::reject("managed allocation is too large", "heap");
+        auto bytes = dedicated ? ((size + granularity - 1) / granularity) * granularity : spanSize;
+        auto& span = *spans.emplace_back(std::make_unique<Span>(bytes, dedicated ? bytes : sizeClasses[bucket], bucket));
+        span.position = spans.size() - 1;
+        for (size_t offset = 0; offset < bytes; offset += granularity) ownership.emplace(span.base() + offset, &span);
+        reserved += bytes;
+        footprint += span.footprint();
+        if (!dedicated) makeAvailable(span);
+        return span;
+    }
+
+    Span& availableSpan(size_t bucket) {
+        auto& list = available[bucket];
+        if (list.empty()) return addSpan(bucket, sizeClasses[bucket]);
+        if (list.back() == spares[bucket]) {
+            if (list.size() > 1) return *list[list.size() - 2];
+            spares[bucket] = nullptr;
+        }
+        return *list.back();
+    }
+
+    void discard(Span& span) {
+        if (!span.dedicated()) {
+            if (spares[span.bucket] == &span) spares[span.bucket] = nullptr;
+            removeAvailable(span);
+        }
+        for (size_t offset = 0; offset < span.bytes; offset += granularity) {
+            auto block = span.base() + offset;
+            ownership.erase(block);
+            auto& cached = recentSpan(block);
+            if (cached == &span) cached = nullptr;
+        }
+        reserved -= span.bytes;
+        footprint -= span.footprint();
+        auto position = span.position;
+        if (position != spans.size() - 1) {
+            spans.back()->position = position;
+            spans[position] = std::move(spans.back());
+        }
+        spans.pop_back();
+    }
+
+    void remember(Object object, bool needed) {
+        auto& span = *object.span;
+        auto& word = object.word();
+        auto blockBit = uint32_t{1} << object.block();
+        if (needed) {
+            word.remembered |= object.bit();
+            span.rememberedWords |= blockBit;
+            if (!span.listedRemembered) {
+                span.listedRemembered = true;
+                remembered.push_back(&span);
+            }
+        } else {
+            word.remembered &= ~object.bit();
+            if (!word.remembered) span.rememberedWords &= ~blockBit;
+        }
     }
 
     struct Marking {
         State& heap;
-        uint8_t bit;
-        bool onlyYoung;
-        std::vector<Slot*> pending{};
-        size_t cursor{};
+        bool onlyYoung, verify = false;
+        Span* scanning{};
 
-        void push(const void* address, const char* from) {
-            if (!address || heap.statics.contains(address)) return;
-            auto& slot = heap.base(address, from);
-            if ((onlyYoung && slot.age == old) || (slot.mark & bit)) return;
-            slot.mark |= bit;
-            pending.push_back(&slot);
+        bool push(const void* address, const char* from) {
+            if (!address) return false;
+            auto object = heap.find(address);
+            if (!object.span) {
+                if (heap.statics.contains(address)) return false;
+                gc::reject("unregistered object layout", from);
+            }
+            if (object.address() != address) gc::reject("unregistered object layout", from);
+            auto& word = object.word();
+            auto bit = object.bit();
+            bool young = word.young & bit;
+            if (onlyYoung && !young) return false;
+            bool staysYoung = young && (!onlyYoung || !(word.aged & bit));
+            auto& marked = verify ? word.checked : word.marked;
+            if (marked & bit) return staysYoung;
+            if (verify) {
+                if (young && !(word.marked & bit)) gc::reject("missing old-to-young write barrier", object.layout().name);
+                if (!marked) heap.checked.push_back(&word);
+            }
+            marked |= bit;
+            if (!traces(object.layout())) return staysYoung;
+            auto& span = *object.span;
+            if (!span.pendingWords && scanning != &span) heap.work.push_back(&span);
+            span.pendingWords |= uint32_t{1} << object.block();
+            word.pending |= bit;
+            return staysYoung;
         }
 
-        void scan(const void* object, const LyraGcLayout* layout, size_t count) {
-            gc::traceObject(object, layout, count, [&](const void* child, const char* from) { push(child, from); });
+        bool scan(const void* address, const LyraGcLayout& layout, size_t count) {
+            bool keepsYoung = false;
+            gc::traceObject(address, &layout, count, [&](const void* child, const char* from) { keepsYoung |= push(child, from); });
+            return keepsYoung;
         }
 
-        void scan(const Slot& slot) { scan(slot.address(), slot.layout, slot.count()); }
+        bool scan(Object object) { return scan(object.address(), object.layout(), object.span->count(object.index)); }
 
         void roots(std::span<const void* const> roots) {
             for (auto* root : roots) push(root, "heap root");
-            for (auto* slot : heap.finalizing) push(slot->address(), "pending finalizer");
-            for (const auto& [object, layout] : heap.statics) scan(object, layout, 1);
+            for (auto* object : heap.finalizing) push(object, "pending finalizer");
+            for (const auto& [address, layout] : heap.statics) if (traces(*layout)) scan(address, *layout, 1);
+        }
+
+        void scanRemembered() {
+            for (auto* span : heap.remembered) eachBit(span->rememberedWords, [&](size_t block, uint64_t) {
+                eachBit(span->words[block].remembered, [&](size_t offset, uint64_t) {
+                    Object object{span, block * wordSlots + offset};
+                    heap.remember(object, scan(object));
+                });
+            });
         }
 
         void drain() {
-            while (cursor < pending.size()) scan(*pending[cursor++]);
+            while (!heap.work.empty()) {
+                scanning = heap.work.back();
+                heap.work.pop_back();
+                while (scanning->pendingWords) {
+                    auto block = std::countr_zero(scanning->pendingWords);
+                    scanning->pendingWords &= scanning->pendingWords - 1;
+                    auto& word = scanning->words[block];
+                    eachBit(std::exchange(word.pending, 0), [&](size_t offset, uint64_t bit) {
+                        Object object{scanning, block * wordSlots + offset};
+                        bool keepsYoung = scan(object);
+                        if (!verify && (onlyYoung ? (word.aged & bit) != 0 : !object.young())) heap.remember(object, keepsYoung);
+                    });
+                }
+            }
+            scanning = nullptr;
         }
     };
 
-    void checkYoung(std::span<const void* const> roots) {
-        Marking verify{*this, verifyBit, false};
-        verify.roots(roots);
-        verify.drain();
-        for (auto* slot : verify.pending) {
-            if (slot->age != old && !(slot->mark & liveBit)) gc::reject("missing old-to-young write barrier", slot->layout->name);
-            slot->mark &= ~verifyBit;
+    void sweep(Span& span, bool onlyYoung, bool profile, Cycle& cycle) {
+        bool wasFull = span.used == span.slots.size();
+        for (size_t block = 0; block < span.words.size(); ++block) {
+            auto& word = span.words[block];
+            auto liveYoung = word.marked & word.young;
+            auto promoted = onlyYoung ? liveYoung & word.aged : 0;
+            auto dead = (onlyYoung ? word.young : word.used) & ~word.marked;
+            if (profile) {
+                eachBit(dead, [&](size_t offset, uint64_t) { cycle.reclaimedBytes += span.payload(block * wordSlots + offset); });
+                eachBit(promoted, [&](size_t offset, uint64_t) { cycle.promotedBytes += span.payload(block * wordSlots + offset); });
+            }
+            cycle.youngSurvivorCharge += std::popcount(liveYoung) * span.stride;
+            cycle.promotedCharge += std::popcount(promoted) * span.stride;
+            if (!onlyYoung) cycle.oldLiveCharge += std::popcount(word.marked & ~word.young) * span.stride;
+            span.young -= std::popcount((dead & word.young) | promoted);
+            if (dead) {
+                span.used -= std::popcount(dead);
+                span.freeWord = std::min(span.freeWord, block);
+                word.used &= ~dead;
+                word.remembered &= ~dead;
+                if (!word.remembered) span.rememberedWords &= ~(uint32_t{1} << block);
+            }
+            word.young = liveYoung & ~promoted;
+            word.aged = onlyYoung ? word.young : word.aged & liveYoung;
+            word.marked = 0;
         }
-    }
-
-    void pruneRemembered() {
-        std::erase_if(remembered, [&](Slot* slot) {
-            bool stillYoung = false;
-            if (slot->layout) gc::traceObject(slot->address(), slot->layout, slot->count(), [&](const void* address, const char* from) {
-                if (address && !statics.contains(address)) stillYoung |= base(address, from).age != old;
-            });
-            slot->remembered = stillYoung;
-            return !stillYoung;
-        });
+        if (wasFull && span.used != span.slots.size() && !span.dedicated()) makeAvailable(span);
+        if (!span.used) empty.push_back(&span);
     }
 };
+
+PreciseHeap::Request::Request(const LyraGcLayout& layout, size_t count) : layout(layout), count(count) {
+    static_assert(sizeClassCount == sizeClasses.size());
+    if (layout.kind == LYRA_GC_LAYOUT_OPAQUE) gc::reject("unsupported object layout", layout.name);
+    if (layout.kind == LYRA_GC_LAYOUT_FRAME && count != 1) gc::reject("invalid async frame allocation", layout.name);
+    if (__builtin_mul_overflow(layout.size, count, &bytes)) gc::reject("managed allocation is too large", layout.name);
+    bytes = std::max<size_t>(1, bytes);
+    sizeClass = bytes > sizeClasses.back() ? sizeClassCount : classesBySize[(bytes - 1) / 16];
+}
+
+PreciseHeap::Request PreciseHeap::Request::atomic(size_t bytes) {
+    static constexpr LyraGcLayout atomic{1, 0, nullptr, "atomic", LYRA_GC_LAYOUT_OBJECT, nullptr};
+    return {atomic, bytes};
+}
+
+void* PreciseHeap::Cache::take(const Request& request) {
+    if (request.sizeClass == sizeClassCount) return nullptr;
+    auto& batch = batches[request.sizeClass];
+    if (!batch.unused) return nullptr;
+    auto index = batch.word * wordSlots + std::countr_zero(batch.unused);
+    batch.unused &= batch.unused - 1;
+    return batch.span->initialize(index, request);
+}
 
 PreciseHeap::PreciseHeap() : state(std::make_unique<State>()) {}
 PreciseHeap::~PreciseHeap() = default;
 
-void* PreciseHeap::allocate(const LyraGcLayout& layout, size_t count) {
-    if (layout.kind == LYRA_GC_LAYOUT_OPAQUE) gc::reject("unsupported object layout", layout.name);
-    if (layout.kind == LYRA_GC_LAYOUT_FRAME && count != 1) gc::reject("invalid async frame allocation", layout.name);
-    if (layout.size && count > SIZE_MAX / layout.size) gc::reject("managed allocation is too large", layout.name);
-    auto size = std::max<size_t>(1, layout.size * count);
-    auto& slot = state->reserve(size);
-    slot.layout = &layout;
-    if (slot.page->large()) slot.page->wideCount = count;
-    else slot.inlineCount = layout.size ? static_cast<uint16_t>(count) : 0;
-    slot.finalizer = nullptr;
-    slot.mark = 0;
-    slot.age = size >= largeObjectBytes ? old : 0;
-    slot.remembered = false;
-    auto* object = slot.address();
-    std::memset(object, 0, size);
-    if (slot.age == old) {
-        state->tenured.push_back(&slot);
-        state->remember(slot);
-    } else state->young.push_back(&slot);
-    return object;
+void* PreciseHeap::allocate(const LyraGcLayout& layout, size_t count) { return allocate({layout, count}, nullptr, 0).object; }
+
+PreciseHeap::Allocation PreciseHeap::allocate(const Request& request, Cache* cache, size_t batchBytes) {
+    auto& span = request.sizeClass == sizeClassCount ? state->addSpan(sizeClassCount, request.bytes) : state->availableSpan(request.sizeClass);
+    auto block = span.freeWord;
+    auto& word = span.words[block];
+    auto free = span.valid(block) & ~word.used;
+    auto offset = std::countr_zero(free);
+    auto width = std::clamp(cache && !span.dedicated() ? batchBytes / span.stride : 1, size_t{1}, wordSlots);
+    auto slots = free & (lowBits(width) << offset);
+    auto count = static_cast<size_t>(std::popcount(slots));
+    word.used |= slots;
+    span.used += count;
+    if (!span.dedicated() && span.used == span.slots.size()) state->removeAvailable(span);
+    while (span.freeWord < span.words.size() && span.words[span.freeWord].used == span.valid(span.freeWord)) ++span.freeWord;
+    if (!request.tenured()) {
+        word.young |= slots;
+        span.young += count;
+        if (!span.listedYoung) {
+            span.listedYoung = true;
+            state->nursery.push_back(&span);
+        }
+    }
+    if (cache && !span.dedicated()) cache->batches[request.sizeClass] = {&span, block, slots & (slots - 1)};
+    auto index = block * wordSlots + offset;
+    auto* object = span.initialize(index, request);
+    if (request.tenured() && traces(request.layout)) state->remember({&span, index}, true);
+    return {object, count * span.stride};
 }
 
-void* PreciseHeap::allocateAtomic(size_t bytes) {
-    static constexpr LyraGcLayout atomic{1, 0, nullptr, "atomic", LYRA_GC_LAYOUT_OBJECT, nullptr};
-    return allocate(atomic, bytes);
+size_t PreciseHeap::release(Cache& cache) {
+    size_t returned = 0;
+    for (auto& batch : cache.batches) {
+        if (!batch.unused) continue;
+        auto& span = *batch.span;
+        auto& word = span.words[batch.word];
+        if (span.used == span.slots.size()) state->makeAvailable(span);
+        auto count = static_cast<size_t>(std::popcount(batch.unused));
+        span.used -= count;
+        span.young -= count;
+        span.freeWord = std::min(span.freeWord, batch.word);
+        word.used &= ~batch.unused;
+        word.young &= ~batch.unused;
+        returned += count * span.stride;
+        batch = {};
+    }
+    return returned;
 }
 
-void PreciseHeap::describeStatic(const void* object, const LyraGcLayout& layout) {
-    state->statics.insert_or_assign(object, &layout);
-}
+void PreciseHeap::describeStatic(const void* object, const LyraGcLayout& layout) { state->statics.insert_or_assign(object, &layout); }
 
 void PreciseHeap::writeBarrier(const void* address) {
-    if (auto* slot = state->containing(address); slot && slot->age == old) state->remember(*slot);
-}
-
-void PreciseHeap::finishFrame(void* object) {
-    auto* slot = state->containing(object);
-    if (!slot || slot->layout->kind != LYRA_GC_LAYOUT_FRAME) return;
-    auto pc = uint32_t{LYRA_GC_FRAME_CLEANUP};
-    std::memcpy(object, &pc, sizeof(pc));
-    if (slot->age == old) state->remember(*slot);
+    auto object = state->find(address);
+    if (object.span && !object.young() && !(object.word().remembered & object.bit()) && traces(object.layout()) &&
+        reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(object.address()) < object.span->payload(object.index))
+        state->remember(object, true);
 }
 
 void PreciseHeap::finalizeUnordered(void* object, LyraGcFinalizer call) {
-    auto& slot = state->base(object, "finalizer registration");
-    if (state->finalizing.contains(&slot)) gc::reject("cannot register a pending finalizer", slot.layout->name);
-    slot.finalizer = call;
+    auto slot = state->base(object, "finalizer registration");
+    if (state->finalizing.contains(object)) gc::reject("cannot register a pending finalizer", slot.layout().name);
+    if (call) state->finalizers.insert_or_assign(object, call);
+    else state->finalizers.erase(object);
 }
 
 void PreciseHeap::finishFinalizer(void* object) {
-    if (!state->finalizing.erase(&state->base(object, "finalizer completion")))
-        gc::reject("no pending finalizer", "heap");
+    if (!state->finalizing.erase(object)) gc::reject("no pending finalizer", "heap");
 }
 
-PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* const> roots, bool verifyYoung) {
+PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* const> roots, bool verifyYoung, bool profile) {
     bool onlyYoung = kind == Collection::Young;
-    State::Marking mark{*state, liveBit, onlyYoung};
+    State::Marking mark{*state, onlyYoung};
     mark.roots(roots);
-    if (onlyYoung) for (auto* slot : state->remembered) mark.scan(*slot);
+    if (onlyYoung) mark.scanRemembered();
     mark.drain();
 
     Cycle cycle;
-    auto queue = [&](const std::vector<Slot*>& candidates) {
-        for (auto* slot : candidates) if (!(slot->mark & liveBit) && slot->finalizer) {
-            cycle.finalizers.push_back({slot->address(), slot->finalizer});
-            state->finalizing.insert(slot);
-            slot->finalizer = nullptr;
-            mark.push(slot->address(), "new finalizer");
-        }
-    };
-    if (!onlyYoung) queue(state->tenured);
-    queue(state->young);
+    std::erase_if(state->finalizers, [&](const auto& entry) {
+        const auto& [object, call] = entry;
+        auto slot = state->base(object, "finalizer registration");
+        if ((onlyYoung && !slot.young()) || (slot.word().marked & slot.bit())) return false;
+        cycle.finalizers.push_back({object, call});
+        state->finalizing.insert(object);
+        mark.push(object, "new finalizer");
+        return true;
+    });
     mark.drain();
-    if (onlyYoung && verifyYoung) state->checkYoung(roots);
+    if (onlyYoung && verifyYoung) {
+        State::Marking verify{*state, false, true};
+        verify.roots(roots);
+        verify.drain();
+        for (auto* word : state->checked) word->checked = 0;
+        state->checked.clear();
+    }
 
-    std::vector<Page*> empty;
-    auto sweep = [&](std::vector<Slot*>& candidates, bool nursery) {
-        std::erase_if(candidates, [&](Slot* slot) {
-            if (!(slot->mark & liveBit)) {
-                cycle.reclaimedBytes += slot->size();
-                state->release(*slot, empty);
-                return true;
-            }
-            slot->mark = 0;
-            if (nursery) cycle.youngSurvivorBytes += slot->size();
-            if (onlyYoung && ++slot->age == old) {
-                cycle.promotedBytes += slot->size();
-                state->tenured.push_back(slot);
-                state->remember(*slot);
-                return true;
-            }
-            return false;
-        });
-    };
-    if (!onlyYoung) sweep(state->tenured, false);
-    sweep(state->young, true);
-    state->pruneRemembered();
-    for (auto* page : empty) state->discardPage(*page);
+    if (onlyYoung) for (auto* span : state->nursery) state->sweep(*span, true, profile, cycle);
+    else for (auto& span : state->spans) state->sweep(*span, false, profile, cycle);
+    std::erase_if(state->nursery, [](Span* span) { return !(span->listedYoung = span->young != 0); });
+    std::erase_if(state->remembered, [](Span* span) { return !(span->listedRemembered = span->rememberedWords != 0); });
+    for (auto* span : state->empty) {
+        if (onlyYoung && !span->dedicated() && !state->spares[span->bucket]) state->spares[span->bucket] = span;
+        else state->discard(*span);
+    }
+    state->empty.clear();
     return cycle;
 }
 
 size_t PreciseHeap::reservedBytes() const { return state->reserved; }
+size_t PreciseHeap::spanBytes() const { return state->footprint; }
 
 }

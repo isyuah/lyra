@@ -41,17 +41,24 @@ def measure(executable, workload, batches, size, expected, timeout, environment)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Measure Lyra GC under short-lived lists and suspended tasks.')
+    parser = argparse.ArgumentParser(description='Measure Lyra GC under lists, tasks, a retained cache and mixed workloads.')
     parser.add_argument('compiler', type=Path)
     parser.add_argument('--list-batches', type=positive, default=400)
     parser.add_argument('--list-size', type=positive, default=4096)
     parser.add_argument('--task-batches', type=positive, default=5)
     parser.add_argument('--tasks-per-batch', type=positive, default=2000)
+    parser.add_argument('--cache-batches', type=positive, default=400)
+    parser.add_argument('--cache-size', type=positive, default=4096)
+    parser.add_argument('--mixed-batches', type=positive, default=300)
+    parser.add_argument('--mixed-size', type=positive, default=256)
+    parser.add_argument('--workloads', nargs='+', choices=('lists', 'tasks', 'cache', 'mixed'), default=('lists', 'tasks'))
     parser.add_argument('--runs', type=positive, default=5)
     parser.add_argument('--timeout', type=positive, default=120, help='seconds allowed per build or run')
     parser.add_argument('--output', type=Path, help='write the JSON report to this file')
     options = parser.parse_args()
-    workloads = {'lists': (options.list_batches, options.list_size), 'tasks': (options.task_batches, options.tasks_per_batch)}
+    sizes = {'lists': (options.list_batches, options.list_size), 'tasks': (options.task_batches, options.tasks_per_batch),
+             'cache': (options.cache_batches, options.cache_size), 'mixed': (options.mixed_batches, options.mixed_size)}
+    workloads = {workload: sizes[workload] for workload in options.workloads}
     if any(batches * size > 2**32 for batches, size in workloads.values()):
         parser.error('each workload checksum must fit in an Int')
 

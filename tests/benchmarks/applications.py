@@ -139,7 +139,7 @@ def positive(value):
 def distribution(samples):
     ordered = sorted(samples)
     return {'samples': len(samples), 'p50': median(ordered), 'p95': ordered[math.ceil(len(ordered) * 0.95) - 1],
-            'min': ordered[0], 'max': ordered[-1]}
+            'p99': ordered[math.ceil(len(ordered) * 0.99) - 1], 'min': ordered[0], 'max': ordered[-1]}
 
 
 def command(arguments, environment, timeout):

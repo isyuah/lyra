@@ -51,7 +51,6 @@ int64_t lyraTestGcTrace(uint64_t decoy);
 void lyraGcForgetLayout(const void *object);
 void lyraGcDescribeArray(const void *object, const LyraGcLayout *layout, size_t count);
 void lyraGcDescribeAtomic(const void *object);
-void lyraGcFinishFrame(void *frame);
 int64_t lyraGcTraceClasses(const void *task, uint64_t decoy);
 #endif
 
