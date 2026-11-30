@@ -220,7 +220,8 @@ export llvm::Value* cleanupUntil(llvm::IRBuilder<>& builder, llvm::Value* stack,
     return builder.CreateCall(runtime(builder, "lyraCleanupUntil", pointer, {pointer, pointer, pointer}), {stack, mark ? mark : none, primary ? primary : none});
 }
 
-export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcValues& roots, llvm::AllocaInst* cleanups = nullptr) {
+export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcValues& roots, const GcShape& resultShape,
+        llvm::AllocaInst* cleanups) {
     auto& context = factory.getContext();
     auto& module = *factory.getParent();
     Builder builder(context);
@@ -254,7 +255,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     for (auto* phi : phis) {
         GcShape shape;
         if constexpr (preciseRootsEnabled) {
-            shape = roots.shape(phi);
+            shape = roots.shape(phi, module.getDataLayout());
             roots.forget(phi);
         }
         auto* slot = llvm::DemotePHIToStack(phi, allocaPoint);
@@ -267,7 +268,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     }
     for (auto* value : spills) {
         GcShape shape;
-        if constexpr (preciseRootsEnabled) shape = roots.shape(value);
+        if constexpr (preciseRootsEnabled) shape = roots.shape(value, module.getDataLayout());
         auto* slot = llvm::DemoteRegToStack(*value, false, allocaPoint);
         if constexpr (preciseRootsEnabled) if (slot) roots.slot(slot, std::move(shape));
     }
@@ -288,30 +289,40 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     step->setSubprogram(body.getSubprogram());
     body.setSubprogram(nullptr);
     builder.SetInsertPoint(llvm::BasicBlock::Create(context, "create.cold", &factory));
-    GcShape frameShape;
-    std::string frameName;
+    const auto& abi = module.getDataLayout();
+    const auto* frameLayout = abi.getStructLayout(frameType);
+    auto cleanupOffset = cleanups ? frameLayout->getElementOffset(1 + factory.arg_size() +
+        (std::find(slots.begin(), slots.end(), cleanups) - slots.begin())).getFixedValue() : 0;
+    std::vector<GcShape> frameStates;
+    GcShape cleanupShape;
     if constexpr (preciseRootsEnabled) {
-        frameName = frameType->getName().str();
-        frameShape = gcNoReferences();
+        cleanupShape = gcNoReferences();
+        if (cleanups) cleanupShape->push_back(cleanupOffset);
+        auto coldShape = gcNoReferences();
+        llvm::DenseMap<const llvm::Value*, std::uint64_t> offsets;
         unsigned index = 1;
-        auto addField = [&](const GcShape& shape, const llvm::Value* value) {
-            if (frameShape && !shape) {
-                frameName += " field " + std::to_string(index);
-                if (value->hasName()) frameName += " (" + value->getName().str() + ")";
+        for (const auto& parameter : body.args()) {
+            offsets[&parameter] = frameLayout->getElementOffset(index).getFixedValue();
+            gcAddField(coldShape, abi, frameType, index++, roots.shape(&parameter, abi));
+        }
+        frameStates.push_back(std::move(coldShape));
+        for (auto* slot : slots) offsets[slot] = frameLayout->getElementOffset(index++).getFixedValue();
+        GcLiveness liveness(body, roots);
+        for (const auto& site : sites) {
+            auto shape = cleanupShape;
+            for (const auto& location : liveness.atEntry(*site.resume)) {
+                auto found = offsets.find(location.value);
+                if (!location.offset || found == offsets.end()) { shape.reset(); break; }
+                auto offset = found->second + *location.offset;
+                if (!cleanups || offset != cleanupOffset) shape->push_back(offset);
             }
-            gcAddField(frameShape, module.getDataLayout(), frameType, index++, shape);
-        };
-        for (const auto& parameter : body.args()) addField(roots.shape(&parameter), &parameter);
-        for (auto* slot : slots) addField(roots.slot(slot), slot);
+            frameStates.push_back(std::move(shape));
+        }
     }
-    auto* captured = gcAllocate(builder, frameType, frameShape, frameName);
+    auto* captured = gcAllocateFrame(builder, frameType, frameStates, cleanupShape);
     for (auto& parameter : factory.args()) builder.CreateStore(&parameter, builder.CreateStructGEP(frameType, captured, 1 + parameter.getArgNo()));
     auto* cold = builder.CreateCall(runtime(builder, "lyraTaskCreate", pointer, {pointer, pointer}), {step, captured});
-    if (cleanups) {
-        auto slot = std::find(slots.begin(), slots.end(), cleanups) - slots.begin();
-        auto offset = module.getDataLayout().getStructLayout(frameType)->getElementOffset(1 + factory.arg_size() + slot);
-        builder.CreateCall(runtime(builder, "lyraTaskSetCleanupOffset", noResult, {pointer, builder.getInt64Ty()}), {cold, builder.getInt64(offset)});
-    }
+    if (cleanups) builder.CreateCall(runtime(builder, "lyraTaskSetCleanupOffset", noResult, {pointer, builder.getInt64Ty()}), {cold, builder.getInt64(cleanupOffset)});
     builder.CreateRet(cold);
 
     auto* dispatch = llvm::BasicBlock::Create(context, "dispatch", step);
@@ -324,16 +335,27 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     builder.SetInsertPoint(dispatch);
     auto* task = step->getArg(0);
     auto* frame = step->getArg(1);
+    roots.rememberReference(task);
+    if constexpr (preciseRootsEnabled) roots.remember(frame, gcNoReferences());
     auto* pc = builder.CreateStructGEP(frameType, frame, 0);
     for (auto& parameter : body.args()) {
         auto* source = builder.CreateStructGEP(frameType, frame, 1 + parameter.getArgNo());
-        parameter.replaceAllUsesWith(builder.CreateLoad(parameter.getType(), source));
+        auto* value = builder.CreateLoad(parameter.getType(), source);
+        if constexpr (preciseRootsEnabled) {
+            auto shape = roots.shape(&parameter, abi);
+            roots.storage(source, parameter.getType(), shape);
+            roots.remember(value, std::move(shape));
+            roots.forget(&parameter);
+        }
+        parameter.replaceAllUsesWith(value);
     }
     unsigned field = 1 + factory.arg_size();
     std::vector<llvm::AllocaInst*> stackSlots;
     std::vector<llvm::Value*> frameSlots;
+    llvm::Value* cleanupSlot = nullptr;
     for (auto* slot : slots) {
         auto* saved = builder.CreateStructGEP(frameType, frame, field++);
+        llvm::Value* storage = saved;
         bool hasDebugLocation = false;
         for (auto* variable : debugVariables) for (auto* value : variable->location_ops()) if (value == slot) hasDebugLocation = true;
         if (hasDebugLocation) {
@@ -348,10 +370,16 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
                 variable->replaceVariableLocationOp(slot, local);
                 if (llvm::isa<llvm::DbgDeclareInst>(variable)) variable->moveBefore(*dispatch, dispatch->end());
             }
-            slot->replaceAllUsesWith(local);
             stackSlots.push_back(local);
             frameSlots.push_back(saved);
-        } else slot->replaceAllUsesWith(saved);
+            storage = local;
+        }
+        if constexpr (preciseRootsEnabled) {
+            roots.storage(storage, slot->getAllocatedType(), roots.slot(slot));
+            roots.forgetStorage(slot);
+        }
+        if (slot == cleanups) cleanupSlot = storage;
+        slot->replaceAllUsesWith(storage);
         slot->eraseFromParent();
     }
     builder.SetInsertPoint(dispatch);
@@ -364,7 +392,9 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     builder.SetInsertPoint(invalid);
     builder.CreateUnreachable();
     builder.SetInsertPoint(select);
-    auto* branch = builder.CreateSwitch(builder.CreateLoad(integer, pc), invalid, sites.size() + 1);
+    auto* resumeState = builder.CreateLoad(integer, pc);
+    setGcFrameRunning(builder, pc);
+    auto* branch = builder.CreateSwitch(resumeState, invalid, sites.size() + 1);
     branch->addCase(builder.getInt32(0), initial);
 
     unsigned state = 0;
@@ -376,7 +406,9 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         reload.SetInsertPoint(restore);
         for (std::size_t index = 0; index < stackSlots.size(); ++index) {
             auto* type = stackSlots[index]->getAllocatedType();
-            reload.CreateStore(reload.CreateLoad(type, frameSlots[index]), stackSlots[index]);
+            auto* value = reload.CreateLoad(type, frameSlots[index]);
+            auto* store = reload.CreateStore(value, stackSlots[index]);
+            if constexpr (preciseRootsEnabled) { roots.ignore(value); roots.ignore(store); }
         }
         reload.CreateBr(site.resume);
         site.resume->getTerminator()->eraseFromParent();
@@ -389,7 +421,13 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         builder.CreateStore(index, pc);
         for (std::size_t slot = 0; slot < stackSlots.size(); ++slot) {
             auto* type = stackSlots[slot]->getAllocatedType();
-            builder.CreateStore(builder.CreateLoad(type, stackSlots[slot]), frameSlots[slot]);
+            auto* value = builder.CreateLoad(type, stackSlots[slot]);
+            auto* store = builder.CreateStore(value, frameSlots[slot]);
+            if constexpr (preciseRootsEnabled) { roots.ignore(value); roots.ignore(store); }
+        }
+        if constexpr (preciseRootsEnabled) {
+            Builder running(&*site.read->getFirstInsertionPt());
+            setGcFrameRunning(running, pc);
         }
         auto* errorSlot = wait->getArgOperand(1);
         if (wait->getCalledFunction()->getFnAttribute("lyra.suspension").getValueAsString() == "lyra.awaitOutcome") {
@@ -407,6 +445,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         outcome->addCase(builder.getInt32(2), failure);
         builder.SetInsertPoint(success);
         auto* box = builder.CreateCall(runtime(builder, "lyraTaskOutcome", pointer, {pointer}), {target});
+        roots.rememberReference(box);
         auto* result = builder.CreateLoad(wait->getType(), box);
         builder.CreateBr(site.read);
         builder.SetInsertPoint(failure);
@@ -415,6 +454,12 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         auto* value = builder.CreatePHI(wait->getType(), 2);
         value->addIncoming(result, success);
         value->addIncoming(llvm::Constant::getNullValue(wait->getType()), failure);
+        if constexpr (preciseRootsEnabled) {
+            auto shape = roots.shape(wait, abi);
+            roots.remember(result, shape);
+            roots.remember(value, std::move(shape));
+            roots.forget(wait);
+        }
         wait->replaceAllUsesWith(value);
         eraseMarker(wait);
     }
@@ -422,7 +467,10 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         builder.SetInsertPoint(spawn);
         auto parallel = spawn->getCalledFunction()->getFnAttribute("lyra.suspension").getValueAsString() == "lyra.parallel";
         auto start = runtime(builder, parallel ? "lyraTaskParallel" : "lyraTaskSpawn", pointer, {pointer, pointer});
-        spawn->replaceAllUsesWith(builder.CreateCall(start, {task, spawn->getArgOperand(0)}));
+        auto* started = builder.CreateCall(start, {task, spawn->getArgOperand(0)});
+        roots.rememberReference(started);
+        roots.forget(spawn);
+        spawn->replaceAllUsesWith(started);
         eraseMarker(spawn);
     }
     for (auto* cancel : cancellations) {
@@ -442,13 +490,15 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     for (auto* ret : returns) {
         builder.SetInsertPoint(ret);
         auto* value = ret->getReturnValue();
-        auto* box = allocate(builder, value->getType());
+        auto* box = gcAllocate(builder, value->getType(), resultShape, "task result");
+        roots.rememberReference(box);
         builder.CreateStore(value, box);
         builder.CreateCall(runtime(builder, "lyraTaskComplete", noResult, {pointer, pointer}), {task, box});
         builder.CreateRetVoid();
         ret->eraseFromParent();
     }
     body.eraseFromParent();
+    gcInstrumentRoots(*step, roots, cleanupSlot, pc);
 }
 
 }

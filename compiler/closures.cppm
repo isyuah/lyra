@@ -33,7 +33,7 @@ struct NativeClosures {
         if (cells.empty()) {
             auto* record = new llvm::GlobalVariable(module(), type, true, llvm::GlobalValue::PrivateLinkage,
                 llvm::ConstantStruct::get(type, {code}), code->getName() + ".closure");
-            if constexpr (preciseRootsEnabled) gcDescribeStaticClosure(builder, record);
+            if constexpr (preciseRootsEnabled) gcDescribeStatic(builder, record, "static closure");
             return record;
         }
         GcShape shape;
@@ -68,7 +68,7 @@ struct NativeClosures {
     Value named(llvm::Function* target, llvm::FunctionType* type, std::size_t count, bool async, bool foreign, Value receiver = nullptr) const {
         auto name = (target->getName() + (receiver ? ".as.method" : ".as.value")).str();
         if (!receiver) if (auto* record = module().getNamedGlobal(name + ".closure")) {
-            if constexpr (preciseRootsEnabled) gcDescribeStaticClosure(builder, record);
+            if constexpr (preciseRootsEnabled) gcDescribeStatic(builder, record, "static closure");
             return record;
         }
         auto* adapter = module().getFunction(name);

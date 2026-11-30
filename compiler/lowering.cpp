@@ -116,11 +116,12 @@ struct Layouts {
     }
 
     llvm::CallInst* callNamed(Builder& builder, const CheckedFunction& fn, llvm::Function* code, std::vector<Value> arguments,
-            Value resultSlot = nullptr) const {
+            Value resultSlot = nullptr, NativeGcValues* roots = nullptr) const {
         for (std::size_t index = 0; index < fn.syntax.parameters.size(); ++index) {
             auto& argument = arguments[index];
             if (!slotParameter(fn, index) || argument->getType()->isPointerTy()) continue;
             auto* snapshot = temporary(builder, argument->getType(), "argument.snapshot");
+            if constexpr (preciseRootsEnabled) if (roots) roots->slot(snapshot, gcShape(builder, fn.locals[index].type));
             builder.CreateStore(argument, snapshot);
             argument = snapshot;
         }
@@ -130,10 +131,11 @@ struct Layouts {
         return call;
     }
 
-    Value callValue(Builder& builder, std::size_t target, llvm::Function* code, std::vector<Value> arguments) const {
+    Value callValue(Builder& builder, std::size_t target, llvm::Function* code, std::vector<Value> arguments, NativeGcValues* roots = nullptr) const {
         const auto& fn = program.functions[target];
         auto* result = slotResult(fn) ? temporary(builder, native(builder, fn.result), "result.value") : nullptr;
-        auto* call = callNamed(builder, fn, code, std::move(arguments), result);
+        if constexpr (preciseRootsEnabled) if (result && roots) roots->slot(result, gcShape(builder, fn.result));
+        auto* call = callNamed(builder, fn, code, std::move(arguments), result, roots);
         return result ? static_cast<Value>(builder.CreateLoad(result->getAllocatedType(), result)) : call;
     }
 
@@ -148,7 +150,13 @@ struct Layouts {
         Builder emit(llvm::BasicBlock::Create(builder.getContext(), "entry", bridge));
         std::vector<Value> arguments;
         for (auto& parameter : bridge->args()) arguments.push_back(&parameter);
-        emit.CreateRet(callValue(emit, target, code, std::move(arguments)));
+        NativeGcValues roots;
+        if constexpr (preciseRootsEnabled) {
+            for (std::size_t index = 0; index < fn.syntax.parameters.size(); ++index) roots.remember(arguments[index], gcShape(emit, fn.locals[index].type));
+            roots.remember(arguments.back(), gcNoReferences());
+        }
+        emit.CreateRet(callValue(emit, target, code, std::move(arguments), &roots));
+        gcInstrumentRoots(*bridge, roots);
         return bridge;
     }
 
@@ -308,7 +316,17 @@ struct Layouts {
                 auto* table = thunk.CreateExtractValue(receiver, 1);
                 auto* function = thunk.CreateLoad(pointer, thunk.CreateInBoundsGEP(pointer, table, thunk.getInt64(program.dynamicMethods[plan.target].slot)));
                 thunk.CreateRet(thunk.CreateCall(signature, function, arguments));
-            } else thunk.CreateRet(callValue(thunk, plan.target, functions[plan.target], std::move(arguments)));
+            } else {
+                NativeGcValues roots;
+                if constexpr (preciseRootsEnabled) {
+                    roots.remember(receiver, gcShape(thunk, cast.from));
+                    for (std::size_t index = 0; index < method.parameters.size(); ++index)
+                        roots.remember(arguments[index + 1], gcShape(thunk, method.parameters[index]));
+                    if (!method.asynchronous) roots.remember(arguments.back(), gcNoReferences());
+                }
+                thunk.CreateRet(callValue(thunk, plan.target, functions[plan.target], std::move(arguments), &roots));
+                gcInstrumentRoots(*bridge, roots);
+            }
             addresses[method.slot] = bridge;
         }
         auto* type = llvm::ArrayType::get(builder.getPtrTy(), addresses.size());
@@ -408,14 +426,14 @@ struct NativeValues {
         return builder.CreateXor(mixed, builder.CreateLShr(mixed, 32));
     }
 
-    Result emit(Builder& builder, Type type, ValueOperation operation, Value left, Value right, Value error) const {
+    Result emit(Builder& builder, Type type, ValueOperation operation, Value left, Value right, Value error, NativeGcValues* roots = nullptr) const {
         bool equality = operation == ValueOperation::Equal;
         std::vector<Value> args{left};
         if (equality) args.push_back(right);
         args.push_back(error);
         auto& module = *builder.GetInsertBlock()->getModule();
         if (auto found = layouts.program.valueOverrides.find({type, operation}); found != layouts.program.valueOverrides.end())
-            return {layouts.callValue(builder, found->second, functions[found->second], std::move(args)), true};
+            return {layouts.callValue(builder, found->second, functions[found->second], std::move(args), roots), true};
         if ((type.kind == Type::Record && !layouts.reference(type)) || type.kind == Type::Enum || type.kind == Type::Option || type.kind == Type::Result || type.kind == Type::FrozenList || type == Type::IntRange)
             return {builder.CreateCall(helper(builder, module, type, operation), args), true};
         auto pointer = builder.getPtrTy();
@@ -794,15 +812,29 @@ struct Emitter {
     }
 
     Value track(Value value, Type type) {
-        if constexpr (preciseRootsEnabled) if (value && asyncBody()) gc.remember(value, layouts.gcShape(builder, type));
+        if constexpr (preciseRootsEnabled) if (value) gc.remember(value, layouts.gcShape(builder, type));
         return value;
+    }
+
+    llvm::AllocaInst* trackedTemporary(Type type, llvm::StringRef name) {
+        auto* slot = temporary(builder, layouts.native(builder, type), name);
+        if constexpr (preciseRootsEnabled) gc.slot(slot, layouts.gcShape(builder, type));
+        return slot;
+    }
+
+    void finishAsync(llvm::Function& factory) {
+        GcShape shape;
+        if constexpr (preciseRootsEnabled) shape = layouts.gcShape(builder, completionType());
+        lowerAsync(factory, *native, gc, shape, cleanupHead);
     }
 
     Value newObject(std::size_t id) {
         auto* type = layouts.objects[id];
         GcShape shape;
         if constexpr (preciseRootsEnabled) shape = layouts.gcRecordShape(builder, id);
-        return gcAllocate(builder, type, shape, type->getName(), GcObject::Class);
+        auto* object = gcAllocate(builder, type, shape, type->getName(), GcObject::Class);
+        gc.rememberReference(object);
+        return object;
     }
 
     void returnFailure() {
@@ -813,6 +845,7 @@ struct Emitter {
     }
 
     void propagate(Value error, std::size_t depth) {
+        gc.rememberReference(error);
         if (depth) {
             const auto& handler = handlers[depth - 1];
             if (cleanupHead) error = cleanupUntil(builder, cleanupHead, handler.mark, error);
@@ -830,7 +863,7 @@ struct Emitter {
     }
 
     void guard(Value error, std::size_t depth, std::optional<Span> site = {}, const char* role = nullptr) {
-        if constexpr (preciseRootsEnabled) if (asyncBody()) gc.remember(error, gcReference());
+        gc.rememberReference(error);
         auto failed = label("exception"), normal = label("no.exception");
         builder.CreateCondBr(builder.CreateIsNotNull(error), failed, normal);
         builder.SetInsertPoint(failed);
@@ -882,6 +915,7 @@ struct Emitter {
 
     Value listItem(Value list, Value index, Span site) {
         auto item = NativeLists{builder}.get(list, index, layouts.typeToken(builder, boundsError), errorSlot);
+        gc.rememberReference(item);
         guardSlot(site);
         return item;
     }
@@ -904,19 +938,23 @@ struct Emitter {
     Value callFunction(std::size_t target, llvm::ArrayRef<Value> args, Span site, Value destination = nullptr) {
         const auto& callee = layouts.program.functions[target];
         const auto& syntax = callee.syntax;
-        if (syntax.foreignSymbol) return builder.CreateCall(functions[target], args);
-        if (syntax.isAsync) return NativeExceptions{builder}.created(builder.CreateCall(functions[target], args), source, site);
-        auto* type = layouts.native(builder, callee.result);
-        auto* output = layouts.slotResult(callee) ? (destination ? destination : temporary(builder, type, "call.result")) : nullptr;
+        if (syntax.foreignSymbol) return track(builder.CreateCall(functions[target], args), callee.result);
+        if (syntax.isAsync) {
+            auto* task = builder.CreateCall(functions[target], args);
+            gc.rememberReference(task);
+            return NativeExceptions{builder}.created(task, source, site);
+        }
+        auto* output = layouts.slotResult(callee) ? (destination ? destination : trackedTemporary(callee.result, "call.result")) : nullptr;
         std::vector<Value> nativeArgs(args.begin(), args.end());
         nativeArgs.push_back(callOutcome);
-        auto result = layouts.callNamed(builder, callee, functions[target], std::move(nativeArgs), output);
+        auto result = layouts.callNamed(builder, callee, functions[target], std::move(nativeArgs), output, &gc);
+        if (!output) track(result, callee.result);
         guardCall(site);
-        return output ? (destination ? nullptr : static_cast<Value>(builder.CreateLoad(type, output))) : result;
+        return output ? (destination ? nullptr : track(builder.CreateLoad(layouts.native(builder, callee.result), output), callee.result)) : result;
     }
 
     Value valueOperation(Type type, ValueOperation operation, Value left, Value right, Span site) {
-        auto result = NativeValues{layouts, functions}.emit(builder, type, operation, left, right, callOutcome);
+        auto result = NativeValues{layouts, functions}.emit(builder, type, operation, left, right, callOutcome, &gc);
         if (result.mayThrow) guardCall(site);
         return result.value;
     }
@@ -943,6 +981,7 @@ struct Emitter {
         GcShape shape;
         if constexpr (preciseRootsEnabled) shape = layouts.gcShape(builder, type);
         auto* address = gcAllocate(builder, value->getType(), shape, "captured binding");
+        gc.rememberReference(address);
         builder.CreateStore(value, address);
         return address;
     }
@@ -952,16 +991,21 @@ struct Emitter {
         builder.CreateStore(value, locals[slot]);
     }
 
-    void trackAsyncParameters() {
+    void trackParameters() {
+        if (!asyncBody()) gc.remember(native->getArg(native->arg_size() - 1), gcNoReferences());
         if (lambda()) {
-            gc.remember(native->getArg(0), gcReference());
+            gc.rememberReference(native->getArg(0));
             const auto& arguments = fn.expressions[*worker].argumentSlots;
             for (std::size_t index = 0; index < arguments.size(); ++index) track(native->getArg(index + 1), fn.locals[arguments[index]].type);
         } else if (worker) {
-            for (auto& argument : native->args()) gc.remember(&argument, gcReference());
+            for (std::size_t index = 0; index < fn.expressions[*worker].captures.size(); ++index) gc.rememberReference(native->getArg(index));
         } else {
-            for (std::size_t slot = 0; slot < fn.syntax.parameters.size(); ++slot)
-                if (fn.locals[slot].passing == Passing::Value) track(native->getArg(slot), fn.locals[slot].type);
+            if (resultSlot) gc.remember(resultSlot, gcNoReferences());
+            for (std::size_t slot = 0; slot < fn.syntax.parameters.size(); ++slot) {
+                auto* argument = native->getArg(slot + static_cast<bool>(resultSlot));
+                if (fn.locals[slot].passing != Passing::Value || layouts.slotParameter(fn, slot)) gc.remember(argument, gcNoReferences());
+                else track(argument, fn.locals[slot].type);
+            }
         }
     }
 
@@ -986,11 +1030,11 @@ struct Emitter {
         errorSlot = NativeExceptions{builder}.slot();
         callOutcome = NativeExceptions{builder}.outcomeSlot();
         if (std::ranges::find(fn.cleanupOwners, worker) != fn.cleanupOwners.end()) cleanupHead = cleanupStack(builder);
-        if constexpr (preciseRootsEnabled) if (asyncBody()) {
-            trackAsyncParameters();
-            gc.slot(errorSlot, gcReference());
-            gc.slot(callOutcome, gcReference());
-            if (cleanupHead) gc.slot(cleanupHead, gcReference());
+        if constexpr (preciseRootsEnabled) {
+            trackParameters();
+            gc.referenceSlot(errorSlot);
+            gc.referenceSlot(callOutcome);
+            if (cleanupHead) gc.referenceSlot(cleanupHead);
         }
         locals.resize(fn.locals.size());
         for (std::size_t slot = 0; slot < fn.locals.size(); ++slot) {
@@ -999,7 +1043,7 @@ struct Emitter {
                 bool passedSlot = local.passing != Passing::Value || (!worker && slot < fn.syntax.parameters.size() && layouts.slotParameter(fn, slot) && !local.captured);
                 locals[slot] = passedSlot ? static_cast<Value>(parameter(slot)) :
                     builder.CreateAlloca(local.captured ? builder.getPtrTy() : layouts.native(builder, local.type));
-                if constexpr (preciseRootsEnabled) if (asyncBody() && !passedSlot)
+                if constexpr (preciseRootsEnabled) if (!passedSlot)
                     gc.slot(llvm::cast<llvm::AllocaInst>(locals[slot]), local.captured ? gcReference() : layouts.gcShape(builder, local.type));
                 if (debug && local.declaration && !local.name.empty()) declareDebugLocal(slot, local);
             }
@@ -1009,7 +1053,7 @@ struct Emitter {
             for (std::size_t index = 0; index < literal.captures.size(); ++index) {
                 auto slot = literal.captures[index];
                 auto* storage = builder.CreateAlloca(builder.getPtrTy());
-                if constexpr (preciseRootsEnabled) if (asyncBody()) gc.slot(storage, gcReference());
+                gc.referenceSlot(storage);
                 locals[slot] = storage;
                 builder.CreateStore(NativeClosures{builder}.capture(native->getArg(0), literal.captures.size(), index), locals[slot]);
             }
@@ -1019,14 +1063,17 @@ struct Emitter {
             for (std::size_t index = 0; index < captures.size(); ++index) {
                 auto slot = captures[index];
                 auto* storage = builder.CreateAlloca(builder.getPtrTy());
-                if constexpr (preciseRootsEnabled) if (asyncBody()) gc.slot(storage, gcReference());
+                gc.referenceSlot(storage);
                 locals[slot] = storage;
                 builder.CreateStore(parameter(index), locals[slot]);
             }
         } else for (std::size_t slot = 0; slot < fn.syntax.parameters.size(); ++slot) {
             if (fn.locals[slot].passing != Passing::Value) continue;
             if (layouts.slotParameter(fn, slot)) {
-                if (fn.locals[slot].captured) initialize(slot, builder.CreateLoad(layouts.native(builder, fn.locals[slot].type), parameter(slot)));
+                if (fn.locals[slot].captured) {
+                    auto type = fn.locals[slot].type;
+                    initialize(slot, track(builder.CreateLoad(layouts.native(builder, type), parameter(slot)), type));
+                }
             } else initialize(slot, parameter(slot));
         }
         if (initializer()) initialize(fn.syntax.parameters.size(), newObject(fn.result.id));
@@ -1038,6 +1085,7 @@ struct Emitter {
             auto tail = emit(bodyId());
             if (live()) leave(initializer() ? read(fn.syntax.parameters.size()) : deferred() ? unit() : tail);
         }
+        if (!asyncBody()) gcInstrumentRoots(*native, gc, cleanupHead);
     }
 
     llvm::DILocation* location(const Site& site) {
@@ -1159,10 +1207,11 @@ struct Emitter {
             auto place = address(id);
             if (live()) {
                 auto* type = layouts.native(builder, info.type);
-                if (layouts.workers && place.shared) copyShared(builder, destination, place.pointer, type);
+                auto* source = materialize(place);
+                if (layouts.workers && place.shared) copyShared(builder, destination, source, type);
                 else {
                     auto align = layouts.dataLayout.getABITypeAlign(type);
-                    builder.CreateMemCpy(destination, align, place.pointer, align, layouts.dataLayout.getTypeStoreSize(type));
+                    builder.CreateMemCpy(destination, align, source, align, layouts.dataLayout.getTypeStoreSize(type));
                 }
             }
             return nullptr;
@@ -1222,6 +1271,7 @@ struct Emitter {
         auto constant = llvm::ConstantStruct::getAnon({builder.getInt64(bytes.size()), data});
         auto global = new llvm::GlobalVariable(module, constant->getType(), true, llvm::GlobalValue::PrivateLinkage, constant, "str");
         global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        if constexpr (preciseRootsEnabled) gcDescribeStatic(builder, global, "static text");
         return global;
     }
     Value emitNode(ExprId, const StringLiteral& string) { return stringConstant(string.bytes); }
@@ -1257,6 +1307,11 @@ struct Emitter {
         auto array = llvm::ArrayType::get(pointer, text.parts.size());
         Builder entry(&native->getEntryBlock(), native->getEntryBlock().getFirstInsertionPt());
         auto parts = entry.CreateAlloca(array, nullptr, "text.parts");
+        if constexpr (preciseRootsEnabled) {
+            auto shape = gcNoReferences();
+            for (std::size_t index = 0; index < text.parts.size(); ++index) shape->push_back(index * layouts.dataLayout.getPointerSize());
+            gc.slot(parts, std::move(shape));
+        }
         for (std::size_t index = 0; index < text.parts.size(); ++index) {
             auto value = emit(text.parts[index]);
             if (!live()) return unit();
@@ -1338,7 +1393,7 @@ struct Emitter {
             auto* body = lyra::asyncBody(*factory, layouts.native(builder, layouts.program.taskResults[shape.result.id]));
             Emitter child{fn, source, module, body, functions, layouts, debug};
             child.run(id, factory);
-            lowerAsync(*factory, *body, child.gc, child.cleanupHead);
+            child.finishAsync(*factory);
             Builder invoke(llvm::BasicBlock::Create(builder.getContext(), "entry", code));
             std::vector<Value> arguments;
             for (std::size_t index = 0; index < factory->arg_size(); ++index) arguments.push_back(code->getArg(index));
@@ -1359,16 +1414,22 @@ struct Emitter {
     }
 
     Value awaitValue(ExprId id, Value task, Span site) {
-        return awaitValue(layouts.native(builder, rawType(id)), task, site);
+        return awaitValue(rawType(id), task, site);
+    }
+
+    Value awaitValue(Type type, Value task, Span site) {
+        return track(awaitValue(layouts.native(builder, type), task, site), type);
     }
 
     Value awaitValue(llvm::Type* type, Value task, Span site) {
+        gc.rememberReference(task);
         auto result = asyncAwait(builder, type, task, errorSlot);
         guardSlot(site, "await");
         return result;
     }
 
     Value awaitOutcome(ExprId id, Value task, Span site) {
+        gc.rememberReference(task);
         auto status = asyncAwaitOutcome(builder, task, errorSlot);
         guardSlot(site, "awaitOutcome");
         auto type = rawType(id);
@@ -1404,12 +1465,15 @@ struct Emitter {
         auto create = module.getOrInsertFunction("lyraTaskSelect", pointer, integer);
         auto add = module.getOrInsertFunction("lyraTaskSelectArm", builder.getVoidTy(), pointer, integer, pointer);
         auto task = builder.CreateCall(create, {builder.getInt64(selection.arms.size())});
+        gc.rememberReference(task);
         for (std::size_t index = 0; index < selection.arms.size(); ++index) {
             auto arm = emit(selection.arms[index].operation);
             if (!live()) return unit();
             builder.CreateCall(add, {task, builder.getInt64(index), arm});
         }
-        auto outcome = awaitValue(llvm::StructType::get(builder.getContext(), {integer, pointer}), task, selection.site);
+        auto* storage = llvm::StructType::get(builder.getContext(), {integer, pointer});
+        auto outcome = awaitValue(storage, task, selection.site);
+        if constexpr (preciseRootsEnabled) gc.remember(outcome, gcPointerFields(layouts.dataLayout, storage, 1));
         auto invalid = label("select.invalid"), done = label("select.end");
         auto branch = builder.CreateSwitch(builder.CreateExtractValue(outcome, 0), invalid, selection.arms.size());
         std::vector<std::pair<Value, Label>> values;
@@ -1461,7 +1525,7 @@ struct Emitter {
         auto* body = lyra::asyncBody(*factory, layouts.native(builder, type));
         Emitter child{fn, source, module, body, functions, layouts, debug};
         child.run(id, factory);
-        lowerAsync(*factory, *body, child.gc, child.cleanupHead);
+        child.finishAsync(*factory);
         std::vector<Value> cells;
         for (auto slot : captures) cells.push_back(cell(slot));
         auto task = NativeExceptions{builder}.created(builder.CreateCall(factory, cells), source, block.site);
@@ -1682,10 +1746,10 @@ struct Emitter {
     }
 
     struct Place {
-        Value pointer{}, list{}, index{};
+        Value base{}, list{}, index{};
         Type element{};
         Span site{};
-        std::vector<unsigned> path{};
+        std::vector<std::pair<llvm::StructType*, unsigned>> fields{};
         bool shared{};
     };
 
@@ -1693,7 +1757,7 @@ struct Emitter {
         const auto& node = fn.syntax.expressions[id].node;
         if (std::holds_alternative<Identifier>(node) || std::holds_alternative<This>(node)) {
             auto slot = fn.expressions[id].target;
-            return {.pointer = cell(slot), .shared = fn.locals[slot].captured || fn.locals[slot].passing != Passing::Value};
+            return {.base = cell(slot), .shared = fn.locals[slot].captured || fn.locals[slot].passing != Passing::Value};
         }
         if (auto indexed = std::get_if<Index>(&node)) {
             auto list = emit(indexed->receiver);
@@ -1704,12 +1768,17 @@ struct Emitter {
         }
         const auto& member = std::get<Member>(node);
         auto owner = fn.expressions[member.receiver].type;
-        auto place = layouts.reference(owner) ? Place{.pointer = emit(member.receiver), .shared = true} : address(member.receiver);
+        auto place = layouts.reference(owner) ? Place{.base = emit(member.receiver), .shared = true} : address(member.receiver);
         if (!live()) return {};
         auto slot = static_cast<unsigned>(fn.expressions[id].target);
-        place.pointer = builder.CreateStructGEP(layouts.objects[owner.id], place.pointer, slot);
-        if (place.list) place.path.push_back(slot);
+        place.fields.emplace_back(layouts.objects[owner.id], slot);
         return place;
+    }
+
+    Value materialize(const Place& place) {
+        auto pointer = place.base;
+        for (auto [type, field] : place.fields) pointer = builder.CreateStructGEP(type, pointer, field);
+        return pointer;
     }
 
     bool directlyAddressable(ExprId id) const {
@@ -1721,7 +1790,7 @@ struct Emitter {
         return member && fn.expressions[member->receiver].type.kind == Type::Record && directlyAddressable(member->receiver);
     }
 
-    Value valueArgument(ExprId id) {
+    Place valueArgument(ExprId id) {
         if (directlyAddressable(id)) {
             auto root = id;
             while (const auto* member = std::get_if<Member>(&fn.syntax.expressions[root].node)) {
@@ -1733,13 +1802,13 @@ struct Emitter {
                 const auto& local = fn.locals[fn.expressions[root].target];
                 if (!local.writable && !local.captured && local.passing == Passing::Value) {
                     if (debug) debugLocation(source.userSite(fn.syntax.expressions[id].span));
-                    return address(id).pointer;
+                    return address(id);
                 }
             }
         }
-        auto* snapshot = temporary(builder, layouts.native(builder, fn.expressions[id].type), "argument.snapshot");
+        auto* snapshot = trackedTemporary(fn.expressions[id].type, "argument.snapshot");
         emit(id, snapshot);
-        return snapshot;
+        return {.base = snapshot};
     }
 
     Value emitNode(ExprId id, const QualifiedMember&) { return makeVariant(id); }
@@ -1755,7 +1824,8 @@ struct Emitter {
         if (directlyAddressable(id)) {
             auto place = address(id);
             auto* type = layouts.native(builder, rawType(id));
-            return layouts.workers && place.shared ? sharedRead(builder, type, place.pointer) : builder.CreateLoad(type, place.pointer);
+            auto* pointer = materialize(place);
+            return layouts.workers && place.shared ? sharedRead(builder, type, pointer) : builder.CreateLoad(type, pointer);
         }
         auto object = emit(member.receiver);
         if (!live()) return unit();
@@ -1857,6 +1927,7 @@ struct Emitter {
                 closure = readNarrowed(info);
             }
             if (!live()) return unit();
+            gc.rememberReference(closure);
             std::vector<Value> args;
             for (const auto& arg : call.arguments) {
                 args.push_back(emit(arg.value));
@@ -1882,23 +1953,30 @@ struct Emitter {
         auto skip = static_cast<std::size_t>(call.receiver && !namespaceCall);
         auto* target = info.callee == Callee::Function ? &layouts.program.functions[info.target] : nullptr;
         auto passedInSlot = [&](auto slot) { return target && layouts.slotParameter(*target, slot); };
-        Value receiver = nullptr;
-        if (skip) {
-            receiver = passedInSlot(0) ? valueArgument(*call.receiver) : emit(*call.receiver);
-            if (!live()) return unit();
-        }
         auto count = target ? target->syntax.parameters.size() : call.arguments.size() + skip;
         if (info.callee == Callee::Constructor) count = layouts.program.aggregates[info.target].fields.size();
         std::vector<Value> args(count);
-        if (receiver) args[0] = receiver;
+        std::vector<std::pair<std::size_t, Place>> places;
+        if (skip) {
+            if (passedInSlot(0)) places.emplace_back(0, valueArgument(*call.receiver));
+            else args[0] = emit(*call.receiver);
+            if (!live()) return unit();
+        }
         bool variadic = target && !target->syntax.parameters.empty() && target->syntax.parameters.back().variadic;
         NativeLists lists{builder};
-        if (variadic) args.back() = lists.create();
+        if (variadic) {
+            args.back() = lists.create();
+            gc.rememberReference(args.back());
+        }
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
             auto slot = info.argumentSlots[index] + skip;
             const auto& argument = call.arguments[index];
-            auto value = argument.passing != Passing::Value ? address(argument.value).pointer :
-                passedInSlot(slot) ? valueArgument(argument.value) : emit(argument.value);
+            if (argument.passing != Passing::Value || passedInSlot(slot)) {
+                places.emplace_back(slot, argument.passing != Passing::Value ? address(argument.value) : valueArgument(argument.value));
+                if (!live()) return unit();
+                continue;
+            }
+            auto value = emit(argument.value);
             if (!live()) return unit();
             if (variadic && slot == args.size() - 1) {
                 if (fn.expressions[call.arguments[index].value].boxedSpread) {
@@ -1908,15 +1986,21 @@ struct Emitter {
                 else lists.add(args[slot], value);
             } else args[slot] = value;
         }
+        auto materializeArguments = [&](std::size_t count) {
+            for (const auto& [slot, place] : places) if (slot < count) args[slot] = materialize(place);
+        };
         for (auto slot : info.omittedDefaults) {
             const auto& defaults = target ? target->defaultFunctions : layouts.program.aggregates[info.target].defaultFunctions;
+            materializeArguments(slot);
             auto earlier = llvm::ArrayRef<Value>(args).take_front(slot);
             if (passedInSlot(slot)) {
-                auto* output = temporary(builder, layouts.native(builder, target->locals[slot].type), "argument.default");
+                auto* output = trackedTemporary(target->locals[slot].type, "argument.default");
                 callFunction(*defaults[slot], earlier, call.name.span, output);
                 args[slot] = output;
             } else args[slot] = callFunction(*defaults[slot], earlier, call.name.span);
         }
+        materializeArguments(args.size());
+        auto receiver = skip ? args[0] : nullptr;
         switch (info.callee) {
             case Callee::BoundMethod: case Callee::Indirect: llvm_unreachable("invalid indirect call plan");
             case Callee::TaskCancelled: case Callee::TaskCheckCancellation: llvm_unreachable("static task call already emitted");
@@ -2338,7 +2422,12 @@ struct Emitter {
             if (!live()) return unit();
             auto type = fn.expressions[binary.left].type;
             auto shared = layouts.workers && place.shared;
-            auto left = op == Op::Set ? nullptr : shared ? sharedRead(builder, layouts.native(builder, type), place.pointer) : builder.CreateLoad(layouts.native(builder, type), place.pointer);
+            Value left = nullptr;
+            if (op != Op::Set) {
+                auto* pointer = materialize(place);
+                auto* storage = layouts.native(builder, type);
+                left = track(shared ? sharedRead(builder, storage, pointer) : builder.CreateLoad(storage, pointer), type);
+            }
             auto right = emit(binary.right);
             if (!live()) return unit();
             if (op != Op::Set) {
@@ -2346,14 +2435,16 @@ struct Emitter {
             }
             if (place.list) {
                 NativeLists lists{builder};
-                if (!place.path.empty()) {
+                if (!place.fields.empty()) {
                     auto latest = listItem(place.list, place.index, place.site);
-                    right = builder.CreateInsertValue(builder.CreateLoad(layouts.native(builder, place.element), latest), right, place.path);
+                    std::vector<unsigned> path;
+                    for (const auto& field : place.fields) path.push_back(field.second);
+                    right = builder.CreateInsertValue(builder.CreateLoad(layouts.native(builder, place.element), latest), right, path);
                 }
                 lists.set(place.list, place.index, right, layouts.typeToken(builder, boundsError), errorSlot);
                 guardSlot(place.site);
-            } else if (shared) sharedWrite(builder, right, place.pointer);
-            else builder.CreateStore(right, place.pointer);
+            } else if (shared) sharedWrite(builder, right, materialize(place));
+            else builder.CreateStore(right, materialize(place));
             return unit();
         }
         auto left = emit(binary.left);
@@ -2520,7 +2611,7 @@ struct Emitter {
             builder.CreateBr(test);
             builder.SetInsertPoint(test);
             auto next = callFunction(plan->next, {iterator}, site);
-            if (plan->awaited) next = awaitValue(layouts.native(builder, *plan->awaited), next, *loop.awaitSite);
+            if (plan->awaited) next = awaitValue(*plan->awaited, next, *loop.awaitSite);
             builder.CreateCondBr(builder.CreateExtractValue(next, 0), body, done);
             builder.SetInsertPoint(body);
             bindIrrefutable(pattern, builder.CreateExtractValue(next, 1), loop.item.span);
@@ -2678,7 +2769,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         auto* body = fn.syntax.isAsync ? asyncBody(*factory, layouts.native(builder, fn.result)) : factory;
         Emitter emitter{fn, sources[fn.syntax.file], *module, body, functions, layouts, debug ? &*debug : nullptr};
         emitter.run({}, fn.syntax.isAsync ? factory : nullptr);
-        if (fn.syntax.isAsync) lowerAsync(*factory, *body, emitter.gc, emitter.cleanupHead);
+        if (fn.syntax.isAsync) emitter.finishAsync(*factory);
     }
     bool commandLine = windows || module->getFunction("lyraIoArgCount") || module->getFunction("lyraIoArgument");
     auto signature = commandLine ? llvm::FunctionType::get(builder.getInt32Ty(), {builder.getInt32Ty(), builder.getPtrTy()}, false)

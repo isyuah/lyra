@@ -373,6 +373,9 @@ void dispatch(uv_idle_t *idle) {
     else {
         if (!executor.worker) ++executor.steps;
         if (task->cancelRequested && task->firstChild) {
+#ifdef LYRA_TEST_PRECISE_ROOTS
+            lyraGcFinishFrame(task->frame);
+#endif
             task->state = LYRA_TASK_SUSPENDED;
             task->resumeAfterChildren = true;
         } else {
@@ -664,7 +667,12 @@ void startChild(LyraTask *owner, LyraTask *child, bool reportToGroup, LyraDomain
     if (owner->lastChild) owner->lastChild->nextChild = child;
     else owner->firstChild = child;
     owner->lastChild = child;
-    if (!child->nativeShielded && (owner->cancelRequested || owner->failures)) child->cancelRequested = true;
+    if (!child->nativeShielded && (owner->cancelRequested || owner->failures)) {
+        child->cancelRequested = true;
+#ifdef LYRA_TEST_PRECISE_ROOTS
+        lyraGcFinishFrame(child->frame);
+#endif
+    }
     transferLease(owner->domain, domain, true);
     startTask(domain, child);
 }
@@ -741,6 +749,9 @@ const LyraException *cycleError(LyraTask *task, const char *message) {
 
 void finish(TaskLock& lock, LyraTask *task, LyraTaskState state, void *outcome) {
     require(task->state == LYRA_TASK_RUNNING, "only a running task can finish");
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    lyraGcFinishFrame(task->frame);
+#endif
     if (state == LYRA_TASK_COMPLETED && task->firstChild && closesWaitCycle(task)) {
         task->error = cycleError(task, "joining child tasks would create a task wait cycle");
         state = LYRA_TASK_FAILED;
@@ -830,6 +841,9 @@ void requestCancel(LyraTask *task) {
         if (!isTerminal(current) && !current->cancelRequested && !current->nativeShielded &&
             !(current->wait && current->wait->winner) && !(current->native && current->native->state == LyraNativeAsync::State::Done)) {
             current->cancelRequested = true;
+#ifdef LYRA_TEST_PRECISE_ROOTS
+            if (current->state != LYRA_TASK_RUNNING) lyraGcFinishFrame(current->frame);
+#endif
             if (current->joining && current->pendingState == LYRA_TASK_COMPLETED) current->pendingState = LYRA_TASK_CANCELLED;
             if (current->blocking) uv_cancel(reinterpret_cast<uv_req_t *>(&current->blocking->request));
             if (current->native && current->native->state == LyraNativeAsync::State::Pending) {
@@ -850,7 +864,13 @@ void requestCancel(LyraTask *task) {
 
 LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target) {
     require(waiter->state == LYRA_TASK_RUNNING, "only a running task can await");
-    if (waiter->cancelRequested) { enqueue(waiter); return LYRA_AWAIT_PENDING; }
+    if (waiter->cancelRequested) {
+#ifdef LYRA_TEST_PRECISE_ROOTS
+        lyraGcFinishFrame(waiter->frame);
+#endif
+        enqueue(waiter);
+        return LYRA_AWAIT_PENDING;
+    }
     if (target->state == LYRA_TASK_COMPLETED) return LYRA_AWAIT_VALUE;
     if (target->state == LYRA_TASK_FAILED) return LYRA_AWAIT_EXCEPTION;
     if (target->state == LYRA_TASK_CANCELLED) return LYRA_AWAIT_CANCELLED;
@@ -1029,7 +1049,7 @@ LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame) {
         offsetof(LyraTask, cancelledCleanups), offsetof(LyraTask, context), offsetof(LyraTask, deadlineWatch),
         offsetof(LyraTask, blocking), offsetof(LyraTask, native), offsetof(LyraTask, nativeCleanups)
     };
-    static const LyraGcLayout layout{sizeof(LyraTask), sizeof(offsets) / sizeof(offsets[0]), offsets, "Task", LYRA_GC_LAYOUT_OBJECT};
+    static const LyraGcLayout layout{sizeof(LyraTask), sizeof(offsets) / sizeof(offsets[0]), offsets, "Task", LYRA_GC_LAYOUT_OBJECT, nullptr};
     auto *memory = lyraGcAllocDescribed(&layout);
 #else
     auto *memory = lyraGcAlloc(sizeof(LyraTask));
@@ -1042,13 +1062,11 @@ LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame) {
 }
 
 #ifdef LYRA_TEST_PRECISE_ROOTS
-int64_t lyraTestGcTraceSuspended(uint64_t decoy) {
+int64_t lyraTestGcTrace(uint64_t decoy) {
     TaskLock lock;
-    auto *parent = currentTask ? currentTask->owner : nullptr;
-    require(parent && parent->state == LYRA_TASK_SUSPENDED && parent->waitingOn == currentTask && parent->domain == currentTask->domain &&
-        parent->domain->live == 2 && !parent->domain->executor->worker && !parent->domain->executor->pool,
-        "precise roots probe needs a suspended parent and its running child on one executor");
-    return lyraGcTraceClasses(parent->activeRoot, decoy);
+    require(!blockingTask && (!currentExecutor || (currentTask && !currentExecutor->worker && !currentExecutor->pool)),
+        "precise roots probe needs a synchronous call or a task on one executor");
+    return lyraGcTraceClasses(currentTask, decoy);
 }
 #endif
 

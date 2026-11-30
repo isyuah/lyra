@@ -13,7 +13,9 @@
 
 ### 精确根探针（仅测试）
 
-`LYRA_TEST_PRECISE_ROOTS=ON` 给类、闭包、捕获槽和异步帧附带布局描述。描述由 Lyra 类型和值来源决定引用字段，并用目标 `DataLayout` 计算偏移。`CPtr` 与未分类的跨块地址不推断为引用。探针从单执行器里等待子任务的 Task 强根出发，只沿已登记的引用字段访问，不把登记表或原生栈当作根。帧描述精确区分引用槽和标量槽，不按恢复点区分槽的活跃期。碰到不可描述的布局或未登记对象就报错。BDWGC 仍负责实际回收；探针不实现全栈根、写屏障或移动。
+`LYRA_TEST_PRECISE_ROOTS=ON` 给类、闭包、捕获槽、异步帧和异步函数结果盒附带布局描述。引用字段由 Lyra 类型和值来源决定，偏移由目标 `DataLayout` 计算。探针从当前线程显式登记的栈根和单执行器的 Task 图出发，不把登记表或原生栈当作根。同步调用和正在运行的异步 `step` 按活跃性登记槽地址及 SSA 临时值；传入 `ref` 或结果槽时登记实际位置，因此被调用者改写后可以读到新值。
+
+冷任务只扫描已求值的参数；挂起任务按恢复点扫描接下来仍会读到的引用槽，包括重试 `await` 的目标；只剩收尾时，帧只保留 `defer` 链。跨 `await` 的赋值和 `in/ref` 实参保留原求值位置，按帧槽或托管基址及字段偏移重建地址，不重复求值接收者。`CPtr` 和来源不明的地址不推断为引用，探针遇到活跃但不可描述的布局或未登记对象就报错。BDWGC 仍负责实际回收；原生回调根、跨执行器停顿、写屏障和移动不在探针范围内。
 
 在 Linux 使用 `dev`，在 Windows 使用 `windows-dev`，按平常方式设置工具链，但使用独立的构建目录：
 
@@ -23,7 +25,7 @@ cmake --build build/precise-roots --target lyra
 ctest --test-dir build/precise-roots -R '^precise-roots$' --output-on-failure
 ```
 
-[探针用例](../tests/precise_roots_cli.py)使用隔离的 `LYRA_CACHE`，分别编译 Debug 和 `--release` 的 Lyra 程序。它核对 Task 帧中跨挂起的闭包及捕获对象可达、等于真实对象地址的整数不被访问，随后恢复运行并核对结果。探针构建不用于发版。
+[探针用例](../tests/precise_roots_cli.py)使用隔离的 `LYRA_CACHE`，分别以 Debug、`--release` 和 `--release --debug-info` 构建 Lyra 程序。用例核对同步调用和异步恢复点的可达对象数、读写槽与地址重建、`defer` 收尾，以及等于真实对象地址的整数不被访问。探针构建不用于发版。
 
 ## M5：生成的状态机怎样挂起和恢复？
 

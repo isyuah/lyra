@@ -159,7 +159,7 @@ void lyraGcRootDrop(LyraGcRoot *root) {
 void lyraCleanupPush(LyraCleanup **stack, LyraCleanupCall call, void *environment) {
 #ifdef LYRA_TEST_PRECISE_ROOTS
     static const size_t offsets[]{offsetof(LyraCleanup, environment), offsetof(LyraCleanup, next)};
-    static const LyraGcLayout layout{sizeof(LyraCleanup), 2, offsets, "cleanup", LYRA_GC_LAYOUT_OBJECT};
+    static const LyraGcLayout layout{sizeof(LyraCleanup), 2, offsets, "cleanup", LYRA_GC_LAYOUT_OBJECT, nullptr};
     auto *memory = lyraGcAllocDescribed(&layout);
 #else
     auto *memory = lyraGcAlloc(sizeof(LyraCleanup));
