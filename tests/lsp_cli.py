@@ -126,6 +126,9 @@ class LanguageServer(unittest.TestCase):
     def test_locked_fetch_invalidates_missing_registry_dependency(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            if os.name == 'nt':
+                # The cache override uses "cache" and the watcher URI resolves it to "Cache".
+                (root / 'Cache').mkdir()
             library, app, registry = (root / name for name in ('library', 'app', 'registry'))
             environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache')}
 
@@ -166,13 +169,22 @@ class LanguageServer(unittest.TestCase):
                         if event.get('method') == 'textDocument/publishDiagnostics' and event['params']['uri'] == uri(source):
                             return event['params']['diagnostics']
 
+                def completions(number):
+                    position = position_at(text, text.index('{answer}') + 1)
+                    send(document_request(number, source, 'completion', position=position))
+                    reply = receive()
+                    self.assertEqual(reply.get('id'), number)
+                    return {item['label'] for item in reply['result']['items']}
+
                 self.assertIn('lyra fetch', diagnostics()[0]['message'])
                 self.assertTrue(any('expanded/' in watch['pattern'] for watch in watches))
+                self.assertNotIn('answer', completions(2))
                 cli('fetch', app, '--locked', '--offline')
                 self.assertEqual((app / 'lyra.lock').read_bytes(), previous_lock)
                 cached, = (root / 'cache/registry-v1/expanded').iterdir()
                 send({'method': 'workspace/didChangeWatchedFiles', 'params': {'changes': [{'uri': uri(cached), 'type': 1}]}})
                 self.assertEqual(diagnostics(), [])
+                self.assertIn('answer', completions(3))
 
     def test_tests_have_separate_analysis_contexts_and_see_unsaved_sources(self):
         with tempfile.TemporaryDirectory() as temporary:

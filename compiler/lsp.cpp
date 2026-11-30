@@ -177,6 +177,12 @@ std::string pathKey(const fs::path& path) {
     return pathText(error ? fs::absolute(path).lexically_normal() : value);
 }
 
+void includeResolvedPaths(std::set<fs::path>& paths) {
+    std::set<fs::path> resolved;
+    for (const auto& path : paths) resolved.insert(fromUtf8(pathKey(path)));
+    paths.merge(resolved);
+}
+
 bool inside(const fs::path& directory, const fs::path& path) {
     auto relative = path.lexically_relative(directory);
     return !relative.empty() && relative != "." && *relative.begin() != "..";
@@ -263,6 +269,7 @@ WatchPattern watchFile(const fs::path& path) {
 
 struct AnalysisInputs {
     std::map<fs::path, std::string> files;
+    std::set<fs::path> fileAliases;
     std::map<fs::path, fs::path> sourceTrees;
     std::set<WatchPattern> watchers;
     std::vector<std::string> packageOrder;
@@ -305,7 +312,10 @@ bool trackFile(AnalysisInputs& inputs, const fs::path& path, InputContents conte
     if (!recordInput(inputs, path, contents, boundary)) return false;
     inputs.watchers.insert(watchFile(path));
     auto resolved = fromUtf8(pathKey(path));
-    if (resolved != path) inputs.watchers.insert(watchFile(resolved));
+    if (resolved != path) {
+        inputs.fileAliases.insert(resolved);
+        inputs.watchers.insert(watchFile(resolved));
+    }
     return true;
 }
 
@@ -353,7 +363,10 @@ void recordMacroSources(AnalysisInputs& inputs, const fs::path& package, std::ve
                 if (path.extension() != ".ly" || !recordInput(inputs, path, InputContents::Macro, package)) continue;
                 overlayPaths.push_back(path);
                 auto resolved = fs::weakly_canonical(path);
-                if (resolved.parent_path() != fs::weakly_canonical(directory)) inputs.watchers.insert(watchFile(resolved));
+                if (resolved.parent_path() != fs::weakly_canonical(directory)) {
+                    inputs.fileAliases.insert(resolved);
+                    inputs.watchers.insert(watchFile(resolved));
+                }
             }
         }
     }
@@ -1424,7 +1437,7 @@ private:
     };
     std::map<AnalysisView, ProbeSnapshot> probes;
     WorkspaceSymbols workspaceSymbols;
-    struct CatalogPackage { PackageGraph graph; std::set<fs::path> trees; };
+    struct CatalogPackage { PackageGraph graph; std::set<fs::path> trees, registryFiles; };
     struct Catalog { fs::path root; std::map<fs::path, std::string> keys; EditorModuleIndex index; };
     struct OverlayCatalogKey { std::weak_ptr<const std::string> contents; std::string key; };
     std::map<fs::path, CatalogPackage> catalogPackages;
@@ -1585,6 +1598,7 @@ private:
     void updateDisk(std::size_t disk, bool reconcile = false) {
         if (workerDisk == disk && !reconcile) return;
         workerDisk = disk;
+        includeResolvedPaths(changedInputs);
         auto standard = sdkRoot() / "share" / "lyra" / "std";
         auto anyChanged = [&](auto matches) { return reconcile || std::ranges::any_of(changedInputs, matches); };
         auto below = [](const auto& trees, const auto& path) {
@@ -1593,8 +1607,7 @@ private:
         std::set<fs::path> invalidCatalogs;
         std::erase_if(catalogPackages, [&](const auto& entry) {
             if (!anyChanged([&](const auto& path) {
-                return inside(standard, path) || below(entry.second.trees, path) ||
-                    std::ranges::find(entry.second.graph.registryInputs, path) != entry.second.graph.registryInputs.end() ||
+                return inside(standard, path) || below(entry.second.trees, path) || entry.second.registryFiles.contains(path) ||
                     ((path.filename() == "lyra.lock" || path.filename() == manifestFile) &&
                         (path.parent_path() == entry.first || inside(path.parent_path(), entry.first) ||
                          std::ranges::any_of(entry.second.graph.packages, [&](const auto& package) { return path.parent_path() == package.root; })));
@@ -1606,7 +1619,8 @@ private:
         std::erase_if(diskInputs, [&](const auto& entry) {
             const auto& inputs = entry.second->inputs;
             return anyChanged([&](const auto& path) {
-                return inputs.files.contains(path) || ((path.filename() == manifestFile || path.filename() == "lyra.lock") && inside(path.parent_path(), entry.first.root)) ||
+                return inputs.files.contains(path) || inputs.fileAliases.contains(path) ||
+                    ((path.filename() == manifestFile || path.filename() == "lyra.lock") && inside(path.parent_path(), entry.first.root)) ||
                     std::ranges::any_of(inputs.sourceTrees, [&](const auto& tree) { return inside(tree.first, path) || inside(tree.second, path); });
             });
         });
@@ -1626,7 +1640,10 @@ private:
             auto graph = indexPackages(root);
             std::set<fs::path> trees{sdkRoot() / "share" / "lyra" / "std", root / "src"};
             for (const auto& dependency : graph.packages) trees.insert(dependency.root / "src");
-            package = catalogPackages.emplace(root, CatalogPackage{std::move(graph), std::move(trees)}).first;
+            includeResolvedPaths(trees);
+            std::set<fs::path> registryFiles(graph.registryInputs.begin(), graph.registryInputs.end());
+            includeResolvedPaths(registryFiles);
+            package = catalogPackages.emplace(root, CatalogPackage{std::move(graph), std::move(trees), std::move(registryFiles)}).first;
         }
         std::erase_if(overlayCatalogKeys, [](const auto& entry) { return entry.second.contents.expired(); });
         std::map<fs::path, std::string> keys;
