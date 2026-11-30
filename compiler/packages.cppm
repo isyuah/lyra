@@ -23,12 +23,15 @@ module;
 #include <llvm/Support/Program.h>
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/raw_ostream.h>
+#include "json_metadata.hpp"
 
 export module lyra.packages;
 import lyra.platform;
 import lyra.source;
 
 export namespace lyra {
+
+inline constexpr char manifestFile[] = "lyra.json";
 
 struct PackageOptions { bool locked = false, offline = false, update = false, readOnly = false; };
 struct PackageError { std::string code, message; std::optional<Span> span{}; };
@@ -73,7 +76,6 @@ using std::string;
 using std::string_view;
 using Strings = std::vector<string>;
 using Files = std::map<string, string>;
-constexpr char manifestFile[] = "lyra.json5";
 constexpr auto maxBytes = 64u * 1024u * 1024u;
 constexpr auto maxFiles = 8192u;
 
@@ -84,8 +86,8 @@ constexpr auto maxFiles = 8192u;
 bool letter(char value) { return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_'; }
 bool digit(char value) { return value >= '0' && value <= '9'; }
 bool word(char value) { return letter(value) || digit(value); }
-bool simpleName(string_view text, bool hyphens = false) {
-    return !text.empty() && letter(text.front()) && std::all_of(text.begin() + 1, text.end(), [hyphens](char ch) { return word(ch) || (hyphens && ch == '-'); });
+bool simpleName(string_view text) {
+    return !text.empty() && letter(text.front()) && std::all_of(text.begin() + 1, text.end(), word);
 }
 Strings split(string_view text, char separator) {
     Strings parts;
@@ -98,7 +100,13 @@ Strings split(string_view text, char separator) {
 }
 void packageName(const string& name) {
     auto parts = split(name, '/');
-    if (name.size() > 192 || !std::all_of(parts.begin(), parts.end(), [](const string& part) { return simpleName(part, true); })) invalid("无效的包名：" + name);
+    auto partName = [](string_view part, std::size_t limit) {
+        auto lower = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+        return !part.empty() && part.size() <= limit && lower(part.front()) && part.back() != '-' &&
+            std::ranges::all_of(part, [&](char ch) { return lower(ch) || digit(ch) || ch == '-'; });
+    };
+    if (parts.size() != 2 || !partName(parts[0], 39) || !partName(parts[1], 64))
+        invalid("无效的包名，需使用小写 scope/name：" + name);
 }
 bool safeRelative(string_view name) {
     if (name.empty() || name.size() > 2048 || name.find_first_of("\\:<>\"|?*") != string_view::npos || !json::isUTF8(name)) return false;
@@ -156,11 +164,11 @@ constexpr std::array<string_view, 2> packageKinds{"app", "lib"};
 std::span<const ManifestField> manifestFields(ManifestScope scope) {
     using enum ManifestScope;
     static constexpr ManifestField root[] = {
-        {"name", "包名；可使用组织名/包名", "\"\""}, {"version", "SemVer 版本", "\"0.1.0\""},
+        {"name", "小写 scope/name 形式的包名", "\"\""}, {"version", "SemVer 版本", "\"0.1.0\""},
         {"kind", "app 可执行包（默认）；lib 库", "\"app\"", Kind}, {"dependencies", "按简称组织的依赖", "{}", Dependencies},
         {"scripts", "显式运行的本地脚本和产物声明", "{}", Scripts}, {"macroInputs", "按宏名授权的包内只读输入", "{}", Macros},
         {"native", "随包编译的 C 源码或按目标选择的静态库", "{}", Native},
-        {"workspace", "由多个本地包组成的工作区", "{ members: [] }", Workspace},
+        {"workspace", "由多个本地包组成的工作区", "{ \"members\": [] }", Workspace},
     };
     static constexpr ManifestField workspace[] = {{"members", "工作区内的包目录", "[]"}};
     static constexpr ManifestField dependency[] = {
@@ -219,130 +227,47 @@ decltype(auto) validateField(const ManifestSites* sites, std::initializer_list<s
 struct ManifestCursor { std::size_t offset; std::vector<ManifestCompletion> items{}; };
 struct ManifestCompleted {};
 
-class ManifestParser {
+class ManifestParser : public metadata::JsonObjectParser {
 public:
     ManifestParser(string_view input, const string& where, ManifestSites* sites = nullptr, ManifestCursor* cursor = nullptr)
-        : input(input), where(where), sites(sites), cursor(cursor), token(next()) {}
+        : JsonObjectParser(input), where(where), sites(sites), cursor(cursor) {}
 
     json::Object parse() {
-        FieldPath path;
-        if (token.kind != '{') failAt(token.span, "应为对象");
-        auto parsed = value(ManifestScope::Root, path, 0);
-        if (token.kind) failAt(token.span, "清单末尾有多余内容");
-        return std::move(*parsed.getAsObject());
+        try { return JsonObjectParser::parse(); }
+        catch (const metadata::JsonSyntaxError& error) {
+            throw PackageError{"LYK0001", where + "：" + error.message, Span{error.span.begin, error.span.end}};
+        }
     }
 
 private:
-    struct Token { char kind; Span span; bool closed = true; };
-    string_view input;
     const string& where;
     ManifestSites* sites;
     ManifestCursor* cursor;
-    std::size_t position{}, previous{};
-    Token token;
 
-    [[noreturn]] void failAt(Span span, string message) const {
-        throw PackageError{"LYK0001", where + "：" + std::move(message), span};
-    }
-
-    Token next() {
-        constexpr string_view spaces = " \t\r\n", symbols = "{}[],:";
-        for (;;) {
-            position = input.find_first_not_of(spaces, position);
-            if (position == input.npos) { position = input.size(); return {0, {position, position}}; }
-            auto start = position;
-            if (input.substr(start).starts_with("//")) {
-                auto end = input.find_first_of("\r\n", start + 2);
-                position = end == input.npos ? input.size() : end;
-                if (cursor && start <= cursor->offset && cursor->offset <= position) throw ManifestCompleted{};
-            } else if (input.substr(start).starts_with("/*")) {
-                auto end = input.find("*/", start + 2);
-                if (cursor && start <= cursor->offset && (end == input.npos || cursor->offset < end + 2)) throw ManifestCompleted{};
-                if (end == input.npos) failAt({start, input.size()}, "注释未闭合");
-                position = end + 2;
-            } else break;
-        }
-        auto start = position;
-        auto first = input[position++];
-        if (symbols.contains(first)) return {first, {start, position}};
-        if (first == '"' || first == '\'') {
-            while (position < input.size()) {
-                auto next = input[position++];
-                if (next == first) return {'s', {start, position}};
-                if (next == '\\' && position < input.size()) ++position;
-                else if (next == '\r' || next == '\n') { --position; break; }
-            }
-            return {'s', {start, position}, false};
-        }
-        if (letter(first)) {
-            while (position < input.size() && word(input[position])) ++position;
-            return {'w', {start, position}};
-        }
-        while (position < input.size() && !spaces.contains(input[position]) && !symbols.contains(input[position]) &&
-            !string_view("\"'/").contains(input[position])) ++position;
-        return {'v', {start, position}};
-    }
-
-    Token take() { auto result = token; previous = token.span.end; token = next(); return result; }
-    void require(char kind, string message) { if (token.kind != kind) failAt(token.span, std::move(message)); take(); }
-    string_view text(Token item) const { return input.substr(item.span.begin, item.span.end - item.span.begin); }
-
-    json::Value scalar(Token item) const {
-        auto raw = text(item);
-        string normalized;
-        if (item.kind == 's') {
-            if (!item.closed) failAt(item.span, "字符串未闭合");
-            normalized.push_back('"');
-            for (std::size_t index = 1; index + 1 < raw.size(); ++index) {
-                auto letter = raw[index];
-                if (letter == '\\') {
-                    auto escaped = raw[++index];
-                    if (escaped != '\'') normalized.push_back('\\');
-                    normalized.push_back(escaped);
-                } else {
-                    if (letter == '"') normalized.push_back('\\');
-                    normalized.push_back(letter);
-                }
-            }
-            normalized.push_back('"');
-            raw = normalized;
-        }
-        auto parsed = json::parse(raw);
-        if (!parsed) failAt(item.span, "无效的 JSON5 值：" + llvm::toString(parsed.takeError()));
-        return std::move(*parsed);
-    }
-
-    bool atCursor() const {
-        if (!cursor || cursor->offset < previous) return false;
+    bool atCursor(Token token) const {
+        if (!cursor || cursor->offset < previousEnd()) return false;
         if (cursor->offset <= token.span.begin) return true;
         return (token.kind == 's' || token.kind == 'w') && cursor->offset <= token.span.end;
     }
 
     void complete(ManifestScope scope, const json::Object* object = nullptr) {
-        if (!atCursor()) return;
+        auto token = current();
         auto offset = cursor->offset;
         auto replace = Span{offset, offset};
         string_view prefix;
-        char delimiter = '\0';
         bool colon = token.kind == ':';
         if (token.span.begin <= offset && (token.kind == 's' || token.kind == 'w')) {
-            replace = token.span;
-            auto raw = text(token);
-            prefix = raw.substr(0, offset - replace.begin);
+            replace = {token.span.begin, token.span.end};
+            prefix = text(token).substr(0, offset - replace.begin);
             if (token.kind == 's') {
-                delimiter = raw.front();
                 if (!prefix.empty()) prefix.remove_prefix(1);
                 if (token.closed && offset == replace.end && !prefix.empty()) prefix.remove_suffix(1);
             }
-            colon = next().kind == ':';
+            colon = following().kind == ':';
         }
         auto offer = [&](string_view label, string_view detail, string_view initial, bool value) {
             if (!label.starts_with(prefix) || (object && object->get(label))) return;
-            string insertion(label);
-            if (delimiter || value) {
-                auto quote = delimiter ? delimiter : '"';
-                insertion = quote + insertion + quote;
-            }
+            auto insertion = '"' + string(label) + '"';
             if (!value && !colon) insertion += ": " + string(initial);
             cursor->items.push_back({replace, string(label), std::move(insertion), string(detail), value});
         };
@@ -352,56 +277,27 @@ private:
         throw ManifestCompleted{};
     }
 
-    json::Value value(ManifestScope scope, FieldPath& path, unsigned depth) {
-        if (depth >= 128) failAt(token.span, "清单嵌套过深");
-        if (scope == ManifestScope::Kind) complete(scope);
-        auto begin = token.span.begin;
-        auto result = [&]() -> json::Value {
-            if (token.kind == '{') {
-                take();
-                json::Object object;
-                complete(scope, &object);
-                while (token.kind != '}') {
-                    if (token.kind != 'w' && token.kind != 's') failAt(token.span, "需要清单字段名");
-                    auto item = take();
-                    auto key = item.kind == 's' ? scalar(item).getAsString()->str() : string(text(item));
-                    require(':', "字段名后需要 :");
-                    path.push_back(key);
-                    object[key] = value(fieldScope(scope, key), path, depth + 1);
-                    path.pop_back();
-                    if (token.kind != ',') break;
-                    take();
-                    complete(scope, &object);
-                }
-                require('}', "对象字段之间需要逗号或 }");
-                return object;
-            }
-            if (token.kind == '[') {
-                take();
-                json::Array array;
-                while (token.kind != ']') {
-                    path.push_back(std::to_string(array.size()));
-                    array.push_back(value(ManifestScope::Other, path, depth + 1));
-                    path.pop_back();
-                    if (token.kind != ',') break;
-                    take();
-                }
-                require(']', "数组元素之间需要逗号或 ]");
-                return array;
-            }
-            if (token.kind != 's' && token.kind != 'v' && token.kind != 'w') failAt(token.span, "需要 JSON5 值");
-            return scalar(take());
-        }();
-        if (sites) sites->insert_or_assign(path, Span{begin, previous});
-        return result;
+    void beginField(const FieldPath& path, const json::Object& object) override {
+        if (!atCursor(current())) return;
+        auto scope = ManifestScope::Root;
+        for (const auto& key : path) scope = fieldScope(scope, key);
+        complete(scope, &object);
+    }
+
+    void beginValue(const FieldPath& path) override {
+        if (atCursor(current()) && path.size() == 1 && fieldScope(ManifestScope::Root, path.front()) == ManifestScope::Kind)
+            complete(ManifestScope::Kind);
+    }
+
+    void endValue(const FieldPath& path, metadata::JsonSpan span) override {
+        if (sites) sites->insert_or_assign(path, Span{span.begin, span.end});
     }
 };
 
 json::Object objectFrom(string_view input, const string& where) {
-    auto parsed = json::parse(input);
+    auto parsed = parseJsonObject(input);
     if (!parsed) invalid(where + "：" + llvm::toString(parsed.takeError()));
-    if (!parsed->getAsObject()) invalid(where + "：应为对象");
-    return std::move(*parsed->getAsObject());
+    return std::move(*parsed);
 }
 string required(const json::Object& obj, string_view key, const string& where) {
     if (auto value = obj.getString(key)) return value->str();
@@ -446,20 +342,17 @@ struct Version {
 
 Version versionOf(const string& text) {
     auto bad = [&] { invalid("无效 SemVer：" + text); };
-    if (text.size() > 192) bad();
+    if (text.size() > 192 || text.find('+') != string::npos) bad();
     string_view core = text;
     Strings pre;
-    auto identifiers = [&](char sign, bool prerelease) {
-        auto pos = core.find(sign);
-        if (pos == string_view::npos) return;
-        auto parts = split(core.substr(pos + 1), '.'); core = core.substr(0, pos);
-        for (const auto& part : parts) {
-            if (part.empty() || !std::all_of(part.begin(), part.end(), [](char ch) { return digit(ch) || (letter(ch) && ch != '_') || ch == '-'; })) bad();
-            if (prerelease && part.size() > 1 && part.front() == '0' && std::all_of(part.begin(), part.end(), digit)) bad();
+    if (auto separator = core.find('-'); separator != string_view::npos) {
+        pre = split(core.substr(separator + 1), '.');
+        core = core.substr(0, separator);
+        for (const auto& part : pre) {
+            if (part.empty() || !std::ranges::all_of(part, [](char ch) { return digit(ch) || (letter(ch) && ch != '_') || ch == '-'; })) bad();
+            if (part.size() > 1 && part.front() == '0' && std::ranges::all_of(part, digit)) bad();
         }
-        if (prerelease) pre = std::move(parts);
-    };
-    identifiers('+', false); identifiers('-', true);
+    }
     auto parts = split(core, '.');
     if (parts.size() != 3) bad();
     auto number = [&](const string& part) {
@@ -1138,9 +1031,11 @@ std::optional<Diagnostic> validateManifest(const Source& source) {
 }
 
 namespace {
-void newPackage(const fs::path& directory, const string& name, bool library) {
-    packageName(name);
+void newPackage(const fs::path& directory, string name, bool library) {
     auto root = fs::absolute(directory).lexically_normal();
+    if (!root.has_filename() && root.has_relative_path()) root = root.parent_path();
+    if (name.empty()) name = "local/" + pathText(root.filename());
+    packageName(name);
     if (fs::exists(root)) invalid("目标目录已存在：" + pathText(root));
     StagingDirectory scratch(root.parent_path()); auto stage = scratch.path / "new";
     writeFile(stage / manifestFile, render(json::Object{{"name", name}, {"version", "0.1.0"}, {"kind", library ? "lib" : "app"}, {"dependencies", json::Object{}}}));
@@ -1211,7 +1106,7 @@ int packageCommand(const std::vector<std::string_view>& args) {
         else invalid(packageUsage);
     }
     if (directory.empty()) invalid(packageUsage);
-    if (command == "new") newPackage(directory, name.empty() ? pathText(directory.lexically_normal().filename()) : name, library);
+    if (command == "new") newPackage(directory, std::move(name), library);
     else if (command == "pack") packPackage(directory, output, registry);
     else if (command == "fetch" || command == "lock") {
         auto graph = resolvePackages(directory, options);

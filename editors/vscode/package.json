@@ -21,7 +21,7 @@
     "virtualWorkspaces": false
   },
   "main": "./extension.cjs",
-  "activationEvents": ["workspaceContains:**/lyra.json5", "onDebugResolve:lyra", "onDebugInitialConfigurations:lyra"],
+  "activationEvents": ["workspaceContains:**/lyra.json", "onDebugResolve:lyra", "onDebugInitialConfigurations:lyra"],
   "scripts": {
     "check": "node --check extension.cjs && node --check testing.cjs"
   },
@@ -88,7 +88,7 @@
       {
         "id": "lyra-manifest",
         "aliases": ["Lyra Manifest"],
-        "filenames": ["lyra.json5"],
+        "filenames": ["lyra.json"],
         "configuration": "./manifest-configuration.json"
       }
     ],

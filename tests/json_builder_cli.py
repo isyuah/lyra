@@ -24,7 +24,7 @@ class JsonBuilders(unittest.TestCase):
     def run_source(self, source, *flags):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             (root / 'src').mkdir()
             (root / 'src/main.ly').write_text(IMPORTS + source, encoding='utf-8')
             run = subprocess.run([COMPILER, 'run', root, *flags], capture_output=True, timeout=60,

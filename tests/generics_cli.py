@@ -60,11 +60,11 @@ class Generics(unittest.TestCase):
         self.run_native('7\nAda\nyes\n')
 
     def test_trait_defaults_and_generic_dynamic_slots_across_packages(self):
-        (self.package / 'lyra.json5').write_text('''{name:"test/interfaces",version:"0.1.0",
-            dependencies:{api:{name:"test/api",version:"^0.1.0",path:"api"}}}''')
+        (self.package / 'lyra.json').write_text('''{"name":"test/interfaces","version":"0.1.0",
+            "dependencies":{"api":{"name":"test/api","version":"^0.1.0","path":"api"}}}''')
         api = self.package / 'api'
         (api / 'src').mkdir(parents=True)
-        (api / 'lyra.json5').write_text('{name:"test/api",version:"0.1.0",kind:"lib"}')
+        (api / 'lyra.json').write_text('{"name":"test/api","version":"0.1.0","kind":"lib"}')
         (api / 'src' / 'contracts.ly').write_text('''
 pub trait Codec {
     type Item
@@ -137,7 +137,7 @@ pub fn callOnDyn(codec: dyn Codec<Item=String>): Int { codec.identity(7) }
         self.rejects('LYG0005', '不满足')
 
     def test_transparent_type_aliases_cross_module(self):
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         module = self.package / 'src/types'
         module.mkdir()
         (module / 'ids.ly').write_text('pub type UserId = Int\npub type UserIds = List<UserId>\n')
@@ -227,7 +227,7 @@ pub fn callOnDyn(codec: dyn Codec<Item=String>): Int { codec.identity(7) }
         self.run_native('true\nfalse\ntrue\nfalse\n2\n3\n')
 
     def test_structural_bound_specializes_without_an_implements_clause(self):
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         library = self.package / 'src/drawing'
         library.mkdir()
         (library / 'draw.ly').write_text('''pub trait Render { fn render(prefix: String): String }
@@ -296,7 +296,7 @@ pub fn relay<T: Render>(value: T): String { draw(value) }''')
         self.rejects('LYG0005', 'Labelled', 'render')
 
     def test_associated_types_specialize_across_modules(self):
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         library = self.package / 'src/data'
         library.mkdir()
         (library / 'reader.ly').write_text('''
@@ -335,7 +335,7 @@ pub fn pair<T: Reader>(reader: T, other: T.Item): List<T.Item> { [reader.read(),
         self.run_native('Ada:Grace:Ada:Lovelace\n15\n')
 
     def test_generic_extension_properties_across_modules(self):
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         library = self.package / 'src/data'
         library.mkdir()
         (library / 'views.ly').write_text('''
@@ -373,7 +373,7 @@ pub extension ListView<T> for List<T> {
         ''')
         self.rejects('LYT0019', '扩展属性存在歧义', 'label')
 
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         library = self.package / 'src/data'
         library.mkdir()
         (library / 'model.ly').write_text('''
@@ -390,7 +390,7 @@ pub fn makeEntry(): Entry { Entry(2) }
         self.rejects('LYN0003', '模块私有', 'secret')
 
     def test_associated_types_reject_missing_private_cyclic_and_dynamic_implementations(self):
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         library = self.package / 'src/data'
         library.mkdir(parents=True)
         (library / 'reader.ly').write_text('''pub trait Reader { type Item; fn read(): Item }
@@ -425,7 +425,7 @@ pub fn readValue<T: Reader>(reader: T): T.Item { reader.read() }''')
         self.rejects('LYG0007', '全部关联类型', 'dyn Reader')
 
     def test_bound_dynamic_interfaces_dispatch_and_preserve_type_identity(self):
-        (self.package / 'lyra.json5').write_text('{name:"demo",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/demo","version":"0.1.0"}')
         library = self.package / 'src/data'
         library.mkdir(parents=True)
         (library / 'reader.ly').write_text('''pub trait Reader { type Item; type Index; fn read(index: Index): Item }

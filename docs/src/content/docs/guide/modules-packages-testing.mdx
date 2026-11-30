@@ -3,7 +3,7 @@ title: 模块、包与测试
 description: 目录模块、导入、可见性、workspace、锁文件和测试。
 ---
 
-Lyra 的工程单位是包，代码单位是模块。一个目录组成一个模块，同目录的多个文件共享模块命名空间；模块路径来自相对 `src` 的目录结构，不包含文件名。包由 `lyra.json5` 描述，workspace 把多个本地包放在同一张依赖图里。
+Lyra 的工程单位是包，代码单位是模块。一个目录组成一个模块，同目录的多个文件共享模块命名空间；模块路径来自相对 `src` 的目录结构，不包含文件名。包由严格 UTF-8 JSON 清单 `lyra.json` 描述，包名用小写 `scope/name`。workspace 把多个本地包放在同一张依赖图里。
 
 这一章把这些规则放到一个可运行的 workspace 里，并说明测试、锁文件和离线构建。
 
@@ -11,15 +11,15 @@ Lyra 的工程单位是包，代码单位是模块。一个目录组成一个模
 
 ```text
 demo/
-├── lyra.json5
+├── lyra.json
 ├── app/
-│   ├── lyra.json5
+│   ├── lyra.json
 │   ├── src/
 │   │   └── main.ly
 │   └── tests/
 │       └── endpoint.ly
 └── config/
-    ├── lyra.json5
+    ├── lyra.json
     └── src/
         └── config.ly
 ```
@@ -65,28 +65,28 @@ fn main(): Unit {
 
 ## 包清单与 workspace
 
-根目录的 `lyra.json5` 声明 workspace 成员：
+根目录的 `lyra.json` 声明 workspace 成员：
 
-```json5
-{ workspace: { members: ["app", "config"] } }
+```json
+{ "workspace": { "members": ["app", "config"] } }
 ```
 
-`app/lyra.json5` 声明包名、版本和依赖：
+`app/lyra.json` 声明包名、版本和依赖：
 
-```json5
+```json
 {
-  name: "demo/app",
-  version: "0.1.0",
-  dependencies: {
-    cfg: { name: "demo/config", version: "^0.1.0", path: "../config" },
-  },
+  "name": "demo/app",
+  "version": "0.1.0",
+  "dependencies": {
+    "cfg": { "name": "demo/config", "version": "^0.1.0", "path": "../config" }
+  }
 }
 ```
 
-`config/lyra.json5` 是库包：
+`config/lyra.json` 是库包：
 
-```json5
-{ name: "demo/config", version: "0.1.0", kind: "lib" }
+```json
+{ "name": "demo/config", "version": "0.1.0", "kind": "lib" }
 ```
 
 `kind` 为 `app` 时必须有入口 `fn main`；`lib` 可以没有。依赖项里的 `name` 是被依赖包的真实包名，`version` 是 SemVer 约束，`path` 指向本地目录。把 `path` 换成 `registry` 或 HTTP(S) 源时，源码里的 `import cfg...` 不需要改，只有解析来源和锁内容变化。

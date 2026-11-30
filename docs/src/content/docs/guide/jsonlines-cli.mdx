@@ -11,33 +11,33 @@ description: 拆解 examples/jsonlines：库、CLI、配置、错误和离线构
 
 ```text
 examples/jsonlines/
-├── lyra.json5                 # workspace 成员
+├── lyra.json                 # workspace 成员
 ├── lyra.lock
 ├── metrics/
-│   ├── lyra.json5             # tools/metrics，kind: lib
+│   ├── lyra.json             # tools/metrics，kind: lib
 │   ├── src/metrics.ly
 │   └── tests/readings.ly
 └── stats/
-    ├── lyra.json5             # cli/stats，依赖 metrics
+    ├── lyra.json             # cli/stats，依赖 metrics
     └── src/main.ly
 ```
 
 workspace 根：
 
-```json5
-{ workspace: { members: ["metrics", "stats"] } }
+```json
+{ "workspace": { "members": ["metrics", "stats"] } }
 ```
 
 `stats` 的清单用本地路径依赖 `metrics`：
 
-```json5
+```json
 {
-  name: "cli/stats",
-  version: "1.0.0",
-  kind: "app",
-  dependencies: {
-    metrics: { name: "tools/metrics", version: "^1.0.0", path: "../metrics" },
-  },
+  "name": "cli/stats",
+  "version": "1.0.0",
+  "kind": "app",
+  "dependencies": {
+    "metrics": { "name": "tools/metrics", "version": "^1.0.0", "path": "../metrics" }
+  }
 }
 ```
 

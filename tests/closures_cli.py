@@ -17,7 +17,7 @@ class Closures(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.package = Path(folder.name)
         (self.package / 'src/tools').mkdir(parents=True)
-        (self.package / 'lyra.json5').write_text('{name:"example/closures",version:"1.0.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"example/closures","version":"1.0.0"}')
         (self.package / 'src/tools/math.ly').write_text('pub fn plusOne(value: Int): Int { value + 1 }')
         self.main = self.package / 'src/main.ly'
 

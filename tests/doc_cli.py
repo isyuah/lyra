@@ -33,10 +33,10 @@ class Reference(unittest.TestCase):
         return result
 
     def test_package_exports_reexports_members_and_generated_api(self):
-        self.write('lyra.json5', '{workspace: {members: ["data", "facade"]}}')
-        self.write('data/lyra.json5', '{name:"data",version:"0.1.0",kind:"lib"}')
-        self.write('facade/lyra.json5', '{name:"facade",version:"0.1.0",kind:"lib",'
-                   'dependencies:{data:{name:"data",version:"0.1.0",path:"../data"}}}')
+        self.write('lyra.json', '{"workspace": {"members": ["data", "facade"]}}')
+        self.write('data/lyra.json', '{"name":"test/data","version":"0.1.0","kind":"lib"}')
+        self.write('facade/lyra.json', '{"name":"test/facade","version":"0.1.0","kind":"lib",'
+                   '"dependencies":{"data":{"name":"test/data","version":"0.1.0","path":"../data"}}}')
         self.write('data/src/nested/api.ly', '''/// 包装值。
 pub struct Box<T: Eq>(
     /// 保存的值。
@@ -84,7 +84,7 @@ pub fn target(): Unit {}
         data = json.loads(output)
         self.assertEqual(data['schemaVersion'], 1)
         self.assertEqual(self.command(facade, '--offline', '--locked').stdout, output)
-        self.assertEqual([module['name'] for module in data['modules']], ['facade'])
+        self.assertEqual([module['name'] for module in data['modules']], ['test/facade'])
         entries = data['entries']
         ids = [entry['id'] for entry in entries]
         self.assertEqual(ids, sorted(set(ids)))
@@ -94,7 +94,7 @@ pub fn target(): Unit {}
         self.assertIn('```lyra\n  read(42)\n```', documented['documentation'])
         self.assertEqual(documented['parameters'][0]['default'], '42')
         self.assertEqual(documented['source']['file'], 'src/lib.ly')
-        self.assertTrue(documented['originId'].startswith('data.nested::read:'))
+        self.assertTrue(documented['originId'].startswith('test/data.nested::read:'))
         container, = [entry for entry in entries if entry['kind'] == 'struct']
         self.assertEqual(container['signature'], 'pub struct Container<T: Eq>')
         members = {entry['name']: entry for entry in entries if entry.get('ownerId') == container['id']}
@@ -114,7 +114,7 @@ pub fn target(): Unit {}
         self.assertIn('pub fn emit(', macro['implementationSignature'])
         self.assertEqual(macro['documentation'], 'Emits a public helper.')
         workspace = json.loads(self.command(self.root).stdout)
-        self.assertIn('data.nested', {module['name'] for module in workspace['modules']})
+        self.assertIn('test/data.nested', {module['name'] for module in workspace['modules']})
         by_id = {entry['id']: entry for entry in workspace['entries']}
         self.assertEqual(by_id[documented['originId']]['name'], 'read')
         ready, = [entry for entry in workspace['entries'] if entry['name'] == 'Ready']
@@ -152,7 +152,7 @@ pub fn target(): Unit {}
         self.assertGreater(operators['*', 'infix']['precedence'], operators['+', 'infix']['precedence'])
 
     def test_overload_ids_follow_types_not_positions_or_parameter_spelling(self):
-        self.write('lyra.json5', '{name:"sample",version:"0.1.0",kind:"lib"}')
+        self.write('lyra.json', '{"name":"test/sample","version":"0.1.0","kind":"lib"}')
         original = '''pub struct Key(pub val value: Int)
 type Alias = Key
 pub fn lookup<T>(input: Alias, extra: T): Int { input.value }
@@ -173,7 +173,7 @@ pub fn lookup(input: String): Int { input.size }
         self.assertNotEqual(first, second)
 
     def test_failed_check_keeps_previous_output_and_emits_diagnostics(self):
-        self.write('lyra.json5', '{name:"broken",version:"0.1.0",kind:"lib"}')
+        self.write('lyra.json', '{"name":"test/broken","version":"0.1.0","kind":"lib"}')
         source = self.write('src/lib.ly', 'pub fn bad(): Int { "str" }\n')
         target = self.write('existing.json', '{"previous":true}\n')
         result = self.command(self.root, '-o', target, '--diagnostics=json', ok=False)

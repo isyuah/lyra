@@ -9,7 +9,7 @@
       "dependencies": {},
       "id": "path:metrics|tools/metrics",
       "name": "tools/metrics",
-      "sha256": "4fd6784bd5742850216c15af2870680559bc4ca4cbf1a05d6a7d7edc48c95c4b",
+      "sha256": "b423befe93bc605b710fcb13363d2054c6986dbae8daadcaea7e7412d47e20ae",
       "source": "path:metrics",
       "version": "1.0.0"
     },

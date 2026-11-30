@@ -61,7 +61,7 @@ class Installed(unittest.TestCase):
                 path.write_text(text, encoding='utf-8')
 
             def manifest(package, **changes):
-                path = package / 'lyra.json5'
+                path = package / 'lyra.json'
                 write(path, json.dumps({**json.loads(path.read_text()), **changes}))
 
             compiler = executable(prefix / 'bin/lyra')
@@ -285,7 +285,7 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
                 library.rename(library.with_suffix('.disabled'))
             plain_http = root / 'plain-http/src/main.ly'
             plain_http.parent.mkdir(parents=True)
-            (plain_http.parent.parent / 'lyra.json5').write_text('{name:"test/plain-http",version:"0.1.0"}', encoding='utf-8')
+            (plain_http.parent.parent / 'lyra.json').write_text('{"name":"test/plain-http","version":"0.1.0"}', encoding='utf-8')
             plain_http.write_text('''import std.http.{listen}
 import std.httpTls.{listenTls}
 

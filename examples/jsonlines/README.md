@@ -14,4 +14,4 @@ printf '%s\n' '{"station":"东区","delta":7}' 'not json' '{"station":"西区","
 
 用 `--help` 查看选项。`--config stats.toml` 可设置 `input`（默认 `"-"`，即 stdin）和 `maxLineBytes`（默认 1 MiB）。`LYRA_STATS_INPUT` / `LYRA_STATS_MAX_LINE_BYTES` 可覆盖 TOML，`--input` / `--max-line-bytes` 优先级最高。配置错误退出码为 2，I/O 错误为 1。
 
-本地开发通过 `stats/lyra.json5` 中的 `path: ../metrics` 找到库，无需中心。要验证分发，运行 `ctest --preset dev -R '^jsonlines$' --output-on-failure`：[测试](../../tests/jsonlines_cli.py)把这两个包复制到仓库外，运行库测试、发布到临时中心、锁定和抓取；移走库源码和中心后，用 `--locked --offline` 从已校验缓存构建 Debug 与 Release CLI。
+本地开发通过 `stats/lyra.json` 中的 `"path": "../metrics"` 找到库，无需中心。要验证分发，运行 `ctest --preset dev -R '^jsonlines$' --output-on-failure`：[测试](../../tests/jsonlines_cli.py)把这两个包复制到仓库外，运行库测试、发布到临时中心、锁定和抓取；移走库源码和中心后，用 `--locked --offline` 从已校验缓存构建 Debug 与 Release CLI。

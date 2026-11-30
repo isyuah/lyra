@@ -11,7 +11,7 @@
       },
       "id": "path:.|example/http-sqlite",
       "name": "example/http-sqlite",
-      "sha256": "5a4a4ed6bb34e932d1a3d1caf7137657ddd27042ef175b9c1526f12a9dab21e3",
+      "sha256": "e2ad32e2b3b39ed35f906a43301e9eaac5792919bb1c911fd4e2bb0526654bb1",
       "source": "path:.",
       "version": "0.1.0"
     },
@@ -19,7 +19,7 @@
       "dependencies": {},
       "id": "path:users|example/users",
       "name": "example/users",
-      "sha256": "d99fd8dd71441ef18ee08910c4cc42e8795f41b14ac01ffff388a9bdd2e2dfac",
+      "sha256": "cd3d71da762a0be3c99d853e04c6dce3a08d2578bf2fa4903b50060efc7ef491",
       "source": "path:users",
       "version": "0.1.0"
     }

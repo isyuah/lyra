@@ -16,7 +16,7 @@ class GenericTasks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'src/model').mkdir(parents=True)
-            (root / 'lyra.json5').write_text('{name: "app", version: "1.0.0"}')
+            (root / 'lyra.json').write_text('{"name": "test/app", "version": "1.0.0"}')
             (root / 'src/model/cell.ly').write_text('pub class Cell(pub val value: Int)\n')
             (root / 'src/main.ly').write_text('''import self.model.{Cell as Box}
 async fn make(): Box { Box(17) }

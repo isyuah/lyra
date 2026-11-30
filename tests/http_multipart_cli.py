@@ -195,7 +195,7 @@ class HttpMultipart(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / '表单 上传'
             (root / 'src').mkdir(parents=True)
-            (root / 'lyra.json5').write_text('{name:"test/http-multipart",version:"1.0.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/http-multipart","version":"1.0.0"}', encoding='utf-8')
             (root / 'src/main.ly').write_text(SOURCE, encoding='utf-8')
             for profile, flags in (('debug', []), ('release', ['--release'])):
                 with self.subTest(profile=profile):

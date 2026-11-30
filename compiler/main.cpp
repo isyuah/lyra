@@ -135,7 +135,7 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
 
 int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& diagnostics) {
-    if (!fs::is_regular_file(opts.directory / "lyra.json5")) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json5"};
+    if (!fs::is_regular_file(opts.directory / manifestFile)) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json"};
     std::vector<TestEntry> entries;
     auto append = [&](const fs::path& workspace, const fs::path& root, const std::string& name, const std::string& packageId) {
         for (const auto& path : testEntries(root)) {
@@ -242,8 +242,8 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
         for (auto& warning : current.warnings) diagnostics.warnings.push_back(std::move(warning));
     };
     auto binary = [&](const fs::path& root) { return opts.output.value_or(executablePath(root / "build" / (opts.native.release ? "release" : "debug") / "app")); };
-    if (!fs::exists(opts.directory / "lyra.json5")) {
-        if (opts.packages.locked || opts.packages.offline) throw Diagnostic{"LYK0001", "此操作需要包清单 lyra.json5"};
+    if (!fs::exists(opts.directory / manifestFile)) {
+        if (opts.packages.locked || opts.packages.offline) throw Diagnostic{"LYK0001", "此操作需要包清单 lyra.json"};
         if (opts.command == "check") {
             analyze(false, [&](auto& current) { return loadLooseProgram(loadSources(opts.directory), &current); });
             return !diagnostics.errors.empty();
@@ -259,7 +259,7 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
     if (graph.entry.empty() && opts.command != "check") throw Diagnostic{"LYC0002", "请指定要运行的 workspace 成员目录"};
     if (opts.output && fs::exists(*opts.output)) {
-        for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / "lyra.json5")) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
+        for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / manifestFile)) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
         if (fs::equivalent(*opts.output, graph.workspace / "lyra.lock")) throw Diagnostic{"LYI0001", "输出不能覆盖包锁"};
     }
     auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};

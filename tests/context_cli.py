@@ -37,7 +37,7 @@ async fn main(): Unit {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'src').mkdir()
-            (root / 'lyra.json5').write_text("{name:'test/context',version:'1.0.0'}")
+            (root / 'lyra.json').write_text('{"name":"test/context","version":"1.0.0"}')
             (root / 'src/main.ly').write_text('''
 import std.io.{readLine}
 import std.task.{trace}

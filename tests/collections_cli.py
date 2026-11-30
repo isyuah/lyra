@@ -48,7 +48,7 @@ fn main(): Unit {
 ''', b"A\nB\n24\nX\nL\n19\nL\nR\n12\n")
 
     def test_standard_higher_order_collection_pipeline(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/collections",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/collections","version":"0.1.0"}')
         self.native('''import std.collections.{map}
 import std.collections.{filter}
 import std.collections.{fold}
@@ -72,7 +72,7 @@ async fn main(): Unit { val cold = work(); print(5); print(await cold); print(aw
 ''', b"3\n5\n4\n3\n3\n")
 
     def test_hash_collections_grow_remove_and_preserve_optional_values(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/hash-collections",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/hash-collections","version":"0.1.0"}')
         self.native(r'''
 import std.collections.{hashMap}
 import std.collections.{intSet}
@@ -107,7 +107,7 @@ fn main(): Unit {
 ''', b"20\nitem 12\nfalse\nitem 7\n19\nupdated\n19\npresent null\ntrue\ntrue\nfalse\ntrue\n0\n")
 
     def test_structural_hash_keys_and_custom_equality(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/hash-derived",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/hash-derived","version":"0.1.0"}')
         self.native('''import std.collections.{hashSet}
 struct User(val id: Int, val name: String)
 struct UserKey(val id: Int, val name: String) {
@@ -144,7 +144,7 @@ fn main(): Unit {
 ''', b'true\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\nfalse\n1\ntrue\nfalse\ntrue\nfalse\n')
 
     def test_inferred_overrides_match_direct_calls_constraints_and_ctfe(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/hash-inferred",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/hash-inferred","version":"0.1.0"}')
         self.native('''import std.collections.{hashSet}
 struct Key<T>(val id: Int, val label: T) {
     fn equals(other: Key<T>) { id == other.id }
@@ -185,7 +185,7 @@ fn main(): Unit {
             ('struct Key(val id: Int) { fn hashCode(): Int { id } }\nfn main(): Unit { val items = hashSet<Result<Key?,Int>>() }', 'equals'),
             ('struct Key(val id: Int) { fn hashCode(): Int { id } }\nenum Outer { Found(Key), Missing }\nfn main(): Unit { val items = hashSet<Outer>() }', 'equals'),
         ]
-        (self.package / 'lyra.json5').write_text('{name:"test/hash-rejections",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/hash-rejections","version":"0.1.0"}')
         for body, fragment in cases:
             with self.subTest(body=body):
                 self.main.write_text('import std.collections.{hashSet}\n' + body, encoding='utf-8')
@@ -233,7 +233,7 @@ fn main(): Unit {
 ''', b'true\nfalse\ntrue\n')
 
     def test_hash_collection_loops_traverse_shallow_snapshots(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/hash-iteration",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/hash-iteration","version":"0.1.0"}')
         self.native('''
 import std.collections.{hashSet}
 import std.collections.{intMap}

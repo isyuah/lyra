@@ -27,7 +27,7 @@ class PreciseRoots(unittest.TestCase):
         self.addCleanup(workspace.cleanup)
         self.package = Path(workspace.name)
         (self.package / 'src').mkdir()
-        (self.package / 'lyra.json5').write_text('{name:"test/preciseRoots",version:"1.0.0"}', encoding='utf-8')
+        (self.package / 'lyra.json').write_text('{"name":"test/preciseroots","version":"1.0.0"}', encoding='utf-8')
         self.environment = {**os.environ, 'LYRA_CACHE': str(self.package / 'cache')}
 
     def run_source(self, program, lines=(), rejection=None):

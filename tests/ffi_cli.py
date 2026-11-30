@@ -311,7 +311,7 @@ size_t measure(const int32_t *values, size_t count) { return values ? count : 0;
             root = self.root / directory
             (root / 'src').mkdir(parents=True)
             (root / 'src/main.ly').write_text(code, encoding='utf-8')
-            (root / 'lyra.json5').write_text(json.dumps(dict(name=name, version='1.0.0', **manifest)), encoding='utf-8')
+            (root / 'lyra.json').write_text(json.dumps(dict(name=name, version='1.0.0', **manifest)), encoding='utf-8')
             return root
 
         leaf = package('C 原生层', 'native/leaf', 'pub fn marker(): Int { 1 }', kind='lib', native={
@@ -350,10 +350,10 @@ int32_t nativeCount(int32_t amount) { return abs(amount) + ADDEND; }
         shutil.copyfile(archive, native / 'fixture.a')
         (native / 'invalid.a').write_bytes(b'not an archive')
         self.main.write_text('extern fn fixture(): Int32;\nfn main(): Unit { print(fixture()) }', encoding='utf-8')
-        manifest = self.root / 'lyra.json5'
+        manifest = self.root / 'lyra.json'
 
         def configure(archives):
-            manifest.write_text(json.dumps(dict(name='fixture', version='1.0.0', native={'archives': archives})))
+            manifest.write_text(json.dumps(dict(name='test/fixture', version='1.0.0', native={'archives': archives})))
 
         configure({other: ['native/invalid.a'], current: ['native/fixture.a']})
         self.assertEqual(self.command('run', self.root).stdout.splitlines(), ['31'])
@@ -420,7 +420,7 @@ double sum(int32_t count, ...) {
         self.assertEqual(json.loads(request.stderr), [])
         self.command(*inputs, '-o', self.src / 'second.ly', success=False)
         self.assertFalse((self.src / 'second.ly').exists())
-        (self.root / 'lyra.json5').write_text(json.dumps(dict(name='bridge', version='1.0.0', native={
+        (self.root / 'lyra.json').write_text(json.dumps(dict(name='test/bridge', version='1.0.0', native={
             'sources': ['native/bridge.c', 'native/fixture.c'], 'headers': ['native/header.h'],
         })))
         self.main.write_text('''fn main(): Unit {

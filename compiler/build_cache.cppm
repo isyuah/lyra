@@ -275,9 +275,9 @@ private:
                     if (iterator->is_symlink() || (iterator->is_regular_file() && (!sourceOnly || iterator->path().extension() == ".ly"))) add(iterator->path());
                 }
             };
-            add(directory / "lyra.json5");
+            add(directory / manifestFile);
             if (graph) {
-                add(graph->workspace / "lyra.json5");
+                add(graph->workspace / manifestFile);
                 add(graph->workspace / "lyra.lock");
                 std::map<std::string_view, const ResolvedPackage*> packages;
                 for (const auto& package : graph->packages) packages.emplace(package.id, &package);
@@ -288,7 +288,7 @@ private:
                     pending.pop_back();
                     if (!visited.insert(id).second) continue;
                     const auto& package = *packages.at(id);
-                    add(package.root / "lyra.json5");
+                    add(package.root / manifestFile);
                     tree(package.root / "src", true);
                     for (const auto& [alias, target] : package.dependencies) pending.push_back(target);
                     for (const auto& [macro, inputs] : package.macroInputs) for (const auto& [name, file] : inputs) add(package.root / file);

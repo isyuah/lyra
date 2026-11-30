@@ -30,7 +30,7 @@ class IoFs(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.package = Path(temporary.name)
         (self.package / 'src').mkdir()
-        (self.package / 'lyra.json5').write_text('{name:"test/io-fs",version:"0.1.0"}', encoding='utf-8')
+        (self.package / 'lyra.json').write_text('{"name":"test/io-fs","version":"0.1.0"}', encoding='utf-8')
 
     def build(self, source):
         (self.package / 'src/main.ly').write_text(REQUIRE + source, encoding='utf-8')

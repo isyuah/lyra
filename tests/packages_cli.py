@@ -46,7 +46,7 @@ class Packages(unittest.TestCase):
         root = self.root / directory
         (root / 'src').mkdir(parents=True, exist_ok=True)
         (root / 'src/main.ly').write_text('fn main(): Unit { print(42) }\n')
-        (root / 'lyra.json5').write_text(json.dumps(dict(name=name, version=version, dependencies=deps or {}, **fields)))
+        (root / 'lyra.json').write_text(json.dumps(dict(name=name, version=version, dependencies=deps or {}, **fields)))
         return root
 
     def publish(self, name, ver, deps=None):
@@ -65,9 +65,9 @@ class Packages(unittest.TestCase):
         root = self.root / 'library with space'
         self.cli('new', root, '--lib', '--name', 'acme/notes')
         self.assertIn('pub fn', (root / 'src/lib.ly').read_text())
-        manifest = json.loads((root / 'lyra.json5').read_text())
+        manifest = json.loads((root / 'lyra.json').read_text())
         self.assertEqual((manifest['name'], manifest['kind']), ('acme/notes', 'lib'))
-        self.cli('new', root, '--name', 'changed', good=False)
+        self.cli('new', root, '--name', 'acme/changed', good=False)
         binary = root / 'src/data.bin'
         binary.write_bytes(bytes(range(256)))
         output = self.root / 'release1.lypkg'
@@ -89,11 +89,45 @@ class Packages(unittest.TestCase):
         binary.symlink_to(root / '.env')
         self.assertIn('LYK0001', self.cli('pack', root, good=False).stderr)
 
-    def test_local_workspace_json5_lock_refresh_and_cycles(self):
+    def test_manifest_uses_strict_json_and_package_coordinates(self):
+        root = self.root / 'hello'
+        self.cli('new', root)
+        manifest = root / 'lyra.json'
+        self.assertEqual(json.loads(manifest.read_bytes())['name'], 'local/hello')
+        valid = b'{"name":"acme/hello-world","version":"1.2.3-rc.1","extension":[-1,0,1.25,2e+1]}'
+        manifest.write_bytes(valid)
+        self.cli('lock', root, '--offline')
+        original = (root / 'lyra.lock').read_bytes()
+        malformed = (
+            b'\xef\xbb\xbf' + valid,
+            valid.replace(b'"name"', b'name'),
+            valid.replace(b'"acme/hello-world"', b"'acme/hello-world'"),
+            valid.replace(b'"extension"', b'/* note */ "extension"'),
+            valid.replace(b']}', b'],}'),
+            valid.replace(b']}', b',]}'),
+            valid.replace(b'1.25', b'01'),
+            valid.replace(b'1.25', b'+1'),
+            valid.replace(b'1.25', b'.1'),
+            valid.replace(b'1.25', b'1.'),
+            valid.replace(b'1.25', b'"\xff"'),
+            valid.replace(b'"extension"', b'"name":"acme/other","extension"'),
+            valid.replace(b'acme/hello-world', b'hello'),
+            valid.replace(b'acme/hello-world', b'Acme/hello-world'),
+            valid.replace(b'acme/hello-world', b'acme/hello-'),
+            valid.replace(b'1.2.3-rc.1', b'1.2.3+build'),
+            valid.replace(b'1.2.3-rc.1', b'1.2.3-01'),
+        )
+        for contents in malformed:
+            with self.subTest(contents=contents):
+                manifest.write_bytes(contents)
+                self.assertIn('LYK0001', self.cli('lock', root, '--offline', good=False).stderr)
+                self.assertEqual((root / 'lyra.lock').read_bytes(), original)
+
+    def test_local_workspace_lock_refresh_and_cycles(self):
         workspace = self.root / 'workspace'
         app = self.pkg('workspace/app', 'acme/app', deps={'cfg': {'name': 'acme/cfg', 'path': '../cfg', 'version': '^1.0.0'}})
         cfg = self.pkg('workspace/cfg', 'acme/cfg')
-        (workspace / 'lyra.json5').write_text("{/* local project */ workspace: {members: ['app', 'cfg',],},} // end\n")
+        (workspace / 'lyra.json').write_text('{"workspace": {"members": ["app", "cfg"]}}\n')
         self.assertIn('LYK0003', self.cli('fetch', app, '--locked', good=False).stderr)
         self.cli('lock', app, '--offline')
         self.assertFalse((app / 'lyra.lock').exists())
@@ -116,7 +150,7 @@ class Packages(unittest.TestCase):
 
     def test_compatible_pin_update_and_explicit_prerelease(self):
         self.publish('acme/text', '0.2.3')
-        app = self.pkg('app', 'app', deps={'text': self.dep('acme/text', '^0.2.3')})
+        app = self.pkg('app', 'acme/app', deps={'text': self.dep('acme/text', '^0.2.3')})
         self.cli('fetch', app)
         for ver in ('0.2.5', '0.3.0', '0.2.9-rc.1'):
             self.publish('acme/text', ver)
@@ -124,7 +158,7 @@ class Packages(unittest.TestCase):
         self.assertEqual(self.locked(app, 'acme/text')['version'], '0.2.3')
         self.cli('lock', app, '--update')
         self.assertEqual(self.locked(app, 'acme/text')['version'], '0.2.5')
-        self.pkg('app', 'app', deps={'text': self.dep('acme/text', '0.2.9-rc.1')})
+        self.pkg('app', 'acme/app', deps={'text': self.dep('acme/text', '0.2.9-rc.1')})
         self.cli('lock', app)
         self.assertEqual(self.locked(app, 'acme/text')['version'], '0.2.9-rc.1')
 
@@ -135,12 +169,12 @@ class Packages(unittest.TestCase):
         self.publish('acme/reader', '1.1.0', {'alt': self.dep('acme/text', '2.0.0', 'self')})
         self.publish('acme/writer', '1.0.0', {'another': self.dep('acme/text', '1.0.0', 'self')})
         deps = {'reader': self.dep('acme/reader', '^1.0.0'), 'writer': self.dep('acme/writer', '1.0.0')}
-        app = self.pkg('app', 'app', deps=deps)
+        app = self.pkg('app', 'acme/app', deps=deps)
         self.cli('lock', app)
         self.assertEqual(self.locked(app, 'acme/reader')['version'], '1.0.0')
         self.assertEqual(len(json.loads((app / 'lyra.lock').read_text())['packages']), 4)
         deps['reader']['version'] = '1.1.0'
-        self.pkg('app', 'app', deps=deps)
+        self.pkg('app', 'acme/app', deps=deps)
         previous = (app / 'lyra.lock').read_bytes()
         error = self.cli('lock', app, good=False).stderr
         for text in ('LYK0002', 'acme/writer', 'acme/reader', 'acme/text 1.0.0', 'acme/text 2.0.0'):
@@ -161,7 +195,7 @@ class Packages(unittest.TestCase):
         index.write_text(json.dumps(data))
         result = self.cli('fetch', app, '--locked')
         self.assertIn('acme/serve@1.1.0', result.stdout + result.stderr)
-        new_app = self.pkg('new-solve', 'fresh', deps=deps)
+        new_app = self.pkg('new-solve', 'acme/fresh', deps=deps)
         self.cli('lock', new_app)
         self.assertEqual(self.locked(new_app, 'acme/serve')['version'], '1.0.0')
         (self.registry / 'artifacts' / (chosen['sha256'] + '.lypkg')).write_bytes(b'tampered')
@@ -181,7 +215,7 @@ class Packages(unittest.TestCase):
         thread.start()
         self.addCleanup(lambda: (httpd.shutdown(), thread.join(), httpd.server_close()))
         base = f'http://127.0.0.1:{httpd.server_port}'
-        app = self.pkg('app', 'client', deps={'read': self.dep('acme/read', '^1.0.0', base)})
+        app = self.pkg('app', 'acme/client', deps={'read': self.dep('acme/read', '^1.0.0', base)})
         forbidden = {**self.env, 'PATH': ''}
         warnings = self.cli('fetch', app, env=forbidden)
         self.assertIn('prepare', warnings.stdout + warnings.stderr)
@@ -208,17 +242,17 @@ class Packages(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_invalid_manifest_or_incomplete_archive_is_rejected(self):
-        app = self.pkg('app', 'client', deps={'invalid': self.dep('acme//notes', '^1.0.0')})
+        app = self.pkg('app', 'acme/client', deps={'invalid': self.dep('acme//notes', '^1.0.0')})
         self.assertIn('LYK0001', self.cli('lock', app, good=False).stderr)
         self.assertFalse((app / 'lyra.lock').exists())
         name = b'src/notes.ly'
         contents = b'LYRA-PACK-1\n' + len(name).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + name + b'X'
         digest = hashlib.sha256(contents).hexdigest()
-        (self.registry / 'index').mkdir(parents=True)
+        (self.registry / 'index/acme').mkdir(parents=True)
         (self.registry / 'artifacts').mkdir()
-        (self.registry / 'index/lib.json').write_text(json.dumps(dict(name='lib', versions=[dict(version='1.0.0', sha256=digest)])))
+        (self.registry / 'index/acme/lib.json').write_text(json.dumps(dict(name='acme/lib', versions=[dict(version='1.0.0', sha256=digest)])))
         (self.registry / 'artifacts' / (digest + '.lypkg')).write_bytes(contents)
-        self.pkg('app', 'client', deps={'safe': self.dep('lib', '1.0.0')})
+        self.pkg('app', 'acme/client', deps={'safe': self.dep('acme/lib', '1.0.0')})
         self.assertIn('LYK0001', self.cli('fetch', app, good=False).stderr)
         self.assertFalse((app / 'lyra.lock').exists())
         self.assertFalse((self.cache / 'sources').exists())

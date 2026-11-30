@@ -11,20 +11,20 @@ description: 拆解 examples/http-sqlite：路由、SQL、JSON、TLS 和部署�
 
 根包的清单同时声明 workspace 成员和本地依赖：
 
-```json5
+```json
 {
-  name: "example/http-sqlite", version: "0.1.0", kind: "app",
-  workspace: { members: ["users"] },
-  dependencies: { users: { name: "example/users", version: "^0.1.0", path: "users" } },
+  "name": "example/http-sqlite", "version": "0.1.0", "kind": "app",
+  "workspace": { "members": ["users"] },
+  "dependencies": { "users": { "name": "example/users", "version": "^0.1.0", "path": "users" } }
 }
 ```
 
 `users` 是库包，并声明 SQL 宏允许读取的只读输入：
 
-```json5
+```json
 {
-  name: "example/users", version: "0.1.0", kind: "lib",
-  macroInputs: { userQuery: { schema: "inputs/schema.sql", snapshot: "inputs/userById.snapshot" } },
+  "name": "example/users", "version": "0.1.0", "kind": "lib",
+  "macroInputs": { "userQuery": { "schema": "inputs/schema.sql", "snapshot": "inputs/userById.snapshot" } }
 }
 ```
 

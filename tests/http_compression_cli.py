@@ -156,7 +156,7 @@ class HttpCompression(unittest.TestCase):
             root = Path(temporary)
             (root / 'src').mkdir()
             (root / 'src/main.ly').write_text(SOURCE, encoding='utf-8')
-            (root / 'lyra.json5').write_text('{name:"test/http-compression",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/http-compression","version":"0.1.0"}', encoding='utf-8')
             app = executable(root / 'server')
             payload = random.Random(947).randbytes(180000)
             (root / '原始 🙂.bin').write_bytes(payload)

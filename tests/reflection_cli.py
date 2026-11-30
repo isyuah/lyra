@@ -15,7 +15,7 @@ class Reflection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             package = Path(directory)
             (package / 'src').mkdir()
-            (package / 'lyra.json5').write_text('{name:"reflection",version:"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/reflection","version":"0.1.0"}', encoding='utf-8')
             source = package / 'src/main.ly'
             source.write_text('''
 import std.reflect.{typeName}
@@ -58,8 +58,8 @@ fn main(): Unit {
             root = Path(directory)
             library = root / 'models'
             (library / 'src').mkdir(parents=True)
-            (library / 'lyra.json5').write_text(
-                '{name:"models",version:"0.1.0",kind:"lib"}', encoding='utf-8')
+            (library / 'lyra.json').write_text(
+                '{"name":"test/models","version":"0.1.0","kind":"lib"}', encoding='utf-8')
             (library / 'src/user.ly').write_text('''
 pub struct User(pub val name: String, val secret: String)
 pub fn createUser(): User { User("Ada", "hidden") }
@@ -67,8 +67,8 @@ pub fn createUser(): User { User("Ada", "hidden") }
 
             package = root / 'app'
             (package / 'src').mkdir(parents=True)
-            (package / 'lyra.json5').write_text(
-                '{name:"reflection-app",version:"0.1.0",dependencies:{model:{name:"models",version:"^0.1.0",path:"../models"}}}',
+            (package / 'lyra.json').write_text(
+                '{"name":"test/reflection-app","version":"0.1.0","dependencies":{"model":{"name":"test/models","version":"^0.1.0","path":"../models"}}}',
                 encoding='utf-8')
             source = package / 'src/main.ly'
             source.write_text('''

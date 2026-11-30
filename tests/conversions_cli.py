@@ -16,7 +16,7 @@ class Conversions(unittest.TestCase):
         self.root = Path(directory.name)
         self.src = self.root / 'src'
         self.src.mkdir()
-        (self.root / 'lyra.json5').write_text('{name:"app", version:"1.0.0"}')
+        (self.root / 'lyra.json').write_text('{"name":"test/app", "version":"1.0.0"}')
 
     def source(self, name, text):
         path = self.src / name

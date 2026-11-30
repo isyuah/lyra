@@ -32,6 +32,6 @@ lyra build examples/http-sqlite --locked --offline -o "$work/users-app"
 
 ## SQL 快照与取消
 
-`#userQuery` 在 `users` 包内展开为普通类型检查的参数化 SQLite 调用。`users/lyra.json5` 只授予查询宏读取 `users/inputs/schema.sql` 和 `users/inputs/userById.snapshot`。修改查询时同步更新宏调用的 SQL 字面量和 `users/tools/userById.sql`，再显式运行 `python examples/http-sqlite/users/tools/prepareQuery.py` 刷新；可加 `--check` 只校验不写入。正常构建不执行准备脚本或联网更新。
+`#userQuery` 在 `users` 包内展开为普通类型检查的参数化 SQLite 调用。`users/lyra.json` 只授予查询宏读取 `users/inputs/schema.sql` 和 `users/inputs/userById.snapshot`。修改查询时同步更新宏调用的 SQL 字面量和 `users/tools/userById.sql`，再显式运行 `python examples/http-sqlite/users/tools/prepareQuery.py` 刷新；可加 `--check` 只校验不写入。正常构建不执行准备脚本或联网更新。
 
 [HTTP 验收](../../tests/http_cli.py)检查路径解码、重复 query、必填 body、错误状态、容量屏障与断线后游标释放；[SDK 验收](../../tests/installed_cli.py)从搬迁后的 SDK 原生编译 Debug/Release，使用临时 CA 验证入站 HTTPS、事务写入和出站调用。

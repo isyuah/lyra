@@ -150,8 +150,8 @@ fn main(): Unit { print(calculated); print(bits()) }
         self.diagnose(self.app, 'LYCT0003', '位移量')
 
     def test_values_are_typed_and_inlined_after_cross_package_reexport(self):
-        self.write('app/lyra.json5', '{name:"app",version:"0.1.0",dependencies:{cfg:{name:"cfg",version:"^0.1.0",path:"../cfg"}}}')
-        self.write('cfg/lyra.json5', '{name:"cfg",version:"0.1.0",kind:"lib"}')
+        self.write('app/lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"cfg":{"name":"test/cfg","version":"^0.1.0","path":"../cfg"}}}')
+        self.write('cfg/lyra.json', '{"name":"test/cfg","version":"0.1.0","kind":"lib"}')
         self.write('cfg/src/internal/calc.ly', '''const base: Int8 = -2
 pub const total: Int = score(from: base, through: 8)
 pub const text: String = "值🙂=${total}"
@@ -217,7 +217,7 @@ fn main(): Unit { print(answer) }
         self.assertEqual(diagnostic['range']['start']['column'], 27)
 
     def test_cross_module_cycle_reports_the_reference_that_closes_it(self):
-        self.write('app/lyra.json5', '{name:"app",version:"0.1.0"}')
+        self.write('app/lyra.json', '{"name":"test/app","version":"0.1.0"}')
         (self.app / 'src/left').mkdir()
         (self.app / 'src/right').mkdir()
         self.write('app/src/left/first.ly', 'import self.right.{second}\npub const first: Int = second\n')
@@ -265,7 +265,7 @@ fn main(): Unit { print(answer) }
                 self.diagnose(self.app, code, message)
 
     def test_const_functions_validate_transitive_calls_and_evaluate_match(self):
-        self.write('app/lyra.json5', '{name:"app",version:"0.1.0"}')
+        self.write('app/lyra.json', '{"name":"test/app","version":"0.1.0"}')
         self.write('app/src/main.ly', '''
 const fn classify(value: Int): Int {
     match value {
@@ -300,7 +300,7 @@ fn main(): Unit {}
         self.diagnose(self.app, 'LYCT0001', 'print')
 
     def test_const_functions_support_generic_instances_and_default_arguments(self):
-        self.write('app/lyra.json5', '{name:"app",version:"0.1.0"}')
+        self.write('app/lyra.json', '{"name":"test/app","version":"0.1.0"}')
         self.write('app/src/main.ly', '''
 const fn identity<Item>(value: Item): Item { value }
 const fn add(value: Int, increment: Int = 3): Int { value + increment }
@@ -312,7 +312,7 @@ fn main(): Unit { print(result) }
         self.assertEqual(result.stdout.splitlines(), ['14'])
 
     def test_const_functions_evaluate_struct_enum_and_sum_values(self):
-        self.write('app/lyra.json5', '{name:"app",version:"0.1.0"}')
+        self.write('app/lyra.json', '{"name":"test/app","version":"0.1.0"}')
         self.write('app/src/main.ly', '''
 struct Point(val x: Int, val y: Int)
 enum Choice { Count(Int), Alias(Int), Empty }
@@ -365,8 +365,8 @@ fn main(): Unit { print(unicodeChar()) }
                 self.diagnose(self.app, code, message)
 
     def test_pure_list_algorithm_exports_a_composite_constant(self):
-        self.write('app/lyra.json5', '{name:"app",version:"0.1.0",dependencies:{cfg:{name:"cfg",version:"^0.1.0",path:"../cfg"}}}')
-        self.write('cfg/lyra.json5', '{name:"cfg",version:"0.1.0",kind:"lib"}')
+        self.write('app/lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"cfg":{"name":"test/cfg","version":"^0.1.0","path":"../cfg"}}}')
+        self.write('cfg/lyra.json', '{"name":"test/cfg","version":"0.1.0","kind":"lib"}')
         self.write('cfg/src/data.ly', '''pub struct Item(pub var amount: Int, pub val tag: String)
 pub enum Summary { Found(Item), Missing }
 fn change(values: List<Item>): Int {

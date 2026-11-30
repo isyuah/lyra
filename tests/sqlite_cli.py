@@ -15,7 +15,7 @@ class SQLite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
             (package / 'src').mkdir()
-            (package / 'lyra.json5').write_text("{name:'test/sqlite-handle',version:'1.0.0'}", encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/sqlite-handle","version":"1.0.0"}', encoding='utf-8')
             for name in ('Connection', 'Statement', 'Transaction'):
                 with self.subTest(name=name):
                     (package / 'src/main.ly').write_text(
@@ -28,7 +28,7 @@ class SQLite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
             (package / "src").mkdir()
-            (package / "lyra.json5").write_text("{name:'test/query',version:'1.0.0'}")
+            (package / "lyra.json").write_text('{"name":"test/query","version":"1.0.0"}')
             (package / "src" / "main.ly").write_text(r'''
 import std.sqlite.{Busy}
 import std.sqlite.{Connection}
@@ -266,7 +266,7 @@ fn main(): Unit {
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
             (package / 'src').mkdir()
-            (package / 'lyra.json5').write_text("{name:'test/transaction',version:'1.0.0'}", encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/transaction","version":"1.0.0"}', encoding='utf-8')
             (package / 'src/main.ly').write_text(source, encoding='utf-8')
             for flags in ([], ['--release']):
                 with self.subTest(flags=flags):
@@ -312,7 +312,7 @@ fn main(): Unit {
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
             (package / 'src').mkdir()
-            (package / 'lyra.json5').write_text("{name:'test/sqlite-scope',version:'1.0.0'}", encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/sqlite-scope","version":"1.0.0"}', encoding='utf-8')
             (package / 'src/main.ly').write_text(source, encoding='utf-8')
             for flags in ([], ['--release']):
                 with self.subTest(release=bool(flags)):

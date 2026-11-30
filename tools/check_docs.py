@@ -75,8 +75,8 @@ def compile_or_run(lyra: Path, source: str, run: bool) -> tuple[bool, str, str]:
     try:
         src = directory / "src"
         src.mkdir()
-        (directory / "lyra.json5").write_text(
-            '{ name: "docs/example", version: "0.1.0", kind: "%s" }\n'
+        (directory / "lyra.json").write_text(
+            '{ "name": "docs/example", "version": "0.1.0", "kind": "%s" }\n'
             % ("app" if "fn main" in source else "lib"),
             encoding="utf-8",
         )
