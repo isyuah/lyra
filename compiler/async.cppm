@@ -2,6 +2,7 @@ module;
 #include <cstdint>
 #include <algorithm>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 #include <llvm/IR/IRBuilder.h>
@@ -12,6 +13,7 @@ module;
 
 export module lyra.async;
 import lyra.exceptions;
+import lyra.gc_layout;
 
 namespace lyra {
 namespace {
@@ -166,7 +168,9 @@ namespace {
 
 std::pair<llvm::Value*, llvm::Value*> closureThunk(llvm::IRBuilder<>& builder, BlockingCode code, std::span<llvm::Value* const> cells, bool boxResult) {
     auto* pointer = builder.getPtrTy();
-    auto* captured = cells.empty() ? llvm::ConstantPointerNull::get(pointer) : allocate(builder, code.environment);
+    GcShape shape;
+    if constexpr (preciseRootsEnabled) shape = gcPointerFields(moduleAt(builder).getDataLayout(), code.environment, 0);
+    auto* captured = cells.empty() ? llvm::ConstantPointerNull::get(pointer) : gcAllocate(builder, code.environment, shape, "worker captures");
     for (std::size_t index = 0; index < cells.size(); ++index) builder.CreateStore(cells[index], builder.CreateStructGEP(code.environment, captured, index));
     auto* thunk = llvm::Function::Create(llvm::FunctionType::get(pointer, std::vector<llvm::Type*>(boxResult ? 2 : 1, pointer), false), llvm::Function::InternalLinkage, code.body->getName() + ".call", &moduleAt(builder));
     Builder worker(llvm::BasicBlock::Create(builder.getContext(), "capture", thunk));
@@ -216,7 +220,7 @@ export llvm::Value* cleanupUntil(llvm::IRBuilder<>& builder, llvm::Value* stack,
     return builder.CreateCall(runtime(builder, "lyraCleanupUntil", pointer, {pointer, pointer, pointer}), {stack, mark ? mark : none, primary ? primary : none});
 }
 
-export void lowerAsync(llvm::Function& factory, llvm::Function& body, llvm::AllocaInst* cleanups = nullptr) {
+export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcValues& roots, llvm::AllocaInst* cleanups = nullptr) {
     auto& context = factory.getContext();
     auto& module = *factory.getParent();
     Builder builder(context);
@@ -247,13 +251,26 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, llvm::Allo
         sites.push_back({wait, resume, read});
     }
     auto* allocaPoint = &*body.getEntryBlock().getFirstInsertionPt();
-    for (auto* phi : phis) llvm::DemotePHIToStack(phi, allocaPoint);
+    for (auto* phi : phis) {
+        GcShape shape;
+        if constexpr (preciseRootsEnabled) {
+            shape = roots.shape(phi);
+            roots.forget(phi);
+        }
+        auto* slot = llvm::DemotePHIToStack(phi, allocaPoint);
+        if constexpr (preciseRootsEnabled) if (slot) roots.slot(slot, std::move(shape));
+    }
     std::vector<llvm::Instruction*> spills;
     for (auto& instruction : llvm::instructions(body)) {
         if (!llvm::isa<llvm::AllocaInst>(instruction) && !instruction.getType()->isVoidTy() && instruction.isUsedOutsideOfBlock(instruction.getParent()))
             spills.push_back(&instruction);
     }
-    for (auto* value : spills) llvm::DemoteRegToStack(*value, false, allocaPoint);
+    for (auto* value : spills) {
+        GcShape shape;
+        if constexpr (preciseRootsEnabled) shape = roots.shape(value);
+        auto* slot = llvm::DemoteRegToStack(*value, false, allocaPoint);
+        if constexpr (preciseRootsEnabled) if (slot) roots.slot(slot, std::move(shape));
+    }
 
     std::vector<llvm::Type*> fields{integer};
     for (auto& parameter : factory.args()) fields.push_back(parameter.getType());
@@ -271,13 +288,29 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, llvm::Allo
     step->setSubprogram(body.getSubprogram());
     body.setSubprogram(nullptr);
     builder.SetInsertPoint(llvm::BasicBlock::Create(context, "create.cold", &factory));
-    auto* captured = allocate(builder, frameType);
+    GcShape frameShape;
+    std::string frameName;
+    if constexpr (preciseRootsEnabled) {
+        frameName = frameType->getName().str();
+        frameShape = gcNoReferences();
+        unsigned index = 1;
+        auto addField = [&](const GcShape& shape, const llvm::Value* value) {
+            if (frameShape && !shape) {
+                frameName += " field " + std::to_string(index);
+                if (value->hasName()) frameName += " (" + value->getName().str() + ")";
+            }
+            gcAddField(frameShape, module.getDataLayout(), frameType, index++, shape);
+        };
+        for (const auto& parameter : body.args()) addField(roots.shape(&parameter), &parameter);
+        for (auto* slot : slots) addField(roots.slot(slot), slot);
+    }
+    auto* captured = gcAllocate(builder, frameType, frameShape, frameName);
     for (auto& parameter : factory.args()) builder.CreateStore(&parameter, builder.CreateStructGEP(frameType, captured, 1 + parameter.getArgNo()));
     auto* cold = builder.CreateCall(runtime(builder, "lyraTaskCreate", pointer, {pointer, pointer}), {step, captured});
     if (cleanups) {
         auto slot = std::find(slots.begin(), slots.end(), cleanups) - slots.begin();
-        auto* stack = builder.CreateStructGEP(frameType, captured, 1 + factory.arg_size() + slot);
-        builder.CreateCall(runtime(builder, "lyraTaskKeepCleanups", noResult, {pointer, pointer}), {cold, stack});
+        auto offset = module.getDataLayout().getStructLayout(frameType)->getElementOffset(1 + factory.arg_size() + slot);
+        builder.CreateCall(runtime(builder, "lyraTaskSetCleanupOffset", noResult, {pointer, builder.getInt64Ty()}), {cold, builder.getInt64(offset)});
     }
     builder.CreateRet(cold);
 
@@ -306,6 +339,8 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, llvm::Allo
         if (hasDebugLocation) {
             builder.SetInsertPoint(dispatch);
             auto* local = builder.CreateAlloca(slot->getAllocatedType());
+            if constexpr (preciseRootsEnabled) if (gcMayContainReference(slot->getAllocatedType()))
+                builder.CreateStore(llvm::Constant::getNullValue(slot->getAllocatedType()), local);
             for (auto* variable : debugVariables) {
                 bool located = false;
                 for (auto* value : variable->location_ops()) if (value == slot) located = true;

@@ -4,6 +4,7 @@ module;
 #include <vector>
 
 export module lyra.closures;
+import lyra.gc_layout;
 import lyra.platform;
 import lyra.source;
 
@@ -29,10 +30,15 @@ struct NativeClosures {
     }
     Value close(llvm::Function* code, llvm::ArrayRef<Value> cells) const {
         auto* type = layout(cells.size());
-        if (cells.empty()) return new llvm::GlobalVariable(module(), type, true, llvm::GlobalValue::PrivateLinkage,
-            llvm::ConstantStruct::get(type, {code}), code->getName() + ".closure");
-        auto allocate = module().getOrInsertFunction("lyraGcAlloc", builder.getPtrTy(), builder.getInt64Ty());
-        auto* record = builder.CreateCall(allocate, {llvm::ConstantExpr::getSizeOf(type)});
+        if (cells.empty()) {
+            auto* record = new llvm::GlobalVariable(module(), type, true, llvm::GlobalValue::PrivateLinkage,
+                llvm::ConstantStruct::get(type, {code}), code->getName() + ".closure");
+            if constexpr (preciseRootsEnabled) gcDescribeStaticClosure(builder, record);
+            return record;
+        }
+        GcShape shape;
+        if constexpr (preciseRootsEnabled) shape = gcPointerFields(module().getDataLayout(), type, 1);
+        auto* record = gcAllocate(builder, type, shape, "closure");
         builder.CreateStore(code, record);
         for (std::size_t index = 0; index < cells.size(); ++index) builder.CreateStore(cells[index], builder.CreateStructGEP(type, record, index + 1));
         return record;
@@ -61,7 +67,10 @@ struct NativeClosures {
     }
     Value named(llvm::Function* target, llvm::FunctionType* type, std::size_t count, bool async, bool foreign, Value receiver = nullptr) const {
         auto name = (target->getName() + (receiver ? ".as.method" : ".as.value")).str();
-        if (!receiver) if (auto* record = module().getNamedGlobal(name + ".closure")) return record;
+        if (!receiver) if (auto* record = module().getNamedGlobal(name + ".closure")) {
+            if constexpr (preciseRootsEnabled) gcDescribeStaticClosure(builder, record);
+            return record;
+        }
         auto* adapter = module().getFunction(name);
         if (!adapter) {
             adapter = function(type, name);

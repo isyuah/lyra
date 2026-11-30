@@ -1,4 +1,7 @@
 #include "managed.h"
+#ifdef LYRA_TEST_PRECISE_ROOTS
+#include "precise_roots.h"
+#endif
 
 #define GC_THREADS
 #include <gc/gc.h>
@@ -42,6 +45,14 @@ void *requireMemory(void *memory) {
         abort();
     }
     return memory;
+}
+
+void *managedMemory(void *memory) {
+    auto *object = requireMemory(memory);
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    lyraGcForgetLayout(object);
+#endif
+    return object;
 }
 
 constexpr size_t pauseCapacity = 4096;
@@ -111,12 +122,12 @@ void initialize() {
 
 void *lyraGcAlloc(size_t bytes) {
     uv_once(&initialization, initialize);
-    return requireMemory(GC_MALLOC(bytes ? bytes : 1));
+    return managedMemory(GC_MALLOC(bytes ? bytes : 1));
 }
 
 void *lyraGcAllocAtomic(size_t bytes) {
     uv_once(&initialization, initialize);
-    return requireMemory(GC_MALLOC_ATOMIC(bytes ? bytes : 1));
+    return managedMemory(GC_MALLOC_ATOMIC(bytes ? bytes : 1));
 }
 
 void lyraGcCollect() {
@@ -124,9 +135,17 @@ void lyraGcCollect() {
     GC_gcollect();
 }
 
+void lyraGcKeepAlive(const void *object) {
+    GC_reachable_here(object);
+}
+
+void lyraGcFinalizeUnordered(void *object, LyraGcFinalizer finalize) {
+    GC_REGISTER_FINALIZER_NO_ORDER(object, finalize, nullptr, nullptr, nullptr);
+}
+
 LyraGcRoot *lyraGcRootCreate(void *value) {
     uv_once(&initialization, initialize);
-    return ::new (requireMemory(GC_MALLOC_UNCOLLECTABLE(sizeof(LyraGcRoot)))) LyraGcRoot{value};
+    return ::new (managedMemory(GC_MALLOC_UNCOLLECTABLE(sizeof(LyraGcRoot)))) LyraGcRoot{value};
 }
 
 void *lyraGcRootGet(const LyraGcRoot *root) {
@@ -138,7 +157,14 @@ void lyraGcRootDrop(LyraGcRoot *root) {
 }
 
 void lyraCleanupPush(LyraCleanup **stack, LyraCleanupCall call, void *environment) {
-    *stack = ::new (lyraGcAlloc(sizeof(LyraCleanup))) LyraCleanup{call, environment, *stack};
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    static const size_t offsets[]{offsetof(LyraCleanup, environment), offsetof(LyraCleanup, next)};
+    static const LyraGcLayout layout{sizeof(LyraCleanup), 2, offsets, "cleanup", LYRA_GC_LAYOUT_OBJECT};
+    auto *memory = lyraGcAllocDescribed(&layout);
+#else
+    auto *memory = lyraGcAlloc(sizeof(LyraCleanup));
+#endif
+    *stack = ::new (memory) LyraCleanup{call, environment, *stack};
 }
 
 const LyraException *lyraCleanupUntil(LyraCleanup **stack, const LyraCleanup *mark, const LyraException *primary) {

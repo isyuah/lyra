@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <gc/gc.h>
 #include <uv.h>
 #include <vector>
 
@@ -241,7 +240,7 @@ extern "C" const ProcessResult* lyraProcessRun(const void* const* args, std::int
     process.inputBytes = lyraStringBytes(input);
     process.inputLength = lyraStringLength(input);
     run(process, argv.data(), cwd.empty() ? nullptr : cwd.c_str(), timeout);
-    GC_reachable_here(input);
+    lyraGcKeepAlive(input);
     if (process.result.status == 0) {
         process.result.output = lyraStringFromBytes(process.output.bytes.data(), process.output.bytes.size());
         process.result.errors = lyraStringFromBytes(process.errors.bytes.data(), process.errors.bytes.size());

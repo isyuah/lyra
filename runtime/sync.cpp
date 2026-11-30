@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <gc/gc.h>
 #include <new>
 #include <uv.h>
 
@@ -20,22 +19,22 @@ static_assert(std::atomic<int64_t>::is_always_lock_free);
 LyraMutex *lyraMutexCreate() {
     auto *mutex = ::new (lyraGcAllocAtomic(sizeof(LyraMutex))) LyraMutex{};
     if (uv_mutex_init_recursive(&mutex->handle)) std::abort();
-    GC_REGISTER_FINALIZER_NO_ORDER(mutex, [](void *object, void *) {
+    lyraGcFinalizeUnordered(mutex, [](void *object, void *) {
         uv_mutex_destroy(&static_cast<LyraMutex *>(object)->handle);
-    }, nullptr, nullptr, nullptr);
+    });
     return mutex;
 }
 
 void lyraMutexLock(LyraMutex *mutex) {
     uv_mutex_lock(&mutex->handle);
     lyraCancellationShieldEnter();
-    GC_reachable_here(mutex);
+    lyraGcKeepAlive(mutex);
 }
 
 void lyraMutexUnlock(LyraMutex *mutex) {
     uv_mutex_unlock(&mutex->handle);
     lyraCancellationShieldLeave();
-    GC_reachable_here(mutex);
+    lyraGcKeepAlive(mutex);
 }
 
 LyraAtomicInt *lyraAtomicIntCreate(int64_t value) {

@@ -4,6 +4,9 @@
 #include "lists.h"
 #include "managed.h"
 #include "native_async.h"
+#ifdef LYRA_TEST_PRECISE_ROOTS
+#include "precise_roots.h"
+#endif
 #include "strings.h"
 
 #include <algorithm>
@@ -92,7 +95,7 @@ struct LyraTask {
     bool reportToGroup;
     LyraDomain *domain;
     LyraGcRoot *activeRoot;
-    LyraCleanup **cleanups;
+    size_t cleanupOffset{SIZE_MAX};
     LyraTask *nextReady;
     LyraTask *firstWaiter;
     LyraTask *nextWaiter;
@@ -766,8 +769,9 @@ void publish(TaskLock& lock, LyraTask *task) {
     auto *primary = task->error;
     for (auto *cause = task->failures; cause; cause = cause->next) primary = lyraExceptionAddTaskFailure(primary, cause->cause);
     for (auto *cause = task->cancelledCleanups; cause; cause = cause->next) primary = lyraExceptionAddCleanupFailure(primary, cause->cause);
-    if (auto **stack = task->cleanups) {
-        task->cleanups = nullptr;
+    if (task->cleanupOffset != SIZE_MAX) {
+        auto **stack = reinterpret_cast<LyraCleanup **>(static_cast<unsigned char *>(task->frame) + task->cleanupOffset);
+        task->cleanupOffset = SIZE_MAX;
         auto *previous = currentTask;
         currentTask = task;
         lock.unlock();
@@ -1015,12 +1019,38 @@ void lyraDomainDestroy(LyraDomain *domain) {
 }
 
 LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame) {
-    auto *task = ::new (lyraGcAlloc(sizeof(LyraTask))) LyraTask{};
+#ifdef LYRA_TEST_PRECISE_ROOTS
+    static const size_t offsets[]{
+        offsetof(LyraTask, frame), offsetof(LyraTask, outcome), offsetof(LyraTask, error),
+        offsetof(LyraTask, nextReady), offsetof(LyraTask, firstWaiter), offsetof(LyraTask, nextWaiter),
+        offsetof(LyraTask, waitingOn), offsetof(LyraTask, nextWaitSearch), offsetof(LyraTask, wait),
+        offsetof(LyraTask, owner), offsetof(LyraTask, firstChild), offsetof(LyraTask, lastChild),
+        offsetof(LyraTask, previousChild), offsetof(LyraTask, nextChild), offsetof(LyraTask, failures),
+        offsetof(LyraTask, cancelledCleanups), offsetof(LyraTask, context), offsetof(LyraTask, deadlineWatch),
+        offsetof(LyraTask, blocking), offsetof(LyraTask, native), offsetof(LyraTask, nativeCleanups)
+    };
+    static const LyraGcLayout layout{sizeof(LyraTask), sizeof(offsets) / sizeof(offsets[0]), offsets, "Task", LYRA_GC_LAYOUT_OBJECT};
+    auto *memory = lyraGcAllocDescribed(&layout);
+#else
+    auto *memory = lyraGcAlloc(sizeof(LyraTask));
+#endif
+    auto *task = ::new (memory) LyraTask{};
     task->step = step;
     task->frame = frame;
     task->state = LYRA_TASK_COLD;
     return task;
 }
+
+#ifdef LYRA_TEST_PRECISE_ROOTS
+int64_t lyraTestGcTraceSuspended(uint64_t decoy) {
+    TaskLock lock;
+    auto *parent = currentTask ? currentTask->owner : nullptr;
+    require(parent && parent->state == LYRA_TASK_SUSPENDED && parent->waitingOn == currentTask && parent->domain == currentTask->domain &&
+        parent->domain->live == 2 && !parent->domain->executor->worker && !parent->domain->executor->pool,
+        "precise roots probe needs a suspended parent and its running child on one executor");
+    return lyraGcTraceClasses(parent->activeRoot, decoy);
+}
+#endif
 
 LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void *data, void *rejected) {
     auto *operation = ::new (lyraGcAlloc(sizeof(LyraNativeAsync))) LyraNativeAsync{submit, cancel, data, rejected, nullptr, LyraNativeAsync::State::Cold};
@@ -1114,9 +1144,9 @@ void lyraTaskSelectArm(LyraTask *select, size_t index, const LyraTask *operation
     choice.source = operation;
 }
 
-void lyraTaskKeepCleanups(LyraTask *task, LyraCleanup **stack) {
+void lyraTaskSetCleanupOffset(LyraTask *task, size_t offset) {
     TaskLock lock;
-    task->cleanups = stack;
+    task->cleanupOffset = offset;
 }
 
 void lyraTaskCreatedAt(LyraTask *task, const char *file, uint64_t line, uint64_t column) {

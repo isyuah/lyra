@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
-#include <gc/gc.h>
 #include <memory>
 #include <new>
 #include <string_view>
@@ -75,7 +74,7 @@ struct Lease {
     explicit Lease(Stream& stream) : stream(stream), held(!stream.busy.test_and_set(std::memory_order_acquire)) {}
     ~Lease() {
         if (held) stream.busy.clear(std::memory_order_release);
-        GC_reachable_here(&stream);
+        lyraGcKeepAlive(&stream);
     }
 
     Status status() const {
@@ -92,9 +91,9 @@ bool validChunk(int64_t bytes) { return bytes > 0 && bytes <= maxChunkBytes; }
 template <class Codec>
 void enable(Codec& codec) {
     codec.active = true;
-    GC_REGISTER_FINALIZER_NO_ORDER(&codec, [](void* object, void*) {
+    lyraGcFinalizeUnordered(&codec, [](void* object, void*) {
         static_cast<Codec*>(object)->close();
-    }, nullptr, nullptr, nullptr);
+    });
 }
 
 template <class Codec>
@@ -169,7 +168,7 @@ const GzipResult* encode(Encoder& encoder, const void* input, std::size_t offset
     const auto pending = stream.avail_in;
     const auto produced = capacity - stream.avail_out;
     encoder.clearBuffers();
-    GC_reachable_here(input);
+    lyraGcKeepAlive(input);
     if (produced > encoder.outputChunk) {
         encoder.close();
         return result(Status::OutputTooLarge);

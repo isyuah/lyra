@@ -490,7 +490,7 @@ void checkParallel(LyraDomain *origin) {
 
     ParallelNative native;
     native.owner = lyraTaskCreate(joinNative, &native);
-    lyraTaskKeepCleanups(native.owner, &native.cleanups);
+    lyraTaskSetCleanupOffset(native.owner, offsetof(ParallelNative, cleanups));
     lyraTaskStart(origin, native.owner);
     lyraTaskStart(origin, lyraTaskCreate(releaseNative, &native));
     lyraDomainRun(origin);
@@ -710,7 +710,7 @@ int main(int argc, char **argv) {
     group.causes[0] = lyraExceptionCreate(lyraStringFromBytes("first", 5));
     group.causes[1] = lyraExceptionCreate(lyraStringFromBytes("second", 6));
     auto *parent = lyraTaskCreate(failGroup, &group);
-    lyraTaskKeepCleanups(parent, &group.cleanups);
+    lyraTaskSetCleanupOffset(parent, offsetof(GroupCase, cleanups));
     lyraTaskStart(origin, parent);
     lyraDomainRun(origin);
     check(group.cleaned == 1, "group cleanup was lost");

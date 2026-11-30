@@ -34,7 +34,7 @@ void lyraDomainDestroy(LyraDomain *domain);
 
 LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame);
 void lyraTaskCreatedAt(LyraTask *task, const char *file, uint64_t line, uint64_t column);
-void lyraTaskKeepCleanups(LyraTask *task, LyraCleanup **stack);
+void lyraTaskSetCleanupOffset(LyraTask *task, size_t offset);
 LyraTask *lyraTaskBlocking(LyraBlockingBody body, void *environment);
 LyraTask *lyraTaskWithLocal(const void *key, void *boxed, LyraTask *body);
 LyraChannel *lyraChannelCreate(int64_t capacity, const void *closedType, const LyraException **error);

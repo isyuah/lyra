@@ -7,8 +7,23 @@
 - `lyraGcAlloc(bytes)` 返回清零、按机器字扫描引用的内存。字段含受管理引用的对象、闭包捕获区、数组和异步帧使用它。`lyraGcAllocAtomic(bytes)` 用于纯字节数据，不扫描引用，也不保证清零。零字节对象仍有独立身份。普通分配失败是致命错误。
 - 第一次在主线程使用时初始化 BDWGC，不需修改整数程序的 `main`。受管理的阻塞池入口在调用期间注册线程栈；显式并行的执行器从启动到退出保持注册。两者都只撤销本次建立的注册。任意外部 C 线程反向调用 Lyra 不是已开放的语言能力。对象地址目前不移动，这不是语言的永久地址保证。
 - 普通 C `malloc` 区域不是 GC 根。要在原生容器内长期持有对象，用 `lyraGcRootCreate(value)` 创建被扫描的强根；`lyraGcRootGet(root)` 取回对象，`lyraGcRootDrop(root)` 解除保活。丢弃根不表示立即回收，更不负责关闭外部资源。
+- 原生模块通过 `lyraGcKeepAlive` 保活借用期的所有者，通过 `lyraGcFinalizeUnordered` 登记无序终结器；收集器头文件只在 `managed.cpp` 使用。
 
 设置 `LYRA_GC_STATS=1` 可在进程正常退出时输出累计分配、收集停顿与峰值 RSS，默认关闭。统计字段和可重复的负载见 [GC 基准](../tests/benchmarks/README.md#gc-基准)。
+
+### 精确根探针（仅测试）
+
+`LYRA_TEST_PRECISE_ROOTS=ON` 给类、闭包、捕获槽和异步帧附带布局描述。描述由 Lyra 类型和值来源决定引用字段，并用目标 `DataLayout` 计算偏移。`CPtr` 与未分类的跨块地址不推断为引用。探针从单执行器里等待子任务的 Task 强根出发，只沿已登记的引用字段访问，不把登记表或原生栈当作根。帧描述精确区分引用槽和标量槽，不按恢复点区分槽的活跃期。碰到不可描述的布局或未登记对象就报错。BDWGC 仍负责实际回收；探针不实现全栈根、写屏障或移动。
+
+在 Linux 使用 `dev`，在 Windows 使用 `windows-dev`，按平常方式设置工具链，但使用独立的构建目录：
+
+```sh
+cmake --preset dev -B build/precise-roots -DLYRA_TEST_PRECISE_ROOTS=ON
+cmake --build build/precise-roots --target lyra
+ctest --test-dir build/precise-roots -R '^precise-roots$' --output-on-failure
+```
+
+[探针用例](../tests/precise_roots_cli.py)使用隔离的 `LYRA_CACHE`，分别编译 Debug 和 `--release` 的 Lyra 程序。它核对 Task 帧中跨挂起的闭包及捕获对象可达、等于真实对象地址的整数不被访问，随后恢复运行并核对结果。探针构建不用于发版。
 
 ## M5：生成的状态机怎样挂起和恢复？
 
@@ -37,7 +52,7 @@ LLVM 后端给每个异步函数生成一个用于创建冷 Task 的普通函数
 
 `defer expr` 或 `defer { ... }` 在执行到该语句时登记回调，退出词法块时后进先出。回调捕获绑定，`defer print(number)` 打印清理时的 `number`；块的返回值则在执行清理前求值。正常块尾、`return`、`?`、`break` 和 `continue` 均按退出范围清理。`defer` 内不能 `await`、`spawn` 或请求取消；同步的阻塞 Worker 也可以在自己的线程上登记清理。
 
-异步函数退出时尚未运行的清理保存在堆帧，等本任务所有子任务（含不可中断的 C 工作）安全结束后执行，再把终态交给等待者。`task.cancel()` 只能直接写在 `async fn` 中；重复请求不重复清理，不会连带取消兄弟。对冷 Task 请求取消后再启动，不会进入函数体，也就不会运行体内未登记的清理。语言层用[源码用例](../tests/defer_cli.py)验证逆序、绑定更新、跨挂起 GC、工作线程中 SQLite 句柄释放与重复等待。
+异步函数退出时尚未运行的清理保存在堆帧。任务通过 `lyraTaskSetCleanupOffset` 记录清理槽相对于帧基址的字节偏移，等本任务所有子任务（含不可中断的 C 工作）安全结束后才找回清理槽并执行，再把终态交给等待者。`task.cancel()` 只能直接写在 `async fn` 中；重复请求不重复清理，不会连带取消兄弟。对冷 Task 请求取消后再启动，不会进入函数体，也就不会运行体内未登记的清理。语言层用[源码用例](../tests/defer_cli.py)验证逆序、绑定更新、跨挂起 GC、工作线程中 SQLite 句柄释放与重复等待。
 
 ### 普通异常如何跨过 `await`？
 

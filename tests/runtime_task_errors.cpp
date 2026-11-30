@@ -154,7 +154,7 @@ void exiting(LyraTask *self, void *storage) {
 void unwind(LyraDomain *domain, LyraTaskState intended) {
     Exit run{intended};
     auto *task = lyraTaskCreate(exiting, &run);
-    lyraTaskKeepCleanups(task, &run.stack);
+    lyraTaskSetCleanupOffset(task, offsetof(Exit, stack));
     lyraTaskCreatedAt(task, "caller.ly", 7, 11);
     lyraTaskStart(domain, task);
     lyraDomainRun(domain);
@@ -182,7 +182,7 @@ void failingPeer(LyraTask *self, void *storage) {
     auto *peers = static_cast<PeerFailure *>(storage);
     if (!peers->victim) {
         peers->victim = lyraTaskSpawn(self, lyraTaskCreate(victim, peers));
-        lyraTaskKeepCleanups(peers->victim, &peers->stack);
+        lyraTaskSetCleanupOffset(peers->victim, offsetof(PeerFailure, stack));
         lyraTaskSpawn(self, lyraTaskCreate([](LyraTask *child, void *capture) { lyraTaskFail(child, static_cast<PeerFailure *>(capture)->failure); }, peers));
     }
     const LyraException *error;
