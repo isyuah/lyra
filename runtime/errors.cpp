@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <vector>
 
 namespace {
 
@@ -56,23 +57,22 @@ extern "C" const Error* lyraErrorAttachCause(const Error* error, const Error* ca
 }
 
 extern "C" int lyraErrorReport(const Error* error) {
-    struct Line { const Error* error; const char* label; const Line* next; };
-    auto push = [](const Error* value, const char* label, const Line* next) {
-        return ::new (lyraGcAllocTyped<Line, offsetof(Line, error), offsetof(Line, next)>()) Line{value, label, next};
-    };
-    const Line first{error, "Error: ", nullptr};
-    for (const Line* pending = &first; pending;) {
-        auto [record, label, next] = *pending;
-        pending = next;
-        std::fputs(label, stderr);
+    struct Line { const Error* error; const char* label; };
+    lyraRuntime::GcNativeRoots roots(error);
+    std::vector<Line> pending{{error, "Error: "}};
+    while (!pending.empty()) {
+        auto [record, label] = pending.back();
+        pending.pop_back();
+        { lyraRuntime::GcBlocking blocked; std::fputs(label, stderr); }
         lyraReportStringError(record->message);
         if (auto* suppressed = record->suppressed) {
             for (auto count = lyraListSize(suppressed); count > 0; --count) {
                 auto* boxed = lyraFrozenListItem(suppressed, count - 1);
-                pending = push(*static_cast<const Error* const*>(boxed), "suppressed: ", pending);
+                pending.push_back({*static_cast<const Error* const*>(boxed), "suppressed: "});
             }
         }
-        if (record->cause) pending = push(record->cause, "caused by: ", pending);
+        if (record->cause) pending.push_back({record->cause, "caused by: "});
     }
+    lyraGcKeepAlive(error);
     return EXIT_FAILURE;
 }

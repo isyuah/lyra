@@ -169,12 +169,16 @@ const void* lyraFloat32Text(float value) { return format("%.9g", static_cast<dou
 const void* lyraFloat64Text(double value) { return format("%.17g", value); }
 
 void lyraPrintString(const void* value) {
+    lyraRuntime::GcNativeRoots roots(value);
+    lyraRuntime::GcBlocking blocked;
     std::fwrite(lyraStringBytes(value), 1, lyraStringLength(value), stdout);
     std::putchar('\n');
     std::fflush(stdout);
 }
 
 int lyraReportStringError(const void* value) {
+    lyraRuntime::GcNativeRoots roots(value);
+    lyraRuntime::GcBlocking blocked;
     std::fwrite(lyraStringBytes(value), 1, lyraStringLength(value), stderr);
     std::fputc('\n', stderr);
     return EXIT_FAILURE;

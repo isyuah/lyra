@@ -1,3 +1,5 @@
+#include "managed.h"
+
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -9,21 +11,25 @@ int _fltused = 0x9875;
 #endif
 
 extern "C" void lyraPrintInt(std::int64_t value) {
+    lyraRuntime::GcBlocking blocked;
     std::printf("%" PRId64 "\n", value);
     std::fflush(stdout);
 }
 
 extern "C" void lyraPrintUInt(std::uint64_t value) {
+    lyraRuntime::GcBlocking blocked;
     std::printf("%" PRIu64 "\n", value);
     std::fflush(stdout);
 }
 
 extern "C" void lyraPrintFloat32(float value) {
+    lyraRuntime::GcBlocking blocked;
     std::printf("%.9g\n", static_cast<double>(value));
     std::fflush(stdout);
 }
 
 extern "C" void lyraPrintFloat64(double value) {
+    lyraRuntime::GcBlocking blocked;
     std::printf("%.17g\n", value);
     std::fflush(stdout);
 }

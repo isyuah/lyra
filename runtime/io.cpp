@@ -113,14 +113,23 @@ std::FILE* openFile(const void* path, FileMode mode) {
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, static_cast<int>(length), name, count);
     name[count] = L'\0';
     std::FILE* file;
-    auto error = _wfopen_s(&file, name, mode == FileMode::Read ? L"rb" : mode == FileMode::Write ? L"wb" : L"ab");
+    int error;
+    {
+        lyraRuntime::GcBlocking blocked;
+        error = _wfopen_s(&file, name, mode == FileMode::Read ? L"rb" : mode == FileMode::Write ? L"wb" : L"ab");
+    }
 #else
     auto name = static_cast<char*>(memory(std::malloc(length + 1)));
     std::memcpy(name, data, length);
     name[length] = '\0';
-    errno = 0;
-    auto file = std::fopen(name, mode == FileMode::Read ? "rb" : mode == FileMode::Write ? "wb" : "ab");
-    auto error = errno;
+    std::FILE* file;
+    int error;
+    {
+        lyraRuntime::GcBlocking blocked;
+        errno = 0;
+        file = std::fopen(name, mode == FileMode::Read ? "rb" : mode == FileMode::Write ? "wb" : "ab");
+        error = errno;
+    }
 #endif
     std::free(name);
     errno = error;

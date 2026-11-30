@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <new>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -131,27 +132,30 @@ LyraList* lyraExceptionTaskFailures(const LyraException* error) { return snapsho
 LyraList* lyraExceptionCleanupFailures(const LyraException* error) { return snapshot(error->cleanups); }
 
 void lyraExceptionWrite(const LyraException* error, FILE* stream) {
-    struct Pending { const LyraException* error; const Pending* next; };
-    struct Trace { const Frame* frame; const Trace* next; };
-    Pending first{error, nullptr};
-    for (const Pending* pending = &first; pending;) {
-        auto item = pending->error;
-        if (pending != &first) std::fputs("suppressed ", stream);
+    lyraRuntime::GcNativeRoots roots(error);
+    lyraRuntime::GcBlocking blocked;
+    std::vector<const LyraException*> pending{error};
+    std::vector<const Frame*> trace;
+    bool first = true;
+    while (!pending.empty()) {
+        auto* item = pending.back();
+        pending.pop_back();
+        if (!first) std::fputs("suppressed ", stream);
+        first = false;
         std::fprintf(stream, "%s: ", item->name);
-        pending = pending->next;
         std::fwrite(lyraStringBytes(item->message), 1, lyraStringLength(item->message), stream);
         std::fputc('\n', stream);
         if (item->origin.file) { std::fputs("  throw at ", stream); location(stream, item->origin); std::fputc('\n', stream); }
-        const Trace* trace = nullptr;
-        for (auto frame = item->trace; frame; frame = frame->previous)
-            trace = managed<Trace, offsetof(Trace, frame), offsetof(Trace, next)>(frame, trace);
-        for (; trace; trace = trace->next) {
-            std::fprintf(stream, "  %s at ", trace->frame->role); location(stream, trace->frame->location); std::fputc('\n', stream);
+        for (auto* frame = item->trace; frame; frame = frame->previous) trace.push_back(frame);
+        while (!trace.empty()) {
+            auto* frame = trace.back();
+            trace.pop_back();
+            std::fprintf(stream, "  %s at ", frame->role); location(stream, frame->location); std::fputc('\n', stream);
         }
         if (item->native) lyraRuntime::writeBacktrace(*item->native, stream);
-        for (auto extra = item->suppressed; extra; extra = extra->previous)
-            pending = managed<Pending, offsetof(Pending, error), offsetof(Pending, next)>(extra->error, pending);
+        for (auto* extra = item->suppressed; extra; extra = extra->previous) pending.push_back(extra->error);
     }
+    lyraGcKeepAlive(error);
 }
 
 void lyraExceptionReport(const LyraException* error) { lyraExceptionWrite(error, stderr); }

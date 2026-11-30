@@ -50,6 +50,9 @@ void lyraGcImmortal(const void *value);
 namespace lyraRuntime {
 
 struct GcBlocking {
+    GcBlocking() = default;
+    GcBlocking(const GcBlocking&) = delete;
+    GcBlocking& operator=(const GcBlocking&) = delete;
 #ifdef LYRA_PRECISE_GC
     int suspended = lyraGcBlockEnter();
     ~GcBlocking() { lyraGcBlockLeave(suspended); }
@@ -57,6 +60,9 @@ struct GcBlocking {
 };
 
 struct GcCallbackScope {
+    GcCallbackScope() = default;
+    GcCallbackScope(const GcCallbackScope&) = delete;
+    GcCallbackScope& operator=(const GcCallbackScope&) = delete;
 #ifdef LYRA_PRECISE_GC
     int registration = lyraGcEnterWorker();
     ~GcCallbackScope() { lyraGcLeaveWorker(registration); }
