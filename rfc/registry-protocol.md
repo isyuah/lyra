@@ -26,13 +26,16 @@
   "read": {"packages": "packages/", "artifacts": "artifacts/"},
   "write": {"api": "https://pumpkin.example/v1"},
   "capabilities": ["publish", "yank", "search", "ban"],
+  "search": {"filters": ["keyword", "license", "publisher"], "sorts": ["relevance", "recent", "name"]},
   "trust": {"publisherSignatures": "optional"},
   "keys": [],
   "limits": {"artifactBytes": 67108864, "readmeBytes": 1048576, "searchLimit": 100}
 }
 ```
 
-`access` 为 `public` 或 `restricted`。`auth.scheme` 固定为 `bearer`。`write` 缺省或为空表示没有 API。`keys` 可省略，v1 保留为空数组。`trust.publisherSignatures` 为 `optional` 或 `required`。`artifactBytes` 和 `readmeBytes` 是中心的上限，SDK 打包上限为 64 MiB。`searchLimit` 缺省为 100。公开镜像复制读取面，设 `write: null` 并清空 `capabilities`。
+`access` 为 `public` 或 `restricted`。`auth.scheme` 固定为 `bearer`。`write` 缺省或为空表示没有 API。`keys` 可省略，v1 保留为空数组。`trust.publisherSignatures` 为 `optional` 或 `required`。`artifactBytes` 和 `readmeBytes` 是中心的上限，SDK 打包上限为 64 MiB。`searchLimit` 缺省为 100。公开镜像复制读取面，设 `write: null`、清空 `capabilities` 并省略 `search`。
+
+声明 `search` capability 的中心可提供 `search` 对象。对象内的 `filters` 和 `sorts` 都是必需数组，允许为空，各自的元素必须唯一。`filters` 接受 `keyword`、`license` 和 `publisher`，`sorts` 接受 `relevance`、`recent` 和 `name`。未知的筛选名或排序值使发现文档无效，客户端返回 `registry_invalid`。基础搜索始终支持 `relevance` 和 `recent`。客户端发起请求前须确认每个筛选名和 `name` 排序均已在对应数组中声明。省略 `search` 对象的中心提供基础搜索。
 
 以下路径中的 `packages/` 和 `artifacts/` 由发现文档指定。
 
@@ -90,7 +93,27 @@ CLI 发布命令为 `lyra publish DIR [--registry URL] [--metadata FILE] [--read
 
 ### 搜索
 
-`GET <write.api>/search?q=&limit=20&cursor=&sort=relevance`。`q` 最多 200 字符，空查询按更新时间浏览。`limit` 默认 20，范围为 1 至 `limits.searchLimit`，`cursor` 是不透明字符串，`sort` 为 `relevance` 或 `recent`。返回 `items` 和 `nextCursor`，翻页结束时 `nextCursor` 为 `null`。每项包含包名、最高 active 版本、更新时间、发布者及可选的描述和关键词。只有具备 `search` capability 的中心提供此 API。
+具备 `search` capability 的中心提供 `GET <write.api>/search`。`q` 保持自由文本查询语义，最多 200 字符。`limit` 默认 20，范围为 1 至 `limits.searchLimit`。`cursor` 是不透明字符串，省略或传空字符串时从第一页开始。
+
+| 可选筛选参数 | 匹配规则 |
+| --- | --- |
+| `keyword` | 对包关键词做 Unicode 大小写折叠后精确匹配 |
+| `license` | 按原字符串精确匹配 SPDX 表达式 |
+| `publisher` | 按原字符串精确匹配发布者的 `handle` |
+
+每个筛选可在 URL 中重复传入，例如 `keyword=cli&keyword=tools`。同名参数的值取 OR，不同筛选之间以及筛选与 `q` 之间取 AND。
+
+| `sort` | 排序规则 |
+| --- | --- |
+| `relevance` | 相关性降序，同分时按 `recent` 的规则排序 |
+| `recent` | 更新时间降序，同一时间按完整包名升序 |
+| `name` | 按完整包名的 ASCII 字典序升序 |
+
+有 `q` 时默认按 `relevance` 排序。空查询默认按 `recent` 浏览，显式指定 `relevance` 时也按 `recent` 处理。`sort=name` 同样适用于空查询。
+
+中心只返回至少有一个 `active` 版本的包。每项包含包名、`latest`、更新时间、发布者及可选的 `description`、`keywords` 和 `license`。`latest` 按 SemVer 优先级取最高的 `active` 版本，展示字段来自该版本。`license` 使用与版本文档 `display.license` 相同的 SPDX 表达式。
+
+响应包含 `items` 和 `nextCursor`，翻页结束时 `nextCursor` 为 `null`。游标绑定规范化后的查询。规范化使用 URL 解码后的 `q`（缺省视为空），以及 `limit` 和 `sort` 的生效值。`keyword` 折叠大小写后，每组筛选值分别去重和排序。`license` 和 `publisher` 保留原值。等价的筛选顺序、重复值和关键词大小写可复用游标。游标无效或对应的规范化查询发生变化时，中心返回 HTTP 400 `invalid_cursor`。
 
 ### 错误与重试
 
@@ -98,6 +121,7 @@ HTTP 错误使用 RFC 9457 `application/problem+json`，含稳定 `code` 和面�
 
 | HTTP 状态 | `code` |
 | --- | --- |
+| 400 | `invalid_cursor` |
 | 401 | `authentication_required` |
 | 403 | `forbidden`、`read_only` |
 | 404 | `package_not_found`、`version_not_found`、`artifact_not_found` |
@@ -123,4 +147,4 @@ lyra-release-v1
 
 ## 协议演进
 
-协议主版本由发现文档声明，读取文档独立声明 schema。v1 可增加可选读取字段。变更必需字段、枚举语义和写请求契约时需要版本化。组织和 scope 级可见性、中心签名及透明度日志、闭源制品留给后续协议。
+协议主版本由发现文档声明，读取文档独立声明 schema。v1 可增加可选读取字段及通过发现文档协商的搜索选项。变更必需字段、枚举语义和写请求契约时需要版本化。组织和 scope 级可见性、中心签名及透明度日志、闭源制品留给后续协议。

@@ -968,6 +968,7 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
         hidden.name.text = "$decorated" + start;
         hidden.name.span = site;
         hidden.isPublic = false;
+        hidden.operation.reset();
         hidden.pendingExpansion.reset();
         for (auto& param : hidden.parameters) param.defaultValue.reset();
         auto name = hidden.name.text;

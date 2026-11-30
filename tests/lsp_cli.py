@@ -766,7 +766,7 @@ class LanguageServer(unittest.TestCase):
                 document_request(3, source, 'completion', position=position_at(edited, edited.index('item.n') + len('item.n'))),
             ])
             results = {item['id']: item['result'] for item in output if 'id' in item}
-            self.assertEqual({item['label'] for item in results[2]['items']}, {'key', 'name', 'equals', 'hashCode'})
+            self.assertEqual({item['label'] for item in results[2]['items']}, {'key', 'name', 'equals', 'hashCode', 'compareTo'})
             self.assertEqual({item['label'] for item in results[3]['items']}, {'name'})
             traces = [item['params']['message'] for item in output if item.get('method') == '$/logTrace']
             self.assertEqual(sum('rebuilt declaration catalog' in item for item in traces), 1, traces)
@@ -924,6 +924,40 @@ class LanguageServer(unittest.TestCase):
             self.assertEqual(results[3], [expected[3]])
             diagnostics = next(item['params']['diagnostics'] for item in output if item.get('method') == 'textDocument/publishDiagnostics')
             self.assertEqual(diagnostics, [])
+
+    def test_operator_uses_navigate_to_the_selected_declarations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'src/main.ly'
+            library = root / 'src/count/count.ly'
+            library.parent.mkdir(parents=True)
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
+            api = ('pub struct Count(pub val n: Int) {\n'
+                   '    pub fn operator +(rhs: Self): Self { Count(n + rhs.n) }\n}\n'
+                   'pub operator *(left: Int, right: Count): Count { Count(left * right.n) }\n')
+            text = 'import self.count.{Count}\nfn main(): Unit { val _ = 2 * (Count(1) + Count(3)) }\n'
+            source.write_text(text, encoding='utf-8')
+            library.write_text(api, encoding='utf-8')
+            plus = position_at(text, text.index('+'))
+            star = position_at(text, text.index('*'))
+            output = run_server([(source, text), (library, api)], [
+                document_request(2, source, 'definition', position=plus),
+                document_request(3, source, 'definition', position=star),
+                document_request(4, source, 'hover', position=plus),
+                document_request(5, library, 'documentSymbol'),
+                document_request(6, source, 'rename', position=plus, newName='add'),
+            ])
+            replies = {item['id']: item['result'] for item in output if 'id' in item}
+            for reply, symbol in ((2, '+'), (3, '*')):
+                offset = api.index('operator ' + symbol) + len('operator ')
+                self.assertEqual(replies[reply], [{'uri': uri(library), 'range': {
+                    'start': position_at(api, offset), 'end': position_at(api, offset + 1),
+                }}])
+            self.assertIn('fn operator +(rhs: Self): Self', replies[4]['contents']['value'])
+            count, multiply = replies[5]
+            self.assertIn('operator +', {item['name'] for item in count['children']})
+            self.assertEqual(multiply['name'], 'operator *')
+            self.assertIsNone(replies[6])
 
     def test_hover_includes_a_multiline_throws_clause(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -11,7 +11,7 @@
         { "include": "#names" },
         { "include": "#keywords" },
         { "include": "#numbers" },
-        { "name": "keyword.operator.lyra", "match": "\\.\\.\\.|\\.\\.<|\\.\\.|\\?\\.|\\?\\?|=>|->|&&|\\|\\||[+=!<>*/%-]=|[-+*/%=!<>?]" },
+        { "name": "keyword.operator.lyra", "match": "\\.\\.\\.|\\.\\.<|\\.\\.|\\?\\.|\\?\\?|=>|->|&&|\\|\\||(?:<<|>>)=?|[+=!<>*/%&^|-]=|[-+*/%=!<>?&^|~]" },
         { "name": "punctuation.separator.lyra", "match": "[{}\\[\\](),.:;]" }
       ]
     },
@@ -103,12 +103,12 @@
       "patterns": [
         { "name": "keyword.control.lyra", "match": "\\b(?:if|else|while|for|in|return|break|continue|match|try|catch|throw|defer|await|spawn|import)\\b" },
         { "name": "keyword.control.async.lyra", "match": "(?<!\\.)\\b(?:blocking|taskGroup|parallel)\\b(?=[ \\t]*\\{)" },
-        { "name": "storage.type.lyra", "match": "\\b(?:fn|struct|class|enum|trait|val|var|implicit|ref)\\b" },
+        { "name": "storage.type.lyra", "match": "\\b(?:fn|struct|class|enum|trait|val|var|implicit|ref|operator)\\b" },
         { "name": "storage.modifier.lyra", "match": "\\b(?:pub|async|static|extern)\\b|\\bconst\\b(?=[ \\t]+(?:fn\\b|(?:`[A-Za-z_][A-Za-z0-9_]*`|[A-Za-z_][A-Za-z0-9_]*)[ \\t]*:))" },
         { "name": "keyword.operator.word.lyra", "match": "\\b(?:as|is)\\b" },
         { "name": "variable.language.this.lyra", "match": "\\bthis\\b" },
         { "name": "constant.language.lyra", "match": "\\b(?:true|false|null|None)\\b" },
-        { "name": "support.type.builtin.lyra", "match": "\\b(?:U?Int(?:8|16|32|64)?|Float(?:32|64)?|Any|Bool|Bytes|Char|CPtr|Error|Exception|List|Option|Result|String|Task|TaskLocal|Unit)\\b" }
+        { "name": "support.type.builtin.lyra", "match": "\\b(?:U?Int(?:8|16|32|64)?|Float(?:32|64)?|Any|Bool|Bytes|Char|CPtr|Eq|Error|Exception|Hash|List|Option|Ord|Result|String|Task|TaskLocal|Unit)\\b" }
       ]
     },
     "numbers": {

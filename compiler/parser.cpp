@@ -19,7 +19,7 @@ namespace lyra {
 namespace {
 
 enum class Kind { Name, Keyword, Escaped, Number, String, Bytes, Char, TextHead, TextMiddle, TextTail, Symbol, Bad, Hole, End };
-constexpr std::string_view keywords[] = {"fn", "val", "var", "const", "if", "else", "while", "for", "in", "ref", "return", "break", "continue", "true", "false", "struct", "class", "enum", "trait", "pub", "import", "as", "is", "async", "await", "spawn", "extern", "match", "null", "implicit", "defer", "throw", "try", "catch", "this", "static"};
+constexpr std::string_view keywords[] = {"fn", "val", "var", "const", "if", "else", "while", "for", "in", "ref", "return", "break", "continue", "true", "false", "struct", "class", "enum", "trait", "pub", "import", "as", "is", "async", "await", "spawn", "extern", "match", "null", "implicit", "defer", "throw", "try", "catch", "this", "static", "operator"};
 enum class Contextual { None, Self, Blocking, Decorator, Dyn, Exception, Export, Extension, Get, Init, Let, Macro,
     Parallel, Quote, Select, Splice, TaskGroup, Throws, Type, Unsafe, Count };
 constexpr std::string_view contextualWords[] = {"None", "Self", "blocking", "decorator", "dyn", "exception", "export", "extension", "get", "init", "let", "macro",
@@ -580,7 +580,7 @@ private:
 
     bool startsDeclaration() const {
         bool declarationName = !next.newlineBefore && (next.kind == Kind::Name || next.kind == Kind::Escaped);
-        return is("pub") || is("fn") || is("extern") || is("implicit") || is("static") ||
+        return is("pub") || is("fn") || is("extern") || is("implicit") || is("static") || is("operator") ||
             is("import") || is("struct") || is("class") || is("enum") || is("trait") ||
             (declarationName && (is(Contextual::Extension) || is(Contextual::Type) || is(Contextual::Exception))) ||
             (!next.newlineBefore && (is("async") || is("const")) && text(next) == "fn");
@@ -849,7 +849,10 @@ private:
                 bool asynchronous = is("async");
                 if (asynchronous) consume();
                 require("fn");
-                auto name = identifier();
+                bool isOperator = is("operator");
+                if (isOperator) consume();
+                auto name = isOperator ? operatorSymbol() : identifier();
+                if (isOperator && asynchronous) throw at(source, name.span, "LYP0001", "运算符需要同步实现");
                 name.documentation = documentation;
                 std::vector<Identifier> generics;
                 std::vector<Bound> bounds;
@@ -866,9 +869,11 @@ private:
                     consume();
                 }
                 require(")"); require(":");
+                auto operation = isOperator ? std::optional(declaredOperator(name, parameters, true, true)) : std::nullopt;
                 auto result = type();
                 auto end = result.span.end;
                 TraitMethod method{std::move(name), std::move(parameters), std::move(result), asynchronous, {begin, end}, std::move(generics), std::move(bounds)};
+                method.operation = operation;
                 if (is("{")) {
                     if (completingBlock()) {
                         for (const auto& parameter : method.parameters) completion->add(parameter.name, EditorKind::Parameter);
@@ -1170,6 +1175,38 @@ private:
         module.extensions.push_back(std::move(decl));
     }
 
+    Identifier operatorSymbol() {
+        auto item = consume();
+        auto spelling = std::string(text(item));
+        if (spelling == "[" || spelling == "(") {
+            auto brackets = spelling == "[";
+            auto close = require(brackets ? "]" : ")");
+            item.span.end = close.span.end;
+            spelling = brackets ? "[]" : "()";
+            if (brackets && is("=")) { spelling += '='; item.span.end = consume().span.end; }
+        }
+        return {std::move(spelling), item.span};
+    }
+
+    Operator declaredOperator(Identifier& name, std::span<const Parameter> parameters, bool receiver, bool implicitReceiver = false) {
+        auto count = parameters.size() + implicitReceiver;
+        for (auto index = 0u; index <= static_cast<unsigned>(Operator::Invoke); ++index) {
+            auto operation = static_cast<Operator>(index);
+            if (operatorSpelling(operation) != name.text) continue;
+            auto unary = operation == Operator::Negate || operation == Operator::Not || operation == Operator::Complement;
+            if (operation == Operator::Invoke ? count == 0 : count != (unary ? 1u : operation == Operator::IndexSet ? 3u : 2u)) continue;
+            for (std::size_t slot = 0; slot < parameters.size(); ++slot) {
+                const auto& parameter = parameters[slot];
+                if (operation == Operator::Invoke && (receiver || slot != 0)) continue;
+                if (parameter.passing != Passing::Value || parameter.variadic || parameter.defaultValue)
+                    throw at(source, parameter.name.span, "LYP0001", "此运算符需要无默认值的固定按值形参");
+            }
+            name.text = operatorName(operation);
+            return operation;
+        }
+        throw at(source, name.span, "LYP0001", "此运算符不可声明或形参数量无效：" + name.text);
+    }
+
     Function function(std::optional<Identifier> owner, bool pub, const std::vector<Identifier>& enclosing = {}, bool initializer = false, bool staticMember = false, const std::vector<Bound>& enclosingBounds = {}, const Extension* extension = nullptr) {
         auto start = token.span.begin;
         auto failures = bodyFailures;
@@ -1183,10 +1220,18 @@ private:
             if (is("async") || is("extern")) throw at(source, token.span, "LYF0001", "声明只能使用一个 async 或 extern 修饰符");
         }
         bool conversion = is("implicit");
-        auto keyword = require(initializer ? word(Contextual::Init) : conversion ? "implicit" : "fn");
+        bool freeOperator = !owner && !extension && is("operator");
+        auto keyword = require(initializer ? word(Contextual::Init) : conversion ? "implicit" : freeOperator ? "operator" : "fn");
         if (conversion && (owner || extension || isAsync || foreign)) throw at(source, keyword.span, "LYV0001", "implicit 必须是顶层同步转换");
+        bool operatorDeclaration = freeOperator || (!initializer && !conversion && is("operator"));
+        if (operatorDeclaration && !freeOperator) {
+            auto marker = consume();
+            if (!owner || staticMember) throw at(source, marker.span, "LYP0001", "运算符成员需要实例接收者");
+        }
+        if (operatorDeclaration && (isAsync || foreign)) throw at(source, keyword.span, "LYP0001", "运算符需要同步实现");
         auto name = initializer ? Identifier{"$init$" + owner->text, keyword.span}
-                  : conversion ? Identifier{"$implicit" + std::to_string(file) + "_" + std::to_string(keyword.span.begin), keyword.span} : identifier();
+                  : conversion ? Identifier{"$implicit" + std::to_string(file) + "_" + std::to_string(keyword.span.begin), keyword.span}
+                  : operatorDeclaration ? operatorSymbol() : identifier();
         auto generics = enclosing;
         auto bounds = enclosingBounds;
         if (!initializer) typeParameters(generics, bounds);
@@ -1236,11 +1281,12 @@ private:
             consume();
         }
         auto parametersEnd = require(")").span.end;
+        auto operation = operatorDeclaration ? std::optional(declaredOperator(name, parameters, hasReceiver)) : std::nullopt;
         if (conversion && (!generics.empty() || parameters.size() != 1 || parameters.front().defaultValue || parameters.front().variadic)) throw at(source, keyword.span, "LYV0001", "implicit 需要一个无默认值的普通形参");
         auto result = Identifier{"", {parametersEnd, parametersEnd}};
         if (initializer) result = std::move(ownerType);
         else if (is(":")) { consume(); result = type(); }
-        else if (pub || foreign || conversion || (!owner && !extension && name.text == "main"))
+        else if (pub || foreign || conversion || operation || (!owner && !extension && name.text == "main"))
             throw at(source, token.span, "LYP0001", "此声明需要用 : 标注返回类型");
         std::vector<Identifier> throwsTypes;
         if (is(Contextual::Throws)) {
@@ -1270,6 +1316,7 @@ private:
         decl.throwsTypes = std::move(throwsTypes);
         decl.pendingExpansion = std::exchange(pendingExpansion, {});
         decl.incompleteBody = bodyFailures != failures;
+        decl.operation = operation;
         if (completion) completion->names = std::move(*previousNames);
         return decl;
     }
@@ -1439,9 +1486,10 @@ private:
             if ((is("..") || is("..<")) && minRank <= rangeRank) {
                 if (previous == rangeRank) throw at(source, token.span, "LYP0001", "区间运算符不能连写");
                 previous = rangeRank;
-                bool inclusive = text(consume()) == "..";
+                auto operation = consume();
+                bool inclusive = text(operation) == "..";
                 auto right = expression(inParens, rangeRank + 1, trailingBlock);
-                left = add({nodes[left].span.begin, nodes[right].span.end}, RangeValue{left, right, inclusive});
+                left = add({nodes[left].span.begin, nodes[right].span.end}, RangeValue{left, right, inclusive, operation.span});
                 continue;
             }
             auto op = std::ranges::find(infix, text(token), &Infix::text);
@@ -1739,6 +1787,7 @@ private:
             ~CallScope() { current = previous; }
         } frame{callOpen, std::exchange(callOpen, open)};
         Call node{std::move(name), {}, receiver, std::move(types), function, std::move(typeOwner)};
+        node.invocation = open;
         while (!is(")")) {
             if (completion && token.kind == Kind::Hole) completion->result.argumentLabel = true;
             completeAt(CompletionPlace::Expression);
@@ -2186,9 +2235,13 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
         auto& children = container(item, EditorKind::Enum).children;
         for (const auto& entry : item.cases) children.push_back(symbol(entry.name, EditorKind::EnumCase, entry.span));
     }
+    auto operatorLabel = [](OutlineSymbol item, std::optional<Operator> operation) {
+        if (operation) item.name = "operator " + std::string(operatorSpelling(*operation));
+        return item;
+    };
     for (const auto& trait : syntax.traits) {
         auto& children = container(trait, EditorKind::Trait).children;
-        for (const auto& method : trait.methods) children.push_back(symbol(method.name, EditorKind::Method, method.span));
+        for (const auto& method : trait.methods) children.push_back(operatorLabel(symbol(method.name, EditorKind::Method, method.span), method.operation));
         for (const auto& member : trait.associated) children.push_back(symbol(member, EditorKind::TypeAlias, member.span));
     }
     for (const auto& group : syntax.extensions) container(group, EditorKind::Extension);
@@ -2198,16 +2251,17 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
     auto topFunction = directory == ".decorators" ? EditorKind::Decorator :
         macroSourceDirectory(directory) ? EditorKind::Macro : EditorKind::Function;
     for (const auto& fn : syntax.functions) {
-        if ((!fn.initializer && !fn.conversion && fn.name.text.contains('$')) || fn.name.text == "_") continue;
+        if ((!fn.initializer && !fn.conversion && !fn.operation && fn.name.text.contains('$')) || fn.name.text == "_") continue;
         auto where = fn.header;
         if (!fn.expressions.empty()) where.end = fn.expressions[fn.body].span.end;
         else if (where.end < source.text.size() && source.text[where.end] == ';') ++where.end;
         const auto& owner = fn.owner ? fn.owner : fn.extensionGroup;
         auto kind = fn.constant == ConstKind::Value ? EditorKind::Constant : fn.initializer ? EditorKind::Constructor :
             fn.property ? EditorKind::Property : owner ? EditorKind::Method : topFunction;
-        if (!owner) result.push_back(symbol(fn.name, kind, where));
+        auto declaration = operatorLabel(symbol(fn.name, kind, where), fn.operation);
+        if (!owner) result.push_back(std::move(declaration));
         else if (auto found = owners.find(owner->text); found != owners.end())
-            result[found->second].children.push_back(symbol(fn.name, kind, where));
+            result[found->second].children.push_back(std::move(declaration));
     }
     for (auto& item : result) std::ranges::stable_sort(item.children, {}, &OutlineSymbol::selection);
     std::ranges::stable_sort(result, {}, &OutlineSymbol::selection);
@@ -2331,8 +2385,9 @@ EditorSignature describeFunction(const Source& source, const Function& function,
     if (function.owner && !function.hasReceiver && !function.initializer) signature.label += "static ";
     if (function.isAsync) signature.label += "async ";
     if (function.foreignSymbol) signature.label += "extern ";
-    if (!function.initializer) signature.label += "fn ";
-    signature.label += label;
+    if (!function.initializer && (!function.operation || function.hasReceiver)) signature.label += "fn ";
+    if (function.operation) signature.label += "operator " + std::string(operatorSpelling(*function.operation));
+    else signature.label += label;
     if (function.typeParameters.size() > enclosingTypes) {
         signature.label += '<';
         for (const auto& parameter : std::span(function.typeParameters).subspan(enclosingTypes)) {

@@ -7,6 +7,7 @@ module;
 #include <llvm/Support/Program.h>
 #include <llvm/Support/SHA256.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cerrno>
@@ -54,12 +55,16 @@ std::filesystem::path localRegistryDirectory(std::string_view source);
 std::string readRegistryToken();
 bool verifyRegistrySignature(std::string_view key, std::string_view signature, std::string_view message);
 
+inline constexpr std::array<std::string_view, 3> registrySearchFilters{"keyword", "license", "publisher"};
+inline constexpr std::array<std::string_view, 3> registrySearchSorts{"relevance", "recent", "name"};
+
 struct RegistryDiscovery {
     std::string packages, artifacts;
     std::optional<std::string> api;
     std::set<std::string, std::less<>> capabilities;
     bool restricted, signaturesRequired;
     std::size_t artifactBytes, readmeBytes, searchLimit;
+    std::set<std::string, std::less<>> searchFilters{}, searchSorts{};
 };
 
 struct RegistryResource {
@@ -300,6 +305,22 @@ RegistryDiscovery parseDiscovery(const string& source, string_view bytes) {
             !result.capabilities.emplace(value->str()).second) invalidRegistry("发现文档的 capabilities 字段无效");
     }
     if (!result.api && !result.capabilities.empty()) invalidRegistry("发现文档声明了 capability，但缺少 write.api");
+    if (auto field = document->get("search")) {
+        auto search = field->getAsObject();
+        if (!search || !result.capabilities.contains("search")) invalidRegistry("发现文档的 search 字段无效");
+        auto readOptions = [&](string_view key, const auto& allowed, auto& options) {
+            auto values = search->getArray(key);
+            if (!values) invalidRegistry("发现文档的 search." + string(key) + " 必须是数组");
+            for (const auto& item : *values) {
+                auto value = item.getAsString();
+                if (!value || std::ranges::find(allowed, string_view(*value)) == allowed.end() ||
+                    !options.emplace(value->str()).second)
+                    invalidRegistry("发现文档的 search." + string(key) + " 包含无效或重复的值");
+            }
+        };
+        readOptions("filters", registrySearchFilters, result.searchFilters);
+        readOptions("sorts", registrySearchSorts, result.searchSorts);
+    }
     if (auto keys = document->get("keys")) {
         auto array = keys->getAsArray();
         if (!array || !array->empty()) invalidRegistry("发现文档的 keys 必须为空数组");

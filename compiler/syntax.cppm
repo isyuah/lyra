@@ -2,6 +2,7 @@ module;
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,12 +49,14 @@ struct Call {
     std::optional<TypeQualifier> typeOwner{};
     std::optional<std::string> boundTrait{};
     std::vector<std::string> alternateTraits{};
+    Span invocation{};
 };
 struct Member { ExprId receiver; Identifier name; };
 struct QualifiedMember { TypeQualifier owner; Identifier name; };
 struct This {};
 struct ListLiteral { std::vector<ExprId> elements; };
 struct Index { ExprId receiver, offset; Span site; };
+struct SavedOperand {};
 struct StringLiteral { std::string bytes; };
 struct BytesLiteral { std::string bytes; };
 struct CharLiteral { std::uint32_t point; };
@@ -67,12 +70,29 @@ enum class Op { Set, AddSet, SubSet, MulSet, DivSet, RemSet, BitAndSet, BitXorSe
 constexpr bool assignment(Op op) { return op <= Op::ShrSet; }
 constexpr bool bitwise(Op op) { return op >= Op::BitAnd && op <= Op::Shr; }
 constexpr bool shift(Op op) { return op == Op::Shl || op == Op::Shr; }
+constexpr bool ordering(Op op) { return op >= Op::Lt && op <= Op::Ge; }
 constexpr Op compoundOperator(Op op) {
     return static_cast<Op>(static_cast<int>(Op::Add) + static_cast<int>(op) - static_cast<int>(Op::AddSet));
 }
+enum class Operator {
+    Add, Subtract, Multiply, Divide, Remainder, BitAnd, BitXor, BitOr, ShiftLeft, ShiftRight,
+    Negate, Not, Complement, ClosedRange, OpenRange, Index, IndexSet, Invoke
+};
+constexpr std::string_view operatorSpelling(Operator operation) {
+    constexpr std::string_view spellings[] = {"+", "-", "*", "/", "%", "&", "^", "|", "<<", ">>",
+        "-", "!", "~", "..", "..<", "[]", "[]=", "()"};
+    return spellings[static_cast<std::size_t>(operation)];
+}
+inline std::string operatorName(Operator operation) {
+    return "$operator$" + std::to_string(static_cast<unsigned>(operation));
+}
+constexpr bool receiverOperator(Operator operation) { return operation >= Operator::Index; }
+constexpr Operator binaryOperator(Op op) {
+    return static_cast<Operator>(static_cast<int>(op) - static_cast<int>(Op::Add));
+}
 struct Unary { Op op; Span site; ExprId operand; };
 struct Binary { Op op; Span site; ExprId left, right; };
-struct RangeValue { ExprId start, end; bool inclusive; };
+struct RangeValue { ExprId start, end; bool inclusive; Span site{}; };
 enum class TypeOperator { Is, CheckedCast, InterfaceCast };
 struct TypeOperation { TypeOperator op; ExprId value; Identifier type; Span site; };
 struct Statement { ExprId expression; std::optional<Span> semicolon; };
@@ -120,7 +140,7 @@ enum class Jump { Break, Continue };
 
 struct Expr {
     Span span;
-    std::variant<IntegerLiteral, RealLiteral, bool, StringLiteral, BytesLiteral, CharLiteral, DisplayValue, TextTemplate, Identifier, This, Call, Member, QualifiedMember, Unary, Binary, RangeValue, TypeOperation, Block, Binding, PatternBinding, Conditional, While, For, Return, Raise, Attempt, Jump, TaskOp, Blocking, UnsafeBlock, AsyncBlock, Deferred, EmptyOption, Propagate, Match, Select, ListLiteral, Index, Lambda> node;
+    std::variant<IntegerLiteral, RealLiteral, bool, StringLiteral, BytesLiteral, CharLiteral, DisplayValue, TextTemplate, Identifier, This, Call, Member, QualifiedMember, Unary, Binary, RangeValue, TypeOperation, Block, Binding, PatternBinding, Conditional, While, For, Return, Raise, Attempt, Jump, TaskOp, Blocking, UnsafeBlock, AsyncBlock, Deferred, EmptyOption, Propagate, Match, Select, ListLiteral, Index, Lambda, SavedOperand> node;
 };
 
 struct Parameter { Identifier name, type; bool variadic{}; std::optional<ExprId> defaultValue{}; std::vector<Attribute> attributes{}; Passing passing{}; };
@@ -137,6 +157,7 @@ struct TraitMethod {
     std::vector<Identifier> typeParameters{};
     std::vector<Bound> bounds{};
     std::optional<Identifier> defaultFunction{};
+    std::optional<Operator> operation{};
 };
 struct Trait { std::size_t file; Identifier name; std::vector<TraitMethod> methods; bool isPublic; std::vector<Identifier> associated{}; Span span{}; };
 enum class ConstKind { None, Value, Function };
@@ -164,6 +185,9 @@ struct Function {
     Span header{};
     bool incompleteBody{};
     std::optional<Identifier> traitOwner{};
+    std::optional<Operator> operation{};
+    std::map<ExprId, std::pair<std::string, std::vector<std::string>>> operatorBounds{};
+    bool builtinOperatorBody{};
 };
 
 struct FieldDefault { std::size_t function; bool emptyOption; };

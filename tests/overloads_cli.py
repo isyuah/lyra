@@ -9,7 +9,7 @@ import unittest
 COMPILER = Path(sys.argv.pop(1)).resolve()
 
 
-class Overloads(unittest.TestCase):
+class PackageCliTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -46,6 +46,8 @@ class Overloads(unittest.TestCase):
             self.assertEqual(start['column'], column, diagnostic)
         return diagnostic['message']
 
+
+class Overloads(PackageCliTest):
     def conversionModules(self, competing=False):
         self.write('app/src/model/user.ly', '''import self.web.{Response}
 pub struct User(pub val id: Int)

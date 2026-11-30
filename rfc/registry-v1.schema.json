@@ -17,9 +17,11 @@
     "registry": {"type": "string", "format": "uri", "pattern": "^https?://[^/?#@]+(?:/[^?#]*)?$"},
     "prefix": {"type": "string", "pattern": "^(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)+$"},
     "keywords": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 32}},
+    "license": {"type": "string", "minLength": 1, "maxLength": 64},
     "discovery": {
       "type": "object",
       "required": ["schema", "protocol", "registry", "access", "auth", "read", "capabilities", "trust", "limits"],
+      "dependentSchemas": {"search": {"properties": {"capabilities": {"contains": {"const": "search"}}}}},
       "properties": {
         "schema": {"const": 1},
         "protocol": {"const": 1},
@@ -38,6 +40,13 @@
           "properties": {"api": {"anyOf": [{"$ref": "#/$defs/registry"}, {"type": "null"}]}}
         },
         "capabilities": {"type": "array", "uniqueItems": true, "items": {"enum": ["publish", "yank", "search", "ban"]}},
+        "search": {
+          "type": "object", "required": ["filters", "sorts"],
+          "properties": {
+            "filters": {"type": "array", "uniqueItems": true, "items": {"enum": ["keyword", "license", "publisher"]}},
+            "sorts": {"type": "array", "uniqueItems": true, "items": {"enum": ["relevance", "recent", "name"]}}
+          }
+        },
         "trust": {
           "type": "object", "required": ["publisherSignatures"],
           "properties": {"publisherSignatures": {"enum": ["optional", "required"]}}
@@ -93,7 +102,7 @@
       "type": "object",
       "properties": {
         "description": {"type": "string", "maxLength": 500},
-        "license": {"type": "string", "minLength": 1, "maxLength": 64},
+        "license": {"$ref": "#/$defs/license"},
         "keywords": {"$ref": "#/$defs/keywords"},
         "repository": {"$ref": "#/$defs/https"},
         "homepage": {"$ref": "#/$defs/https"}
@@ -153,6 +162,7 @@
         },
         "description": {"type": "string", "maxLength": 500},
         "keywords": {"$ref": "#/$defs/keywords"},
+        "license": {"$ref": "#/$defs/license"},
         "updatedAt": {"$ref": "#/$defs/timestamp"},
         "publisher": {
           "type": "object", "required": ["handle"],

@@ -364,8 +364,18 @@ struct Linker {
         std::set<std::string>* needs{};
         auto group = [&](const auto& name) { if (dependencies) needs = &(*dependencies)[name]; };
         std::map<std::string, std::vector<std::string>> moduleExtensions;
-        if (dependencies) for (const auto& extension : syntax.extensions)
-            moduleExtensions[sources[extension.file].moduleId].push_back(extension.name.text);
+        std::map<std::string, std::set<std::string>> moduleOperators;
+        if (dependencies) {
+            for (const auto& extension : syntax.extensions)
+                moduleExtensions[sources[extension.file].moduleId].push_back(extension.name.text);
+            for (const auto& function : syntax.functions) if (function.operation && !function.hasReceiver)
+                moduleOperators[sources[function.file].moduleId].insert(function.name.text);
+        }
+        auto nominalGroup = [&](const auto& item) {
+            group(item.name.text);
+            if (auto found = moduleOperators.find(sources[item.file].moduleId); found != moduleOperators.end())
+                needs->insert(found->second.begin(), found->second.end());
+        };
         auto renameTypeIn = [&](std::size_t file, Identifier& type, std::span<const Identifier> parameters = {}) {
             if (indexing && type.span.end > type.span.begin) indexTypeNames(file, type.span, parameters);
             type.text = mapTypeNames(linkType(file, typeForm(type.text), type.span, parameters, needs), [](const auto& name) { return name; });
@@ -393,7 +403,7 @@ struct Linker {
             renameBounds(extension, extension.bounds);
         }
         for (auto& record : syntax.aggregates) {
-            group(record.name.text);
+            nominalGroup(record);
             renameBounds(record, record.bounds);
             for (auto& field : record.fields) {
                 renameTypeIn(record.file, field.type, record.typeParameters);
@@ -402,7 +412,7 @@ struct Linker {
             for (auto& member : record.associated) renameTypeIn(record.file, member.type, record.typeParameters);
         }
         for (auto& item : syntax.enums) {
-            group(item.name.text);
+            nominalGroup(item);
             renameBounds(item, item.bounds);
             for (auto& entry : item.cases) for (auto& field : entry.fields) renameTypeIn(item.file, field.type, item.typeParameters);
         }
@@ -1598,12 +1608,18 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
                 reference->modules.emplace(module, ReferenceModule{name + suffix, isStandard ? name : package.name, package.version, package.root,
                     allStandard ? isStandard : package.id == entry});
             };
-            std::set<SourceAnchor> conversions;
-            for (const auto& fn : program.syntax.functions) if (fn.conversion) conversions.emplace(fn.file, fn.name.span);
+            std::map<SourceAnchor, std::string> spellings;
+            for (const auto& fn : program.syntax.functions) {
+                if (fn.conversion) spellings.emplace(SourceAnchor{fn.file, fn.name.span}, "implicit");
+                if (fn.operation && !fn.hasReceiver)
+                    spellings.emplace(SourceAnchor{fn.file, fn.name.span}, "operator " + std::string(operatorSpelling(*fn.operation)));
+            }
             for (const auto& [module, space] : spaces) {
                 addModule(module, *space.package);
-                for (const auto& [name, symbol] : space.definitions) for (const auto& target : symbol.targets) if (target.visible)
-                    reference->exports.push_back({module, conversions.contains(target.anchor) ? "implicit" : name, target.anchor});
+                for (const auto& [name, symbol] : space.definitions) for (const auto& target : symbol.targets) if (target.visible) {
+                    auto spelling = spellings.find(target.anchor);
+                    reference->exports.push_back({module, spelling != spellings.end() ? spelling->second : name, target.anchor});
+                }
                 for (const auto& [name, use] : space.exports) for (const auto& target : linker.resolvedImports.at(&use).targets)
                     reference->exports.push_back({module, name, target.anchor, SourceAnchor{use.file, use.alias.span}, {}, use.alias.documentation});
             }

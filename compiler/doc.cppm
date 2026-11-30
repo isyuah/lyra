@@ -143,12 +143,13 @@ Entry functionEntry(const Function& fn, const Source& source, bool member, std::
     if (fn.isAsync) prefix += "async ";
     if (fn.foreignSymbol) prefix += "extern ";
     if (fn.property) prefix += "val ";
-    else if (!fn.conversion && !fn.initializer && fn.constant != ConstKind::Value) prefix += "fn ";
+    else if (!fn.conversion && !fn.initializer && fn.constant != ConstKind::Value && (!fn.operation || member)) prefix += "fn ";
     auto kind = fn.initializer ? "constructor" : fn.conversion ? "conversion" : fn.property ? "property" :
         fn.constant == ConstKind::Value ? "constant" : !member ? "function" : fn.hasReceiver ? "method" : "staticMethod";
     auto item = declared(kind, std::move(prefix), fn.name, source, fn.file);
     if (fn.conversion) item.name = item.spelling = "implicit";
     if (fn.initializer) item.name = item.spelling = "init";
+    if (fn.operation) item.name = item.spelling = "operator " + std::string(operatorSpelling(*fn.operation));
     typeParameters(item, source, fn.typeParameters, fn.bounds, enclosing);
     if (fn.conversion) item.suffix += ' ';
     if (!fn.property && fn.constant != ConstKind::Value)
@@ -277,6 +278,11 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         for (const auto& type : item.associated) entry.members.push_back(declared("associatedType", "type ", type, source, item.file));
         for (const auto& method : item.methods) {
             auto member = declared("method", method.asynchronous ? "async fn " : "fn ", method.name, source, item.file);
+            if (method.operation) {
+                member.name = member.spelling = "operator " + std::string(operatorSpelling(*method.operation));
+                const std::string shape[] = {operatorName(*method.operation)};
+                member.overload = hashShape(shape);
+            }
             typeParameters(member, source, method.typeParameters, method.bounds);
             functionParameters(member, source, method.parameters);
             member.result = typeSpelling(source, method.result);

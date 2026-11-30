@@ -429,10 +429,17 @@ struct NativeValues {
         return builder.CreateXor(mixed, builder.CreateLShr(mixed, 32));
     }
 
+    static Value compare(Builder& builder, Value left, Value right, bool signedValues = false) {
+        auto lower = signedValues ? builder.CreateICmpSLT(left, right) : builder.CreateICmpULT(left, right);
+        auto higher = signedValues ? builder.CreateICmpSGT(left, right) : builder.CreateICmpUGT(left, right);
+        return builder.CreateSub(builder.CreateZExt(higher, builder.getInt64Ty()), builder.CreateZExt(lower, builder.getInt64Ty()));
+    }
+
     Result emit(Builder& builder, Type type, ValueOperation operation, Value left, Value right, Value error, NativeGcValues* roots = nullptr) const {
         bool equality = operation == ValueOperation::Equal;
+        bool ordered = operation == ValueOperation::Compare;
         std::vector<Value> args{left};
-        if (equality) args.push_back(right);
+        if (operation != ValueOperation::Hash) args.push_back(right);
         args.push_back(error);
         auto& module = *builder.GetInsertBlock()->getModule();
         if (auto found = layouts.program.valueOverrides.find({type, operation}); found != layouts.program.valueOverrides.end())
@@ -441,6 +448,14 @@ struct NativeValues {
             return {builder.CreateCall(helper(builder, module, type, operation), args), true};
         auto pointer = builder.getPtrTy();
         bool text = type == Type::String || type == Type::Bytes;
+        if (ordered) {
+            if (type == Type::Unit) return {builder.getInt64(0), false};
+            if (text) {
+                auto comparator = module.getOrInsertFunction("lyraStringCompare", builder.getInt64Ty(), pointer, pointer);
+                return {builder.CreateCall(comparator, {left, right}), false};
+            }
+            return {compare(builder, left, right, type.kind == Type::Int), false};
+        }
         if (equality) {
             if (type == Type::Unit) return {builder.getTrue(), false};
             if (type.kind == Type::Real) return {builder.CreateFCmpOEQ(left, right), false};
@@ -466,24 +481,46 @@ struct NativeValues {
         auto [entry, inserted] = layouts.valueHelpers.try_emplace({type, operation});
         if (!inserted) return entry->second;
         bool equality = operation == ValueOperation::Equal;
+        bool ordered = operation == ValueOperation::Compare;
+        bool binary = operation != ValueOperation::Hash;
         auto* native = layouts.native(caller, type);
         std::vector<llvm::Type*> params{native};
-        if (equality) params.push_back(native);
+        if (binary) params.push_back(native);
         params.push_back(caller.getPtrTy());
         auto signature = llvm::FunctionType::get(equality ? caller.getInt1Ty() : caller.getInt64Ty(), params, false);
         auto* function = entry->second = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
-            equality ? "lyra.value.equal" : "lyra.value.hash", module);
+            equality ? "lyra.value.equal" : ordered ? "lyra.value.compare" : "lyra.value.hash", module);
         auto label = [&](const char* name) { return llvm::BasicBlock::Create(module.getContext(), name, function); };
         Builder builder(label("entry"));
         auto failure = label("failed");
         auto left = function->getArg(0);
-        auto right = equality ? function->getArg(1) : nullptr;
+        auto right = binary ? function->getArg(1) : nullptr;
         auto error = function->getArg(params.size() - 1);
+        NativeGcValues roots;
+        if constexpr (preciseRootsEnabled) {
+            roots.remember(left, layouts.gcShape(builder, type));
+            if (binary) roots.remember(right, layouts.gcShape(builder, type));
+            roots.remember(error, gcNoReferences());
+        }
+        auto continueIfEqual = [&](Value order, const char* name) {
+            auto same = label(name), different = label("different");
+            builder.CreateCondBr(builder.CreateIsNull(order), same, different);
+            builder.SetInsertPoint(different);
+            builder.CreateRet(order);
+            builder.SetInsertPoint(same);
+        };
+        auto comparePart = [&](Type part, Value first, Value second) {
+            if constexpr (preciseRootsEnabled) {
+                roots.remember(first, layouts.gcShape(builder, part));
+                if (second) roots.remember(second, layouts.gcShape(builder, part));
+            }
+            return emit(builder, part, operation, first, second, error, &roots);
+        };
         auto parts = [&](std::span<const Type> fields, Value hash, const auto& access) {
             for (unsigned slot = 0; slot < fields.size(); ++slot) {
                 auto first = access(left, slot);
-                auto second = equality ? access(right, slot) : nullptr;
-                auto result = emit(builder, fields[slot], operation, first, second, error);
+                auto second = binary ? access(right, slot) : nullptr;
+                auto result = comparePart(fields[slot], first, second);
                 if (result.mayThrow) {
                     auto success = label("field.returned");
                     builder.CreateCondBr(NativeExceptions{builder}.failed(error), failure, success);
@@ -493,34 +530,37 @@ struct NativeValues {
                     auto next = label("field.equal");
                     builder.CreateCondBr(result.value, next, failure);
                     builder.SetInsertPoint(next);
-                } else hash = mix(builder, hash, result.value);
+                } else if (ordered) continueIfEqual(result.value, "field.equal");
+                else hash = mix(builder, hash, result.value);
             }
-            builder.CreateRet(equality ? static_cast<Value>(builder.getTrue()) : hash);
+            builder.CreateRet(equality ? static_cast<Value>(builder.getTrue()) : ordered ? builder.getInt64(0) : hash);
         };
         auto* seed = builder.getInt64(valueHashSeed);
         if (type.kind == Type::FrozenList) {
             NativeLists lists{builder};
             auto length = lists.size(left);
+            auto otherLength = binary ? lists.size(right) : nullptr;
             if (equality) {
                 auto sameLength = label("list.sameLength");
-                builder.CreateCondBr(builder.CreateICmpEQ(length, lists.size(right)), sameLength, failure);
+                builder.CreateCondBr(builder.CreateICmpEQ(length, otherLength), sameLength, failure);
                 builder.SetInsertPoint(sameLength);
             }
-            auto initial = equality ? nullptr : mix(builder, seed, length);
+            auto initial = binary ? nullptr : mix(builder, seed, length);
+            auto limit = ordered ? builder.CreateSelect(builder.CreateICmpULT(length, otherLength), length, otherLength) : length;
             auto entryBlock = builder.GetInsertBlock();
             auto test = label("list.test"), active = label("list.element"), done = label("list.done");
             builder.CreateBr(test);
             builder.SetInsertPoint(test);
             auto index = builder.CreatePHI(builder.getInt64Ty(), 2);
             index->addIncoming(builder.getInt64(0), entryBlock);
-            auto hash = equality ? nullptr : builder.CreatePHI(builder.getInt64Ty(), 2);
+            auto hash = binary ? nullptr : builder.CreatePHI(builder.getInt64Ty(), 2);
             if (hash) hash->addIncoming(initial, entryBlock);
-            builder.CreateCondBr(builder.CreateICmpULT(index, length), active, done);
+            builder.CreateCondBr(builder.CreateICmpULT(index, limit), active, done);
             builder.SetInsertPoint(active);
             auto element = layouts.program.listElements[type.id];
             auto load = [&](Value list) { return builder.CreateLoad(layouts.native(builder, element), lists.item(list, index)); };
             auto first = load(left);
-            auto result = emit(builder, element, operation, first, equality ? load(right) : nullptr, error);
+            auto result = comparePart(element, first, binary ? load(right) : nullptr);
             if (result.mayThrow) {
                 auto success = label("list.returned");
                 builder.CreateCondBr(NativeExceptions{builder}.failed(error), failure, success);
@@ -530,11 +570,12 @@ struct NativeValues {
                 auto same = label("list.equal");
                 builder.CreateCondBr(result.value, same, failure);
                 builder.SetInsertPoint(same);
-            } else hash->addIncoming(mix(builder, hash, result.value), builder.GetInsertBlock());
+            } else if (ordered) continueIfEqual(result.value, "list.equal");
+            else hash->addIncoming(mix(builder, hash, result.value), builder.GetInsertBlock());
             index->addIncoming(builder.CreateAdd(index, builder.getInt64(1)), builder.GetInsertBlock());
             builder.CreateBr(test);
             builder.SetInsertPoint(done);
-            builder.CreateRet(equality ? static_cast<Value>(builder.getTrue()) : hash);
+            builder.CreateRet(equality ? static_cast<Value>(builder.getTrue()) : ordered ? compare(builder, length, otherLength) : hash);
         } else if (type.kind == Type::Record || type == Type::IntRange) {
             auto fields = type == Type::IntRange ? std::span<const Type>(rangeFields) : std::span<const Type>(layouts.program.aggregates[type.id].fields);
             parts(fields, seed, [&](Value record, unsigned slot) {
@@ -546,8 +587,12 @@ struct NativeValues {
                 auto matched = label("tag.equal");
                 builder.CreateCondBr(builder.CreateICmpEQ(tag, builder.CreateExtractValue(right, 0)), matched, failure);
                 builder.SetInsertPoint(matched);
+            } else if (ordered) {
+                auto otherTag = builder.CreateExtractValue(right, 0);
+                auto order = type.kind == Type::Result ? compare(builder, otherTag, tag) : compare(builder, tag, otherTag);
+                continueIfEqual(order, "tag.equal");
             }
-            auto hash = equality ? nullptr : mix(builder, seed, builder.CreateZExt(tag, builder.getInt64Ty()));
+            auto hash = binary ? nullptr : mix(builder, seed, builder.CreateZExt(tag, builder.getInt64Ty()));
             auto invalid = label("invalid.tag");
             auto count = type.kind == Type::Enum ? layouts.program.enums[type.id].payloads.size() : 2;
             auto branch = builder.CreateSwitch(tag, invalid, static_cast<unsigned>(count));
@@ -572,6 +617,7 @@ struct NativeValues {
         }
         builder.SetInsertPoint(failure);
         builder.CreateRet(llvm::Constant::getNullValue(function->getReturnType()));
+        gcInstrumentRoots(*function, roots);
         return function;
     }
 };
@@ -782,6 +828,7 @@ struct Emitter {
     std::vector<Handler> handlers{};
     std::vector<Value> caught{};
     NativeGcValues gc{};
+    std::map<ExprId, Value> savedOperands{};
 
     Label label(const char* name) { return llvm::BasicBlock::Create(module.getContext(), name, native); }
     bool live() const { return builder.GetInsertBlock() != nullptr; }
@@ -1227,11 +1274,13 @@ struct Emitter {
             return nullptr;
         }
         auto into = info.sourceType || info.type == Type::Never ? nullptr : destination;
-        auto value = std::visit([&](const auto& node) {
-            if constexpr (requires { emitNode(id, node, destination); })
-                return emitNode(id, node, into);
-            else return emitNode(id, node);
-        }, fn.syntax.expressions[id].node);
+        auto operation = fn.operatorCalls.find(id);
+        auto value = operation != fn.operatorCalls.end() ? emitNode(id, operation->second, into) :
+            std::visit([&](const auto& node) {
+                if constexpr (requires { emitNode(id, node, destination); })
+                    return emitNode(id, node, into);
+                else return emitNode(id, node);
+            }, fn.syntax.expressions[id].node);
         if (!live()) return value;
         if (info.sourceType) {
             track(value, *info.sourceType);
@@ -1802,6 +1851,46 @@ struct Emitter {
         return pointer;
     }
 
+    Value loadPlace(const Place& place, Type type) {
+        auto* pointer = materialize(place);
+        auto* storage = layouts.native(builder, type);
+        return track(layouts.workers && place.shared ? sharedRead(builder, storage, pointer) : builder.CreateLoad(storage, pointer), type);
+    }
+
+    void storePlace(const Place& place, Value value) {
+        if (place.list) {
+            if (!place.fields.empty()) {
+                auto latest = listItem(place.list, place.index, place.site);
+                std::vector<unsigned> path;
+                for (const auto& field : place.fields) path.push_back(field.second);
+                auto* previous = track(builder.CreateLoad(layouts.native(builder, place.element), latest), place.element);
+                value = builder.CreateInsertValue(previous, value, path);
+            }
+            NativeLists{builder, &gc}.set(place.list, place.index, value, layouts.gcShape(builder, place.element), layouts.typeToken(builder, boundsError), errorSlot);
+            guardSlot(place.site);
+        } else if (layouts.workers && place.shared) sharedWrite(builder, value, materialize(place));
+        else builder.CreateStore(value, materialize(place));
+    }
+
+    Value emitAssignment(const CheckedAssignment& assignment) {
+        std::optional<Place> place;
+        if (assignment.place) {
+            place = address(*assignment.place);
+            if (!live()) return unit();
+            savedOperands[*assignment.snapshot] = loadPlace(*place, rawType(*assignment.place));
+        }
+        for (auto [input, slot] : assignment.inputs) {
+            auto value = emit(input);
+            if (!live()) return unit();
+            savedOperands[slot] = value;
+        }
+        auto value = emit(assignment.result);
+        if (live() && place) storePlace(*place, value);
+        return unit();
+    }
+
+    Value emitNode(ExprId id, SavedOperand) { return savedOperands.at(id); }
+
     bool directlyAddressable(ExprId id) const {
         const auto& info = fn.expressions[id];
         if (info.sourceType || info.narrowed || info.constantRef || info.callableType || info.callee != Callee::Function) return false;
@@ -2242,10 +2331,10 @@ struct Emitter {
             }
             case Callee::FreezeList: return lists.slice(args[0], builder.getInt64(0));
             case Callee::Size: return collectionSize(fn.expressions[*call.receiver].type, receiver);
-            case Callee::ValueEqual: case Callee::ValueHash:
+            case Callee::ValueEqual: case Callee::ValueHash: case Callee::ValueCompare:
                 return valueOperation(fn.expressions[*call.receiver].type,
-                    info.callee == Callee::ValueEqual ? ValueOperation::Equal : ValueOperation::Hash,
-                    receiver, info.callee == Callee::ValueEqual ? args[1] : nullptr, call.name.span);
+                    info.callee == Callee::ValueEqual ? ValueOperation::Equal : info.callee == Callee::ValueHash ? ValueOperation::Hash : ValueOperation::Compare,
+                    receiver, info.callee == Callee::ValueHash ? nullptr : args[1], call.name.span);
             case Callee::Sum: return makeSum(rawType(id), static_cast<SumTag>(info.target), args[0]);
             case Callee::Variant: return makeVariant(id, args);
             case Callee::ToReal: return castNumber(receiver, fn.expressions[*call.receiver].type, rawType(id));
@@ -2430,7 +2519,8 @@ struct Emitter {
         return arithmetic(Op::Sub, llvm::Constant::getNullValue(value->getType()), value, type, unary.site);
     }
 
-    Value emitNode(ExprId, const Binary& binary) {
+    Value emitNode(ExprId id, const Binary& binary) {
+        if (auto plan = fn.operatorAssignments.find(id); plan != fn.operatorAssignments.end()) return emitAssignment(plan->second);
         auto op = binary.op;
         if (op == Op::Eq || op == Op::Ne) {
             bool emptyLeft = std::holds_alternative<EmptyOption>(fn.syntax.expressions[binary.left].node);
@@ -2447,31 +2537,13 @@ struct Emitter {
             auto place = address(binary.left);
             if (!live()) return unit();
             auto type = fn.expressions[binary.left].type;
-            auto shared = layouts.workers && place.shared;
-            Value left = nullptr;
-            if (op != Op::Set) {
-                auto* pointer = materialize(place);
-                auto* storage = layouts.native(builder, type);
-                left = track(shared ? sharedRead(builder, storage, pointer) : builder.CreateLoad(storage, pointer), type);
-            }
+            auto left = op != Op::Set ? loadPlace(place, type) : nullptr;
             auto right = emit(binary.right);
             if (!live()) return unit();
             if (op != Op::Set) {
                 right = type == Type::String || type == Type::Bytes ? concatenate(left, right) : arithmetic(compoundOperator(op), left, right, type, binary.site);
             }
-            if (place.list) {
-                NativeLists lists{builder, &gc};
-                if (!place.fields.empty()) {
-                    auto latest = listItem(place.list, place.index, place.site);
-                    std::vector<unsigned> path;
-                    for (const auto& field : place.fields) path.push_back(field.second);
-                    auto* previous = track(builder.CreateLoad(layouts.native(builder, place.element), latest), place.element);
-                    right = builder.CreateInsertValue(previous, right, path);
-                }
-                lists.set(place.list, place.index, right, layouts.gcShape(builder, place.element), layouts.typeToken(builder, boundsError), errorSlot);
-                guardSlot(place.site);
-            } else if (shared) sharedWrite(builder, right, materialize(place));
-            else builder.CreateStore(right, materialize(place));
+            storePlace(place, right);
             return unit();
         }
         auto left = emit(binary.left);
@@ -2495,6 +2567,11 @@ struct Emitter {
         if (op == Op::Eq || op == Op::Ne) {
             auto equal = valueOperation(type, ValueOperation::Equal, left, right, binary.site);
             return op == Op::Eq ? equal : builder.CreateNot(equal);
+        }
+        if (ordering(op) && !numericType(type)) {
+            left = valueOperation(type, ValueOperation::Compare, left, right, binary.site);
+            right = builder.getInt64(0);
+            type = Type::Int;
         }
         if (type == Type::String || type == Type::Bytes) return concatenate(left, right);
         if (type.kind == Type::Real) {

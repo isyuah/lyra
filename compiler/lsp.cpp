@@ -521,9 +521,9 @@ std::optional<RenameDeclaration> renameDeclaration(const Source& source, Span at
     for (const auto& group : syntax.extensions) if (group.name.span == at) return RenameDeclaration{group.isPublic};
     for (const auto& fn : syntax.functions) {
         if (fn.name.span == at) {
-            constexpr std::string_view protocol[] = {"equals", "hashCode", "iterator", "asyncIterator", "next", "message", "toString"};
+            constexpr std::string_view protocol[] = {"equals", "hashCode", "compareTo", "iterator", "asyncIterator", "next", "message", "toString"};
             auto implicit = [&](std::string_view name) { return std::ranges::find(protocol, name) != std::ranges::end(protocol); };
-            if (fn.initializer || fn.conversion || fn.foreignSymbol ||
+            if (fn.initializer || fn.conversion || fn.operation || fn.foreignSymbol ||
                 (!fn.owner && !fn.extensionGroup && (fn.name.text == "main" || newName == "main")) ||
                 (fn.hasReceiver && (implicit(fn.name.text) || implicit(newName)))) return {};
             return RenameDeclaration{fn.isPublic};

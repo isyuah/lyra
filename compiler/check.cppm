@@ -49,10 +49,10 @@ enum class Callee { Function, Constructor, Variant, Print, Collect, Sum, SumPres
     TaskCheckCancellation, AwaitOutcome, Exception, Indirect, ToReal, ToIntegerChecked, NumericAbs, NumericMin, NumericMax, NumericClamp,
     IsFinite, IsNaN, IsInfinite, ToString, ToBytes, DecodeUtf8, Dynamic,
     BusinessError, ErrorSuppress, FailureInfo, LocalKey, LocalGet, WithLocal, ExtensionProperty, BoundMethod, ReflectTypeName,
-    ReflectFieldCount, ReflectFieldName, ReflectField, Size, ValueEqual, ValueHash, ChannelCreate, ChannelIterator, ChannelSend,
+    ReflectFieldCount, ReflectFieldName, ReflectField, Size, ValueEqual, ValueHash, ValueCompare, ChannelCreate, ChannelIterator, ChannelSend,
     ChannelReceive, ChannelTrySend, ChannelTryReceive, ChannelClose, Sleep, PtrAllocate, PtrNull, PtrIsNull, PtrFree, PtrOffset, PtrRead, PtrWrite, CallbackRegister,
     CallbackContext, CallbackFunction, CallbackClose, CallbackTakeError };
-enum class ValueOperation { Equal, Hash };
+enum class ValueOperation { Equal, Hash, Compare };
 struct PatternSlot { std::size_t local; };
 struct PatternListRest { std::size_t local; };
 struct PatternConstant { ConstantUse target; Type type; };
@@ -79,6 +79,11 @@ struct DynamicMethodKey { Type owner; std::size_t method; std::vector<Type> argu
 enum class ErrorMember { Message, Original, Cause, Suppressed };
 enum class ExceptionMember { Message, TaskFailures, CleanupFailures, Failure };
 struct CheckedExpr { Type type; std::size_t target{}; std::vector<std::size_t> argumentSlots{}; Callee callee{}; std::optional<Type> sourceType{}; std::vector<std::size_t> captures{}; std::vector<std::size_t> omittedDefaults{}; std::optional<std::size_t> conversion{}, errorConversion{}, functionRef{}; std::optional<ConstantUse> constantRef{}; std::optional<Type> callableType{}; std::optional<CheckedIteration> iteration{}; std::vector<CheckedPattern> patterns{}; std::optional<double> realLiteral{}; std::optional<Type> narrowed{}; std::optional<std::string> boundTrait{}; std::vector<std::string> alternateTraits{}; std::optional<Type> testedType{}; bool boxedSpread{}; std::optional<DynamicMethodKey> dynamicMethod{}; bool interfaceAsync{}; std::vector<CheckedCatch> catches{}; ErrorDisplay errorDisplay{}, errorPromotion{}; std::vector<std::optional<std::size_t>> selectSlots{}; };
+struct CheckedAssignment {
+    std::optional<ExprId> place, snapshot;
+    std::vector<std::pair<ExprId, ExprId>> inputs;
+    ExprId result;
+};
 struct CheckedFunction {
     Function syntax;
     Type result;
@@ -89,6 +94,8 @@ struct CheckedFunction {
     std::vector<NameReference> references{};
     std::vector<SourceAnchor> calls{};
     std::vector<Type> throwsTypes{};
+    std::map<ExprId, Call> operatorCalls{};
+    std::map<ExprId, CheckedAssignment> operatorAssignments{};
 };
 struct CheckedAggregate { Aggregate syntax; std::vector<Type> fields; std::size_t declaration; std::vector<Type> arguments; bool abstract; std::vector<std::optional<std::size_t>> defaultFunctions{}; };
 struct CheckedEnum { Enumeration syntax; std::vector<std::vector<Type>> payloads; std::size_t declaration; std::vector<Type> arguments; bool abstract; };

@@ -176,7 +176,14 @@ struct Validator {
         if (info.constantRef) validateConstant(*info.constantRef, expr.span);
         for (const auto& pattern : info.patterns) validatePattern(pattern);
         const auto descend = [&](ExprId child) { visit(child); };
-        std::visit([&](const auto& node) {
+        if (auto assignment = fn.operatorAssignments.find(id); assignment != fn.operatorAssignments.end()) {
+            const auto& plan = assignment->second;
+            if (plan.place) descend(*plan.place);
+            for (auto [input, slot] : plan.inputs) descend(input);
+            descend(plan.result);
+            return;
+        }
+        auto validate = [&](const auto& node) {
             using Node = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<Node, Call>) {
                 if (node.function) descend(*node.function);
@@ -197,8 +204,9 @@ struct Validator {
                     info.callee == Callee::BytesSlice || info.callee == Callee::NumericAbs || info.callee == Callee::NumericMin ||
                     info.callee == Callee::NumericMax || info.callee == Callee::NumericClamp || info.callee == Callee::IsFinite ||
                     info.callee == Callee::IsNaN || info.callee == Callee::IsInfinite) return;
-                if (info.callee == Callee::ValueEqual || info.callee == Callee::ValueHash) {
-                    auto operation = info.callee == Callee::ValueEqual ? ValueOperation::Equal : ValueOperation::Hash;
+                if (info.callee == Callee::ValueEqual || info.callee == Callee::ValueHash || info.callee == Callee::ValueCompare) {
+                    auto operation = info.callee == Callee::ValueEqual ? ValueOperation::Equal :
+                        info.callee == Callee::ValueHash ? ValueOperation::Hash : ValueOperation::Compare;
                     validateValueOperation(fn.expressions[*node.receiver].type, operation, node.name.span);
                     return;
                 }
@@ -219,6 +227,8 @@ struct Validator {
                 descend(node.left);
                 descend(node.right);
                 if (node.op == Op::Eq || node.op == Op::Ne) validateValueOperation(fn.expressions[node.left].type, ValueOperation::Equal, node.site);
+                if (ordering(node.op) && !numericType(fn.expressions[node.left].type))
+                    validateValueOperation(fn.expressions[node.left].type, ValueOperation::Compare, node.site);
             } else if constexpr (std::is_same_v<Node, RangeValue>) {
                 descend(node.start);
                 descend(node.end);
@@ -266,11 +276,13 @@ struct Validator {
                     descend(arm.value);
                 }
             } else if constexpr (std::is_same_v<Node, Return>) { if (node.value) descend(*node.value); }
-            else if constexpr (!(std::is_same_v<Node, Identifier> || std::is_same_v<Node, This> || std::is_same_v<Node, QualifiedMember> ||
+            else if constexpr (!(std::is_same_v<Node, Identifier> || std::is_same_v<Node, This> || std::is_same_v<Node, QualifiedMember> || std::is_same_v<Node, SavedOperand> ||
                 std::is_same_v<Node, EmptyOption> || std::is_same_v<Node, Jump> || std::is_same_v<Node, bool> ||
                 std::is_same_v<Node, IntegerLiteral> || std::is_same_v<Node, RealLiteral> || std::is_same_v<Node, CharLiteral> ||
                 std::is_same_v<Node, StringLiteral> || std::is_same_v<Node, BytesLiteral>)) reject(expr.span, "编译期计算不支持此表达式");
-        }, expr.node);
+        };
+        if (auto operation = fn.operatorCalls.find(id); operation != fn.operatorCalls.end()) validate(operation->second);
+        else std::visit(validate, expr.node);
     }
 
     void run() const {
@@ -292,6 +304,7 @@ using PatternBindings = std::vector<std::pair<std::size_t, EvalValue>>;
 struct Frame {
     std::vector<EvalSlot> slots;
     Type result;
+    std::map<ExprId, EvalValue> savedOperands{};
 
     EvalValue& cell(std::size_t slot) {
         if (auto shared = std::get_if<EvalValue*>(&slots[slot])) return **shared;
@@ -358,7 +371,7 @@ struct Evaluation {
 
     void valueStep(const CheckedFunction& fn, Span site, unsigned level) {
         step(fn, site);
-        if (level > 128) error(sources, fn, site, "LYCT0004", "编译期结构相等或哈希的嵌套深度超出预算（128）");
+        if (level > 128) error(sources, fn, site, "LYCT0004", "编译期结构值运算的嵌套深度超出预算（128）");
     }
 
     bool equal(const EvalValue& left, const EvalValue& right, Type type, const CheckedFunction& caller, Span site, unsigned level = 0) {
@@ -403,6 +416,53 @@ struct Evaluation {
             return equal(first.fields.front(), second.fields.front(), field, caller, site, level + 1);
         }
         return left == right;
+    }
+
+    std::int64_t compare(const EvalValue& left, const EvalValue& right, Type type, const CheckedFunction& fn, Span site, unsigned level = 0) {
+        valueStep(fn, site, level);
+        if (auto override = module.valueOverrides.find({type, ValueOperation::Compare}); override != module.valueOverrides.end()) {
+            auto result = invoke(module.functions[override->second], {left, right}, fn, site);
+            return integer(Type::Int, scalarValue(result, fn, site)).getSExtValue();
+        }
+        auto order = [](const auto& first, const auto& second) -> std::int64_t { return first < second ? -1 : first > second ? 1 : 0; };
+        switch (type.kind) {
+            case Type::Unit: return 0;
+            case Type::Int: case Type::UInt: case Type::Char: {
+                auto integerType = type == Type::Char ? Type{Type::UInt} : type;
+                auto first = integer(integerType, scalarValue(left, fn, site));
+                auto second = integer(integerType, scalarValue(right, fn, site));
+                return type.kind == Type::Int ? order(first.getSExtValue(), second.getSExtValue()) : order(first.getZExtValue(), second.getZExtValue());
+            }
+            case Type::Bool: return order(std::get<bool>(scalarValue(left, fn, site)), std::get<bool>(scalarValue(right, fn, site)));
+            case Type::String: case Type::Bytes:
+                return order(std::get<std::string>(scalarValue(left, fn, site)), std::get<std::string>(scalarValue(right, fn, site)));
+            default: break;
+        }
+        const auto& first = composite(left);
+        const auto& second = composite(right);
+        if (type.kind == Type::FrozenList) {
+            auto count = std::min(first.fields.size(), second.fields.size());
+            for (std::size_t slot = 0; slot < count; ++slot)
+                if (auto result = compare(first.fields[slot], second.fields[slot], module.listElements[type.id], fn, site, level + 1)) return result;
+            return order(first.fields.size(), second.fields.size());
+        }
+        if (type.kind == Type::Option || type.kind == Type::Result) {
+            auto tag = std::get<SumTag>(first.tag);
+            if (auto result = order(tag, std::get<SumTag>(second.tag))) return result;
+            if (tag == SumTag::None) return 0;
+            const auto& shape = module.sumTypes[type.id];
+            return compare(first.fields.front(), second.fields.front(), successTag(tag) ? shape.success : shape.failure, fn, site, level + 1);
+        }
+        std::span<const Type> fields;
+        if (type.kind == Type::Enum) {
+            auto tag = std::get<VariantTag>(first.tag).index;
+            if (auto result = order(tag, std::get<VariantTag>(second.tag).index)) return result;
+            fields = module.enums[type.id].payloads[tag];
+        } else if (type == Type::IntRange) fields = rangeFields;
+        else fields = module.aggregates[type.id].fields;
+        for (std::size_t slot = 0; slot < fields.size(); ++slot)
+            if (auto result = compare(first.fields[slot], second.fields[slot], fields[slot], fn, site, level + 1)) return result;
+        return 0;
     }
 
     std::uint64_t hash(const EvalValue& value, Type type, const CheckedFunction& caller, Span site, unsigned level = 0) {
@@ -712,6 +772,10 @@ struct Evaluation {
 
     EvalValue operation(const CheckedFunction& fn, Span site, Op op, Type type, const EvalValue& leftValue, const EvalValue& rightValue) {
         if (op == Op::Eq || op == Op::Ne) return equal(leftValue, rightValue, type, fn, site) == (op == Op::Eq);
+        if (ordering(op) && !numericType(type)) {
+            auto order = compare(leftValue, rightValue, type, fn, site);
+            return op == Op::Lt ? order < 0 : op == Op::Le ? order <= 0 : op == Op::Gt ? order > 0 : order >= 0;
+        }
         const auto& left = scalarValue(leftValue, fn, site);
         const auto& right = scalarValue(rightValue, fn, site);
         if ((type == Type::String || type == Type::Bytes) && op == Op::Add) return std::string(std::get<std::string>(left) + std::get<std::string>(right));
@@ -882,7 +946,24 @@ struct Evaluation {
         const auto& [site, node] = fn.syntax.expressions[id];
         step(fn, site);
         auto sub = [&](ExprId child) { return eval(fn, child, frame); };
-        auto result = std::visit([&](const auto& item) -> EvalValue {
+        if (auto assignment = fn.operatorAssignments.find(id); assignment != fn.operatorAssignments.end()) {
+            const auto& plan = assignment->second;
+            std::optional<Place> place;
+            if (plan.place) {
+                place = address(fn, *plan.place, frame);
+                auto* value = &cell(*place, fn, site);
+                for (auto slot : place->path) value = &composite(*value).fields[slot];
+                frame.savedOperands[*plan.snapshot] = *value;
+            }
+            for (auto [input, slot] : plan.inputs) frame.savedOperands[slot] = sub(input);
+            auto value = sub(plan.result);
+            if (place) {
+                auto& destination = cell(*place, fn, site);
+                destination = replace(fn, site, destination, place->path, 0, std::move(value));
+            }
+            return {};
+        }
+        auto evaluate = [&](const auto& item) -> EvalValue {
             using Node = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<Node, IntegerLiteral>) {
                 if (info.realLiteral) return *info.realLiteral;
@@ -898,6 +979,7 @@ struct Evaluation {
                 return info.narrowed ? composite(local).fields.front() : local;
             }
             else if constexpr (std::is_same_v<Node, This>) return frame.cell(info.target);
+            else if constexpr (std::is_same_v<Node, SavedOperand>) return frame.savedOperands.at(id);
             else if constexpr (std::is_same_v<Node, Binding>) { if (!item.constant) initialize(fn, site, frame, info.target, sub(item.value)); }
             else if constexpr (std::is_same_v<Node, PatternBinding>) {
                 auto value = sub(item.value);
@@ -1137,9 +1219,11 @@ struct Evaluation {
                         if (!present) error(sources, fn, item.name.span, "LYCT0003", std::move(message));
                         return composite(receiver).fields.front();
                     }
-                    if (info.callee == Callee::ValueEqual || info.callee == Callee::ValueHash || info.callee == Callee::Size) {
+                    if (info.callee == Callee::ValueEqual || info.callee == Callee::ValueHash || info.callee == Callee::ValueCompare || info.callee == Callee::Size) {
                         if (info.callee == Callee::ValueHash) return hash(receiver, from, fn, item.name.span);
                         if (info.callee == Callee::ValueEqual) return equal(receiver, sub(item.arguments.front().value), from, fn, item.name.span);
+                        if (info.callee == Callee::ValueCompare)
+                            return static_cast<std::uint64_t>(compare(receiver, sub(item.arguments.front().value), from, fn, item.name.span));
                         if (from.kind == Type::List || from.kind == Type::FrozenList) return static_cast<std::uint64_t>(composite(receiver).fields.size());
                         const auto& text = std::get<std::string>(scalarValue(receiver, fn, site));
                         if (from == Type::Bytes) return static_cast<std::uint64_t>(text.size());
@@ -1246,7 +1330,9 @@ struct Evaluation {
                 return invoke(target, std::move(args), fn, item.name.span);
             } else std::abort();
             return {};
-        }, node);
+        };
+        auto operation = fn.operatorCalls.find(id);
+        auto result = operation != fn.operatorCalls.end() ? evaluate(operation->second) : std::visit(evaluate, node);
         if (const auto* scalar = std::get_if<ConstScalar>(&result))
             if (const auto* text = std::get_if<std::string>(scalar)) chargeText(fn, site, text->size());
         if (info.sourceType) {

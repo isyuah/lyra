@@ -10,6 +10,7 @@
 | RFC-0003：类型系统、泛型与 Trait | [重载与隐式转换](0003-types.md) | 无名转换按类型对查找；多实参推断、数值及可空提升、默认与变长形参的重载平局规则已定 |
 | 语言核心与类型 | [language-core.md](language-core.md) | 返回标注 `: T`、块末表达式、参数绑定、引用与闭包、`Any`、空值、扩展方法与可见性 |
 | 泛型与接口 | [generics-and-interfaces.md](generics-and-interfaces.md) | 首版泛型函数、编译期结构约束、静态成员解析、泛型语义与代码生成分离 |
+| 运算符重载与全序 | [operator-overloading.md](operator-overloading.md) | 声明与候选、静态约束、索引写回、可调用值与 `Ord` 派生 |
 | 错误与资源 | [errors-and-resources.md](errors-and-resources.md) | `Result`、`?` 复用普通 `implicit`、异常与取消、资源别名、关闭后的错误和同步 `defer` |
 | 异步执行 | [async-execution.md](async-execution.md) | 冷 Task 重复等待、任务组收尾、同域串行、显式跨域共享、竞争与内存安全 |
 | 标准库 | [standard-library.md](standard-library.md) | SDK 边界、异步资源作用域、字节流、网络、HTTP、SQL、独立能力及依赖验收 |

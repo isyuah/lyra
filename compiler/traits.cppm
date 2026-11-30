@@ -25,7 +25,16 @@ struct RequiredMethod {
 std::optional<ValueOperation> valueConstraint(std::string_view name) {
     if (name == "Eq") return ValueOperation::Equal;
     if (name == "Hash") return ValueOperation::Hash;
+    if (name == "Ord") return ValueOperation::Compare;
     return {};
+}
+
+std::string_view valueConstraintName(ValueOperation operation) {
+    return operation == ValueOperation::Equal ? "Eq" : operation == ValueOperation::Hash ? "Hash" : "Ord";
+}
+
+std::string_view valueMethodName(ValueOperation operation) {
+    return operation == ValueOperation::Equal ? "equals" : operation == ValueOperation::Hash ? "hashCode" : "compareTo";
 }
 
 std::string describeRequirement(const std::string& name, const RequiredMethod& method, const auto& typeName) {
