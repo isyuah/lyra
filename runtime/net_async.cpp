@@ -1,0 +1,628 @@
+#include "byte_buffer.h"
+#include "managed.h"
+#include "native_async.h"
+#include "net.h"
+#include "strings.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using lyraRuntime::BufferLease;
+using lyraRuntime::GcBlocking;
+using lyraRuntime::GcCallbackScope;
+using lyraRuntime::GcNativeRoots;
+
+struct Address {
+    sockaddr_storage storage{};
+    const sockaddr* raw() const { return reinterpret_cast<const sockaddr*>(&storage); }
+    sockaddr* raw() { return reinterpret_cast<sockaddr*>(&storage); }
+    bool v6() const { return storage.ss_family == AF_INET6; }
+    unsigned port() const {
+        return ntohs(v6() ? reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_port
+                          : reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
+    }
+    unsigned scope() const { return v6() ? reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_scope_id : 0; }
+
+    static Address copy(const sockaddr* address) {
+        Address result;
+        std::memcpy(&result.storage, address, address->sa_family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        return result;
+    }
+};
+
+std::string_view text(const void* value) { return {lyraStringBytes(value), lyraStringLength(value)}; }
+
+bool parse(const void* host, int64_t port, int64_t scope, Address& address) {
+    auto spelling = text(host);
+    if (spelling.empty() || spelling.find('\0') != spelling.npos || spelling.find('%') != spelling.npos ||
+        port < 0 || port > UINT16_MAX || scope < 0 || scope > UINT32_MAX) return false;
+    std::string name{spelling};
+    sockaddr_in v4;
+    if (uv_ip4_addr(name.c_str(), static_cast<int>(port), &v4) == 0) {
+        if (scope) return false;
+        address = Address::copy(reinterpret_cast<const sockaddr*>(&v4));
+        return true;
+    }
+    sockaddr_in6 v6;
+    if (uv_ip6_addr(name.c_str(), static_cast<int>(port), &v6) != 0) return false;
+    v6.sin6_scope_id = static_cast<uint32_t>(scope);
+    address = Address::copy(reinterpret_cast<const sockaddr*>(&v6));
+    return true;
+}
+
+const void* hostText(const Address& address) {
+    char host[INET6_ADDRSTRLEN];
+    if (uv_ip_name(address.raw(), host, sizeof(host))) std::abort();
+    return lyraStringFromBytes(host, std::strlen(host));
+}
+
+struct Resolution { Address* addresses; std::size_t count; int status; };
+struct ResolveOperation {
+    const void* host;
+    int64_t port;
+    LyraNativeAsync* task{};
+    uv_getaddrinfo_t request{};
+
+    void start(uv_loop_t& loop);
+    void finish(int status, addrinfo* entries = nullptr);
+};
+struct Socket;
+struct Reactor;
+struct Operation;
+struct Endpoint { Socket* socket; Address local, peer; };
+
+struct Result {
+    Endpoint* endpoint{};
+    Address address{};
+    int status{};
+    std::size_t count{};
+    bool truncated{}, uncertain{};
+};
+
+enum class Kind : int64_t { Dial, Listen, BindUdp, Accept, Read, Write, Shutdown, Close, Receive, Send };
+
+struct Operation {
+    Endpoint* endpoint{};
+    const LyraByteSlice* bytes{};
+    LyraNativeAsync* task{};
+    Result** boxed{};
+    Socket* socket{};
+    LyraTask* cleanupOwner{};
+    Address address{};
+    Kind kind;
+    int status{}, backlog{};
+    bool scoped{};
+    BufferLease* lease{};
+    char scratch{};
+    uv_connect_t connect{};
+    uv_write_t write{};
+    uv_shutdown_t shutdown{};
+    uv_udp_send_t send{};
+
+    Result& result() const { return **boxed; }
+    void finish(int status);
+    void release() { delete std::exchange(lease, nullptr); }
+};
+
+struct Socket {
+    Reactor& reactor;
+    Kind kind;
+    uv_tcp_t tcp{};
+    uv_udp_t udp{};
+    unsigned references{1};
+    bool closing{}, closed{}, readEnd{}, writeEnd{}, acceptReady{};
+    int acceptError{};
+    Operation* read{};
+    Operation* write{};
+    Operation* accept{};
+    Operation* shutting{};
+    std::vector<Operation*> closingOperations;
+
+    uv_handle_t* handle() {
+        return kind == Kind::BindUdp ? reinterpret_cast<uv_handle_t*>(&udp) : reinterpret_cast<uv_handle_t*>(&tcp);
+    }
+    uv_stream_t* stream() { return reinterpret_cast<uv_stream_t*>(&tcp); }
+    void release() { if (--references == 0) delete this; }
+    void close(Operation* waiter = nullptr);
+    void deliverAccept();
+};
+
+struct Reactor {
+    enum class CommandKind { Start, Cancel, Resolve, CancelResolve, Finalize };
+    struct Command { CommandKind kind; LyraGcRoot* operation; Socket* socket; };
+    uv_loop_t loop{};
+    uv_async_t inbox{};
+    uv_thread_t thread{};
+    std::mutex mutex;
+    std::deque<Command> commands;
+    std::set<Socket*> handles;
+    bool stopping{};
+
+    Reactor() {
+        if (uv_loop_init(&loop) || uv_async_init(&loop, &inbox, [](uv_async_t* inbox) {
+                GcCallbackScope gc;
+                static_cast<Reactor*>(inbox->data)->dispatch();
+            })) std::abort();
+        inbox.data = this;
+        if (uv_thread_create(&thread, [](void* data) {
+                auto& reactor = *static_cast<Reactor*>(data);
+                auto registration = lyraGcEnterWorker();
+                { GcBlocking gc; uv_run(&reactor.loop, UV_RUN_DEFAULT); }
+                lyraGcLeaveWorker(registration);
+            }, this)) std::abort();
+    }
+
+    void push(Command command) {
+        std::lock_guard lock(mutex);
+        if (stopping) return;
+        commands.push_back(command);
+        if (uv_async_send(&inbox)) std::abort();
+    }
+
+    void dispatch();
+    void start(Operation& operation);
+    void cancel(Operation& operation);
+    void stop() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+            if (uv_async_send(&inbox)) std::abort();
+        }
+        { GcBlocking gc; if (uv_thread_join(&thread)) std::abort(); }
+        if (uv_loop_close(&loop)) std::abort();
+    }
+};
+
+Reactor& reactor() {
+    // GC finalizers can run during process shutdown. Keep the dispatcher
+    // storage alive after its loop has been stopped.
+    static auto* instance = new Reactor;
+    static const auto registered = std::atexit([] { reactor().stop(); });
+    if (registered) std::abort();
+    return *instance;
+}
+
+void Operation::finish(int status) {
+    release();
+    result().status = status;
+    lyraNativeComplete(std::exchange(task, nullptr), boxed);
+}
+
+void Socket::close(Operation* waiter) {
+    if (closed) { if (waiter) waiter->finish(waiter->status); return; }
+    if (waiter) closingOperations.push_back(waiter);
+    if (closing) return;
+    closing = true;
+    if (auto* reader = std::exchange(read, nullptr)) {
+        // The reactor runs stop and the data callbacks on the same thread.
+        // libuv's Windows overlapped read only waits for readiness with a
+        // private zero-length buffer. Its data read uses our lease synchronously.
+        if (kind == Kind::BindUdp) uv_udp_recv_stop(&udp);
+        else uv_read_stop(stream());
+        reader->finish(UV_EBADF);
+    }
+    if (auto* waiter = std::exchange(accept, nullptr)) waiter->finish(UV_EBADF);
+    uv_close(handle(), [](uv_handle_t* handle) {
+        GcCallbackScope gc;
+        auto* socket = static_cast<Socket*>(handle->data);
+        socket->closed = true;
+        socket->reactor.handles.erase(socket);
+        for (auto* waiter : socket->closingOperations) waiter->finish(waiter->status);
+        socket->closingOperations.clear();
+        socket->release();
+    });
+}
+
+Socket* openSocket(Reactor& reactor, Kind kind, int& status) {
+    auto socket = std::unique_ptr<Socket>(new Socket{reactor, kind});
+    status = kind == Kind::BindUdp ? uv_udp_init(&reactor.loop, &socket->udp) : uv_tcp_init(&reactor.loop, &socket->tcp);
+    if (status) return nullptr;
+    socket->handle()->data = socket.get();
+    reactor.handles.insert(socket.get());
+    return socket.release();
+}
+
+void failOpen(Socket& socket, Operation& operation, int status) {
+    operation.status = status;
+    socket.close(&operation);
+}
+
+LyraTask* task(Kind kind, Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope, int64_t backlog,
+    bool scoped = false, LyraTask* cleanupOwner = nullptr);
+
+void publishSocket(Socket& socket, Operation& operation) {
+    Address local, peer;
+    int length = sizeof(local.storage);
+    auto status = socket.kind == Kind::BindUdp ? uv_udp_getsockname(&socket.udp, local.raw(), &length)
+                                               : uv_tcp_getsockname(&socket.tcp, local.raw(), &length);
+    if (!status && socket.kind == Kind::Dial) {
+        length = sizeof(peer.storage);
+        status = uv_tcp_getpeername(&socket.tcp, peer.raw(), &length);
+    }
+    if (status) { failOpen(socket, operation, status); return; }
+    auto* endpoint = ::new (lyraGcAllocAtomic(sizeof(Endpoint))) Endpoint{&socket, local, peer};
+    GcNativeRoots roots(endpoint);
+    ++socket.references;
+    lyraGcFinalizeUnordered(endpoint, [](void* object, void*) {
+        auto* native = static_cast<Endpoint*>(object)->socket;
+        native->reactor.push({Reactor::CommandKind::Finalize, nullptr, native});
+    });
+    lyraRuntime::gcWrite(&operation.result());
+    operation.result().endpoint = endpoint;
+    auto* cleanup = operation.scoped ? task(Kind::Close, endpoint, nullptr, nullptr, 0, 0, 0) : nullptr;
+    GcNativeRoots keep(cleanup);
+    auto* task = std::exchange(operation.task, nullptr);
+    if (!lyraNativeTryComplete(task, operation.boxed, cleanup, operation.cleanupOwner)) {
+        operation.task = task;
+        failOpen(socket, operation, UV_ECANCELED);
+    }
+}
+
+void Socket::deliverAccept() {
+    if (!accept) return;
+    if (acceptError) {
+        std::exchange(accept, nullptr)->finish(std::exchange(acceptError, 0));
+        return;
+    }
+    if (!acceptReady) return;
+    acceptReady = false;
+    auto* operation = std::exchange(accept, nullptr);
+    int status;
+    auto* client = openSocket(reactor, Kind::Dial, status);
+    if (!client) { operation->finish(status); return; }
+    status = uv_accept(stream(), client->stream());
+    if (status) { failOpen(*client, *operation, status); return; }
+    publishSocket(*client, *operation);
+}
+
+void allocRead(uv_handle_t* handle, size_t, uv_buf_t* buffer) {
+    auto* socket = static_cast<Socket*>(handle->data);
+    auto& operation = *socket->read;
+    auto count = std::min<std::size_t>(operation.bytes->size, 65536);
+    *buffer = count ? uv_buf_init(operation.lease->writableData(), static_cast<unsigned int>(count))
+                    : uv_buf_init(&operation.scratch, 1);
+}
+
+void deliverRead(Socket& socket, int status) {
+    auto* operation = std::exchange(socket.read, nullptr);
+    operation->release();
+    operation->result().status = status;
+    auto* task = std::exchange(operation->task, nullptr);
+    if (lyraNativeTryComplete(task, operation->boxed)) {
+        if (socket.kind != Kind::BindUdp && status && status != UV_EOF) socket.close();
+        return;
+    }
+    // A successful read can consume bytes before cancellation wins delivery.
+    // Keep a cancelled byte stream from exposing a gap to the next reader.
+    if (socket.kind != Kind::BindUdp && operation->result().count) socket.close();
+    lyraNativeComplete(task, operation->boxed);
+}
+
+void onRead(uv_stream_t* handle, ssize_t count, const uv_buf_t*) {
+    if (count == 0) return;
+    GcCallbackScope gc;
+    auto& socket = *static_cast<Socket*>(handle->data);
+    uv_read_stop(handle);
+    if (count == UV_EOF) socket.readEnd = true;
+    if (count > 0) socket.read->result().count = static_cast<std::size_t>(count);
+    deliverRead(socket, count < 0 ? static_cast<int>(count) : 0);
+}
+
+void onDatagram(uv_udp_t* handle, ssize_t count, const uv_buf_t*, const sockaddr* source, unsigned flags) {
+    if (count == 0 && !source) return;
+    GcCallbackScope gc;
+    auto& socket = *static_cast<Socket*>(handle->data);
+    uv_udp_recv_stop(handle);
+    if (source) {
+        socket.read->result().address = Address::copy(source);
+        auto capacity = socket.read->bytes->size;
+        socket.read->result().count = std::min<std::size_t>(count, capacity);
+        socket.read->result().truncated = (flags & UV_UDP_PARTIAL) || static_cast<std::size_t>(count) > capacity;
+    }
+    deliverRead(socket, count < 0 ? static_cast<int>(count) : 0);
+}
+
+void startOpen(Reactor& reactor, Operation& operation) {
+    int status;
+    auto* socket = openSocket(reactor, operation.kind, status);
+    if (!socket) { operation.finish(status); return; }
+    operation.socket = socket;
+    auto& address = operation.address;
+    if (operation.kind == Kind::Dial) {
+        operation.connect.data = &operation;
+        status = uv_tcp_connect(&operation.connect, &socket->tcp, address.raw(), [](uv_connect_t* request, int status) {
+            GcCallbackScope gc;
+            auto& operation = *static_cast<Operation*>(request->data);
+            auto& socket = *operation.socket;
+            if (status) failOpen(socket, operation, status);
+            else publishSocket(socket, operation);
+        });
+        if (status) failOpen(*socket, operation, status);
+        return;
+    }
+    if (operation.kind == Kind::Listen) {
+        status = uv_tcp_bind(&socket->tcp, address.raw(), address.v6() ? UV_TCP_IPV6ONLY : 0);
+        if (!status) status = uv_listen(socket->stream(), operation.backlog, [](uv_stream_t* handle, int status) {
+            GcCallbackScope gc;
+            auto& socket = *static_cast<Socket*>(handle->data);
+            if (status) socket.acceptError = status;
+            else socket.acceptReady = true;
+            socket.deliverAccept();
+        });
+    } else status = uv_udp_bind(&socket->udp, address.raw(), address.v6() ? UV_UDP_IPV6ONLY : 0);
+    if (status) failOpen(*socket, operation, status);
+    else publishSocket(*socket, operation);
+}
+
+void startRead(Socket& socket, Operation& operation) {
+    if (socket.read) { operation.finish(UV_EBUSY); return; }
+    if (operation.kind == Kind::Read && socket.readEnd) { operation.finish(UV_EOF); return; }
+    operation.lease = new BufferLease(*operation.bytes, true);
+    if (!*operation.lease) { operation.finish(UV_EBUSY); return; }
+    socket.read = &operation;
+    auto status = operation.kind == Kind::Receive ? uv_udp_recv_start(&socket.udp, allocRead, onDatagram)
+                                                 : uv_read_start(socket.stream(), allocRead, onRead);
+    if (status) { socket.read = nullptr; operation.finish(status); }
+}
+
+void deliverWrite(Socket& socket, int status) {
+    auto* operation = std::exchange(socket.write, nullptr);
+    if (!status) operation->result().count = operation->kind == Kind::Send ? operation->bytes->size
+        : std::min<std::size_t>(operation->bytes->size, 65536);
+    operation->result().status = status;
+    operation->result().uncertain = status && operation->kind == Kind::Write;
+    operation->release();
+    auto* task = std::exchange(operation->task, nullptr);
+    if (lyraNativeTryComplete(task, operation->boxed)) {
+        if (status && socket.kind != Kind::BindUdp) socket.close();
+        return;
+    }
+    if (socket.kind != Kind::BindUdp) socket.close();
+    lyraNativeComplete(task, operation->boxed);
+}
+
+void startWrite(Socket& socket, Operation& operation) {
+    if (socket.write) { operation.finish(UV_EBUSY); return; }
+    if (socket.writeEnd) { operation.finish(UV_EPIPE); return; }
+    operation.lease = new BufferLease(*operation.bytes, false);
+    if (!*operation.lease) { operation.finish(UV_EBUSY); return; }
+    socket.write = &operation;
+    auto* data = const_cast<char*>(operation.lease->data());
+    const auto count = static_cast<unsigned int>(operation.kind == Kind::Send ? operation.bytes->size
+        : std::min<std::size_t>(operation.bytes->size, 65536));
+    auto buffer = uv_buf_init(data, count);
+    int status;
+    if (operation.kind == Kind::Send) {
+        operation.send.data = &socket;
+        status = uv_udp_send(&operation.send, &socket.udp, &buffer, 1, operation.address.raw(), [](uv_udp_send_t* request, int status) {
+            GcCallbackScope gc;
+            deliverWrite(*static_cast<Socket*>(request->data), status);
+        });
+    } else {
+        operation.write.data = &socket;
+        status = uv_write(&operation.write, socket.stream(), &buffer, 1, [](uv_write_t* request, int status) {
+            GcCallbackScope gc;
+            deliverWrite(*static_cast<Socket*>(request->data), status);
+        });
+    }
+    if (status) { socket.write = nullptr; operation.finish(status); }
+}
+
+void Reactor::start(Operation& operation) {
+    if (operation.status) { operation.finish(operation.status); return; }
+    if (!operation.endpoint) { startOpen(*this, operation); return; }
+    auto& socket = *operation.endpoint->socket;
+    operation.socket = &socket;
+    if (operation.kind == Kind::Close) { socket.close(&operation); return; }
+    if (socket.closing) { operation.finish(UV_EBADF); return; }
+    if (operation.kind == Kind::Accept) {
+        if (socket.accept) { operation.finish(UV_EBUSY); return; }
+        socket.accept = &operation;
+        socket.deliverAccept();
+    } else if (operation.kind == Kind::Read || operation.kind == Kind::Receive) {
+        if (operation.kind == Kind::Read && !operation.bytes->size) { operation.finish(0); return; }
+        startRead(socket, operation);
+    } else if (operation.kind == Kind::Write || operation.kind == Kind::Send) {
+        if (operation.kind == Kind::Write && !operation.bytes->size) { operation.finish(0); return; }
+        startWrite(socket, operation);
+    } else if (operation.kind == Kind::Shutdown) {
+        if (socket.shutting) { operation.finish(UV_EBUSY); return; }
+        if (socket.writeEnd) { operation.finish(0); return; }
+        socket.writeEnd = true;
+        socket.shutting = &operation;
+        operation.shutdown.data = &operation;
+        auto status = uv_shutdown(&operation.shutdown, socket.stream(), [](uv_shutdown_t* request, int status) {
+            GcCallbackScope gc;
+            auto* operation = static_cast<Operation*>(request->data);
+            operation->socket->shutting = nullptr;
+            if (status && !operation->socket->closing) operation->socket->close();
+            operation->finish(status);
+        });
+        if (status) { socket.shutting = nullptr; socket.writeEnd = false; operation.finish(status); }
+    } else std::abort();
+}
+
+void Reactor::cancel(Operation& operation) {
+    if (!operation.task || operation.kind == Kind::Close) return;
+    auto& socket = *operation.socket;
+    if (socket.read == &operation) {
+        socket.read = nullptr;
+        if (socket.kind == Kind::BindUdp) uv_udp_recv_stop(&socket.udp);
+        else uv_read_stop(socket.stream());
+        operation.finish(UV_ECANCELED);
+    } else if (socket.accept == &operation) {
+        socket.accept = nullptr;
+        operation.finish(UV_ECANCELED);
+    } else if (socket.kind != Kind::BindUdp) socket.close();
+}
+
+void Reactor::dispatch() {
+    std::deque<Command> pending;
+    bool done;
+    {
+        std::lock_guard lock(mutex);
+        pending.swap(commands);
+        done = stopping;
+    }
+    for (const auto& command : pending) {
+        if (command.kind == CommandKind::Finalize) {
+            command.socket->close();
+            command.socket->release();
+            continue;
+        }
+        auto* data = lyraGcRootGet(command.operation);
+        switch (command.kind) {
+            case CommandKind::Start: start(*static_cast<Operation*>(data)); break;
+            case CommandKind::Cancel: cancel(*static_cast<Operation*>(data)); break;
+            case CommandKind::Resolve: static_cast<ResolveOperation*>(data)->start(loop); break;
+            case CommandKind::CancelResolve: {
+                auto* operation = static_cast<ResolveOperation*>(data);
+                if (operation->task) uv_cancel(reinterpret_cast<uv_req_t*>(&operation->request));
+                break;
+            }
+            case CommandKind::Finalize: std::abort();
+        }
+        lyraGcRootDrop(command.operation);
+    }
+    if (done) {
+        for (auto* socket : handles) socket->close();
+        uv_close(reinterpret_cast<uv_handle_t*>(&inbox), nullptr);
+    }
+}
+
+void ResolveOperation::start(uv_loop_t& loop) {
+    auto spelling = text(host);
+    if (spelling.empty() || spelling.find('\0') != spelling.npos || port < 0 || port > UINT16_MAX) {
+        finish(UV_EINVAL);
+        return;
+    }
+    std::string name{spelling};
+    auto service = std::to_string(port);
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    request.data = this;
+    auto status = uv_getaddrinfo(&loop, &request, [](uv_getaddrinfo_t* request, int status, addrinfo* entries) {
+        GcCallbackScope gc;
+        static_cast<ResolveOperation*>(request->data)->finish(status, entries);
+    }, name.c_str(), service.c_str(), &hints);
+    if (status) finish(status);
+}
+
+void ResolveOperation::finish(int status, addrinfo* entries) {
+    std::vector<Address> addresses;
+    if (!status) for (auto* item = entries; item; item = item->ai_next)
+        if (item->ai_family == AF_INET || item->ai_family == AF_INET6) addresses.push_back(Address::copy(item->ai_addr));
+    if (entries) uv_freeaddrinfo(entries);
+    if (!status && addresses.empty()) status = UV_EAI_NODATA;
+    auto* storage = static_cast<Address*>(lyraGcAllocAtomic(addresses.size() * sizeof(Address)));
+    GcNativeRoots roots(storage);
+    if (!addresses.empty()) std::memcpy(storage, addresses.data(), addresses.size() * sizeof(Address));
+    auto* result = ::new (lyraGcAllocTyped<Resolution, offsetof(Resolution, addresses)>()) Resolution{storage, addresses.size(), status};
+    GcNativeRoots keep(result);
+    auto** boxed = lyraGcAllocRefs<Resolution*>();
+    *boxed = result;
+    lyraNativeComplete(std::exchange(task, nullptr), boxed);
+}
+
+LyraTask* task(Kind kind, Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope, int64_t backlog,
+    bool scoped, LyraTask* cleanupOwner) {
+    GcNativeRoots roots(endpoint, bytes, host, cleanupOwner);
+    auto* result = ::new (lyraGcAllocTyped<Result, offsetof(Result, endpoint)>()) Result{};
+    GcNativeRoots keepResult(result);
+    auto** boxed = lyraGcAllocRefs<Result*>();
+    *boxed = result;
+    GcNativeRoots keepBox(boxed);
+    auto* storage = lyraGcAllocTyped<Operation, offsetof(Operation, endpoint), offsetof(Operation, bytes),
+        offsetof(Operation, task), offsetof(Operation, boxed), offsetof(Operation, cleanupOwner)>();
+    auto* operation = ::new (storage) Operation{.endpoint = endpoint, .bytes = bytes, .boxed = boxed,
+        .cleanupOwner = cleanupOwner, .kind = kind, .scoped = scoped};
+    GcNativeRoots keepOperation(operation);
+    if (host && !parse(host, port, scope, operation->address)) operation->status = UV_EINVAL;
+    if (kind == Kind::Listen && (backlog <= 0 || backlog > INT32_MAX)) operation->status = UV_EINVAL;
+    if (kind == Kind::Send && bytes->size > UINT16_MAX) operation->status = UV_EMSGSIZE;
+    operation->backlog = static_cast<int>(backlog);
+    return lyraTaskNative([](LyraNativeAsync* native, void* data) {
+        auto* operation = static_cast<Operation*>(data);
+        lyraRuntime::gcWrite(operation);
+        operation->task = native;
+        reactor().push({Reactor::CommandKind::Start, lyraGcRootCreate(operation), nullptr});
+        return true;
+    }, [](void* data) {
+        reactor().push({Reactor::CommandKind::Cancel, lyraGcRootCreate(data), nullptr});
+    }, operation);
+}
+
+}
+
+extern "C" const void* lyraNetCanonicalIp(const void* spelling) {
+    Address address;
+    return parse(spelling, 0, 0, address) ? hostText(address) : lyraStringFromBytes(nullptr, 0);
+}
+
+extern "C" LyraTask* lyraNetResolveAsync(const void* host, int64_t port) {
+    GcNativeRoots roots(host);
+    auto* data = ::new (lyraGcAllocTyped<ResolveOperation, offsetof(ResolveOperation, host), offsetof(ResolveOperation, task)>())
+        ResolveOperation{host, port};
+    GcNativeRoots keep(data);
+    return lyraTaskNative([](LyraNativeAsync* task, void* data) {
+        auto* operation = static_cast<ResolveOperation*>(data);
+        lyraRuntime::gcWrite(operation);
+        operation->task = task;
+        reactor().push({Reactor::CommandKind::Resolve, lyraGcRootCreate(data), nullptr});
+        return true;
+    }, [](void* data) {
+        reactor().push({Reactor::CommandKind::CancelResolve, lyraGcRootCreate(data), nullptr});
+    }, data);
+}
+
+extern "C" int64_t lyraNetResolveStatus(const Resolution* result) { return result->status; }
+extern "C" int64_t lyraNetResolveCount(const Resolution* result) { return result->count; }
+extern "C" const void* lyraNetResolveHost(const Resolution* result, int64_t index) { return hostText(result->addresses[index]); }
+extern "C" int64_t lyraNetResolveScope(const Resolution* result, int64_t index) { return result->addresses[index].scope(); }
+
+extern "C" LyraTask* lyraNetOpenAsync(int64_t kind, const void* host, int64_t port, int64_t scope, int64_t backlog, uint8_t scoped) {
+    return task(static_cast<Kind>(kind), nullptr, nullptr, host, port, scope, backlog, scoped);
+}
+extern "C" LyraTask* lyraNetControlAsync(int64_t kind, Endpoint* endpoint, uint8_t scoped) {
+    return task(static_cast<Kind>(kind), endpoint, nullptr, nullptr, 0, 0, 0, scoped);
+}
+extern "C" LyraTask* lyraNetAcceptScoped(Endpoint* endpoint, LyraTask* owner) {
+    return task(Kind::Accept, endpoint, nullptr, nullptr, 0, 0, 0, true, owner);
+}
+extern "C" LyraTask* lyraNetTransferAsync(int64_t kind, Endpoint* endpoint, const LyraByteSlice* bytes) {
+    return task(static_cast<Kind>(kind), endpoint, bytes, nullptr, 0, 0, 0);
+}
+extern "C" LyraTask* lyraNetSendAsync(Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope) {
+    return task(Kind::Send, endpoint, bytes, host, port, scope, 0);
+}
+
+extern "C" int64_t lyraNetStatus(const Result* result) { return result->status; }
+extern "C" int64_t lyraNetCount(const Result* result) { return result->count; }
+extern "C" uint8_t lyraNetEof(int64_t status) { return status == UV_EOF; }
+extern "C" uint8_t lyraNetTruncated(const Result* result) { return result->truncated; }
+extern "C" uint8_t lyraNetUncertain(const Result* result) { return result->uncertain; }
+extern "C" Endpoint* lyraNetEndpoint(const Result* result) { return result->endpoint; }
+extern "C" const void* lyraNetAddressHost(const Result* result) { return hostText(result->address); }
+extern "C" int64_t lyraNetAddressPort(const Result* result) { return result->address.port(); }
+extern "C" int64_t lyraNetAddressScope(const Result* result) { return result->address.scope(); }
+extern "C" const void* lyraNetEndpointHost(const Endpoint* endpoint, uint8_t peer) { return hostText(peer ? endpoint->peer : endpoint->local); }
+extern "C" int64_t lyraNetEndpointPort(const Endpoint* endpoint, uint8_t peer) { return (peer ? endpoint->peer : endpoint->local).port(); }
+extern "C" int64_t lyraNetEndpointScope(const Endpoint* endpoint, uint8_t peer) { return (peer ? endpoint->peer : endpoint->local).scope(); }
+extern "C" const void* lyraNetErrorText(int64_t status) {
+    std::string_view message{uv_strerror(static_cast<int>(status))};
+    return lyraStringFromBytes(message.data(), message.size());
+}

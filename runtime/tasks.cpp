@@ -1130,10 +1130,17 @@ LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void 
     return task;
 }
 
-bool lyraNativeTryComplete(LyraNativeAsync *operation, void *boxed, LyraTask *cleanup) {
+bool lyraNativeTryComplete(LyraNativeAsync *operation, void *boxed, LyraTask *cleanup, LyraTask *owner) {
     TaskLock lock;
     if (cancelled(operation->task)) return false;
-    if (cleanup) require(operation->task->owner && attachCleanup(operation->task->owner, cleanup), "invalid native cleanup task");
+    if (cleanup) {
+        auto* scope = operation->task->owner;
+        if (owner) {
+            while (scope && scope != owner && !scope->cleanupTask) scope = scope->owner;
+            if (scope != owner || cancelled(owner)) return false;
+        }
+        require(scope && attachCleanup(scope, cleanup), "invalid native cleanup task");
+    }
     readyNative(*operation, boxed);
     return true;
 }

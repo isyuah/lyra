@@ -73,6 +73,12 @@ void validateForeign(const CheckedFunction& fn, const CheckedModule& program, co
         {"$std/os", "lyraOsWaitSignal", {Type::Int}, Type::Int, true},
         {"$std/task", "lyraResourceScopeCurrent", {}, Type::ManagedHandle, false},
         {"$std/task", "lyraResourceScopeAdopt", {Type::ManagedHandle, Type::Task}, Type::Bool, false},
+        {"$std/net", "lyraNetResolveAsync", {Type::String, Type::Int}, Type::ManagedHandle, true},
+        {"$std/net", "lyraNetOpenAsync", {Type::Int, Type::String, Type::Int, Type::Int, Type::Int, Type::Bool}, Type::ManagedHandle, true},
+        {"$std/net", "lyraNetControlAsync", {Type::Int, Type::ManagedHandle, Type::Bool}, Type::ManagedHandle, true},
+        {"$std/net", "lyraNetAcceptScoped", {Type::ManagedHandle, Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/net", "lyraNetTransferAsync", {Type::Int, Type::ManagedHandle, Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/net", "lyraNetSendAsync", {Type::ManagedHandle, Type::ManagedHandle, Type::String, Type::Int, Type::Int}, Type::ManagedHandle, true},
     };
     if (auto binding = std::ranges::find(bindings, symbol.text, &SdkBinding::symbol); binding != bindings.end()) {
         bool result = binding->task ? fn.result.kind == Type::Task && program.taskResults[fn.result.id] == binding->result

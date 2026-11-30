@@ -6,6 +6,9 @@ pub class ResourceScope {
     val owner: ManagedHandle
     init(owner: ManagedHandle) { this.owner = owner }
 
+    /// Owner used by SDK acquisitions that register cleanup at native delivery.
+    pub fn nativeHandle(): ManagedHandle { owner }
+
     /// Record cleanup before publishing a resource. A blocking acquisition should
     /// adopt the result in the same `blocking` block that obtains it.
     pub fn adopt<T>(resource: T, release: (T) -> Task<Unit>): T {
