@@ -20,11 +20,13 @@
 
 ## 标准库演进
 
+基础接口先按长期使用场景完成设计，再按依赖顺序实施。下游以完整的公开契约为开发和验收依据。
+
 先定义字节流契约，再据此开放网络和调整 HTTP 核心。SQL 公共接口定下来后，SQLite 驱动可以作为普通包迁出。 [标准包交付](../docs/adr/0001-standard-library-distribution.md) · [HTTP 核心](../docs/adr/0002-http-core.md) · [字节流](../docs/adr/0003-shared-byte-streams.md) · [SQL 接口与驱动](../docs/adr/0004-sql-interfaces-and-drivers.md)
 
-网络先提供 TCP 和 DNS，并统一网络地址、URL 和传输接口。TLS 复用传输接口，UDP 保留数据报边界。日志接收、只读文件系统和可注入时钟是下一批公共接口的候选。
+网络统一地址、URL 和传输接口。TLS 复用传输接口，UDP 保留数据报边界。实现从 TCP 和 DNS 开始。日志接收、只读文件系统和可注入时钟是下一批公共接口的候选。
 
-其余标准库能力可以分批补齐，包括 Hex、Base64、SHA-256、可设种子的伪随机、系统安全随机、UUID v4 的生成与解析，以及正则匹配、查找和替换。
+其余标准库能力可以分批补齐，包括 Hex、Base64、SHA-256、可设种子的伪随机、系统安全随机、UUID v4 的生成与解析，以及正则匹配、查找和替换。 [正则匹配](../docs/adr/0005-linear-regex-matching.md)
 
 ## 第二轮取舍：GC 语言的日常写法
 
