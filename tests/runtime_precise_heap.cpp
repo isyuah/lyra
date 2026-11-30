@@ -1,0 +1,136 @@
+#include "precise_heap.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+using lyraRuntime::PreciseHeap;
+using enum PreciseHeap::Collection;
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "precise heap test: %s\n", message);
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+struct Node { uintptr_t number; Node* child; };
+constexpr size_t childOffset[]{offsetof(Node, child)};
+constexpr LyraGcLayout nodeLayout{sizeof(Node), 1, childOffset, "Node", LYRA_GC_LAYOUT_OBJECT, nullptr};
+
+void fullCollectionUsesOnlyDeclaredReferences() {
+    PreciseHeap heap;
+    auto* array = static_cast<Node*>(heap.allocate(nodeLayout, 3));
+    auto* live = static_cast<Node*>(heap.allocate(nodeLayout));
+    auto* dead = static_cast<Node*>(heap.allocate(nodeLayout));
+    live->number = 42;
+    array[2].child = live;
+    array[0].number = reinterpret_cast<uintptr_t>(dead);
+    dead->child = dead;
+    const void* roots[]{array};
+    auto collection = heap.collect(Full, roots);
+    check(collection.reclaimedBytes == sizeof(Node), "pointer-shaped integer retained an unreachable cycle");
+    check(array[2].child == live && live->number == 42, "array reference was lost or moved");
+    check(heap.collect(Full, {}).reclaimedBytes == 4 * sizeof(Node), "unreachable objects were not released");
+    check(heap.reservedBytes() == 0, "empty pages were not released");
+}
+
+void promotionAndInteriorWritesKeepYoungObjects() {
+    PreciseHeap heap;
+    auto* array = static_cast<Node*>(heap.allocate(nodeLayout, 3));
+    const void* roots[]{array};
+    check(heap.collect(Young, roots, true).promotedBytes == 0, "object promoted after only one survival");
+    auto* child = static_cast<Node*>(heap.allocate(nodeLayout));
+    child->number = 42;
+    array[2].child = child;
+    check(heap.collect(Young, roots, true).promotedBytes == 3 * sizeof(Node), "array promotion did not happen in place");
+    check(heap.collect(Young, roots, true).promotedBytes == sizeof(Node), "promoted parent lost its younger child");
+    check(array[2].child->number == 42, "promotion changed an address or payload");
+
+    auto* replacement = static_cast<Node*>(heap.allocate(nodeLayout));
+    replacement->number = 17;
+    heap.writeBarrier(&array[2].child);
+    array[2].child = replacement;
+    check(heap.collect(Young, roots, true).reclaimedBytes == 0, "minor collection swept tenured data or the replacement");
+    check(array[2].child->number == 17, "interior write lost the replacement");
+    check(heap.collect(Full, roots).reclaimedBytes == sizeof(Node), "full collection did not reclaim replaced old data");
+    check(heap.collect(Full, {}).reclaimedBytes == 4 * sizeof(Node), "dropping the array did not release the graph");
+}
+
+void largeObjectsStartTenured() {
+    PreciseHeap heap;
+    constexpr size_t count = 3072;
+    auto* array = static_cast<Node*>(heap.allocate(nodeLayout, count));
+    auto* child = static_cast<Node*>(heap.allocate(nodeLayout));
+    array[count - 1].child = child;
+    const void* roots[]{array};
+    check(heap.collect(Young, roots, true).reclaimedBytes == 0, "fresh tenured page lost an initialized reference");
+    array[count - 1].child = nullptr;
+    check(heap.collect(Young, {}, true).reclaimedBytes == sizeof(Node), "minor collection reclaimed a large object or kept a detached child");
+    check(heap.collect(Full, {}).reclaimedBytes == sizeof(Node) * count, "major collection did not reclaim a large object");
+}
+
+void asyncLayoutFollowsOnlyCurrentState() {
+    struct Frame { uint32_t pc; Node* initial; Node* resumed; };
+    constexpr static size_t initialOffsets[]{offsetof(Frame, initial)};
+    constexpr static size_t resumedOffsets[]{offsetof(Frame, resumed)};
+    constexpr static LyraGcLayout initial{sizeof(Frame), 1, initialOffsets, "initial", LYRA_GC_LAYOUT_OBJECT, nullptr};
+    constexpr static LyraGcLayout resumed{sizeof(Frame), 1, resumedOffsets, "resumed", LYRA_GC_LAYOUT_OBJECT, nullptr};
+    constexpr static LyraGcLayout cleanup{sizeof(Frame), 0, nullptr, "cleanup", LYRA_GC_LAYOUT_OBJECT, nullptr};
+    constexpr static const LyraGcLayout* states[]{&initial, &resumed};
+    constexpr static LyraGcFrameLayout frameLayout{2, states, &cleanup};
+    constexpr static LyraGcLayout layout{sizeof(Frame), 0, nullptr, "frame", LYRA_GC_LAYOUT_FRAME, &frameLayout};
+
+    PreciseHeap heap;
+    auto* frame = static_cast<Frame*>(heap.allocate(layout));
+    frame->initial = static_cast<Node*>(heap.allocate(nodeLayout));
+    const void* roots[]{frame};
+    heap.collect(Young, roots, true);
+    heap.collect(Young, roots, true);
+    frame->resumed = static_cast<Node*>(heap.allocate(nodeLayout));
+    frame->pc = 1;
+    heap.writeBarrier(&frame->pc);
+    check(heap.collect(Full, roots).reclaimedBytes == sizeof(Node), "dead async state retained its temporaries");
+    frame->pc = LYRA_GC_FRAME_CLEANUP;
+    check(heap.collect(Young, roots, true).reclaimedBytes == sizeof(Node), "cleanup scanned the normal continuation");
+}
+
+unsigned finalizerCalls;
+
+void finalizer(void* object, void*) {
+    const auto* node = static_cast<const Node*>(object);
+    check(node->child->number == 99, "finalizer lost a referenced object");
+    ++finalizerCalls;
+}
+
+void finalizerRunsOnceAndCanResurrect() {
+    PreciseHeap heap;
+    auto* owner = static_cast<Node*>(heap.allocate(nodeLayout));
+    owner->child = static_cast<Node*>(heap.allocate(nodeLayout));
+    owner->child->number = 99;
+    heap.finalizeUnordered(owner, finalizer);
+    const auto cycle = heap.collect(Full, {});
+    check(cycle.reclaimedBytes == 0 && cycle.finalizers.size() == 1, "finalizable graph was lost or queued twice");
+    check(finalizerCalls == 0, "finalizer ran during marking");
+    const auto pending = heap.collect(Full, {});
+    check(pending.reclaimedBytes == 0 && pending.finalizers.empty(), "pending finalizer was reclaimed or queued again");
+    const auto job = cycle.finalizers.front();
+    job.call(job.object, nullptr);
+    heap.finishFinalizer(job.object);
+    const void* roots[]{job.object};
+    check(heap.collect(Full, roots).reclaimedBytes == 0, "resurrected graph was reclaimed");
+    const auto released = heap.collect(Full, {});
+    check(released.reclaimedBytes == 2 * sizeof(Node) && released.finalizers.empty() && finalizerCalls == 1,
+        "finished finalizer was repeated or retained dead objects");
+}
+
+}
+
+int main() {
+    fullCollectionUsesOnlyDeclaredReferences();
+    promotionAndInteriorWritesKeepYoungObjects();
+    largeObjectsStartTenured();
+    asyncLayoutFollowsOnlyCurrentState();
+    finalizerRunsOnceAndCanResurrect();
+}
