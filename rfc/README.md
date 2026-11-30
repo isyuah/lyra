@@ -18,6 +18,14 @@
 | 编译器与运行时验收 | [compiler-acceptance.md](compiler-acceptance.md) | H 委托设计：先交付源码诊断与最小 AOT 正反例，再验证 GC、异步、FFI 与服务 |
 | 元编程与数据交换 | [metaprogramming-data.md](metaprogramming-data.md) | `[标记]`、`@装饰器`、`#宏` 分写；声明宏与表达式宏、只读输入、独立授权的外部工具和 JSON/TOML 显式派生 |
 
+## 标准库演进
+
+先定义字节流契约，再据此开放网络和调整 HTTP 核心。SQL 公共接口定下来后，SQLite 驱动可以作为普通包迁出。 [标准包交付](../docs/adr/0001-standard-library-distribution.md) · [HTTP 核心](../docs/adr/0002-http-core.md) · [字节流](../docs/adr/0003-shared-byte-streams.md) · [SQL 接口与驱动](../docs/adr/0004-sql-interfaces-and-drivers.md)
+
+网络先提供 TCP 和 DNS，并统一网络地址、URL 和传输接口。TLS 复用传输接口，UDP 保留数据报边界。日志接收、只读文件系统和可注入时钟是下一批公共接口的候选。
+
+其余标准库能力可以分批补齐，包括 Hex、Base64、SHA-256、可设种子的伪随机、系统安全随机、UUID v4 的生成与解析，以及正则匹配、查找和替换。
+
 ## 第二轮取舍：GC 语言的日常写法
 
 设计优先级是业务代码好写、错误好定位，再优化资源占用和执行速度。语言 RFC 定义程序员能观察到的行为；不要因为 FFI 要管理一个指针，就要求所有调用者学习所有权，也不要因为后端要正确追踪引用，就限制业务对象跨域。以下说明如何解读[原始答卷](../design/05-rfc-completion.md)：
