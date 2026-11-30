@@ -35,25 +35,25 @@ lyra new hello
 
 ```text
 hello/
-├── lyra.json5
+├── lyra.json
 ├── src/
 │   └── main.ly
 └── tests/
     └── answer.ly
 ```
 
-`lyra.json5` 是包清单：
+`lyra.json` 是 UTF-8 JSON 包清单。`lyra new hello` 默认使用包名 `local/hello`。
 
 ```json
 {
   "dependencies": {},
   "kind": "app",
-  "name": "hello",
+  "name": "local/hello",
   "version": "0.1.0"
 }
 ```
 
-`kind` 为 `app` 时项目需要入口 `fn main`；库项目写 `kind: "lib"`，可以没有 `main`，供其他包导入。`dependencies` 记录依赖的包名、版本和来源，`lyra lock` 会把解析结果写入 `lyra.lock`。
+`kind` 为 `app` 时项目需要入口 `fn main`；库项目写 `"kind": "lib"`，可以没有 `main`，供其他包导入。`dependencies` 记录依赖的包名、版本和来源，`lyra lock` 会把解析结果写入 `lyra.lock`。
 
 入口文件是 `src/main.ly`：
 

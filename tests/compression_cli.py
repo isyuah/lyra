@@ -161,7 +161,7 @@ class Compression(unittest.TestCase):
             root = Path(temporary)
             (root / 'src').mkdir()
             (root / 'src/main.ly').write_text(SOURCE, encoding='utf-8')
-            (root / 'lyra.json5').write_text('{name:"test/compression",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/compression","version":"0.1.0"}', encoding='utf-8')
             random_payload = random.Random(17).randbytes(180000)
             (root / '原始 🙂.bin').write_bytes(random_payload)
             (root / 'large.bin').write_bytes(random_payload[:8193])

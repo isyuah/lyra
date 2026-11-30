@@ -185,7 +185,7 @@ bool inside(const fs::path& directory, const fs::path& path) {
 fs::path packageRoot(fs::path file) {
     auto directory = file.parent_path();
     for (auto current = directory; !current.empty(); current = current.parent_path()) {
-        if (fs::is_regular_file(current / "lyra.json5")) return current;
+        if (fs::is_regular_file(current / manifestFile)) return current;
         if (current == current.root_path()) break;
     }
     for (auto current = directory; !current.empty(); current = current.parent_path()) {
@@ -203,7 +203,7 @@ struct AnalysisView {
 
 AnalysisView analysisView(const fs::path& path) {
     auto root = packageRoot(path);
-    auto test = isTestEntry(root, path) && fs::is_regular_file(root / "lyra.json5") ? std::optional(path) : std::nullopt;
+    auto test = isTestEntry(root, path) && fs::is_regular_file(root / manifestFile) ? std::optional(path) : std::nullopt;
     return {std::move(root), std::move(test)};
 }
 
@@ -369,6 +369,7 @@ struct DiskInputs {
     AnalysisInputs inputs;
     std::optional<PackageGraph> graph;
     std::vector<fs::path> extraOverlayPaths;
+    std::optional<PackageError> packageError;
 };
 
 struct WorkspaceInputs {
@@ -796,7 +797,7 @@ std::set<fs::path> workspaceFiles(const std::set<fs::path>& folders, const Docum
     for (const auto& folder : folders) {
         checkAnalysisCancellation();
         if (excluded(folder)) continue;
-        if (fs::is_regular_file(folder / "lyra.json5")) { addPackage(folder); continue; }
+        if (fs::is_regular_file(folder / manifestFile)) { addPackage(folder); continue; }
         auto options = fs::directory_options::skip_permission_denied;
         if (fs::is_directory(folder / "src")) roots.insert(folder);
         if (!fs::is_directory(folder)) continue;
@@ -805,14 +806,14 @@ std::set<fs::path> workspaceFiles(const std::set<fs::path>& folders, const Docum
             if (!entry->is_directory()) continue;
             const auto& path = entry->path();
             if (entry->is_symlink() || ignoredDirectory(path) || excluded(path)) { entry.disable_recursion_pending(); continue; }
-            if (fs::is_regular_file(path / "lyra.json5")) { addPackage(path); entry.disable_recursion_pending(); }
+            if (fs::is_regular_file(path / manifestFile)) { addPackage(path); entry.disable_recursion_pending(); }
         }
     }
     for (const auto& [key, document] : documents) {
         auto path = fromUtf8(key);
         if (excluded(path)) continue;
         if (path.extension() == ".ly") { files.insert(path); addPackage(packageRoot(path)); }
-        else if (path.filename() == "lyra.json5") addPackage(path.parent_path());
+        else if (path.filename() == manifestFile) addPackage(path.parent_path());
     }
     for (const auto& root : roots) {
         checkAnalysisCancellation();
@@ -881,7 +882,7 @@ public:
         std::set<fs::path> opened;
         for (const auto& [key, document] : documents) opened.insert(fromUtf8(key));
         bool discover = generation != epoch || opened != openFiles || reconcile || std::ranges::any_of(changes, [&](const auto& path) {
-            return path.filename() == "lyra.json5" && (roots.contains(path.parent_path()) ||
+            return path.filename() == manifestFile && (roots.contains(path.parent_path()) ||
                 std::ranges::any_of(folders, [&](const auto& folder) { return inside(folder, path); }));
         });
         if (discover) {
@@ -1593,7 +1594,8 @@ private:
         std::erase_if(catalogPackages, [&](const auto& entry) {
             if (!anyChanged([&](const auto& path) {
                 return inside(standard, path) || below(entry.second.trees, path) ||
-                    ((path.filename() == "lyra.lock" || path.filename() == "lyra.json5") &&
+                    std::ranges::find(entry.second.graph.registryInputs, path) != entry.second.graph.registryInputs.end() ||
+                    ((path.filename() == "lyra.lock" || path.filename() == manifestFile) &&
                         (path.parent_path() == entry.first || inside(path.parent_path(), entry.first) ||
                          std::ranges::any_of(entry.second.graph.packages, [&](const auto& package) { return path.parent_path() == package.root; })));
             })) return false;
@@ -1604,7 +1606,7 @@ private:
         std::erase_if(diskInputs, [&](const auto& entry) {
             const auto& inputs = entry.second->inputs;
             return anyChanged([&](const auto& path) {
-                return inputs.files.contains(path) || ((path.filename() == "lyra.json5" || path.filename() == "lyra.lock") && inside(path.parent_path(), entry.first.root)) ||
+                return inputs.files.contains(path) || ((path.filename() == manifestFile || path.filename() == "lyra.lock") && inside(path.parent_path(), entry.first.root)) ||
                     std::ranges::any_of(inputs.sourceTrees, [&](const auto& tree) { return inside(tree.first, path) || inside(tree.second, path); });
             });
         });
@@ -1653,21 +1655,28 @@ private:
         auto& inputs = result.inputs;
         auto& graph = result.graph;
         auto& extraOverlayPaths = result.extraOverlayPaths;
-        trackFile(inputs, root / "lyra.json5");
+        trackFile(inputs, root / manifestFile);
         trackFile(inputs, root / "lyra.lock");
         recordTree(inputs, root / "src", true);
         if (view.test) {
             trackFile(inputs, *view.test);
             extraOverlayPaths.push_back(*view.test);
         }
-        if (fs::is_regular_file(root / "lyra.json5")) {
+        if (fs::is_regular_file(root / manifestFile)) {
             PackageOptions options;
             options.readOnly = true;
-            graph = resolvePackages(root, options);
+            try { graph = resolvePackages(root, options); }
+            catch (const PackageError& error) {
+                if (error.registryInputs.empty()) throw;
+                for (const auto& resource : error.registryInputs) trackFile(inputs, resource);
+                result.packageError = error;
+                return result;
+            }
             if (graph->workspace != root) {
-                trackFile(inputs, graph->workspace / "lyra.json5");
+                trackFile(inputs, graph->workspace / manifestFile);
                 trackFile(inputs, graph->workspace / "lyra.lock");
             }
+            for (const auto& resource : graph->registryInputs) trackFile(inputs, resource);
             inputs.entry = graph->entry;
             if (graph->entry.empty()) throw Diagnostic{"LYK0001", "workspace 根没有可分析的 Lyra 包"};
             std::map<std::string, const ResolvedPackage*> packages;
@@ -1682,7 +1691,7 @@ private:
                 if (!reachable.insert(pending[index]).second) continue;
                 const auto& package = *packages.at(pending[index]);
                 if (package.root != root) {
-                    trackFile(inputs, package.root / "lyra.json5");
+                    trackFile(inputs, package.root / manifestFile);
                     recordTree(inputs, package.root / "src", true);
                 }
                 recordMacroSources(inputs, package.root, extraOverlayPaths);
@@ -1715,6 +1724,7 @@ private:
 
     const Workspace& analyze(const AnalysisView& view, const Documents& documents) {
         auto [base, overlays] = collectInputs(view, documents);
+        if (base->packageError) throw *base->packageError;
         auto inputs = std::shared_ptr<const AnalysisInputs>(base, &base->inputs);
         auto label = pathText(view.test.value_or(view.root));
         EditorBodyBaseline previousBodies;
@@ -1903,18 +1913,18 @@ private:
         if (!relativeWatchers) return;
         std::set<WatchPattern> desired;
         for (const auto& [view, owner] : roots) {
-            if (auto found = snapshots.find(view); found != snapshots.end()) {
-                const auto& watchers = found->second.inputs->watchers;
+            if (auto found = diskInputs.find(view); found != diskInputs.end()) {
+                const auto& watchers = found->second->inputs.watchers;
                 desired.insert(watchers.begin(), watchers.end());
             } else {
                 desired.insert({view.root, "src/**/*.ly"});
-                for (const auto* name : {"lyra.json5", "lyra.lock"}) desired.insert({view.root, name});
+                for (const auto* name : {manifestFile, "lyra.lock"}) desired.insert({view.root, name});
                 if (view.test) desired.insert(watchFile(*view.test));
             }
         }
         for (const auto& folder : jobFolders) {
             desired.insert({folder, "**/*.ly"});
-            desired.insert({folder, "**/lyra.json5"});
+            desired.insert({folder, std::string("**/") + manifestFile});
         }
         const std::string method = "workspace/didChangeWatchedFiles";
         json::Array registrations, removals;
@@ -2144,7 +2154,7 @@ private:
         auto opened = documents.find(key);
         if (opened == documents.end()) return unavailable(method);
         const auto& document = opened->second;
-        if (path.filename() == "lyra.json5") {
+        if (path.filename() == manifestFile) {
             if (method != "textDocument/completion") return unavailable(method);
             auto source = sourceText(document.path, document.text(), {});
             auto offset = requestOffset(source, params.getObject("position"));
@@ -2374,7 +2384,7 @@ private:
             if (std::ranges::find(diagnostics, item) == diagnostics.end()) diagnostics.push_back(std::move(item));
         };
         decltype(generated) expanded;
-        for (const auto& [key, document] : documents) if (document.path.filename() == "lyra.json5") {
+        for (const auto& [key, document] : documents) if (document.path.filename() == manifestFile) {
             try {
                 auto source = sourceText(document.path, document.text(), {});
                 if (auto error = validateManifest(source)) append(*error, document);

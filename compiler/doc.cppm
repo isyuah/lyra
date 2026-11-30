@@ -500,7 +500,7 @@ int documentReference(std::span<const std::string_view> args, std::string_view v
         auto graph = resolvePackages(root, options);
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
         protectOutput(output, graph.workspace / "lyra.lock");
-        for (const auto& pkg : graph.packages) protectOutput(output, pkg.root / "lyra.json5");
+        for (const auto& pkg : graph.packages) protectOutput(output, pkg.root / manifestFile);
         for (const auto& warning : graph.warnings) diagnostics.warnings.push_back({"LYK0007", warning});
         auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
         for (const auto& id : entries) {

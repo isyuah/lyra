@@ -1455,7 +1455,7 @@ Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* d
         appendCachedSyntax(program.syntax, parsed.syntax, file);
     }
     for (const auto& use : program.syntax.imports) {
-        auto error = at(program.sources[use.file], use.path.front().span, "LYN0003", "使用 import 需要包清单 lyra.json5");
+        auto error = at(program.sources[use.file], use.path.front().span, "LYN0003", "使用 import 需要包清单 lyra.json");
         if (!diagnostics) throw error;
         diagnostics->add(std::move(error));
         program.incompleteDeclaration = true;

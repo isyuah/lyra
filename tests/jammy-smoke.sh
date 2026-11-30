@@ -139,7 +139,7 @@ case "$mode" in
         sdk=${3:?expected a relocated SDK directory}
         lyra() { env -i LC_ALL=C.UTF-8 PATH= "LYRA_CACHE=$apps/private cache" "$sdk/bin/lyra" "$@"; }
         hello="$apps/中文 项目"
-        lyra new "$hello" --name hello
+        lyra new "$hello" --name local/hello
         lyra lock "$hello" --offline
         lyra test "$hello" --locked --offline
         test "$(lyra run "$hello" --release --locked --offline)" = 42

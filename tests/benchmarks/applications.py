@@ -343,7 +343,7 @@ def main():
                 http = package / ('http' + suffix)
                 if language == 'lyra':
                     (package / 'src').mkdir()
-                    (package / 'lyra.json5').write_text('{name:"bench/app",version:"0.1.0"}', encoding='utf-8')
+                    (package / 'lyra.json').write_text('{"name":"bench/app","version":"0.1.0"}', encoding='utf-8')
                     source = package / 'src/main.ly'
                     declarations = ''.join(f'fn value{index}(input: Int): Int {{ input + {index} }}\n' for index in range(options.functions))
                     code = declarations + 'fn main(): Unit { print(value0(42)) }\n'

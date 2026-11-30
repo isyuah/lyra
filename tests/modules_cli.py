@@ -21,10 +21,10 @@ class Modules(unittest.TestCase):
         self.env = {**os.environ, 'LYRA_CACHE': str(self.root / 'cache')}
         (self.app / 'src').mkdir(parents=True)
         (self.lib / 'src/net').mkdir(parents=True)
-        (self.lib / 'lyra.json5').write_text(json.dumps(dict(name='lib', version='0.1.0', kind='lib')))
-        manifest = dict(name='app', version='0.1.0', dependencies={
-            'cfg': dict(name='lib', version='^0.1.0', path='../lib')})
-        (self.app / 'lyra.json5').write_text(json.dumps(manifest))
+        (self.lib / 'lyra.json').write_text(json.dumps(dict(name='test/lib', version='0.1.0', kind='lib')))
+        manifest = dict(name='test/app', version='0.1.0', dependencies={
+            'cfg': dict(name='test/lib', version='^0.1.0', path='../lib')})
+        (self.app / 'lyra.json').write_text(json.dumps(manifest))
         (self.lib / 'src/net/defaults.ly').write_text('fn hidden(): Int { 20 }\npub fn port(): Int { hidden() + 1 }\n')
         (self.lib / 'src/lib.ly').write_text('pub import self.net.{port as defaultPort}\n')
         self.source = self.app / 'src/main.ly'
@@ -44,7 +44,7 @@ class Modules(unittest.TestCase):
         self.assertIn('LYC0003', self.command('test', self.lib, ok=False).stderr)
         (self.lib / 'tests').mkdir()
         (self.lib / 'tests/port.ly').write_text('import self.{defaultPort}\nfn main(): Unit { print(defaultPort()) }')
-        self.assertIn('21\nok lib/port.ly', self.command('test', self.lib).stdout)
+        self.assertIn('21\nok test/lib/port.ly', self.command('test', self.lib).stdout)
 
     def test_list_filter_and_report_test_results(self):
         cases = self.app / 'tests'
@@ -52,7 +52,7 @@ class Modules(unittest.TestCase):
         (cases / 'bad.ly').write_text('fn main(): Unit { print(missing) }')
         (cases / 'runtime.ly').write_text('fn main(): Int { print("ran"); 7 }')
         (cases / 'working.ly').write_text('fn main(): Unit { print(42) }')
-        (self.root / 'lyra.json5').write_text('{workspace:{members:["app","lib"]}}')
+        (self.root / 'lyra.json').write_text('{"workspace":{"members":["app","lib"]}}')
         listed = json.loads(self.command('test', self.root, '--list', '--format=json').stdout)['tests']
         self.assertEqual([entry['id'] for entry in listed], ['app/tests/bad.ly', 'app/tests/runtime.ly', 'app/tests/working.ly'])
         self.assertTrue(all(entry['status'] == 'listed' for entry in listed))
@@ -171,7 +171,7 @@ fn main(): Unit {
                 self.assertNotIn('choose(String)', diagnostic['message'])
 
     def test_workspace_tests_use_member_not_sibling_entry(self):
-        (self.root / 'lyra.json5').write_text('{workspace: {members: ["app", "lib"]}}')
+        (self.root / 'lyra.json').write_text('{"workspace": {"members": ["app", "lib"]}}')
         self.command('check', self.root)
         self.assertEqual(self.command('run', self.app, '--locked').stdout, '42\n')
         self.command('run', self.root, ok=False)

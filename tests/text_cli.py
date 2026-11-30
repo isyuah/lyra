@@ -84,7 +84,7 @@ async fn main(): Unit {
 ''', '1\n2\na1 nested=[Lyra] } 2\n${name} 1.25 false\né\n🙂\n128\n255\n')
 
     def test_expression_macro_preserves_interpolation_and_raw_literals(self):
-        (self.package / 'lyra.json5').write_text("{name:'text', version:'1.0.0'}")
+        (self.package / 'lyra.json').write_text('{"name":"test/text", "version":"1.0.0"}')
         macros = self.package / 'src/.expressions'
         macros.mkdir()
         (macros / 'wrap.ly').write_text('''

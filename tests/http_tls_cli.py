@@ -59,7 +59,7 @@ class HttpTls(unittest.TestCase):
             payload.write_bytes(expected_payload)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"test/http-tls",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/http-tls","version":"0.1.0"}', encoding='utf-8')
             source.write_text('''
 import std.http.{Request}
 import std.http.{Response, ResponseWriter}

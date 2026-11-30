@@ -31,7 +31,7 @@ class IO(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.package = Path(temporary.name)
         (self.package / "src").mkdir()
-        (self.package / "lyra.json5").write_text("{name:'test/io',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/io","version":"1.0.0"}')
         self.source = self.package / "src/main.ly"
 
     def example(self, source, invoke):

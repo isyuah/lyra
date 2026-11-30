@@ -94,7 +94,7 @@ fn main(): Unit { print(broken()) }
         self.assertEqual([error['code'] for error in json.loads(result.stderr)], ['LYP0001', 'LYT0001'])
 
     def test_check_recovers_qualified_type_errors_in_function_bodies(self):
-        (self.package / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+        (self.package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
         self.main.write_text('''import std.time
 fn broken(): Unit { val value: time.Bad = "" }
 fn independent(): Int { false }
@@ -494,7 +494,7 @@ fn main(): Unit {
 
     @unittest.skipUnless(WINDOWS, 'Windows keeps a loaded executable mapped')
     def test_failed_rebuild_preserves_the_running_executable(self):
-        (self.package / 'lyra.json5').write_text('{name:"reload",version:"1.0.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/reload","version":"1.0.0"}')
         self.main.write_text('import std.io.{readLine}\nfn main(): Unit { print(1); val _ = readLine(); print(2) }')
         output = executable(self.package / 'running')
         built = self.cli('build', '-o', output)

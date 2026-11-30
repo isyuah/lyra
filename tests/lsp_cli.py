@@ -44,7 +44,7 @@ def run_server(documents, messages, folders=()):
         {'jsonrpc': '2.0', 'method': 'initialized', 'params': {}},
     ]
     for path, text in documents:
-        language = 'lyra-manifest' if path.name == 'lyra.json5' else 'lyra'
+        language = 'lyra-manifest' if path.name == 'lyra.json' else 'lyra'
         transcript.append({'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri(path), 'languageId': language, 'version': 1, 'text': text}}})
     transcript.extend(messages)
     open_versions = {}
@@ -123,6 +123,57 @@ def interactive_server(root):
 
 
 class LanguageServer(unittest.TestCase):
+    def test_locked_fetch_invalidates_missing_registry_dependency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library, app, registry = (root / name for name in ('library', 'app', 'registry'))
+            environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache')}
+
+            def cli(*args):
+                result = subprocess.run([COMPILER, *args], env=environment, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8'))
+
+            cli('new', library, '--lib', '--name', 'test/notes')
+            cli('pack', library, '--registry', registry)
+            cli('new', app)
+            manifest = app / 'lyra.json'
+            document = json.loads(manifest.read_bytes())
+            document['dependencies'] = {'notes': {'name': 'test/notes', 'version': '0.1.0', 'registry': str(registry)}}
+            manifest.write_text(json.dumps(document), encoding='utf-8')
+            source = app / 'src/main.ly'
+            text = 'import notes.{answer}\nfn main(): Unit { print(answer()) }\n'
+            source.write_text(text, encoding='utf-8')
+            cli('lock', app, '--offline')
+            previous_lock = (app / 'lyra.lock').read_bytes()
+
+            with interactive_server(root) as (send, receive):
+                send({'id': 1, 'method': 'initialize', 'params': {'rootUri': uri(app), 'capabilities': {'workspace': {
+                    'didChangeWatchedFiles': {'dynamicRegistration': True, 'relativePatternSupport': True}}}}})
+                self.assertEqual(receive()['id'], 1)
+                send({'method': 'initialized', 'params': {}})
+                send({'method': 'textDocument/didOpen', 'params': {'textDocument': {
+                    'uri': uri(source), 'languageId': 'lyra', 'version': 1, 'text': text}}})
+
+                watches = []
+
+                def diagnostics():
+                    while True:
+                        event = receive()
+                        if event.get('method') == 'client/registerCapability':
+                            for registered in event['params']['registrations']:
+                                watches.extend(watch['globPattern'] for watch in registered['registerOptions']['watchers'])
+                            send({'id': event['id'], 'result': None})
+                        if event.get('method') == 'textDocument/publishDiagnostics' and event['params']['uri'] == uri(source):
+                            return event['params']['diagnostics']
+
+                self.assertIn('lyra fetch', diagnostics()[0]['message'])
+                self.assertTrue(any('expanded/' in watch['pattern'] for watch in watches))
+                cli('fetch', app, '--locked', '--offline')
+                self.assertEqual((app / 'lyra.lock').read_bytes(), previous_lock)
+                cached, = (root / 'cache/registry-v1/expanded').iterdir()
+                send({'method': 'workspace/didChangeWatchedFiles', 'params': {'changes': [{'uri': uri(cached), 'type': 1}]}})
+                self.assertEqual(diagnostics(), [])
+
     def test_tests_have_separate_analysis_contexts_and_see_unsaved_sources(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -132,7 +183,7 @@ class LanguageServer(unittest.TestCase):
             api_text = 'pub fn answer(): Int { 42 }\nfn main(): Unit {}\n'
             healthy_text = 'import self.{answer}\nfn main(): Unit { val outcome = answer(); print(outcome) }\n'
             broken_text = 'import self.{answer}\nfn main(): Unit { print(missingName) }\n'
-            for path, text in [(root / 'lyra.json5', '{name:"kit",version:"0.1.0"}'), (api, api_text),
+            for path, text in [(root / 'lyra.json', '{"name":"test/kit","version":"0.1.0"}'), (api, api_text),
                                (healthy, healthy_text), (broken, 'fn main(): Unit {}\n')]:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding='utf-8')
@@ -158,7 +209,7 @@ class LanguageServer(unittest.TestCase):
             text = '@trace\nfn decorated(): Unit { val broken = ; print(1) }\nfn main(): Unit { print(unbound) }\n'
             source.parent.mkdir()
             source.write_text(text, encoding='utf-8')
-            (root / 'lyra.json5').write_text('{name:"kit",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/kit","version":"0.1.0"}', encoding='utf-8')
             output = run_server([(source, text)], [])
             errors = next(item['params']['diagnostics'] for item in output if item.get('method') == 'textDocument/publishDiagnostics')
             self.assertTrue(any(item['range']['start']['line'] == 1 for item in errors), errors)
@@ -183,11 +234,11 @@ class LanguageServer(unittest.TestCase):
                     '    print(view.getId())\n'
                     '    print(result.id)\n}\n')
             for path, content in [
-                (root / 'lyra.json5', "{workspace:{members:['app','model','tools']}}"),
-                (root / 'app/lyra.json5', "{name:'app',version:'0.1.0',dependencies:{model:{name:'model',version:'0.1.0',path:'../model'}}}"),
-                (root / 'model/lyra.json5', "{name:'model',version:'0.1.0',kind:'lib'}"),
-                (root / 'tools/lyra.json5', "{name:'tools',version:'0.1.0',kind:'lib'}"),
-                (root / 'cache/hidden/lyra.json5', "{name:'cached',version:'0.1.0',kind:'lib'}"),
+                (root / 'lyra.json', '{"workspace":{"members":["app","model","tools"]}}'),
+                (root / 'app/lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"model":{"name":"test/model","version":"0.1.0","path":"../model"}}}'),
+                (root / 'model/lyra.json', '{"name":"test/model","version":"0.1.0","kind":"lib"}'),
+                (root / 'tools/lyra.json', '{"name":"test/tools","version":"0.1.0","kind":"lib"}'),
+                (root / 'cache/hidden/lyra.json', '{"name":"test/cached","version":"0.1.0","kind":"lib"}'),
                 (root / 'cache/hidden/src/hidden.ly', 'pub fn findWidget(): Unit {}'),
                 (unopened, 'pub fn findWidget(): Unit {}'),
                 (library, model), (source, text),
@@ -256,28 +307,28 @@ class LanguageServer(unittest.TestCase):
     def test_unsaved_manifest_completion_and_diagnostics_leave_disk_resolution_unchanged(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            manifest = root / 'app/lyra.json5'
-            workspace = root / 'lyra.json5'
+            manifest = root / 'app/lyra.json'
+            workspace = root / 'lyra.json'
             source = manifest.parent / 'src/main.ly'
             library = root / 'model/src/api.ly'
             text = 'import model.{available}\nfn main(): Unit { available() }\n'
-            saved = "{name:'app',version:'0.1.0',dependencies:{model:{name:'model',version:'0.1.0',path:'../model'}}}"
-            packages = "{workspace:{members:['app','model']}}"
+            saved = '{"name":"test/app","version":"0.1.0","dependencies":{"model":{"name":"test/model","version":"0.1.0","path":"../model"}}}'
+            packages = '{"workspace":{"members":["app","model"]}}'
             for path, content in [(manifest, saved), (workspace, packages), (source, text), (library, 'pub fn available(): Unit {}'),
-                                  (root / 'model/lyra.json5', "{name:'model',version:'0.1.0',kind:'lib'}")]:
+                                  (root / 'model/lyra.json', '{"name":"test/model","version":"0.1.0","kind":"lib"}')]:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding='utf-8')
-            edited = "{name:'app', version:'0.1.0', /* 中文🙂 */ kind: 'l', }"
-            nested = "{name:'app', version:'0.1.0', dependencies:{model:{name:'model', version:'^0.1.0', pat}}}"
-            editing_workspace = "{workspace:{ mem: ['app'] }}"
-            missing_member = "{workspace:{members:['app','absent']}}"
+            edited = '{"name":"test/app", "version":"0.1.0", "label":"中文🙂", "kind": "l" }'
+            nested = '{"name":"test/app", "version":"0.1.0", "dependencies":{"model":{"name":"test/model", "version":"^0.1.0", pat}}}'
+            editing_workspace = '{"workspace":{ "mem": ["app"] }}'
+            missing_member = '{"workspace":{"members":["app","absent"]}}'
 
             def change(path, version, content):
                 return {'method': 'textDocument/didChange', 'params': {'textDocument': {'uri': uri(path), 'version': version},
                                                                       'contentChanges': [{'text': content}]}}
 
             output = run_server([(source, text), (manifest, edited), (workspace, editing_workspace)], [
-                document_request(2, manifest, 'completion', position=position_at(edited, edited.index("'l'") + 2)),
+                document_request(2, manifest, 'completion', position=position_at(edited, edited.index('"l"') + 2)),
                 document_request(3, workspace, 'completion', position=position_at(editing_workspace, editing_workspace.index('mem') + 3)),
                 change(manifest, 2, nested),
                 document_request(4, manifest, 'completion', position=position_at(nested, nested.index('pat') + 3)),
@@ -286,18 +337,18 @@ class LanguageServer(unittest.TestCase):
             ])
             replies = {item['id']: item['result'] for item in output if 'id' in item}
             lib, = replies[2]['items']
-            value = edited.index("'l'")
+            value = edited.index('"l"')
             value_range = {'start': position_at(edited, value), 'end': position_at(edited, value + 3)}
-            self.assertEqual(lib['textEdit'], {'range': value_range, 'newText': "'lib'"})
-            self.assertEqual([(item['label'], item['textEdit']['newText']) for item in replies[3]['items']], [('members', 'members')])
-            self.assertEqual([(item['label'], item['kind']) for item in replies[4]['items']], [('path', 10)])
+            self.assertEqual(lib['textEdit'], {'range': value_range, 'newText': '"lib"'})
+            self.assertEqual([(item['label'], item['textEdit']['newText']) for item in replies[3]['items']], [('members', '"members"')])
+            self.assertEqual([(item['label'], item['textEdit']['newText']) for item in replies[4]['items']], [('path', '"path": ""')])
             diagnostics = {(item['params']['uri'], item['params'].get('version')): item['params']['diagnostics'] for item in output
                            if item.get('method') == 'textDocument/publishDiagnostics'}
             self.assertEqual(diagnostics[uri(source), 1], [])
             self.assertEqual(diagnostics[uri(manifest), 1][0]['range'], value_range)
             self.assertEqual(diagnostics[uri(manifest), 1][0]['code'], 'LYK0001')
             self.assertEqual(diagnostics[uri(manifest), 3], [])
-            self.assertEqual(diagnostics[uri(workspace), 2][0]['range']['start'], position_at(missing_member, missing_member.index("'absent'")))
+            self.assertEqual(diagnostics[uri(workspace), 2][0]['range']['start'], position_at(missing_member, missing_member.index('"absent"')))
             self.assertEqual(manifest.read_text(encoding='utf-8'), saved)
             self.assertEqual(workspace.read_text(encoding='utf-8'), packages)
 
@@ -348,7 +399,7 @@ class LanguageServer(unittest.TestCase):
             root = Path(temporary)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             text = ('vHere\n#\n@\nfn sample(request: String): Unit {\n'
                     '    val text: StrHere = "#doc"\n    prHere\n    imHere\n    #\n}\n')
             source.write_text('', encoding='utf-8')
@@ -375,7 +426,7 @@ class LanguageServer(unittest.TestCase):
             source = root / 'src/main.ly'
             macro = root / 'src/.macros/emit.ly'
             macro.parent.mkdir(parents=True)
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             text = '#emit\nfn main(): Unit { routeName(); `val`(); unfinished }\n'
             source.write_text(text, encoding='utf-8')
             declarations = 'fn `routeName`(): Unit {}\nfn `val`(): Unit {}\n'
@@ -397,9 +448,9 @@ class LanguageServer(unittest.TestCase):
             export = app / 'src/api/exports.ly'
             declaration = root / 'kit/src/sub/implementation.ly'
             for path, text in [
-                (app / 'lyra.json5', '{name:"client",version:"0.1.0",dependencies:{kit:{name:"kit",version:"0.1.0",path:"../kit"},'
-                                    'pending:{name:"missing",version:"0.1.0",registry:"https://invalid.invalid"}}}'),
-                (root / 'kit/lyra.json5', '{name:"kit",version:"0.1.0",kind:"lib"}'),
+                (app / 'lyra.json', '{"name":"test/client","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"0.1.0","path":"../kit"},'
+                                    '"pending":{"name":"test/missing","version":"0.1.0","registry":"https://invalid.invalid"}}}'),
+                (root / 'kit/lyra.json', '{"name":"test/kit","version":"0.1.0","kind":"lib"}'),
                 (declaration, '/// Builds a heading.\npub fn renderTitle(): String { "hello" }\nfn hiddenTitle(): String { "private" }\n'),
                 (export, 'pub import kit.sub.{renderTitle as title}\n'),
                 (sibling, 'import std.http.{Router as WebRouter}\n'),
@@ -447,8 +498,8 @@ class LanguageServer(unittest.TestCase):
             api = root / 'kit/src/net/api.ly'
             api.parent.mkdir(parents=True)
             source.parent.mkdir(parents=True)
-            (app / 'lyra.json5').write_text('{name:"app",version:"0.1.0",dependencies:{kit:{name:"kit",version:"0.1.0",path:"../kit"}}}', encoding='utf-8')
-            (root / 'kit/lyra.json5').write_text('{name:"kit",version:"0.1.0",kind:"lib"}', encoding='utf-8')
+            (app / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"0.1.0","path":"../kit"}}}', encoding='utf-8')
+            (root / 'kit/lyra.json').write_text('{"name":"test/kit","version":"0.1.0","kind":"lib"}', encoding='utf-8')
             library = ('pub struct Box(pub val value: Int)\n'
                        'pub fn render(count: Int): String { count.toString() }\n'
                        'pub fn render(text: String): String { text }\n')
@@ -493,8 +544,8 @@ class LanguageServer(unittest.TestCase):
             app = root / 'app'
             source = app / 'src/main.ly'
             for path, text in [
-                (app / 'lyra.json5', '{name:"app",version:"0.1.0",dependencies:{kit:{name:"kit",version:"0.1.0",path:"../kit"}}}'),
-                (root / 'kit/lyra.json5', '{name:"kit",version:"0.1.0",kind:"lib"}'),
+                (app / 'lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"0.1.0","path":"../kit"}}}'),
+                (root / 'kit/lyra.json', '{"name":"test/kit","version":"0.1.0","kind":"lib"}'),
                 (root / 'kit/src/net/api.ly', 'pub fn renderTitle(): String { "kit" }\n'),
                 (app / 'src/net/api.ly', 'pub fn renderTitle(): String { "self" }\n'),
                 (source, ''),
@@ -548,7 +599,7 @@ class LanguageServer(unittest.TestCase):
             source = app / 'src/main.ly'
             api = app / 'src/api/box.ly'
             api.parent.mkdir(parents=True)
-            (app / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (app / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             api.write_text('pub class Box<T>(pub val value: T, val secret: Int = 0) {\n'
                            '    pub static fn one(value: T): Box<T> { Box(value) }\n'
                            '    pub fn get(): T { value }\n    fn internal(): T { value }\n}\n'
@@ -622,7 +673,7 @@ class LanguageServer(unittest.TestCase):
             root = Path(temporary)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             text = 'fn main(): Unit { print(f4000()) }\n' + ''.join(f'fn f{number}(): Int {{ {number} }}\n' for number in range(4001))
             source.write_text(text, encoding='utf-8')
             with interactive_server(root) as (send, receive):
@@ -659,7 +710,7 @@ class LanguageServer(unittest.TestCase):
             removed = root / 'src/b.ly'
             added = root / 'src/c.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             text = 'fn main(): Unit { print(1) }\n'
             source.write_text(text, encoding='utf-8')
             broken.write_bytes(b'fn broken(): Unit { "\xff" }\n')
@@ -701,7 +752,7 @@ class LanguageServer(unittest.TestCase):
             root = Path(temporary)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             original = 'struct Box(val key: Int, val name: String)\nfn main(): Unit { val item = Box(7, "box"); item. }\n'
             edited = original.replace('Box(7, "box")', 'Box(83, "🙂")').replace('item. ', 'item.n ')
             source.write_text(original, encoding='utf-8')
@@ -732,8 +783,8 @@ class LanguageServer(unittest.TestCase):
                     '@traced\nfn example(): Int { #guard() }\n')
             implementation = '/// Expands to the checked value.\npub fn value(target: String, argument: String): Syntax { quote { 1 } }\n'
             for path, body in [
-                (root / 'client/lyra.json5', '{name:"client",version:"0.1.0",dependencies:{kit:{name:"kit",version:"0.1.0",path:"../kit"}}}'),
-                (root / 'kit/lyra.json5', '{name:"kit",version:"0.1.0",kind:"lib"}'),
+                (root / 'client/lyra.json', '{"name":"test/client","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"0.1.0","path":"../kit"}}}'),
+                (root / 'kit/lyra.json', '{"name":"test/kit","version":"0.1.0","kind":"lib"}'),
                 (root / 'kit/src/exports.ly', 'pub import macro self.hooks.value as checked\npub import decorator self.hooks.audit as report\n'),
                 (macro, implementation),
                 (decorator, 'pub fn audit(target: String, argument: String): Syntax { syntaxAround(syntaxCode(""), syntaxCode(""), syntaxCode("")) }'),
@@ -763,7 +814,7 @@ class LanguageServer(unittest.TestCase):
             root = Path(temporary)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             (source.parent / 'sibling.ly').write_text('fn rowOutsideFile(): Int { 1 }\n', encoding='utf-8')
             text = ('import std.http.{Router as WebRouter}\n'
                     'fn unrelated(): Unit { val rogue = 0; }\n'
@@ -801,7 +852,7 @@ class LanguageServer(unittest.TestCase):
             root = Path(temporary)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             text = 'fn main(): Int {\n    val _ = "中文🙂"; val router = [1, 2]\n    print(router.size)\n    0\n}\n'
             source.write_text(text, encoding='utf-8')
             router_start = text.index('router =')
@@ -891,7 +942,7 @@ class LanguageServer(unittest.TestCase):
     def test_hover_refreshes_after_a_comment_only_edit(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             source = root / 'src/main.ly'
             source.parent.mkdir()
             text = '/// First doc.\nfn answer(): Int { 42 }\nfn main(): Unit { print(answer()) }\n'
@@ -996,12 +1047,12 @@ class LanguageServer(unittest.TestCase):
             api = 'pub fn choose(value: Int): Int { value }\n'
             main = 'import kit\nfn main(): Unit { print(kit.choose(1)) }\n'
             case = 'import self.{choose}\nfn main(): Unit { print(choose(7)) }\n'
-            dependency = 'dependencies:{kit:{name:"kit",version:"0.1.0",path:"../kit"}}'
+            dependency = '"dependencies":{"kit":{"name":"test/kit","version":"0.1.0","path":"../kit"}}'
             for path, content in [
-                (root / 'lyra.json5', '{workspace:{members:["kit","client","other"]}}'),
-                (root / 'kit/lyra.json5', '{name:"kit",version:"0.1.0",kind:"lib"}'),
-                (root / 'client/lyra.json5', '{name:"client",version:"0.1.0",' + dependency + '}'),
-                (root / 'other/lyra.json5', '{name:"other",version:"0.1.0",' + dependency + '}'),
+                (root / 'lyra.json', '{"workspace":{"members":["kit","client","other"]}}'),
+                (root / 'kit/lyra.json', '{"name":"test/kit","version":"0.1.0","kind":"lib"}'),
+                (root / 'client/lyra.json', '{"name":"test/client","version":"0.1.0",' + dependency + '}'),
+                (root / 'other/lyra.json', '{"name":"test/other","version":"0.1.0",' + dependency + '}'),
                 (library, api), (client, main), (unopened, main), (test, case),
             ]:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1043,8 +1094,8 @@ class LanguageServer(unittest.TestCase):
                     'fn main(): Unit { print(kit.read()); print(created()); print(shared()) }\n')
             output = 'fn created(): Int { shared() }'
             for path, content in [
-                (root / 'app/lyra.json5', '{name:"app",version:"0.1.0",dependencies:{kit:{name:"kit",version:"0.1.0",path:"../kit"}}}'),
-                (root / 'kit/lyra.json5', '{name:"kit",version:"0.1.0",kind:"lib"}'),
+                (root / 'app/lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"0.1.0","path":"../kit"}}}'),
+                (root / 'kit/lyra.json', '{"name":"test/kit","version":"0.1.0","kind":"lib"}'),
                 (dependency, 'pub fn read(): Int { 7 }\n'),
                 (macro, f'fn emit(target: String, raw: String): Syntax {{ syntaxCode({json.dumps(output)}) }}'),
                 (source, text),
@@ -1065,12 +1116,12 @@ class LanguageServer(unittest.TestCase):
             dependency = root / 'dependency'
             (package / 'src').mkdir(parents=True)
             (dependency / 'src').mkdir(parents=True)
-            (dependency / 'lyra.json5').write_text('{name:"test/dependency",version:"0.1.0",kind:"lib"}', encoding='utf-8')
+            (dependency / 'lyra.json').write_text('{"name":"test/dependency","version":"0.1.0","kind":"lib"}', encoding='utf-8')
             dependency_source = dependency / 'src/main.ly'
             dependency_text = 'pub fn select(value: Int): Int { value }\npub fn select(value: String): String { value }\n'
             dependency_source.write_text(dependency_text, encoding='utf-8')
-            (package / 'lyra.json5').write_text(
-                '{name:"test/app",version:"0.1.0",dependencies:{dependency:{name:"test/dependency",version:"0.1.0",path:"../dependency"}}}',
+            (package / 'lyra.json').write_text(
+                '{"name":"test/app","version":"0.1.0","dependencies":{"dependency":{"name":"test/dependency","version":"0.1.0","path":"../dependency"}}}',
                 encoding='utf-8',
             )
             source = package / 'src/main.ly'
@@ -1111,13 +1162,13 @@ class LanguageServer(unittest.TestCase):
             for path, content in ((source, text), (library, initial), (tool, tool_text)):
                 path.parent.mkdir(parents=True)
                 path.write_text(content, encoding='utf-8')
-            (root / 'lyra.json5').write_text('{workspace:{members:["app","library","tool"]}}', encoding='utf-8')
-            (root / 'app/lyra.json5').write_text(
-                '{name:"app",version:"0.1.0",dependencies:{library:{name:"library",version:"0.1.0",path:"../library"}}}',
+            (root / 'lyra.json').write_text('{"workspace":{"members":["app","library","tool"]}}', encoding='utf-8')
+            (root / 'app/lyra.json').write_text(
+                '{"name":"test/app","version":"0.1.0","dependencies":{"library":{"name":"test/library","version":"0.1.0","path":"../library"}}}',
                 encoding='utf-8',
             )
-            (root / 'library/lyra.json5').write_text('{name:"library",version:"0.1.0",kind:"lib"}', encoding='utf-8')
-            (root / 'tool/lyra.json5').write_text('{name:"tool",version:"0.1.0"}', encoding='utf-8')
+            (root / 'library/lyra.json').write_text('{"name":"test/library","version":"0.1.0","kind":"lib"}', encoding='utf-8')
+            (root / 'tool/lyra.json').write_text('{"name":"test/tool","version":"0.1.0"}', encoding='utf-8')
 
             def change(path, version, updated):
                 return {'jsonrpc': '2.0', 'method': 'textDocument/didChange', 'params': {
@@ -1158,7 +1209,7 @@ class LanguageServer(unittest.TestCase):
             macro = package / 'src/.expressions/fail.ly'
             macro.parent.mkdir(parents=True)
             source.write_text('', encoding='utf-8')
-            (package / 'lyra.json5').write_text(json.dumps({'name': 'app', 'version': '0.1.0'}), encoding='utf-8')
+            (package / 'lyra.json').write_text(json.dumps({'name': 'test/app', 'version': '0.1.0'}), encoding='utf-8')
             macro.write_text('fn fail(target: String, raw: String): Syntax { syntaxArgument(0) }', encoding='utf-8')
             text = 'fn main(): Unit { val value: Int = #fail("bad"); }'
             source.write_text(text, encoding='utf-8')
@@ -1207,9 +1258,9 @@ class LanguageServer(unittest.TestCase):
                 (source, source_text), (library, library_text), (macro_input, '2'),
                 (macro, 'fn declare(target: String, raw: String): Syntax { '
                         'syntaxCode("fn configured(): Int { " + macroInput("value") + " }") }'),
-                (root / 'app/lyra.json5', '{name:"app",version:"0.1.0",dependencies:{library:{name:"library",'
-                                        'version:"0.1.0",path:"../library"}},macroInputs:{declare:{value:"inputs/value.txt"}}}'),
-                (root / 'library/lyra.json5', '{name:"library",version:"0.1.0",kind:"lib"}'),
+                (root / 'app/lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"library":{"name":"test/library",'
+                                        '"version":"0.1.0","path":"../library"}},"macroInputs":{"declare":{"value":"inputs/value.txt"}}}'),
+                (root / 'library/lyra.json', '{"name":"test/library","version":"0.1.0","kind":"lib"}'),
             ):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding='utf-8')
@@ -1262,7 +1313,7 @@ class LanguageServer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary) / 'app'
             (package / 'src/model').mkdir(parents=True)
-            (package / 'lyra.json5').write_text('{"name":"app","version":"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             model = package / 'src/model/types.ly'
             model_text = (
                 'pub struct Pair(pub val first: String, pub val second: String = first + "!")\n'
@@ -1296,8 +1347,8 @@ class LanguageServer(unittest.TestCase):
             source.parent.mkdir(parents=True, exist_ok=True)
             source_text = '#declare\nfn main(): Unit { print(title()) }\n'
             source.write_text(source_text, encoding='utf-8')
-            (package / 'lyra.json5').write_text(json.dumps({
-                'name': 'app', 'version': '0.1.0', 'macroInputs': {'declare': {'title': 'inputs/title.txt'}},
+            (package / 'lyra.json').write_text(json.dumps({
+                'name': 'test/app', 'version': '0.1.0', 'macroInputs': {'declare': {'title': 'inputs/title.txt'}},
             }), encoding='utf-8')
             macro.write_text(
                 'fn declare(target: String, argument: String): Syntax { syntaxCode("fn title(): String { " + macroInput("title") + " }") }',
@@ -1325,7 +1376,7 @@ class LanguageServer(unittest.TestCase):
             source = package / 'src/main.ly'
             macro = package / 'src/.typedMacros/requireInt.ly'
             macro.parent.mkdir(parents=True)
-            (package / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             implementation = '''fn requireInt(target: String, argument: String): Syntax {
     if syntaxText(syntaxResultType()) != "Int" { return syntaxError(syntaxChild(syntaxBody(), 1), "result must be Int") }
     syntaxCode("")
@@ -1370,7 +1421,7 @@ class LanguageServer(unittest.TestCase):
             source = package / 'src/main.ly'
             macro = package / 'src/.expressions/marker.ly'
             macro.parent.mkdir(parents=True)
-            (package / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             macro.write_text('fn marker(target: String, raw: String): Syntax { syntaxCode("{ val macroOnly = 0; macroOnly }") }', encoding='utf-8')
             text = 'fn target(value: Int): Int { value }\nfn main(): Unit { val prefix = #marker(); print("你好 😀"); val result = target(42) }\n'
             source.write_text(text, encoding='utf-8')
@@ -1398,8 +1449,8 @@ class LanguageServer(unittest.TestCase):
             macro = root / 'kit/src/tools/.expressions/value.ly'
             source.parent.mkdir(parents=True)
             macro.parent.mkdir(parents=True)
-            (root / 'app/lyra.json5').write_text('{name:"app",version:"0.1.0",dependencies:{kit:{name:"kit",version:"^0.1.0",path:"../kit"}}}', encoding='utf-8')
-            (root / 'kit/lyra.json5').write_text('{name:"kit",version:"0.1.0",kind:"lib"}', encoding='utf-8')
+            (root / 'app/lyra.json').write_text('{"name":"test/app","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"^0.1.0","path":"../kit"}}}', encoding='utf-8')
+            (root / 'kit/lyra.json').write_text('{"name":"test/kit","version":"0.1.0","kind":"lib"}', encoding='utf-8')
             text = 'import macro kit.tools.value\nfn main(): Unit { val result: Int = #value() }\n'
             implementation = 'pub fn value(target: String, argument: String): Syntax { quote { 1 } }'
             source.write_text(text, encoding='utf-8')
@@ -1422,7 +1473,7 @@ class LanguageServer(unittest.TestCase):
             package = Path(temporary) / 'app'
             source = package / 'src/main.ly'
             source.parent.mkdir(parents=True)
-            (package / 'lyra.json5').write_text('{"name":"app","version":"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             text = 'import std.io.{readLine}\nfn main(): Unit { val _ = readLine() }\n'
             source.write_text(text, encoding='utf-8')
             standard_source = COMPILER.parent.parent / 'share' / 'lyra' / 'std' / 'io' / 'src' / 'io.ly'
@@ -1444,7 +1495,7 @@ class LanguageServer(unittest.TestCase):
             package = Path(temporary) / 'app'
             source = package / 'src/main.ly'
             source.parent.mkdir(parents=True)
-            (package / 'lyra.json5').write_text('{"name":"app","version":"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             initial = 'fn main(): Unit { print(1) } // aa\n'
             source.write_text(initial, encoding='utf-8')
 
@@ -1478,8 +1529,8 @@ class LanguageServer(unittest.TestCase):
             original = ('pub fn change(value: Int): Int { value + 1 }\n'
                         'pub fn answer(value: Int): Int { val result = change(value); result }\n')
             for path, content in ((source, text), (dependency, original),
-                    (root / 'app/lyra.json5', '{name:"app",version:"0.1.0",dependencies:{kit:{name:"kit",version:"^0.1.0",path:"../kit"}}}'),
-                    (root / 'kit/lyra.json5', '{name:"kit",version:"0.1.0",kind:"lib"}')):
+                    (root / 'app/lyra.json', '{"name":"test/app","version":"0.1.0","dependencies":{"kit":{"name":"test/kit","version":"^0.1.0","path":"../kit"}}}'),
+                    (root / 'kit/lyra.json', '{"name":"test/kit","version":"0.1.0","kind":"lib"}')):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding='utf-8', newline='\n')
 
@@ -1553,7 +1604,7 @@ class LanguageServer(unittest.TestCase):
             root = Path(temporary)
             source = root / 'src/main.ly'
             source.parent.mkdir()
-            (root / 'lyra.json5').write_text('{name:"app",version:"0.1.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}', encoding='utf-8')
             for name, original, edits in cases:
                 with self.subTest(case=name):
                     source.write_text(original, encoding='utf-8', newline='\n')

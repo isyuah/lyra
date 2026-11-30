@@ -85,7 +85,7 @@ class PreciseGc(unittest.TestCase):
             root = Path(workspace)
             (root / 'src').mkdir()
             (root / 'src/main.ly').write_text(SOURCE, encoding='utf-8')
-            (root / 'lyra.json5').write_text('{name:"test/preciseGc",version:"1.0.0"}', encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/precisegc","version":"1.0.0"}', encoding='utf-8')
             environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache'), 'LYRA_GC_STATS': '1', 'LYRA_GC_STRESS': '1',
                            'LYRA_GC_VERIFY_YOUNG': '1', 'LYRA_PARALLEL_WORKERS': '2'}
             for mode in ([], ['--release'], ['--release', '--debug-info']):

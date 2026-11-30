@@ -10,6 +10,8 @@ Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检�
 
 Windows x64 和 Linux x86-64 都可以用安装脚本获取最新发布版。脚本先校验 `SHA256SUMS`，再校验 SDK 内部文件清单；升级前先暂存旧版本，安装失败时恢复。若旧目录含有用户文件或修改过的 SDK 文件，会保留旧目录备份。无需管理员权限。
 
+已安装带自更新功能的 SDK 后，可运行 `lyra self-update --check` 查看可用更新，或运行 `lyra self-update` 更新当前 SDK。稳定版默认接收稳定更新，可用 `--prerelease` 选入预发布版。预发布 SDK 默认也接收预发布更新。Windows 会等当前 CLI 退出后应用更新，结果写入命令打印的日志。更新时请先关闭仍在使用该 SDK 的语言服务。
+
 **Windows x64：** 在 PowerShell 中下载并运行：
 
 ```powershell
@@ -71,7 +73,7 @@ lyra run hello --release --locked --offline
 
 ```powershell
 $lyra = Resolve-Path 'build/windows-release/bin/lyra.exe'
-& $lyra new '中文 项目' --name hello
+& $lyra new '中文 项目' --name local/hello
 & $lyra lock '中文 项目' --offline
 & $lyra test '中文 项目' --locked --offline
 & $lyra build '中文 项目' --release --locked --offline
@@ -128,6 +130,7 @@ Windows CI 固定使用 Clang 23.1.6 构建 Lyra，避免依赖 Runner 自带的
 
 ```text
 lyra --version
+lyra self-update [--check] [--prerelease]
 lyra new <目录> [--name <包名>] [--lib]
 lyra check|build|run|test <包目录> [--locked] [--offline] [--diagnostics=json]
 lyra doc <包目录> [--locked] [--offline] [-o <文件>]
@@ -136,12 +139,18 @@ lyra build <包目录> [-o <产物>] [--release] [--debug-info]
 lyra run <包目录> [--release] [-- <程序参数>...]
 lyra lock|fetch <目录> [--locked] [--offline]
 lyra pack <目录> [-o <源码包>|--registry <本地目录>]
+lyra config set registry <URL> | config get|unset registry
+lyra login|logout [<注册中心 URL>]
+lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]
+lyra search [查询] [--registry <URL>]
+lyra registry yank|unyank|ban|unban ...
 lyra lsp --stdio
 lyra fmt [--check] <文件.ly>...
 ```
 
-- `lyra.json5` 包中一个目录组成一个模块。`import self.net` 只在本文件绑定 `net`；`import cfg.net as remote` 可换名，写 `remote.port()`。用 `import cfg.net.{Endpoint, port as remotePort}` 才引入裸名，`pub import cfg.net.{Endpoint}` 可重导出。无清单的单模块冒烟样例只读取 `src` 直属文件。库包可独立 `check`，无需 `main`。详见[模块 RFC](rfc/modules-packages.md)。
-- `test` 编译并运行每个 `tests/*.ly` 中的 `fn main(): Unit`，用 `import self as app` 或 `import self.{名称}` 访问包的公开 API。workspace 根支持一次检查或测试多个成员。锁、缓存、只读 HTTP(S) 源和脚本边界见[包工具手册](compiler/packages.md)。
+- `lyra.json` 包中一个目录组成一个模块。`import self.net` 只在本文件绑定 `net`；`import cfg.net as remote` 可换名，写 `remote.port()`。用 `import cfg.net.{Endpoint, port as remotePort}` 才引入裸名，`pub import cfg.net.{Endpoint}` 可重导出。无清单的单模块冒烟样例只读取 `src` 直属文件。库包可独立 `check`，无需 `main`。详见[模块 RFC](rfc/modules-packages.md)。
+- `test` 编译并运行每个 `tests/*.ly` 中的 `fn main(): Unit`，用 `import self as app` 或 `import self.{名称}` 访问包的公开 API。workspace 根可以一次检查或测试多个成员。
+- `lock` 只读取版本元数据。`fetch --locked` 下载并校验锁定的制品。用 `lyra config set registry <URL>` 配置远程操作的默认中心。撤回与封禁的用法见 `lyra registry --help`。[包工具手册](compiler/packages.md)
 - `doc` 从编译后的公开接口生成参考数据，标准库模式还包含内置 API 和语法速查。说明和例子只需写在声明前的 `///` 中；[JSON 接入和注释约定](compiler/reference.md)适用于自建文档站。
 - 支持有符号和无符号整数 `Int8/16/32/64`、`UInt8/16/32/64`（`Int`、`UInt` 为 64 位别名）、`Float32`、`Float64`（`Float`）、`Bool` 和 `Unit`。提供数值四则、余数、比较和复合赋值；整数溢出或除零在 Debug/Release 都带源码位置报错。窄化可用 `value.toInt8Checked()` 等方法，返回 `Option`。
 - 支持具名形参、按源码顺序求值的命名实参、`val` / `var`、嵌套作用域、短路 `&&` / `||`、`if` / `else`、`while`、`break`、`continue` 和 `return`。普通块以末表达式为值，空块或带末尾分号的块取 `Unit`。
@@ -170,7 +179,7 @@ lyra fmt [--check] <文件.ly>...
 - [JSON Lines 统计 CLI](examples/jsonlines/README.md) 是可直接运行的双包项目：公开库解码，命令行逐行统计，错误带行号。验收会实际发布库、移走源码和中心，再从锁和缓存重新原生编译。
 - `check` 不生成原生产物。`build` 由 LLVM 直接生成目标文件，再用 SDK 内的 LLD 链接。默认输出 `<包目录>/build/debug/app`（`-O0`，含源码级调试信息），`--release` 输出 `build/release/app`（`-O2`），`--release --debug-info` 保留优化版符号。Windows 的 `app.exe` 记录了配套 `.pdb` 的文件名，两者放在同一目录即可调试。目标文件按 LLVM IR、后端版本和发射选项缓存；每次仍进行类型检查与链接。缓存默认位于 `.lyra-cache/objects`，`LYRA_CACHE` 可指定共享缓存根。`-o` 指定完整目标路径；类型错误或链接失败不会覆盖已有产物。
 - 设置 `LYRA_NATIVE_BACKTRACE=1` 会在未捕获异常的 Lyra 源码链后显示原生帧。见[调试原生程序](rfc/native-toolchain.md#调试原生程序)。
-- `lyra check` 和 `lyra lsp --stdio` 共用诊断恢复，可一次报告独立函数中的多个错误。VS Code 支持导入和分号 Quick Fix、语义高亮、大纲、工作区符号搜索、定义和类型定义，以及未保存的 `lyra.json5` 补全与校验。完整功能和更新方法见[扩展说明](editors/vscode/README.md)；服务端不会下载包或执行准备脚本。LSP 行列使用 UTF-16，CLI 诊断保留 UTF-8 字节范围。
+- `lyra check` 和 `lyra lsp --stdio` 共用诊断恢复，可一次报告独立函数中的多个错误。VS Code 支持导入和分号 Quick Fix、语义高亮、大纲、工作区符号搜索、定义和类型定义，以及未保存的 `lyra.json` 补全与校验。完整功能和更新方法见[扩展说明](editors/vscode/README.md)；服务端不会下载包或执行准备脚本。LSP 行列使用 UTF-16，CLI 诊断保留 UTF-8 字节范围。
 - `lyra fmt` 整理显式传入的 `.ly` 文件，`--check` 只检查不写入。首版整理缩进和 token 之外的行尾空白，不重排语句或改动字面量、注释内容和原有换行；无需解析包或展开宏。
 - 诊断写到标准错误；`--diagnostics=json` 输出诊断数组，成功为 `[]`。带源码位置时，`range.start/end` 是左闭右开区间：`offset` 为从 0 开始的原文件 UTF-8 字节偏移，`line/column` 从 1 开始，列按 Unicode 码点计，CRLF 和 LF 均算一次换行。
 

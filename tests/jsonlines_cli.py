@@ -30,7 +30,7 @@ class ExternalJsonLines(unittest.TestCase):
 
             for name, destination in (("metrics", publisher), ("stats", consumer)):
                 shutil.copytree(EXAMPLE / name, destination, ignore=shutil.ignore_patterns("build", ".lyra", "lyra.lock"))
-            manifest = consumer / "lyra.json5"
+            manifest = consumer / "lyra.json"
             settings = json.loads(manifest.read_text())
             dependency = settings["dependencies"]["metrics"]
             del dependency["path"]

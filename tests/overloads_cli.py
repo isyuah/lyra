@@ -15,7 +15,7 @@ class Overloads(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.app = self.root / 'app'
-        self.write('app/lyra.json5', '{name:"app", version:"0.1.0"}')
+        self.write('app/lyra.json', '{"name":"test/app", "version":"0.1.0"}')
 
     def write(self, name, text):
         path = self.root / name
@@ -180,8 +180,8 @@ fn read(value: Int): Int { value + 1 }
             self.reject('LYN0002', 2)
 
     def test_reexport_exposes_only_public_candidates(self):
-        self.write('lib/lyra.json5', '{name:"lib", version:"0.1.0", kind:"lib"}')
-        self.write('app/lyra.json5', '''{name:"app", version:"0.1.0", dependencies:{lib:{name:"lib", version:"^0.1.0", path:"../lib"}}}''')
+        self.write('lib/lyra.json', '{"name":"test/lib", "version":"0.1.0", "kind":"lib"}')
+        self.write('app/lyra.json', '{"name":"test/app", "version":"0.1.0", "dependencies":{"lib":{"name":"test/lib", "version":"^0.1.0", "path":"../lib"}}}')
         self.write('lib/src/lib.ly', 'pub import self.impl.{pick as select}\n')
         self.write('lib/src/impl/pick.ly', '''fn pick(value: Int): String { "private" }
 pub fn pick(value: Int?): String { "public nullable" }

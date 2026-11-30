@@ -260,7 +260,7 @@ class HttpTransport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'src').mkdir()
-            (root / 'lyra.json5').write_text("{name:'test/http-wire', version:'1.0.0'}")
+            (root / 'lyra.json').write_text('{"name":"test/http-wire","version":"1.0.0"}')
             (root / 'src/main.ly').write_text(PROGRAM, encoding='utf-8')
             credentials = tls_fixture(root / 'certs') if tls else ()
             for flags in ([], ['--release']):

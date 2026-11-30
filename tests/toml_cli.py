@@ -17,7 +17,7 @@ class Toml(unittest.TestCase):
         self.package = Path(temporary.name)
         self.main = self.package / 'src/main.ly'
         self.main.parent.mkdir()
-        (self.package / 'lyra.json5').write_text('{name:"toml-example", version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/toml-example", "version":"0.1.0"}')
         self.env = {**os.environ, 'LYRA_CACHE': str(self.package / 'cache')}
 
     def command(self, source, command, *args):

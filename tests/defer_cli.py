@@ -17,7 +17,7 @@ class Defers(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.package = Path(temp.name)
         (self.package / "src").mkdir()
-        (self.package / "lyra.json5").write_text("{name:'test/cleanup',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/cleanup","version":"1.0.0"}')
         self.source = self.package / "src/main.ly"
 
     def run_source(self, program, output):

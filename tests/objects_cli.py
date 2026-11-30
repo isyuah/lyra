@@ -128,13 +128,13 @@ fn main(): Unit {
         self.assertLessEqual(pauses["p99"], pauses["max"])
 
     def test_reference_parameters_keep_slots_and_value_arguments_keep_snapshots(self):
-        (self.package / 'lyra.json5').write_text('''{
-            name:"test/refs", version:"0.1.0",
-            dependencies:{models:{name:"test/models", version:"^0.1.0", path:"models"}}
+        (self.package / 'lyra.json').write_text('''{
+            "name":"test/refs", "version":"0.1.0",
+            "dependencies":{"models":{"name":"test/models", "version":"^0.1.0", "path":"models"}}
         }''')
         library = self.package / 'models'
         (library / 'src').mkdir(parents=True)
-        (library / 'lyra.json5').write_text('{name:"test/models", version:"0.1.0", kind:"lib"}')
+        (library / 'lyra.json').write_text('{"name":"test/models", "version":"0.1.0", "kind":"lib"}')
         (library / 'src' / 'packet.ly').write_text('''
 pub struct Packet(pub var text: String, pub var id: Int, pub val values: List<Int>, pub val backup: List<Int>)
 pub class Storage(pub var packet: Packet)
@@ -212,13 +212,13 @@ fn widen(in value: Int): Int { value }
                 self.assertEqual(diagnostic['code'], code, diagnostic)
 
     def test_large_record_results_and_arguments_keep_value_semantics(self):
-        (self.package / 'lyra.json5').write_text('''{
-            name:"example/app", version:"0.1.0",
-            dependencies:{models:{name:"example/models", version:"^0.1.0", path:"models"}}
+        (self.package / 'lyra.json').write_text('''{
+            "name":"example/app", "version":"0.1.0",
+            "dependencies":{"models":{"name":"example/models", "version":"^0.1.0", "path":"models"}}
         }''')
         models = self.package / 'models'
         (models / 'src').mkdir(parents=True)
-        (models / 'lyra.json5').write_text('{name:"example/models", version:"0.1.0", kind:"lib"}')
+        (models / 'lyra.json').write_text('{"name":"example/models", "version":"0.1.0", "kind":"lib"}')
         (models / 'src/data.ly').write_text('''
 pub struct Packet(pub var id: Int, pub val first: String, pub val second: String, pub val payload: List<Int>) {
     pub fn duplicate(): Packet { this }
@@ -304,7 +304,7 @@ fn main(): Unit {
 """, b"9\n2\n1\n7\n")
 
     def test_field_defaults_use_declaration_scope_and_constructor_order(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/defaults", version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/defaults", "version":"0.1.0"}')
         models = self.src / 'models'
         models.mkdir()
         (models / 'packet.ly').write_text('''
@@ -498,7 +498,7 @@ fn main(): Unit {
         self.assertIn("Outer", diagnostic["message"])
 
     def test_explicit_initializer_uses_the_same_binding_and_gc_rules(self):
-        (self.package / "lyra.json5").write_text('{name:"test/objects", version:"0.1.0"}')
+        (self.package / "lyra.json").write_text('{"name":"test/objects", "version":"0.1.0"}')
         models = self.src / "models"
         models.mkdir()
         (models / "box.ly").write_text('''

@@ -20,7 +20,7 @@ class ApplicationStd(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         package = Path(temporary.name)
         (package / 'src').mkdir()
-        (package / 'lyra.json5').write_text('{name:"test/application-std",version:"0.1.0"}', encoding='utf-8')
+        (package / 'lyra.json').write_text('{"name":"test/application-std","version":"0.1.0"}', encoding='utf-8')
         (package / 'src/main.ly').write_text(source, encoding='utf-8')
         for mode, flags in (('debug', []), ('release', ['--release'])):
             with self.subTest(mode=mode):

@@ -17,7 +17,7 @@ class DailyStdlib(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.package = Path(temporary.name)
         (self.package / 'src').mkdir()
-        (self.package / 'lyra.json5').write_text('{name:"test/daily",version:"0.1.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"test/daily","version":"0.1.0"}')
 
     def build(self, source, *flags):
         (self.package / 'src/main.ly').write_text(source, encoding='utf-8')

@@ -3,8 +3,10 @@ module;
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <compare>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -18,20 +20,29 @@ module;
 #include <variant>
 #include <vector>
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Support/Base64.h>
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/JSON.h>
-#include <llvm/Support/Program.h>
 #include <llvm/Support/SHA256.h>
 #include <llvm/Support/raw_ostream.h>
+#include "json_metadata.hpp"
+#include "semver.hpp"
 
 export module lyra.packages;
 import lyra.platform;
+import lyra.registry;
 import lyra.source;
 
 export namespace lyra {
 
+inline constexpr char manifestFile[] = "lyra.json";
+
 struct PackageOptions { bool locked = false, offline = false, update = false, readOnly = false; };
-struct PackageError { std::string code, message; std::optional<Span> span{}; };
+struct PackageError {
+    std::string code, message;
+    std::optional<Span> span{};
+    std::vector<std::filesystem::path> registryInputs{};
+};
 struct NativePackage {
     std::vector<std::filesystem::path> sources, headers, includeDirs;
     std::map<std::string, std::vector<std::filesystem::path>> archives;
@@ -49,6 +60,7 @@ struct PackageGraph {
     std::string entry;
     std::vector<ResolvedPackage> packages;
     std::vector<std::string> warnings, missingOutputs, members;
+    std::vector<std::filesystem::path> registryInputs{};
 };
 struct LocalPackage { std::filesystem::path root; std::string name; };
 struct LocalPackageLayout { std::filesystem::path workspace; std::vector<LocalPackage> packages; };
@@ -60,6 +72,7 @@ std::vector<std::filesystem::path> indexLocalPackageRoots(const std::filesystem:
 LocalPackageLayout localEntryPackages(const std::filesystem::path& directory);
 std::vector<ManifestCompletion> completeManifest(const Source& source, std::size_t offset);
 std::optional<Diagnostic> validateManifest(const Source& source);
+bool isPackageCommand(std::string_view name);
 int packageCommand(const std::vector<std::string_view>& args);
 std::string readNativePackageFile(const std::filesystem::path& root, const std::filesystem::path& relative);
 
@@ -73,7 +86,6 @@ using std::string;
 using std::string_view;
 using Strings = std::vector<string>;
 using Files = std::map<string, string>;
-constexpr char manifestFile[] = "lyra.json5";
 constexpr auto maxBytes = 64u * 1024u * 1024u;
 constexpr auto maxFiles = 8192u;
 
@@ -84,8 +96,8 @@ constexpr auto maxFiles = 8192u;
 bool letter(char value) { return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || value == '_'; }
 bool digit(char value) { return value >= '0' && value <= '9'; }
 bool word(char value) { return letter(value) || digit(value); }
-bool simpleName(string_view text, bool hyphens = false) {
-    return !text.empty() && letter(text.front()) && std::all_of(text.begin() + 1, text.end(), [hyphens](char ch) { return word(ch) || (hyphens && ch == '-'); });
+bool simpleName(string_view text) {
+    return !text.empty() && letter(text.front()) && std::all_of(text.begin() + 1, text.end(), word);
 }
 Strings split(string_view text, char separator) {
     Strings parts;
@@ -98,7 +110,13 @@ Strings split(string_view text, char separator) {
 }
 void packageName(const string& name) {
     auto parts = split(name, '/');
-    if (name.size() > 192 || !std::all_of(parts.begin(), parts.end(), [](const string& part) { return simpleName(part, true); })) invalid("无效的包名：" + name);
+    auto partName = [](string_view part, std::size_t limit) {
+        auto lower = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+        return !part.empty() && part.size() <= limit && lower(part.front()) && part.back() != '-' &&
+            std::ranges::all_of(part, [&](char ch) { return lower(ch) || digit(ch) || ch == '-'; });
+    };
+    if (parts.size() != 2 || !partName(parts[0], 39) || !partName(parts[1], 64))
+        invalid("无效的包名，需使用小写 scope/name：" + name);
 }
 bool safeRelative(string_view name) {
     if (name.empty() || name.size() > 2048 || name.find_first_of("\\:<>\"|?*") != string_view::npos || !json::isUTF8(name)) return false;
@@ -156,11 +174,11 @@ constexpr std::array<string_view, 2> packageKinds{"app", "lib"};
 std::span<const ManifestField> manifestFields(ManifestScope scope) {
     using enum ManifestScope;
     static constexpr ManifestField root[] = {
-        {"name", "包名；可使用组织名/包名", "\"\""}, {"version", "SemVer 版本", "\"0.1.0\""},
+        {"name", "小写 scope/name 形式的包名", "\"\""}, {"version", "SemVer 版本", "\"0.1.0\""},
         {"kind", "app 可执行包（默认）；lib 库", "\"app\"", Kind}, {"dependencies", "按简称组织的依赖", "{}", Dependencies},
         {"scripts", "显式运行的本地脚本和产物声明", "{}", Scripts}, {"macroInputs", "按宏名授权的包内只读输入", "{}", Macros},
         {"native", "随包编译的 C 源码或按目标选择的静态库", "{}", Native},
-        {"workspace", "由多个本地包组成的工作区", "{ members: [] }", Workspace},
+        {"workspace", "由多个本地包组成的工作区", "{ \"members\": [] }", Workspace},
     };
     static constexpr ManifestField workspace[] = {{"members", "工作区内的包目录", "[]"}};
     static constexpr ManifestField dependency[] = {
@@ -219,130 +237,47 @@ decltype(auto) validateField(const ManifestSites* sites, std::initializer_list<s
 struct ManifestCursor { std::size_t offset; std::vector<ManifestCompletion> items{}; };
 struct ManifestCompleted {};
 
-class ManifestParser {
+class ManifestParser : public metadata::JsonObjectParser {
 public:
     ManifestParser(string_view input, const string& where, ManifestSites* sites = nullptr, ManifestCursor* cursor = nullptr)
-        : input(input), where(where), sites(sites), cursor(cursor), token(next()) {}
+        : JsonObjectParser(input), where(where), sites(sites), cursor(cursor) {}
 
     json::Object parse() {
-        FieldPath path;
-        if (token.kind != '{') failAt(token.span, "应为对象");
-        auto parsed = value(ManifestScope::Root, path, 0);
-        if (token.kind) failAt(token.span, "清单末尾有多余内容");
-        return std::move(*parsed.getAsObject());
+        try { return JsonObjectParser::parse(); }
+        catch (const metadata::JsonSyntaxError& error) {
+            throw PackageError{"LYK0001", where + "：" + error.message, Span{error.span.begin, error.span.end}};
+        }
     }
 
 private:
-    struct Token { char kind; Span span; bool closed = true; };
-    string_view input;
     const string& where;
     ManifestSites* sites;
     ManifestCursor* cursor;
-    std::size_t position{}, previous{};
-    Token token;
 
-    [[noreturn]] void failAt(Span span, string message) const {
-        throw PackageError{"LYK0001", where + "：" + std::move(message), span};
-    }
-
-    Token next() {
-        constexpr string_view spaces = " \t\r\n", symbols = "{}[],:";
-        for (;;) {
-            position = input.find_first_not_of(spaces, position);
-            if (position == input.npos) { position = input.size(); return {0, {position, position}}; }
-            auto start = position;
-            if (input.substr(start).starts_with("//")) {
-                auto end = input.find_first_of("\r\n", start + 2);
-                position = end == input.npos ? input.size() : end;
-                if (cursor && start <= cursor->offset && cursor->offset <= position) throw ManifestCompleted{};
-            } else if (input.substr(start).starts_with("/*")) {
-                auto end = input.find("*/", start + 2);
-                if (cursor && start <= cursor->offset && (end == input.npos || cursor->offset < end + 2)) throw ManifestCompleted{};
-                if (end == input.npos) failAt({start, input.size()}, "注释未闭合");
-                position = end + 2;
-            } else break;
-        }
-        auto start = position;
-        auto first = input[position++];
-        if (symbols.contains(first)) return {first, {start, position}};
-        if (first == '"' || first == '\'') {
-            while (position < input.size()) {
-                auto next = input[position++];
-                if (next == first) return {'s', {start, position}};
-                if (next == '\\' && position < input.size()) ++position;
-                else if (next == '\r' || next == '\n') { --position; break; }
-            }
-            return {'s', {start, position}, false};
-        }
-        if (letter(first)) {
-            while (position < input.size() && word(input[position])) ++position;
-            return {'w', {start, position}};
-        }
-        while (position < input.size() && !spaces.contains(input[position]) && !symbols.contains(input[position]) &&
-            !string_view("\"'/").contains(input[position])) ++position;
-        return {'v', {start, position}};
-    }
-
-    Token take() { auto result = token; previous = token.span.end; token = next(); return result; }
-    void require(char kind, string message) { if (token.kind != kind) failAt(token.span, std::move(message)); take(); }
-    string_view text(Token item) const { return input.substr(item.span.begin, item.span.end - item.span.begin); }
-
-    json::Value scalar(Token item) const {
-        auto raw = text(item);
-        string normalized;
-        if (item.kind == 's') {
-            if (!item.closed) failAt(item.span, "字符串未闭合");
-            normalized.push_back('"');
-            for (std::size_t index = 1; index + 1 < raw.size(); ++index) {
-                auto letter = raw[index];
-                if (letter == '\\') {
-                    auto escaped = raw[++index];
-                    if (escaped != '\'') normalized.push_back('\\');
-                    normalized.push_back(escaped);
-                } else {
-                    if (letter == '"') normalized.push_back('\\');
-                    normalized.push_back(letter);
-                }
-            }
-            normalized.push_back('"');
-            raw = normalized;
-        }
-        auto parsed = json::parse(raw);
-        if (!parsed) failAt(item.span, "无效的 JSON5 值：" + llvm::toString(parsed.takeError()));
-        return std::move(*parsed);
-    }
-
-    bool atCursor() const {
-        if (!cursor || cursor->offset < previous) return false;
+    bool atCursor(Token token) const {
+        if (!cursor || cursor->offset < previousEnd()) return false;
         if (cursor->offset <= token.span.begin) return true;
         return (token.kind == 's' || token.kind == 'w') && cursor->offset <= token.span.end;
     }
 
     void complete(ManifestScope scope, const json::Object* object = nullptr) {
-        if (!atCursor()) return;
+        auto token = current();
         auto offset = cursor->offset;
         auto replace = Span{offset, offset};
         string_view prefix;
-        char delimiter = '\0';
         bool colon = token.kind == ':';
         if (token.span.begin <= offset && (token.kind == 's' || token.kind == 'w')) {
-            replace = token.span;
-            auto raw = text(token);
-            prefix = raw.substr(0, offset - replace.begin);
+            replace = {token.span.begin, token.span.end};
+            prefix = text(token).substr(0, offset - replace.begin);
             if (token.kind == 's') {
-                delimiter = raw.front();
                 if (!prefix.empty()) prefix.remove_prefix(1);
                 if (token.closed && offset == replace.end && !prefix.empty()) prefix.remove_suffix(1);
             }
-            colon = next().kind == ':';
+            colon = following().kind == ':';
         }
         auto offer = [&](string_view label, string_view detail, string_view initial, bool value) {
             if (!label.starts_with(prefix) || (object && object->get(label))) return;
-            string insertion(label);
-            if (delimiter || value) {
-                auto quote = delimiter ? delimiter : '"';
-                insertion = quote + insertion + quote;
-            }
+            auto insertion = '"' + string(label) + '"';
             if (!value && !colon) insertion += ": " + string(initial);
             cursor->items.push_back({replace, string(label), std::move(insertion), string(detail), value});
         };
@@ -352,56 +287,27 @@ private:
         throw ManifestCompleted{};
     }
 
-    json::Value value(ManifestScope scope, FieldPath& path, unsigned depth) {
-        if (depth >= 128) failAt(token.span, "清单嵌套过深");
-        if (scope == ManifestScope::Kind) complete(scope);
-        auto begin = token.span.begin;
-        auto result = [&]() -> json::Value {
-            if (token.kind == '{') {
-                take();
-                json::Object object;
-                complete(scope, &object);
-                while (token.kind != '}') {
-                    if (token.kind != 'w' && token.kind != 's') failAt(token.span, "需要清单字段名");
-                    auto item = take();
-                    auto key = item.kind == 's' ? scalar(item).getAsString()->str() : string(text(item));
-                    require(':', "字段名后需要 :");
-                    path.push_back(key);
-                    object[key] = value(fieldScope(scope, key), path, depth + 1);
-                    path.pop_back();
-                    if (token.kind != ',') break;
-                    take();
-                    complete(scope, &object);
-                }
-                require('}', "对象字段之间需要逗号或 }");
-                return object;
-            }
-            if (token.kind == '[') {
-                take();
-                json::Array array;
-                while (token.kind != ']') {
-                    path.push_back(std::to_string(array.size()));
-                    array.push_back(value(ManifestScope::Other, path, depth + 1));
-                    path.pop_back();
-                    if (token.kind != ',') break;
-                    take();
-                }
-                require(']', "数组元素之间需要逗号或 ]");
-                return array;
-            }
-            if (token.kind != 's' && token.kind != 'v' && token.kind != 'w') failAt(token.span, "需要 JSON5 值");
-            return scalar(take());
-        }();
-        if (sites) sites->insert_or_assign(path, Span{begin, previous});
-        return result;
+    void beginField(const FieldPath& path, const json::Object& object) override {
+        if (!atCursor(current())) return;
+        auto scope = ManifestScope::Root;
+        for (const auto& key : path) scope = fieldScope(scope, key);
+        complete(scope, &object);
+    }
+
+    void beginValue(const FieldPath& path) override {
+        if (atCursor(current()) && path.size() == 1 && fieldScope(ManifestScope::Root, path.front()) == ManifestScope::Kind)
+            complete(ManifestScope::Kind);
+    }
+
+    void endValue(const FieldPath& path, metadata::JsonSpan span) override {
+        if (sites) sites->insert_or_assign(path, Span{span.begin, span.end});
     }
 };
 
 json::Object objectFrom(string_view input, const string& where) {
-    auto parsed = json::parse(input);
+    auto parsed = parseJsonObject(input);
     if (!parsed) invalid(where + "：" + llvm::toString(parsed.takeError()));
-    if (!parsed->getAsObject()) invalid(where + "：应为对象");
-    return std::move(*parsed->getAsObject());
+    return std::move(*parsed);
 }
 string required(const json::Object& obj, string_view key, const string& where) {
     if (auto value = obj.getString(key)) return value->str();
@@ -424,51 +330,12 @@ Strings stringList(const json::Object& obj, string_view key, const string& where
     return items;
 }
 
-struct Version {
-    std::uint64_t major, minor, patch;
-    Strings pre;
-    string text;
-    std::strong_ordering compare(const Version& other) const {
-        if (auto result = major <=> other.major; result != 0) return result;
-        if (auto result = minor <=> other.minor; result != 0) return result;
-        if (auto result = patch <=> other.patch; result != 0) return result;
-        if (pre.empty() != other.pre.empty()) return pre.empty() <=> other.pre.empty();
-        for (std::size_t index = 0; index < std::min(pre.size(), other.pre.size()); ++index) {
-            const auto& left = pre[index]; const auto& right = other.pre[index];
-            bool ln = std::all_of(left.begin(), left.end(), digit), rn = std::all_of(right.begin(), right.end(), digit);
-            if (ln != rn) return rn <=> ln;
-            if (ln && left.size() != right.size()) return left.size() <=> right.size();
-            if (left != right) return left <=> right;
-        }
-        return pre.size() <=> other.pre.size();
-    }
-};
+using Version = SemVer;
 
 Version versionOf(const string& text) {
-    auto bad = [&] { invalid("无效 SemVer：" + text); };
-    if (text.size() > 192) bad();
-    string_view core = text;
-    Strings pre;
-    auto identifiers = [&](char sign, bool prerelease) {
-        auto pos = core.find(sign);
-        if (pos == string_view::npos) return;
-        auto parts = split(core.substr(pos + 1), '.'); core = core.substr(0, pos);
-        for (const auto& part : parts) {
-            if (part.empty() || !std::all_of(part.begin(), part.end(), [](char ch) { return digit(ch) || (letter(ch) && ch != '_') || ch == '-'; })) bad();
-            if (prerelease && part.size() > 1 && part.front() == '0' && std::all_of(part.begin(), part.end(), digit)) bad();
-        }
-        if (prerelease) pre = std::move(parts);
-    };
-    identifiers('+', false); identifiers('-', true);
-    auto parts = split(core, '.');
-    if (parts.size() != 3) bad();
-    auto number = [&](const string& part) {
-        std::uint64_t result = 0;
-        auto end = part.data() + part.size(); auto parsed = std::from_chars(part.data(), end, result);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || (part.size() > 1 && part.front() == '0')) bad();
-        return result;
-    };
-    return {number(parts[0]), number(parts[1]), number(parts[2]), std::move(pre), text};
+    auto result = parseSemVer(text);
+    if (!result) invalid("无效 SemVer：" + text);
+    return std::move(*result);
 }
 
 struct Range {
@@ -691,119 +558,293 @@ Files unpack(string_view bytes, const string& where) {
     return files;
 }
 
-bool isWeb(string_view source) { return source.starts_with("https://") || source.starts_with("http://"); }
-string sourceOf(string source, const fs::path& directory, const fs::path& workspace) {
-    if (isWeb(source)) {
-        auto authority = source.find("://") + 3;
-        auto end = source.find('/', authority);
-        if (source.substr(authority, end - authority).empty() || source.find_first_of("@?#\\| \r\n\t") != string::npos) invalid("无效的 HTTP(S) 注册中心：" + source);
-        while (source.back() == '/') source.pop_back();
-        return source;
-    }
-    if (source.empty() || source.find("://") != string::npos || source.find('\0') != string::npos) invalid("不支持的注册中心：" + source);
-    auto path = fs::weakly_canonical(directory / fromUtf8(source));
-    auto relative = path.lexically_relative(workspace);
-    return "registry:" + pathText(relative.empty() ? path : relative);
-}
 string localSource(const fs::path& root, const fs::path& workspace) {
     auto relative = root.lexically_relative(workspace);
     return "path:" + pathText(relative.empty() ? root : relative);
 }
 string identity(const string& source, const string& name) { return source + "|" + name; }
 
-struct Record { Version version; string hash; bool yanked; };
-std::vector<Record> recordsFrom(const json::Object& index, const string& where, const string& name) {
-    if (required(index, "name", where) != name) invalid(where + "：注册记录包名不匹配：" + name);
+[[noreturn]] void metadataMismatch(const string& label, string_view reason) {
+    fail("metadata_mismatch", label + "：" + string(reason));
+}
+
+void validateTimestamp(const string& text, const string& where) {
+    auto value = [&](std::size_t index, std::size_t length) {
+        auto digits = string_view(text).substr(index, length);
+        if (!std::ranges::all_of(digits, digit)) invalid(where + "：时间戳需要 RFC 3339 UTC 格式");
+        unsigned result = 0;
+        for (char ch : digits) result = result * 10 + ch - '0';
+        return result;
+    };
+    if (text.size() != 20 || text[4] != '-' || text[7] != '-' || text[10] != 'T' || text[13] != ':' ||
+        text[16] != ':' || text[19] != 'Z') invalid(where + "：时间戳需要 RFC 3339 UTC 格式");
+    std::chrono::year_month_day date{std::chrono::year(static_cast<int>(value(0, 4))),
+        std::chrono::month(value(5, 2)), std::chrono::day(value(8, 2))};
+    if (!date.ok() || value(11, 2) > 23 || value(14, 2) > 59 || value(17, 2) > 60)
+        invalid(where + "：无效的 RFC 3339 UTC 时间戳");
+}
+
+string timestampNow() {
+    auto now = std::time(nullptr);
+    std::tm utc{};
+#ifdef _WIN32
+    if (gmtime_s(&utc, &now) != 0) io("无法取得 UTC 时间");
+#else
+    if (!gmtime_r(&now, &utc)) io("无法取得 UTC 时间");
+#endif
+    char result[21]{};
+    if (std::strftime(result, sizeof(result), "%Y-%m-%dT%H:%M:%SZ", &utc) != 20) io("无法格式化 UTC 时间");
+    return result;
+}
+
+std::size_t characters(string_view text) {
+    return std::ranges::count_if(text, [](unsigned char ch) { return (ch & 0xc0) != 0x80; });
+}
+
+enum class ReleaseStatus { Active, Yanked, Banned };
+
+ReleaseStatus statusOf(const json::Object& object, const string& where) {
+    auto status = required(object, "status", where);
+    if (status == "active") return ReleaseStatus::Active;
+    if (status == "yanked") return ReleaseStatus::Yanked;
+    if (status == "banned") return ReleaseStatus::Banned;
+    fail("invalid_metadata", where + "：未知发布状态 " + status);
+}
+
+struct Record { Version version; string hash; ReleaseStatus status; string banReason; };
+
+std::vector<Record> recordsFrom(const json::Object& summary, const string& where, const string& name) {
+    if (summary.getInteger("schema") != 1) fail("invalid_metadata", where + "：不支持的包摘要 schema");
+    if (required(summary, "name", where) != name) metadataMismatch(where, "包摘要的包名不匹配");
+    validateTimestamp(required(summary, "updatedAt", where), where);
     std::vector<Record> records;
     std::set<string> seen;
-    for (const auto& value : arrayField(index, "versions", where)) {
+    for (const auto& value : arrayField(summary, "versions", where)) {
         const auto& obj = asObject(value, where); auto version = versionOf(required(obj, "version", where));
         auto hash = required(obj, "sha256", where); validateHash(hash);
         if (!seen.insert(version.text).second) invalid(where + "：重复发布版本：" + version.text);
-        auto yanked = obj.getBoolean("yanked");
-        if (obj.get("yanked") && !yanked) invalid(where + "：yanked 须为布尔值");
-        records.push_back({std::move(version), std::move(hash), yanked.value_or(false)});
+        validateTimestamp(required(obj, "publishedAt", where), where);
+        auto status = statusOf(obj, where);
+        string reason;
+        if (status == ReleaseStatus::Yanked) validateTimestamp(required(obj, "yankedAt", where), where);
+        if (status == ReleaseStatus::Banned) {
+            validateTimestamp(required(obj, "bannedAt", where), where);
+            reason = required(obj, "banReason", where);
+            if (characters(reason) > 500) invalid(where + "：封禁原因超过 500 字符");
+        }
+        records.push_back({std::move(version), std::move(hash), status, std::move(reason)});
     }
     std::sort(records.begin(), records.end(), [](const Record& left, const Record& right) {
-        auto order = left.version.compare(right.version);
-        return order == 0 ? left.version.text < right.version.text : order > 0;
+        return left.version.compare(right.version) > 0;
     });
     return records;
 }
 
+struct PublishedDependency {
+    string name, range, registry;
+    auto operator<=>(const PublishedDependency&) const = default;
+};
+
+string publishedRegistry(string_view registry, const string& label) {
+    if (registry == "self") return "self";
+    auto source = normalizeRegistry(registry, {});
+    if (!isNetworkRegistry(source)) invalid(label + "：发布包的依赖须指定 self 或 HTTP(S) 注册中心");
+    return source;
+}
+
+std::set<PublishedDependency> publishedDependencies(const Manifest& manifest) {
+    std::set<PublishedDependency> dependencies;
+    for (const auto& [alias, dep] : manifest.dependencies) {
+        auto label = manifest.name + " 的依赖 " + alias;
+        if (!dep.path.empty()) invalid(label + "：发布包不能包含本地路径依赖");
+        dependencies.insert({dep.name, dep.range, publishedRegistry(dep.registry, label)});
+    }
+    return dependencies;
+}
+
+void validateHttpsLink(string_view url, const string& where) {
+    auto pathStart = url.find_first_of("/?#", 8);
+    if (!url.starts_with("https://") || url.size() <= 8 ||
+        std::ranges::any_of(url, [](unsigned char ch) { return ch <= 32 || ch == 127 || ch == '\\'; }))
+        invalid(where + "：展示链接须为绝对 HTTPS URL");
+    normalizeRegistry(url.substr(0, pathStart), {});
+}
+
+void validateDisplay(const json::Object& fields, const string& where) {
+    if (fields.get("description") && characters(required(fields, "description", where)) > 500) invalid(where + "：描述超过 500 字符");
+    if (fields.get("license")) {
+        auto license = required(fields, "license", where);
+        if (license.empty() || characters(license) > 64) invalid(where + "：许可证须为至多 64 字符的 SPDX 表达式");
+    }
+    if (fields.get("keywords")) {
+        auto keywords = stringList(fields, "keywords", where);
+        if (keywords.size() > 10 || std::ranges::any_of(keywords, [](const string& keyword) { return characters(keyword) > 32; }))
+            invalid(where + "：关键词最多 10 个，每项最多 32 字符");
+    }
+    for (auto key : {"repository", "homepage"}) if (fields.get(key)) validateHttpsLink(required(fields, key, where), where);
+}
+
+string base64url(llvm::ArrayRef<std::uint8_t> bytes) {
+    auto text = llvm::encodeBase64(bytes);
+    std::ranges::replace(text, '+', '-');
+    std::ranges::replace(text, '/', '_');
+    text.erase(text.find_last_not_of('=') + 1);
+    return text;
+}
+
+std::vector<char> signatureBytes(string_view encoded, std::size_t size, const string& label) {
+    if (encoded.size() != (size * 8 + 5) / 6 || !std::ranges::all_of(encoded, [](char ch) { return word(ch) || ch == '-'; }))
+        fail("invalid_signature", label + "：无效的 Ed25519 base64url 字段");
+    string padded(encoded);
+    std::ranges::replace(padded, '-', '+');
+    std::ranges::replace(padded, '_', '/');
+    padded.append((4 - padded.size() % 4) % 4, '=');
+    std::vector<char> bytes;
+    if (auto error = llvm::decodeBase64(padded, bytes)) {
+        llvm::consumeError(std::move(error));
+        fail("invalid_signature", label + "：无效的 Ed25519 base64url 字段");
+    }
+    if (bytes.size() != size || base64url(llvm::arrayRefFromStringRef(string_view(bytes.data(), bytes.size()))) != encoded)
+        fail("invalid_signature", label + "：非规范的 Ed25519 base64url 字段");
+    return bytes;
+}
+
+bool verifySignatures(const json::Object& fields, const string& name, const string& version, const string& hash, bool requiredSignature) {
+    const auto* signatures = fields.getArray("signatures");
+    auto label = name + "@" + version;
+    if (fields.get("signatures") && !signatures) fail("invalid_signature", label + "：signatures 须为数组");
+    if (!signatures || signatures->empty()) {
+        if (requiredSignature) fail("signature_required", label + "：注册中心要求有效的发布者签名");
+        return false;
+    }
+    auto message = "lyra-release-v1\n" + name + "\n" + version + "\n" + hash + "\n";
+    for (const auto& value : *signatures) {
+        const auto& record = asObject(value, label);
+        if (required(record, "algorithm", label) != "ed25519") fail("invalid_signature", label + "：不支持的签名算法");
+        auto key = signatureBytes(required(record, "publicKey", label), 32, label);
+        auto signature = signatureBytes(required(record, "sig", label), 64, label);
+        string_view rawKey(key.data(), key.size());
+        if (required(record, "keyid", label) != base64url(llvm::SHA256::hash(llvm::arrayRefFromStringRef(rawKey))) ||
+            !verifyRegistrySignature(rawKey, string_view(signature.data(), signature.size()), message))
+            fail("invalid_signature", label + "：发布者签名校验失败");
+    }
+    return true;
+}
+
+struct Readme { string hash; std::size_t bytes; };
+struct Release {
+    std::set<PublishedDependency> dependencies;
+    std::optional<Readme> readme;
+    bool library, signatureVerified, yanked;
+};
+
+Release releaseFrom(const json::Object& object, const string& name, const Record& record, const RegistryDiscovery& discovery) {
+    auto label = name + "@" + record.version.text;
+    if (object.getInteger("schema") != 1) fail("invalid_metadata", label + "：不支持的版本文档 schema");
+    if (required(object, "name", label) != name || required(object, "version", label) != record.version.text ||
+        required(object, "sha256", label) != record.hash) metadataMismatch(label, "包摘要与版本文档不一致");
+    auto kind = required(object, "kind", label);
+    if (kind != "app" && kind != "lib") invalid(label + "：版本文档 kind 须为 app 或 lib");
+    validateTimestamp(required(object, "publishedAt", label), label);
+    if (auto display = object.get("display")) validateDisplay(asObject(*display, label), label);
+    Release release{{}, {}, kind == "lib", verifySignatures(object, name, record.version.text, record.hash, discovery.signaturesRequired),
+                    record.status == ReleaseStatus::Yanked};
+    for (const auto& value : arrayField(object, "dependencies", label)) {
+        const auto& item = asObject(value, label);
+        auto dependency = required(item, "name", label); packageName(dependency);
+        auto range = required(item, "range", label); rangeOf(range);
+        release.dependencies.insert({std::move(dependency), std::move(range), publishedRegistry(required(item, "registry", label), label)});
+    }
+    if (auto entry = object.get("readme")) {
+        const auto& readme = asObject(*entry, label);
+        if (required(readme, "path", label) != "readme.md") invalid(label + "：无效的 README 路径");
+        auto hash = required(readme, "sha256", label); validateHash(hash);
+        auto bytes = readme.getInteger("bytes");
+        if (!bytes || *bytes < 0) invalid(label + "：README bytes 须为非负整数");
+        if (static_cast<std::uint64_t>(*bytes) > discovery.readmeBytes) fail("readme_too_large", label + "：README 超过中心限制");
+        release.readme = Readme{std::move(hash), static_cast<std::size_t>(*bytes)};
+    }
+    return release;
+}
+
 struct Request { string source, name, range; fs::path path; };
-struct Node { Manifest manifest; string source, hash; fs::path root; bool yanked = false; };
+struct LocalInput { Manifest manifest; fs::path root; };
+struct Node { string name, version, source, hash; std::variant<LocalInput, Release> input; };
 struct Locked { string version, hash; };
 using LockedNodes = std::map<string, Locked>;
 
+fs::path packageCache(const fs::path& workspace) {
+    auto override = cacheOverride();
+    return override.empty() ? workspace / ".lyra" / "cache" : fs::absolute(override);
+}
+
 struct Store {
-    fs::path workspace, cache;
+    fs::path workspace;
     PackageOptions options;
-    std::map<string, std::vector<Record>> indexes;
+    RegistryClient registry;
+    std::map<string, std::vector<Record>> summaries;
     std::map<string, Node> nodes;
     LockedNodes locks;
+    std::set<fs::path> inputs;
 
-    string getRemote(const string& url, const string& label) {
-        StagingDirectory scratch(cache);
-        auto file = scratch.path / "download";
-        auto target = pathText(file);
-        auto helper = executablePath(sdkRoot() / "libexec/lyra/lyra-registry-download");
-        if (!fs::is_regular_file(helper)) io("Lyra SDK 缺少注册中心下载器：" + pathText(helper));
-        auto program = pathText(helper);
-        llvm::StringRef args[] = {program, url};
-        std::optional<llvm::StringRef> redirects[] = {std::nullopt, llvm::StringRef(target), std::nullopt};
-        if (llvm::sys::ExecuteAndWait(program, args, std::nullopt, redirects, 35) != 0) io("从只读注册中心下载失败：" + label + " (" + url + ")");
-        return readFile(file);
-    }
+    explicit Store(fs::path root, PackageOptions settings)
+        : workspace(std::move(root)), options(settings), registry(packageCache(workspace), options.offline, options.readOnly) {}
 
-    fs::path registryPath(const string& source) const { return workspace / fromUtf8(string_view(source).substr(string_view("registry:").size())); }
-
-    const std::vector<Record>& index(const Request& request) {
+    const std::vector<Record>& records(const Request& request) {
         auto id = identity(request.source, request.name);
-        if (auto found = indexes.find(id); found != indexes.end()) return found->second;
-        auto relative = "index/" + request.name + ".json";
-        string contents;
-        auto file = cache / "index" / (hashOf(id) + ".json");
-        bool online = isWeb(request.source) && !options.offline;
-        bool local = !isWeb(request.source) && fs::is_regular_file(registryPath(request.source) / relative);
-        if (online) contents = getRemote(request.source + "/" + relative, request.name);
-        else if (local) contents = readFile(registryPath(request.source) / relative);
-        else if (fs::is_regular_file(file)) contents = readFile(file);
-        else io(string(options.offline ? "离线缺少索引：" : "缺少包索引：") + request.name + " " + request.range + " (" + request.source + ")");
-        auto records = recordsFrom(objectFrom(contents, id), id, request.name);
-        if ((online || local) && !options.readOnly) replaceFile(file, contents);
-        return indexes.emplace(id, std::move(records)).first->second;
+        if (auto found = summaries.find(id); found != summaries.end()) return found->second;
+        inputs.insert(registry.discoveryPath(request.source));
+        auto resource = registry.summary(request.source, request.name);
+        inputs.insert(resource.path);
+        auto records = recordsFrom(objectFrom(resource.bytes, id), id, request.name);
+        registry.verified(resource);
+        return summaries.emplace(id, std::move(records)).first->second;
     }
 
     const Node& local(const fs::path& directory) {
         auto root = fs::canonical(directory); auto key = "local:" + pathText(root);
         if (auto found = nodes.find(key); found != nodes.end()) return found->second;
         auto contents = readFile(root / manifestFile);
-        return nodes.emplace(key, Node{manifestFrom(contents, pathText(root / manifestFile)), localSource(root, workspace), hashOf(contents), root}).first->second;
+        auto manifest = manifestFrom(contents, pathText(root / manifestFile));
+        return nodes.emplace(key, Node{manifest.name, manifest.version, localSource(root, workspace), hashOf(contents),
+            LocalInput{std::move(manifest), std::move(root)}}).first->second;
     }
 
     const Node& released(const Request& request, const Record& record) {
-        auto id = identity(request.source, request.name); auto label = request.name + "@" + record.version.text;
+        auto id = identity(request.source, request.name);
         auto key = id + "@" + record.version.text;
         if (auto found = nodes.find(key); found != nodes.end()) return found->second;
-        auto existing = locks.find(id);
-        if (existing != locks.end() && existing->second.version == record.version.text && existing->second.hash != record.hash) fail("LYK0005", label + " 的发布摘要与锁不符；不得覆盖已发布的版本");
-        auto relative = "artifacts/" + record.hash + ".lypkg";
-        auto cached = cache / relative;
-        string bytes;
-        if (!isWeb(request.source) && fs::is_regular_file(registryPath(request.source) / relative)) bytes = readFile(registryPath(request.source) / relative);
-        else if (fs::is_regular_file(cached)) bytes = readFile(cached);
-        else if (!isWeb(request.source)) io("缺少本地制品：" + label + " sha256=" + record.hash);
-        else if (options.offline) io("离线缺少制品：" + label + " sha256=" + record.hash);
-        else bytes = getRemote(request.source + "/" + relative, label);
-        if (hashOf(bytes) != record.hash) fail("LYK0005", label + " 的源码包 SHA-256 不匹配");
-        auto files = unpack(bytes, label); auto manifest = manifestFrom(files.at(manifestFile), label);
-        if (manifest.name != request.name || manifest.version != record.version.text) invalid(label + "：归档清单与索引不一致");
-        for (const auto& [alias, dep] : manifest.dependencies) if (!dep.path.empty() || (dep.registry != "self" && !isWeb(dep.registry))) invalid(label + "：发布包不能包含本地依赖：" + alias);
-        if (!options.readOnly && !fs::is_regular_file(cached)) replaceFile(cached, bytes);
-        auto root = cache / "sources" / record.hash;
+        auto resource = registry.version(request.source, request.name, record.version.text, record.hash);
+        inputs.insert(resource.path);
+        auto release = releaseFrom(objectFrom(resource.bytes, key), request.name, record, registry.discover(request.source));
+        registry.verified(resource);
+        return nodes.emplace(key, Node{request.name, record.version.text, request.source, record.hash, std::move(release)}).first->second;
+    }
+
+    LocalInput materialize(const Node& node, bool readmes) {
+        if (const auto* local = std::get_if<LocalInput>(&node.input)) return *local;
+        const auto& release = std::get<Release>(node.input);
+        auto label = node.name + "@" + node.version;
+        auto artifact = registry.artifact(node.source, node.name, node.version, node.hash);
+        if (hashOf(artifact.bytes) != node.hash) fail("digest_mismatch", label + " 的源码包 SHA-256 不匹配：" + node.hash);
+        auto files = unpack(artifact.bytes, label);
+        auto manifest = manifestFrom(files.at(manifestFile), label);
+        if (manifest.name != node.name || manifest.version != node.version || manifest.library != release.library)
+            metadataMismatch(label, "归档清单的包名、版本或 kind 与版本文档不一致");
+        if (publishedDependencies(manifest) != release.dependencies) metadataMismatch(label, "归档清单与版本文档的依赖不一致");
+        if (readmes && release.readme) {
+            const auto& description = *release.readme;
+            auto readme = registry.readme(node.source, node.name, node.version, description.hash);
+            if (readme.bytes.size() != description.bytes || hashOf(readme.bytes) != description.hash || !json::isUTF8(readme.bytes))
+                metadataMismatch(label, "README 的编码、字节数或摘要与版本文档不一致");
+            registry.verified(readme);
+        }
+        auto root = registry.expanded(node.source, node.hash);
         if (!fs::exists(root)) {
-            if (options.readOnly) io("编辑器缺少已展开的依赖：" + label + "，请先运行 lyra fetch");
+            if (options.readOnly) {
+                inputs.insert(root);
+                io("编辑器缺少已展开的依赖：" + label + "，请先运行 lyra fetch");
+            }
             StagingDirectory scratch(root.parent_path());
             auto staged = scratch.path / "srcpkg";
             fs::create_directories(staged / "src");
@@ -812,22 +853,33 @@ struct Store {
             std::error_code error; fs::rename(staged, root, error);
             if (error && !fs::is_directory(root)) io("安装源码包失败：" + error.message());
         }
-        if (fs::is_symlink(root) || collect(root) != files) fail("LYK0005", label + " 的展开源码缓存被修改：" + pathText(root));
-        return nodes.emplace(key, Node{std::move(manifest), request.source, record.hash, std::move(root), record.yanked}).first->second;
+        if (fs::is_symlink(root) || collect(root) != files) fail("digest_mismatch", label + " 的展开源码缓存被修改：" + pathText(root));
+        registry.verified(artifact);
+        return {std::move(manifest), std::move(root)};
     }
 
-    Request dependency(const Node& owner, const Dependency& dependency) {
+    Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency) {
         if (!dependency.path.empty()) {
-            auto root = fs::weakly_canonical(owner.root / dependency.path);
+            auto root = fs::weakly_canonical(directory / dependency.path);
             if (!fs::is_regular_file(root / manifestFile)) io("本地依赖 " + dependency.name + " 缺少清单：" + pathText(root / manifestFile));
             return {localSource(root, workspace), dependency.name, dependency.range, root};
         }
         string source;
         if (dependency.registry == "self") {
-            if (owner.source.starts_with("path:")) invalid(owner.manifest.name + "：本地包使用 self 时须通过注册中心消费；请指定本地中心或 HTTP(S) URL");
-            source = owner.source;
-        } else source = sourceOf(dependency.registry, owner.root, workspace);
+            if (ownerSource.starts_with("path:")) invalid(pathText(directory) + "：本地包使用 self 时须通过注册中心消费；请指定本地中心或 HTTP(S) URL");
+            source = ownerSource;
+        } else source = normalizeRegistry(dependency.registry, directory);
         return {source, dependency.name, dependency.range, {}};
+    }
+
+    std::vector<Request> dependencies(const Node& node) {
+        std::vector<Request> requests;
+        if (const auto* local = std::get_if<LocalInput>(&node.input)) {
+            for (const auto& [alias, dep] : local->manifest.dependencies) requests.push_back(dependency(node.source, local->root, dep));
+        } else for (const auto& dep : std::get<Release>(node.input).dependencies) {
+            requests.push_back({dep.registry == "self" ? node.source : dep.registry, dep.name, dep.range, {}});
+        }
+        return requests;
     }
 };
 
@@ -843,11 +895,21 @@ string joined(const Strings& path) {
     return result;
 }
 void expand(Store& store, const Node& node, const Strings& path, const Strings& ids, std::vector<Need>& pending) {
-    for (const auto& [alias, dep] : node.manifest.dependencies) {
-        auto request = store.dependency(node, dep);
+    for (auto request : store.dependencies(node)) {
         auto chain = path; chain.push_back(request.name + " " + request.range);
         pending.push_back({std::move(request), std::move(chain), ids});
     }
+}
+
+const Record* pinnedRecord(const std::vector<Record>& records, const Request& request, const Locked& lock) {
+    auto found = std::ranges::find_if(records, [&](const Record& item) { return item.version.text == lock.version; });
+    if (found == records.end()) return nullptr;
+    if (found->hash != lock.hash) fail("digest_mismatch", request.name + "@" + lock.version + " 的发布摘要与锁不符");
+    return &*found;
+}
+
+string bannedMessage(const Request& request, const Record& record) {
+    return request.name + "@" + record.version.text + " 已封禁：" + record.banReason;
 }
 
 std::variant<State, Conflict> solve(Store& store, State state, std::vector<Need> pending, std::size_t& attempts) {
@@ -857,7 +919,7 @@ std::variant<State, Conflict> solve(Store& store, State state, std::vector<Need>
     auto& req = need.request; auto id = identity(req.source, req.name); auto range = rangeOf(req.range);
     if (std::find(need.ids.begin(), need.ids.end(), id) != need.ids.end()) return Conflict{"包依赖环：" + joined(need.path)};
     if (auto found = state.chosen.find(id); found != state.chosen.end()) {
-        if (!range.accepts(versionOf(found->second->manifest.version))) return Conflict{"没有共同版本：\n  " + joined(state.paths.at(id)) + "（已选 " + found->second->manifest.version + "）\n  " + joined(need.path)};
+        if (!range.accepts(versionOf(found->second->version))) return Conflict{"没有共同版本：\n  " + joined(state.paths.at(id)) + "（已选 " + found->second->version + "）\n  " + joined(need.path)};
         return solve(store, std::move(state), std::move(pending), attempts);
     }
     auto lock = store.locks.find(id);
@@ -865,43 +927,46 @@ std::variant<State, Conflict> solve(Store& store, State state, std::vector<Need>
     if (store.options.locked && !pinned) fail("LYK0003", "锁中缺少依赖：" + joined(need.path));
     need.ids.push_back(id);
     auto tryNode = [&](const Node& node) -> std::variant<State, Conflict> {
-        if (node.manifest.name != req.name) invalid("本地依赖包名不符：需要 " + req.name + "，实际为 " + node.manifest.name);
-        if (!range.accepts(versionOf(node.manifest.version))) return Conflict{"版本约束不满足：" + joined(need.path) + "，找到 " + node.manifest.version};
+        if (node.name != req.name) invalid("本地依赖包名不符：需要 " + req.name + "，实际为 " + node.name);
+        if (!range.accepts(versionOf(node.version))) return Conflict{"版本约束不满足：" + joined(need.path) + "，找到 " + node.version};
         auto next = state; next.chosen.emplace(id, &node); next.paths.emplace(id, need.path);
         auto work = pending; expand(store, node, need.path, need.ids, work);
         return solve(store, std::move(next), std::move(work), attempts);
     };
     if (!req.path.empty()) return tryNode(store.local(req.path));
-    if (pinned && isWeb(req.source) && !store.options.update) {
-        auto version = versionOf(lock->second.version);
-        if (range.accepts(version)) {
-            auto answer = tryNode(store.released(req, {std::move(version), lock->second.hash, false}));
-            if (std::holds_alternative<State>(answer) || store.options.locked) return answer;
-        } else if (store.options.locked) return Conflict{"锁定版本不满足约束：" + joined(need.path)};
-    }
-    std::vector<Record> versions;
-    bool localIndex = !isWeb(req.source) && fs::is_regular_file(store.registryPath(req.source) / "index" / (req.name + ".json"));
-    if (store.options.offline && pinned && !store.options.update && range.accepts(versionOf(lock->second.version)) && !localIndex &&
-        !fs::is_regular_file(store.cache / "index" / (hashOf(id) + ".json"))) {
-        versions.push_back({versionOf(lock->second.version), lock->second.hash, false});
-    } else versions = store.index(req);
-    if (pinned && !store.options.update) {
-        auto prev = std::find_if(versions.begin(), versions.end(), [&](const Record& record) { return record.version.text == lock->second.version; });
-        if (prev != versions.end()) std::rotate(versions.begin(), prev, prev + 1);
+    auto versions = [&] {
+        try { return store.records(req); }
+        catch (RegistryError& error) {
+            if (pinned && store.options.offline) error.message += "，锁定 " + req.name + "@" + lock->second.version + " sha256=" + lock->second.hash;
+            throw;
+        }
+    }();
+    const auto* previous = pinned ? pinnedRecord(versions, req, lock->second) : nullptr;
+    if (store.options.locked && !previous) return Conflict{"注册中心缺少锁定版本：" + joined(need.path) + "@" + lock->second.version};
+    if (previous && !store.options.update && range.accepts(previous->version)) {
+        if (previous->status == ReleaseStatus::Banned) fail("banned", bannedMessage(req, *previous));
+        auto first = static_cast<std::size_t>(previous - versions.data());
+        std::rotate(versions.begin(), versions.begin() + first, versions.begin() + first + 1);
     }
     Conflict conflict{"没有匹配的已发布版本：" + joined(need.path)};
+    const Record* banned = nullptr;
+    bool tried = false;
     for (const auto& record : versions) {
         bool samePin = pinned && record.version.text == lock->second.version;
-        if (!range.accepts(record.version) || (store.options.locked && !samePin) || (record.yanked && (!samePin || store.options.update))) continue;
+        if (!range.accepts(record.version) || (store.options.locked && !samePin)) continue;
+        if (record.status == ReleaseStatus::Banned) { banned = &record; continue; }
+        if (record.status == ReleaseStatus::Yanked && (!samePin || store.options.update)) continue;
+        tried = true;
         auto answer = tryNode(store.released(req, record));
         if (std::holds_alternative<State>(answer)) return answer;
         conflict = std::move(std::get<Conflict>(answer));
     }
+    if (!tried && banned) conflict.message = bannedMessage(req, *banned) + "\n  " + joined(need.path);
     return conflict;
 }
 
 LockedNodes readLock(const json::Object& obj, const string& where) {
-    if (obj.getInteger("format") != 1) invalid(where + "：不支持的锁文件版本");
+    if (obj.getInteger("format") != 2) invalid(where + "：不支持的锁文件版本，请重新生成 lyra.lock");
     LockedNodes result;
     for (const auto& item : arrayField(obj, "packages", where)) {
         const auto& entry = asObject(item, where);
@@ -954,16 +1019,16 @@ Layout layout(const fs::path& directory) {
     return {dir, dir, {dir}};
 }
 
-void visitGraph(const string& id, const std::map<string, ResolvedPackage>& packages, std::set<string>& done, Strings& visiting) {
+void visitGraph(const string& id, const std::map<string, std::set<string>>& edges, std::set<string>& done, Strings& visiting) {
     if (done.contains(id)) return;
     if (auto found = std::find(visiting.begin(), visiting.end(), id); found != visiting.end()) {
         Strings chain;
-        for (auto iter = found; iter != visiting.end(); ++iter) chain.push_back(packages.at(*iter).name);
-        chain.push_back(packages.at(id).name);
+        for (auto iter = found; iter != visiting.end(); ++iter) chain.push_back(iter->substr(iter->rfind('|') + 1));
+        chain.push_back(id.substr(id.rfind('|') + 1));
         fail("LYK0002", "包依赖环：" + joined(chain));
     }
     visiting.push_back(id);
-    for (const auto& [alias, target] : packages.at(id).dependencies) visitGraph(target, packages, done, visiting);
+    for (const auto& target : edges.at(id)) visitGraph(target, edges, done, visiting);
     visiting.pop_back(); done.insert(id);
 }
 
@@ -979,63 +1044,113 @@ LocalPackageLayout localEntryPackages(const fs::path& directory) {
     return result;
 }
 
-PackageGraph resolvePackages(const fs::path& directory, PackageOptions options) {
+namespace {
+PackageOptions resolutionOptions(PackageOptions options) {
     if (options.readOnly) options.offline = true;
-    if (options.update && options.locked) fail("LYK0001", "--update 与 --locked 不能并用");
-    auto ws = layout(directory); auto lockPath = ws.root / "lyra.lock";
-    fs::path cache = ws.root / ".lyra" / "cache";
-    if (auto override = cacheOverride(); !override.empty()) cache = fs::absolute(override);
-    if (options.locked && !fs::is_regular_file(lockPath)) fail("LYK0003", "锁定构建缺少 " + pathText(lockPath));
-    std::optional<json::Object> old;
-    Store store{ws.root, cache, options, {}, {}, {}};
-    if (fs::exists(lockPath)) {
-        old = objectFrom(readFile(lockPath), pathText(lockPath));
-        store.locks = readLock(*old, pathText(lockPath));
-    }
-    PackageGraph graph{ws.root, {}, {}, {}, {}, {}};
-    std::vector<Need> pending;
-    for (const auto& member : ws.members) {
-        const auto& node = store.local(member); const auto& manifest = node.manifest;
-        string id = identity(node.source, manifest.name);
-        graph.members.push_back(id);
-        pending.push_back({{node.source, manifest.name, manifest.version, member}, {manifest.name + " " + manifest.version}, {}});
-        if (member == ws.entry) graph.entry = id;
-    }
-    std::size_t attempts = 0;
-    auto resolution = solve(store, {}, std::move(pending), attempts);
-    if (auto error = std::get_if<Conflict>(&resolution)) fail(options.locked ? "LYK0003" : "LYK0002", error->message);
-    auto state = std::move(std::get<State>(resolution));
-    json::Array entries;
-    std::map<string, ResolvedPackage> packages;
-    for (const auto& [id, node] : state.chosen) {
-        const auto& manifest = node->manifest;
-        ResolvedPackage package{id, manifest.name, manifest.version, node->root, {}, manifest.library, manifest.macroInputs, manifest.native};
-        for (const auto& [alias, dep] : manifest.dependencies) {
-            auto req = store.dependency(*node, dep);
-            package.dependencies.emplace(alias, identity(req.source, req.name));
+    if (options.update && options.locked) invalid("--update 与 --locked 不能并用");
+    return options;
+}
+
+struct Resolution {
+    Layout ws;
+    fs::path lockPath;
+    Store store;
+    string entry;
+    Strings members, warnings;
+    std::map<string, const Node*> chosen;
+    std::optional<json::Object> changedLock;
+
+    Resolution(const fs::path& directory, PackageOptions options)
+        : ws(layout(directory)), lockPath(ws.root / "lyra.lock"), store(ws.root, resolutionOptions(options)) {}
+
+    void resolve() {
+        const auto& options = store.options;
+        if (options.locked && !fs::is_regular_file(lockPath)) fail("LYK0003", "锁定构建缺少 " + pathText(lockPath));
+        std::optional<json::Object> old;
+        if (fs::exists(lockPath)) {
+            old = objectFrom(readFile(lockPath), pathText(lockPath));
+            store.locks = readLock(*old, pathText(lockPath));
         }
-        if (node->yanked) graph.warnings.push_back("沿用已撤回的锁定版本：" + manifest.name + "@" + manifest.version);
-        for (const auto& script : manifest.scripts) {
-            auto label = manifest.name + "@" + manifest.version + " (" + node->source + ") " + script.name;
-            graph.warnings.push_back("已声明但不会执行脚本：" + label + "：" + script.command);
-            for (const auto& output : script.outputs) if (!fs::is_regular_file(node->root / output)) graph.missingOutputs.push_back(label + "：缺少 " + output);
+        std::vector<Need> pending;
+        json::Array lockedMembers;
+        for (const auto& member : ws.members) {
+            const auto& node = store.local(member);
+            auto id = identity(node.source, node.name);
+            members.push_back(id);
+            lockedMembers.emplace_back(pathText(member.lexically_relative(ws.root)));
+            pending.push_back({{node.source, node.name, node.version, member}, {node.name + " " + node.version}, {}});
+            if (member == ws.entry) entry = id;
         }
-        json::Object aliases;
-        for (const auto& [alias, target] : package.dependencies) aliases[alias] = target;
-        entries.emplace_back(json::Object{{"id", id}, {"source", node->source}, {"name", manifest.name}, {"version", manifest.version}, {"sha256", node->hash}, {"dependencies", std::move(aliases)}});
-        packages.emplace(id, std::move(package));
+        std::size_t attempts = 0;
+        auto resolution = solve(store, {}, std::move(pending), attempts);
+        if (auto error = std::get_if<Conflict>(&resolution)) fail(options.locked ? "LYK0003" : "LYK0002", error->message);
+        chosen = std::move(std::get<State>(resolution).chosen);
+
+        json::Array entries;
+        std::map<string, std::set<string>> edges;
+        for (const auto& [id, node] : chosen) {
+            auto& targets = edges[id];
+            for (const auto& req : store.dependencies(*node)) targets.insert(identity(req.source, req.name));
+            json::Array dependencies;
+            for (const auto& target : targets) dependencies.emplace_back(target);
+            entries.emplace_back(json::Object{{"id", id}, {"source", node->source}, {"name", node->name},
+                {"version", node->version}, {"sha256", node->hash}, {"dependencies", std::move(dependencies)}});
+            if (const auto* release = std::get_if<Release>(&node->input); release && release->yanked)
+                warnings.push_back("沿用已撤回的锁定版本：" + node->name + "@" + node->version);
+        }
+        std::set<string> done;
+        Strings visiting;
+        for (const auto& [id, targets] : edges) visitGraph(id, edges, done, visiting);
+        json::Object lock{{"format", 2}, {"members", std::move(lockedMembers)}, {"packages", std::move(entries)}};
+        if (!old || *old != lock) {
+            if (options.locked) fail("LYK0003", "清单与锁文件不符：" + pathText(lockPath));
+            changedLock = std::move(lock);
+        }
     }
-    std::set<string> done; Strings visiting;
-    for (const auto& [id, package] : packages) visitGraph(id, packages, done, visiting);
-    json::Array members;
-    for (const auto& member : ws.members) members.emplace_back(pathText(member.lexically_relative(ws.root)));
-    json::Object lock{{"format", 1}, {"members", std::move(members)}, {"packages", std::move(entries)}};
-    if (!old || *old != lock) {
-        if (options.locked) fail("LYK0003", "清单与锁文件不符：" + pathText(lockPath));
-        if (!options.readOnly) replaceFile(lockPath, render(json::Value(std::move(lock))));
+
+    void saveLock() {
+        if (changedLock && !store.options.readOnly) replaceFile(lockPath, render(json::Value(std::move(*changedLock))));
     }
-    for (auto& [id, package] : packages) graph.packages.push_back(std::move(package));
-    return graph;
+
+    PackageGraph materialize(bool readmes) {
+        PackageGraph graph{ws.root, entry, {}, warnings, {}, members};
+        for (const auto& [id, node] : chosen) {
+            auto [manifest, root] = store.materialize(*node, readmes);
+            ResolvedPackage package{id, node->name, node->version, root, {}, manifest.library,
+                std::move(manifest.macroInputs), std::move(manifest.native)};
+            for (const auto& [alias, dep] : manifest.dependencies) {
+                auto req = store.dependency(node->source, root, dep);
+                package.dependencies.emplace(alias, identity(req.source, req.name));
+            }
+            for (const auto& script : manifest.scripts) {
+                auto label = node->name + "@" + node->version + " (" + node->source + ") " + script.name;
+                graph.warnings.push_back("已声明但不会执行脚本：" + label + "：" + script.command);
+                for (const auto& output : script.outputs) if (!fs::is_regular_file(root / output)) graph.missingOutputs.push_back(label + "：缺少 " + output);
+            }
+            graph.packages.push_back(std::move(package));
+        }
+        graph.registryInputs.assign(store.inputs.begin(), store.inputs.end());
+        return graph;
+    }
+};
+}
+
+PackageGraph resolvePackages(const fs::path& directory, PackageOptions options) {
+    Resolution resolution(directory, options);
+    try {
+        resolution.resolve();
+        auto graph = resolution.materialize(false);
+        resolution.saveLock();
+        return graph;
+    } catch (const RegistryError& error) {
+        if (!options.readOnly) fail(error.code, error.message);
+        auto& paths = resolution.store.inputs;
+        if (!error.resource.empty()) paths.insert(error.resource);
+        throw PackageError{error.code, error.message, {}, {paths.begin(), paths.end()}};
+    } catch (PackageError& error) {
+        if (options.readOnly) error.registryInputs.assign(resolution.store.inputs.begin(), resolution.store.inputs.end());
+        throw;
+    }
 }
 
 PackageGraph indexPackages(const fs::path& directory) {
@@ -1044,9 +1159,7 @@ PackageGraph indexPackages(const fs::path& directory) {
     auto workspace = directory;
     try { workspace = layout(directory).root; }
     catch (const PackageError&) {}
-    auto cache = cacheOverride();
-    if (cache.empty()) cache = workspace / ".lyra" / "cache";
-    Store store{workspace, cache, {.offline = true, .readOnly = true}, {}, {}, {}};
+    Store store(workspace, {.offline = true, .readOnly = true});
     auto lock = workspace / "lyra.lock";
     if (fs::is_regular_file(lock)) {
         try { store.locks = readLock(objectFrom(readFile(lock), pathText(lock)), pathText(lock)); }
@@ -1055,37 +1168,42 @@ PackageGraph indexPackages(const fs::path& directory) {
     PackageGraph graph{workspace, "$editor", {{"$editor", "", "", directory, {}, false}}, {}, {}, {}};
     std::map<string, ResolvedPackage> packages;
     auto add = [&](auto&& visit, const Node& node) -> void {
-        const auto& manifest = node.manifest;
-        auto id = identity(node.source, manifest.name);
-        auto [entry, fresh] = packages.try_emplace(id, ResolvedPackage{id, manifest.name, manifest.version,
-            node.root, {}, manifest.library, manifest.macroInputs, manifest.native});
-        if (!fresh) return;
+        auto id = identity(node.source, node.name);
+        if (packages.contains(id)) return;
+        auto [manifest, root] = store.materialize(node, false);
+        auto entry = packages.emplace(id, ResolvedPackage{id, node.name, node.version, root, {}, manifest.library,
+            std::move(manifest.macroInputs), std::move(manifest.native)}).first;
         for (const auto& [alias, dependency] : manifest.dependencies) {
             auto& target = entry->second.dependencies[alias];
             try {
-                auto request = store.dependency(node, dependency);
+                auto request = store.dependency(node.source, root, dependency);
                 const Node* child = nullptr;
                 if (!request.path.empty()) child = &store.local(request.path);
                 else {
                     auto locked = store.locks.find(identity(request.source, request.name));
-                    if (locked != store.locks.end()) child = &store.released(request, {versionOf(locked->second.version), locked->second.hash, false});
+                    if (locked != store.locks.end()) {
+                        auto* record = pinnedRecord(store.records(request), request, locked->second);
+                        if (record && record->status != ReleaseStatus::Banned) child = &store.released(request, *record);
+                    }
                 }
-                if (child && child->manifest.name == request.name && rangeOf(request.range).accepts(versionOf(child->manifest.version))) {
-                    target = identity(child->source, child->manifest.name);
+                if (child && child->name == request.name && rangeOf(request.range).accepts(versionOf(child->version))) {
                     visit(visit, *child);
+                    target = identity(child->source, child->name);
                 }
             } catch (const PackageError&) {}
+            catch (const RegistryError& error) { if (!error.resource.empty()) store.inputs.insert(error.resource); }
             catch (const fs::filesystem_error&) {}
         }
     };
     if (!fs::is_regular_file(directory / manifestFile)) return graph;
     try {
         const auto& entry = store.local(directory);
-        graph.entry = identity(entry.source, entry.manifest.name);
         add(add, entry);
+        graph.entry = identity(entry.source, entry.name);
         graph.packages.clear();
         for (auto& [id, package] : packages) graph.packages.push_back(std::move(package));
     } catch (const PackageError&) {}
+    graph.registryInputs.assign(store.inputs.begin(), store.inputs.end());
     return graph;
 }
 
@@ -1138,9 +1256,11 @@ std::optional<Diagnostic> validateManifest(const Source& source) {
 }
 
 namespace {
-void newPackage(const fs::path& directory, const string& name, bool library) {
-    packageName(name);
+void newPackage(const fs::path& directory, string name, bool library) {
     auto root = fs::absolute(directory).lexically_normal();
+    if (!root.has_filename() && root.has_relative_path()) root = root.parent_path();
+    if (name.empty()) name = "local/" + pathText(root.filename());
+    packageName(name);
     if (fs::exists(root)) invalid("目标目录已存在：" + pathText(root));
     StagingDirectory scratch(root.parent_path()); auto stage = scratch.path / "new";
     writeFile(stage / manifestFile, render(json::Object{{"name", name}, {"version", "0.1.0"}, {"kind", library ? "lib" : "app"}, {"dependencies", json::Object{}}}));
@@ -1162,48 +1282,293 @@ struct PublishLock {
     ~PublishLock() { std::error_code error; fs::remove(path, error); }
 };
 
-void packPackage(const fs::path& directory, const fs::path& output, const fs::path& registry) {
+struct Publication {
+    fs::path root;
+    string name, version, kind, archive, hash;
+    std::set<PublishedDependency> dependencies;
+};
+
+Publication preparePublication(const fs::path& directory) {
     auto root = fs::canonical(directory);
-    auto files = collect(root); auto manifest = manifestFrom(files.at(manifestFile), pathText(root / manifestFile));
-    for (const auto& [alias, dep] : manifest.dependencies) if (!dep.path.empty() || (dep.registry != "self" && !isWeb(dep.registry))) invalid("发布包不能包含本地依赖：" + alias + " (" + dep.name + ")");
-    auto archive = archiveOf(files); auto hash = hashOf(archive);
+    auto files = collect(root);
+    auto manifest = manifestFrom(files.at(manifestFile), pathText(root / manifestFile));
+    auto dependencies = publishedDependencies(manifest);
+    auto archive = archiveOf(files);
+    auto hash = hashOf(archive);
+    return {std::move(root), std::move(manifest.name), std::move(manifest.version), manifest.library ? "lib" : "app",
+        std::move(archive), std::move(hash), std::move(dependencies)};
+}
+
+string archiveName(const Publication& package) {
+    return split(package.name, '/').back() + "-" + package.version + ".lypkg";
+}
+
+json::Object localDiscovery() {
+    return json::Object{{"schema", 1}, {"protocol", 1}, {"registry", json::Object{{"name", "Lyra local registry"}}},
+        {"access", "public"}, {"auth", json::Object{{"scheme", "bearer"}}},
+        {"read", json::Object{{"packages", "packages/"}, {"artifacts", "artifacts/"}}}, {"write", nullptr}, {"capabilities", json::Array{}},
+        {"trust", json::Object{{"publisherSignatures", "optional"}}}, {"keys", json::Array{}},
+        {"limits", json::Object{{"artifactBytes", maxBytes}, {"readmeBytes", 1024 * 1024}, {"searchLimit", 100}}}};
+}
+
+json::Object versionDocument(const Publication& package, const string& publishedAt) {
+    json::Array dependencies;
+    for (const auto& dep : package.dependencies)
+        dependencies.emplace_back(json::Object{{"name", dep.name}, {"range", dep.range}, {"registry", dep.registry}});
+    return json::Object{{"schema", 1}, {"name", package.name}, {"version", package.version}, {"kind", package.kind}, {"sha256", package.hash},
+        {"dependencies", std::move(dependencies)}, {"publishedAt", publishedAt}};
+}
+
+void reportPublished(const Publication& package) {
+    std::cout << package.name << '@' << package.version << " sha256=" << package.hash << '\n';
+}
+
+void packPackage(const fs::path& directory, const fs::path& output, const string& registry) {
+    auto package = preparePublication(directory);
     if (registry.empty()) {
-        auto basename = split(manifest.name, '/').back() + "-" + manifest.version + ".lypkg";
-        auto target = fs::absolute(output.empty() ? root / "dist" / basename : output);
-        if (fs::exists(target) && (!fs::is_regular_file(target) || readFile(target) != archive)) invalid("拒绝覆盖已有且内容不同的文件：" + pathText(target));
-        if (!fs::exists(target)) replaceFile(target, archive);
-        std::cout << pathText(target) << " sha256=" << hash << '\n';
+        auto target = fs::absolute(output.empty() ? package.root / "dist" / archiveName(package) : output);
+        if (fs::exists(target) && (!fs::is_regular_file(target) || readFile(target) != package.archive)) invalid("拒绝覆盖已有且内容不同的文件：" + pathText(target));
+        if (!fs::exists(target)) replaceFile(target, package.archive);
+        std::cout << pathText(target) << " sha256=" << package.hash << '\n';
         return;
     }
-    auto center = fs::absolute(registry); PublishLock guard(center);
-    auto index = center / "index" / (manifest.name + ".json");
-    json::Object object{{"name", manifest.name}, {"versions", json::Array{}}};
-    if (fs::exists(index)) object = objectFrom(readFile(index), pathText(index));
-    auto published = recordsFrom(object, pathText(index), manifest.name);
-    if (std::any_of(published.begin(), published.end(), [&](const Record& item) { return item.version.text == manifest.version; })) fail("LYK0004", "不能覆盖已发布版本：" + manifest.name + "@" + manifest.version);
-    auto artifact = center / "artifacts" / (hash + ".lypkg");
-    if (fs::exists(artifact)) { if (hashOf(readFile(artifact)) != hash) fail("LYK0005", "注册中心现有制品 SHA-256 不匹配：" + pathText(artifact)); }
-    else replaceFile(artifact, archive);
-    object.getArray("versions")->emplace_back(json::Object{{"version", manifest.version}, {"sha256", hash}, {"yanked", false}});
-    replaceFile(index, render(json::Value(std::move(object))));
-    std::cout << manifest.name << '@' << manifest.version << " sha256=" << hash << '\n';
+    auto source = normalizeRegistry(registry, fs::current_path());
+    if (isNetworkRegistry(source)) invalid("pack --registry 需要本地目录，远程中心请使用 lyra publish");
+    auto center = localRegistryDirectory(source);
+    PublishLock guard(center);
+    RegistryClient client(packageCache(package.root), true, true);
+    auto discoveryFile = client.discoveryPath(source);
+    if (!fs::exists(discoveryFile)) replaceFile(discoveryFile, render(localDiscovery()));
+    const auto& discovery = client.discover(source);
+    if (discovery.signaturesRequired) fail("signature_required", "此本地中心要求发布者签名");
+    if (package.archive.size() > discovery.artifactBytes) fail("payload_too_large", "源码包超过中心限制");
+
+    auto packages = center / fromUtf8(discovery.packages);
+    auto summary = packages / fromUtf8(package.name + ".json");
+    auto version = packages / fromUtf8(package.name) / fromUtf8(package.version + ".json");
+    auto artifact = center / fromUtf8(discovery.artifacts) / fromUtf8(package.hash + ".lypkg");
+    auto now = timestampNow();
+    json::Object index{{"schema", 1}, {"name", package.name}, {"updatedAt", now}, {"versions", json::Array{}}};
+    if (fs::exists(summary)) index = objectFrom(readFile(summary), pathText(summary));
+    auto records = recordsFrom(index, pathText(summary), package.name);
+    auto existing = std::ranges::find_if(records, [&](const Record& item) { return item.version.text == package.version; });
+    auto conflict = [&] { fail("version_exists", "不能覆盖已发布版本：" + package.name + "@" + package.version); };
+    if (existing != records.end() && existing->hash != package.hash) conflict();
+    bool hasVersion = fs::exists(version);
+    if (hasVersion) {
+        auto old = objectFrom(readFile(version), pathText(version));
+        auto publishedAt = required(old, "publishedAt", pathText(version));
+        validateTimestamp(publishedAt, pathText(version));
+        if (old != versionDocument(package, publishedAt)) conflict();
+        now = std::move(publishedAt);
+    }
+    if (fs::exists(artifact)) {
+        if (hashOf(readFile(artifact)) != package.hash) fail("digest_mismatch", "注册中心现有制品 SHA-256 不匹配：" + pathText(artifact));
+    } else if (existing != records.end()) io("注册中心缺少已发布制品：" + pathText(artifact));
+    else replaceFile(artifact, package.archive);
+    if (existing == records.end()) {
+        if (!hasVersion) replaceFile(version, render(versionDocument(package, now)));
+        auto& versions = *index.getArray("versions");
+        versions.emplace_back(json::Object{{"version", package.version}, {"sha256", package.hash}, {"status", "active"}, {"publishedAt", now}});
+        std::ranges::sort(versions, [](const Version& left, const Version& right) {
+            return left.compare(right) < 0;
+        }, [&](const json::Value& item) { return versionOf(required(*item.getAsObject(), "version", pathText(summary))); });
+        index["updatedAt"] = std::max(now, required(index, "updatedAt", pathText(summary)));
+        replaceFile(summary, render(std::move(index)));
+    } else if (!hasVersion) io("注册中心缺少已发布版本文档：" + pathText(version));
+    reportPublished(package);
 }
 
-constexpr auto packageUsage = "lyra new <目录> [--name <包名>] [--lib] | lock <目录> [--locked|--update] [--offline] | fetch <目录> [--locked] [--offline] | pack <目录> [-o <源码包>|--registry <本地目录>]";
+void publishPackage(RegistryClient& client, const string& source, const fs::path& directory, const fs::path& metadataPath, const fs::path& readmePath) {
+    auto package = preparePublication(directory);
+    const auto& discovery = client.discover(source);
+    if (package.archive.size() > discovery.artifactBytes) fail("payload_too_large", "源码包超过中心限制");
+    json::Object metadata;
+    string metadataBytes, readmeBytes;
+    std::vector<RegistryPart> parts{{"artifact", "application/vnd.lyra.source-package", package.archive, archiveName(package)}};
+    if (!metadataPath.empty()) {
+        auto label = pathText(metadataPath);
+        metadata = objectFrom(readFile(metadataPath), label);
+        constexpr std::array keys{"description", "license", "keywords", "repository", "homepage", "signatures"};
+        for (const auto& [key, value] : metadata) if (std::ranges::find(keys, key.str()) == keys.end())
+            fail("invalid_metadata", label + "：未知展示字段 " + key.str());
+        validateDisplay(metadata, label);
+    }
+    verifySignatures(metadata, package.name, package.version, package.hash, discovery.signaturesRequired);
+    if (!metadataPath.empty()) {
+        metadataBytes = render(std::move(metadata));
+        parts.push_back({"metadata", "application/json", metadataBytes, {}});
+    }
+    if (!readmePath.empty()) {
+        if (fs::file_size(readmePath) > discovery.readmeBytes) fail("readme_too_large", "README 超过中心限制");
+        readmeBytes = readFile(readmePath);
+        if (readmeBytes.size() > discovery.readmeBytes) fail("readme_too_large", "README 超过中心限制");
+        if (!json::isUTF8(readmeBytes)) fail("invalid_metadata", "README 须为 UTF-8 文本");
+        parts.push_back({"readme", "text/markdown; charset=utf-8", readmeBytes, "readme.md"});
+    }
+    auto path = "/packages/" + package.name + "/versions/" + package.version;
+    auto result = objectFrom(client.apiRequest(source, "publish", "PUT", path, {}, parts), "发布响应");
+    if (required(result, "name", "发布响应") != package.name || required(result, "version", "发布响应") != package.version ||
+        required(result, "sha256", "发布响应") != package.hash) metadataMismatch(package.name, "发布响应与上传的归档不一致");
+    reportPublished(package);
 }
 
-int packageCommand(const std::vector<std::string_view>& args) {
-    if (args.empty()) invalid(packageUsage);
+string queryEscape(string_view value) {
+    constexpr string_view hex = "0123456789ABCDEF";
+    string escaped;
+    for (unsigned char ch : value) {
+        if (word(ch) || string_view("-._~").contains(ch)) escaped.push_back(static_cast<char>(ch));
+        else { escaped.push_back('%'); escaped.push_back(hex[ch >> 4]); escaped.push_back(hex[ch & 15]); }
+    }
+    return escaped;
+}
+
+void searchRegistry(RegistryClient& client, const string& source, const string& query, string_view limit, const string& cursor, const string& sort) {
+    if (!json::isUTF8(query) || characters(query) > 200) invalid("搜索查询最多 200 个 UTF-8 字符");
+    if (sort != "relevance" && sort != "recent") invalid("搜索排序须为 relevance 或 recent");
+    auto maximum = client.discover(source).searchLimit;
+    auto count = std::min<std::size_t>(20, maximum);
+    if (!limit.empty()) {
+        auto parsed = std::from_chars(limit.data(), limit.data() + limit.size(), count);
+        if (parsed.ec != std::errc{} || parsed.ptr != limit.data() + limit.size() || count == 0 || count > maximum)
+            invalid("搜索 --limit 须为 1 至 " + std::to_string(maximum));
+    }
+    auto path = "/search?q=" + queryEscape(query) + "&limit=" + std::to_string(count) + "&sort=" + (query.empty() ? "recent" : sort);
+    if (!cursor.empty()) path += "&cursor=" + queryEscape(cursor);
+    auto results = objectFrom(client.apiRequest(source, "search", "GET", path, {}, {}, true), "搜索响应");
+    const auto& items = arrayField(results, "items", "搜索响应");
+    auto next = results.get("nextCursor");
+    if (!next || (!next->getAsNull() && !next->getAsString()) || items.size() > count) fail("invalid_metadata", "无效的搜索分页响应");
+    for (const auto& value : items) {
+        const auto& item = asObject(value, "搜索响应");
+        packageName(required(item, "name", "搜索响应"));
+        const auto* latest = item.getObject("latest");
+        if (!latest) fail("invalid_metadata", "搜索响应缺少 latest");
+        versionOf(required(*latest, "version", "搜索响应"));
+        if (statusOf(*latest, "搜索响应") != ReleaseStatus::Active) fail("invalid_metadata", "搜索响应包含不可用版本");
+    }
+    std::cout << render(std::move(results));
+}
+
+void governRelease(RegistryClient& client, const string& source, string_view command, string_view identifier, const string& reason) {
+    auto splitAt = identifier.find('@');
+    string name(identifier.substr(0, splitAt));
+    packageName(name);
+    auto ownerAction = command == "yank" || command == "unyank";
+    if (splitAt == string_view::npos && ownerAction) invalid("撤回需要形如 scope/name@version 的版本标识");
+    auto path = "/packages/" + name;
+    if (splitAt != string_view::npos) {
+        auto version = versionOf(string(identifier.substr(splitAt + 1)));
+        path += "/versions/" + version.text;
+    }
+    path += '/'; path += command;
+    string body;
+    if (command == "ban") {
+        if (reason.empty() || !json::isUTF8(reason) || characters(reason) > 500) invalid("--reason 须提供 1 至 500 字符的封禁原因");
+        body = render(json::Object{{"reason", reason}});
+    }
+    auto result = objectFrom(client.apiRequest(source, ownerAction ? "yank" : "ban", "POST", path, body), "治理响应");
+    std::cout << render(std::move(result));
+}
+
+constexpr auto packageUsage = "lyra new <目录> [--name <包名>] [--lib]\n"
+    "lyra lock <目录> [--locked|--update] [--offline]\n"
+    "lyra fetch <目录> [--locked] [--offline]\n"
+    "lyra pack <目录> [-o <源码包>|--registry <本地目录>]";
+constexpr auto registryUsage = "lyra login|logout [<注册中心 URL>]\n"
+    "lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]\n"
+    "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]";
+constexpr auto governanceUsage = "lyra registry yank|unyank <包名>@<版本> [--registry <URL>]\n"
+    "lyra registry ban <包名>[@<版本>] --reason <原因> [--registry <URL>]\n"
+    "lyra registry unban <包名>[@<版本>] [--registry <URL>]";
+constexpr auto configUsage = "lyra config set registry <URL>\nlyra config get|unset registry";
+
+string configuredSource() {
+    if (auto source = defaultRegistry()) return std::move(*source);
+    invalid("尚未设置默认注册中心。请运行 lyra config set registry <URL> 或在命令中指定 URL");
+}
+
+void configCommand(const std::vector<string_view>& args) {
+    if (args.size() == 2 && args[1] == "--help") {
+        std::cout << configUsage << '\n';
+        return;
+    }
+    if (args.size() < 3 || args[2] != "registry") invalid(configUsage);
+    if (args[1] == "set" && args.size() == 4) setDefaultRegistry(args[3]);
+    else if (args[1] == "unset" && args.size() == 3) setDefaultRegistry(std::nullopt);
+    else if (args[1] == "get" && args.size() == 3) std::cout << configuredSource() << '\n';
+    else invalid(configUsage);
+}
+
+void registryCommand(std::span<const string_view> args) {
+    auto usage = registryUsage;
+    if (args.front() == "registry") {
+        args = args.subspan(1);
+        usage = governanceUsage;
+        if (args.size() == 1 && args.front() == "--help") {
+            std::cout << usage << '\n';
+            return;
+        }
+        constexpr std::array actions{"yank", "unyank", "ban", "unban"};
+        if (args.empty() || std::ranges::find(actions, args.front()) == actions.end()) invalid(usage);
+    }
     auto command = args.front();
-    string name; bool library = false;
-    fs::path directory, output, registry; PackageOptions options;
+    RegistryClient client(packageCache(fs::current_path()));
+    if (command == "login" || command == "logout") {
+        if (args.size() > 2 || (args.size() == 2 && args[1].starts_with('-'))) invalid(usage);
+        auto source = args.size() == 2 ? normalizeRemoteRegistry(args[1]) : configuredSource();
+        if (command == "login") {
+            auto response = client.login(source, readRegistryToken());
+            std::cout << "已登录 " << source;
+            if (!response.empty()) {
+                auto account = objectFrom(response, "登录响应");
+                if (auto user = account.getObject("account")) std::cout << " (" << required(*user, "handle", "登录响应") << ')';
+            }
+            std::cout << '\n';
+        } else {
+            client.logout(source);
+            std::cout << "已注销 " << source << '\n';
+        }
+        return;
+    }
+    string registry, subject, reason, limit, cursor, sort;
+    fs::path metadata, readme;
+    for (std::size_t index = 1; index < args.size(); ++index) {
+        auto flag = args[index];
+        auto value = [&] {
+            if (++index == args.size() || args[index].empty() || args[index].starts_with("--")) invalid(usage);
+            return string(args[index]);
+        };
+        if (flag == "--registry" && registry.empty()) registry = value();
+        else if (command == "publish" && flag == "--metadata" && metadata.empty()) metadata = fromUtf8(value());
+        else if (command == "publish" && flag == "--readme" && readme.empty()) readme = fromUtf8(value());
+        else if (command == "ban" && flag == "--reason" && reason.empty()) reason = value();
+        else if (command == "search" && flag == "--limit" && limit.empty()) limit = value();
+        else if (command == "search" && flag == "--cursor" && cursor.empty()) cursor = value();
+        else if (command == "search" && flag == "--sort" && sort.empty()) sort = value();
+        else if (!flag.empty() && flag.front() != '-' && subject.empty()) subject = flag;
+        else invalid(usage);
+    }
+    if (subject.empty() && command != "search") invalid(usage);
+    auto source = registry.empty() ? configuredSource() : normalizeRemoteRegistry(registry);
+    if (command == "publish") publishPackage(client, source, fromUtf8(subject), metadata, readme);
+    else if (command == "search") searchRegistry(client, source, subject, limit, cursor, sort.empty() ? "relevance" : sort);
+    else governRelease(client, source, command, subject, reason);
+}
+
+void localPackageCommand(const std::vector<string_view>& args) {
+    auto command = args.front();
+    string name, registry;
+    bool library = false;
+    fs::path directory, output;
+    PackageOptions options;
     for (std::size_t index = 1; index < args.size(); ++index) {
         auto arg = args[index];
         auto value = [&] { if (index + 1 >= args.size() || args[index + 1].empty() || args[index + 1].starts_with('-')) invalid(packageUsage); return string(args[++index]); };
         if (command == "new" && arg == "--lib" && !library) library = true;
         else if (command == "new" && arg == "--name" && name.empty()) name = value();
         else if (command == "pack" && arg == "-o" && output.empty() && registry.empty()) output = fromUtf8(value());
-        else if (command == "pack" && arg == "--registry" && output.empty() && registry.empty()) { auto dir = value(); if (dir.find("://") != string::npos) invalid("HTTP(S) 注册中心只读，--registry 需要本地目录"); registry = fromUtf8(dir); }
+        else if (command == "pack" && arg == "--registry" && output.empty() && registry.empty()) registry = value();
         else if ((command == "lock" || command == "fetch") && arg == "--locked" && !options.locked) options.locked = true;
         else if ((command == "lock" || command == "fetch") && arg == "--offline" && !options.offline) options.offline = true;
         else if (command == "lock" && arg == "--update" && !options.update) options.update = true;
@@ -1211,13 +1576,41 @@ int packageCommand(const std::vector<std::string_view>& args) {
         else invalid(packageUsage);
     }
     if (directory.empty()) invalid(packageUsage);
-    if (command == "new") newPackage(directory, name.empty() ? pathText(directory.lexically_normal().filename()) : name, library);
+    if (command == "new") newPackage(directory, std::move(name), library);
     else if (command == "pack") packPackage(directory, output, registry);
-    else if (command == "fetch" || command == "lock") {
-        auto graph = resolvePackages(directory, options);
-        for (const auto& message : graph.warnings) std::cout << "warning: " << message << '\n';
-        std::cout << pathText(graph.workspace / "lyra.lock") << " (" << graph.packages.size() << ")\n";
-    } else invalid(packageUsage);
+    else {
+        Resolution resolution(directory, options);
+        resolution.resolve();
+        auto warnings = resolution.warnings;
+        if (command == "fetch") {
+            warnings = resolution.materialize(true).warnings;
+            for (const auto& [id, node] : resolution.chosen) if (auto release = std::get_if<Release>(&node->input)) {
+                std::cout << node->name << '@' << node->version << (release->signatureVerified ? "：签名已验证\n" : "：未签名\n");
+            }
+        }
+        resolution.saveLock();
+        for (const auto& message : warnings) std::cout << "warning: " << message << '\n';
+        std::cout << pathText(resolution.lockPath) << " (" << resolution.chosen.size() << ")\n";
+    }
+}
+
+bool localCommand(string_view name) {
+    return name == "new" || name == "pack" || name == "lock" || name == "fetch";
+}
+}
+
+bool isPackageCommand(string_view name) {
+    constexpr std::array commands{"config", "login", "logout", "publish", "search", "registry"};
+    return localCommand(name) || std::ranges::find(commands, name) != commands.end();
+}
+
+int packageCommand(const std::vector<string_view>& args) {
+    if (args.empty() || !isPackageCommand(args.front())) invalid(string(packageUsage) + '\n' + registryUsage + '\n' + governanceUsage + '\n' + configUsage);
+    try {
+        if (localCommand(args.front())) localPackageCommand(args);
+        else if (args.front() == "config") configCommand(args);
+        else registryCommand(args);
+    } catch (const RegistryError& error) { fail(error.code, error.message); }
     return 0;
 }
 

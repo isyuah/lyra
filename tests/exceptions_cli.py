@@ -17,7 +17,7 @@ class Exceptions(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.package = Path(directory.name)
         (self.package / 'src').mkdir()
-        (self.package / 'lyra.json5').write_text('{name:"example/errors", version:"1.0.0"}')
+        (self.package / 'lyra.json').write_text('{"name":"example/errors", "version":"1.0.0"}')
         self.source = self.package / 'src/main.ly'
 
     def executable(self, source, stdout, errors=()):

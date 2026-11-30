@@ -31,6 +31,7 @@ import lyra.modules;
 import lyra.native_packages;
 import lyra.packages;
 import lyra.platform;
+import lyra.self_update;
 
 namespace fs = std::filesystem;
 namespace json = llvm::json;
@@ -38,6 +39,7 @@ using namespace lyra;
 
 namespace {
 constexpr auto usage = "lyra --help | --version\n"
+                       "lyra self-update [--check] [--prerelease]\n"
                        "lyra lsp --stdio\n"
                        "lyra fmt [--check] <文件.ly>...\n"
                        "lyra doc (<包目录> [--locked] [--offline] | --stdlib) [-o <文件>] [--diagnostics=json]\n"
@@ -48,7 +50,12 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
                        "lyra build|run|test <包目录> [--rebuild]\n"
                        "lyra lock|fetch <目录> [--locked] [--offline] | lock <目录> --update\n"
-                       "lyra pack <目录> [-o <源码包>|--registry <本地目录>]";
+                       "lyra pack <目录> [-o <源码包>|--registry <本地目录>]\n"
+                       "lyra config set registry <URL> | config get|unset registry\n"
+                       "lyra login|logout [<注册中心 URL>]\n"
+                       "lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]\n"
+                       "lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance|recent>]\n"
+                       "lyra registry yank|unyank|ban|unban ...（详见 lyra registry --help）";
 
 struct Options {
     std::string_view command;
@@ -135,7 +142,7 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
 
 int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& diagnostics) {
-    if (!fs::is_regular_file(opts.directory / "lyra.json5")) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json5"};
+    if (!fs::is_regular_file(opts.directory / manifestFile)) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json"};
     std::vector<TestEntry> entries;
     auto append = [&](const fs::path& workspace, const fs::path& root, const std::string& name, const std::string& packageId) {
         for (const auto& path : testEntries(root)) {
@@ -242,8 +249,8 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
         for (auto& warning : current.warnings) diagnostics.warnings.push_back(std::move(warning));
     };
     auto binary = [&](const fs::path& root) { return opts.output.value_or(executablePath(root / "build" / (opts.native.release ? "release" : "debug") / "app")); };
-    if (!fs::exists(opts.directory / "lyra.json5")) {
-        if (opts.packages.locked || opts.packages.offline) throw Diagnostic{"LYK0001", "此操作需要包清单 lyra.json5"};
+    if (!fs::exists(opts.directory / manifestFile)) {
+        if (opts.packages.locked || opts.packages.offline) throw Diagnostic{"LYK0001", "此操作需要包清单 lyra.json"};
         if (opts.command == "check") {
             analyze(false, [&](auto& current) { return loadLooseProgram(loadSources(opts.directory), &current); });
             return !diagnostics.errors.empty();
@@ -259,7 +266,7 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
     if (graph.entry.empty() && opts.command != "check") throw Diagnostic{"LYC0002", "请指定要运行的 workspace 成员目录"};
     if (opts.output && fs::exists(*opts.output)) {
-        for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / "lyra.json5")) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
+        for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / manifestFile)) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
         if (fs::equivalent(*opts.output, graph.workspace / "lyra.lock")) throw Diagnostic{"LYI0001", "输出不能覆盖包锁"};
     }
     auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
@@ -311,13 +318,16 @@ int run(std::vector<std::string_view> args) {
             return importC(args, json);
         }
         int code;
-        if (args[0] == "fmt") {
+        if (args[0] == "self-update") {
+            if (forwards) throw Diagnostic{"LYC0001", usage};
+            code = selfUpdate(std::span(args).subspan(1), LYRA_TOOLCHAIN_VERSION);
+        } else if (args[0] == "fmt") {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = format(args);
         } else if (args[0] == "doc") {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = documentReference(std::span(args).subspan(1), LYRA_TOOLCHAIN_VERSION, diagnostics);
-        } else if (args[0] == "new" || args[0] == "lock" || args[0] == "fetch" || args[0] == "pack") {
+        } else if (isPackageCommand(args[0])) {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = packageCommand(args);
         } else code = project(options(args, arguments, forwards), json, diagnostics);

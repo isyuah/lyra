@@ -75,7 +75,7 @@ class HTTP(unittest.TestCase):
     def test_native_async_extern_is_private_to_the_sdk(self):
         package = self.root / "native-extern"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-native-extern',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-native-extern","version":"1.0.0"}')
         source = package / "src/main.ly"
         for declaration in ("extern fn hostTask(): Task<Int>;", "extern fn lyraHttpListenerCloseAsync(handle: CPtr): Task<Unit>;"):
             with self.subTest(declaration=declaration):
@@ -87,7 +87,7 @@ class HTTP(unittest.TestCase):
     def test_router_capacity_releases_after_disconnect(self):
         package = self.root / "capacity"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-capacity',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-capacity","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request}
 import std.http.{Router}
@@ -128,7 +128,7 @@ async fn main(): Unit {
     def test_router_cancels_handler_after_disconnect(self):
         package = self.root / "router-disconnect"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-router-disconnect',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-router-disconnect","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router, Shutdown}
 import std.io.{readLine}
@@ -169,7 +169,7 @@ async fn main(): Unit {
     def test_slow_connections_and_a_busy_worker_do_not_block_ready_requests(self):
         package = self.root / "backpressure"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-backpressure',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-backpressure","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router}
 import std.io.{readLine}
@@ -223,7 +223,7 @@ async fn main(): Unit {
     def test_cold_operations_and_expiration_of_unclaimed_requests(self):
         package = self.root / "claim"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-claim',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-claim","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.io.{readLine}
 
@@ -257,7 +257,7 @@ async fn main(): Unit {
     def test_keep_alive_pipeline_request_identity_and_idle_expiration(self):
         package = self.root / 'keep-alive'
         (package / 'src').mkdir(parents=True)
-        (package / 'lyra.json5').write_text("{name:'test/keep-alive',version:'1.0.0'}")
+        (package / 'lyra.json').write_text('{"name":"test/keep-alive","version":"1.0.0"}')
         (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 async fn main(): Unit {
     val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 1, maxBodyBytes: 1048576,
@@ -331,7 +331,7 @@ async fn main(): Unit {
     def test_default_keep_alive_does_not_limit_requests_per_connection(self):
         package = self.root / 'unlimited-keep-alive'
         (package / 'src').mkdir(parents=True)
-        (package / 'lyra.json5').write_text("{name:'test/unlimited-keep-alive',version:'1.0.0'}")
+        (package / 'lyra.json').write_text('{"name":"test/unlimited-keep-alive","version":"1.0.0"}')
         (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 async fn main(): Unit {
     val listener = requireHttp(listen(0))
@@ -362,7 +362,7 @@ async fn main(): Unit {
     def test_handler_bounds_failure_does_not_stop_the_server(self):
         package = self.root / "handler-error"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/handler-error',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/handler-error","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request}
 import std.http.{Router}
@@ -387,7 +387,7 @@ async fn main(): Unit {
     def test_stream_request_head_backpressure_limits_and_keep_alive(self):
         package = self.root / 'upload'
         (package / 'src').mkdir(parents=True)
-        (package / 'lyra.json5').write_text("{name:'test/upload',version:'1.0.0'}", encoding='utf-8')
+        (package / 'lyra.json').write_text('{"name":"test/upload","version":"1.0.0"}', encoding='utf-8')
         (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router}
 import std.io.{readLine}
@@ -499,7 +499,7 @@ async fn main(): Unit {
     def test_streamed_response_backpressure_cancellation_and_producer_failure(self):
         package = self.root / 'streaming'
         (package / 'src').mkdir(parents=True)
-        (package / 'lyra.json5').write_text("{name:'test/streaming',version:'1.0.0'}")
+        (package / 'lyra.json').write_text('{"name":"test/streaming","version":"1.0.0"}')
         (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router, ResponseWriter}
 import std.io.{readBytes, readLine}
@@ -599,7 +599,7 @@ async fn main(): Unit {
     def test_router_shutdown_drains_active_requests_before_stopping(self):
         package = self.root / "shutdown"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-shutdown',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-shutdown","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request}
 import std.http.{Router}
@@ -649,7 +649,7 @@ async fn main(): Unit {
     def test_shutdown_cancels_at_grace_deadline_and_joins_native_work(self):
         package = self.root / 'shutdown-deadline'
         (package / 'src').mkdir(parents=True)
-        (package / 'lyra.json5').write_text('{name:"test/http-shutdown-deadline",version:"1.0.0"}')
+        (package / 'lyra.json').write_text('{"name":"test/http-shutdown-deadline","version":"1.0.0"}')
         (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router, Shutdown}
 import std.io.{readLine}
@@ -705,7 +705,7 @@ async fn main(): Unit {
     def test_mount_routes_across_modules_and_commit_atomically(self):
         package = self.root / 'mounted'
         (package / 'src/handlers').mkdir(parents=True)
-        (package / 'lyra.json5').write_text('{name:"test/mounted",version:"1.0.0"}')
+        (package / 'lyra.json').write_text('{"name":"test/mounted","version":"1.0.0"}')
         (package / 'src/handlers/routes.ly').write_text('''
 import std.http.{Request, Response, RouteRegistration}
 
@@ -765,7 +765,7 @@ async fn main(): Unit {
     def test_bind_methods_head_and_allow(self):
         package = self.root / "methods"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-methods',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-methods","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request}
 import std.http.{Router}
@@ -819,7 +819,7 @@ async fn main(): Unit {
     def test_shared_listener_and_request_lifetimes(self):
         package = self.root / "lifetimes"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-lifetimes',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-lifetimes","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request}
 
@@ -870,7 +870,7 @@ async fn main(): Unit {
     def test_cancel_disconnect_wait_without_closing_connection(self):
         package = self.root / "wait-disconnect"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http-wait-disconnect',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http-wait-disconnect","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request}
 import std.io.{readLine}
@@ -919,7 +919,7 @@ async fn main(): Unit {
     def test_disconnect_and_framing(self):
         package = self.root / "listener"
         (package / "src").mkdir(parents=True)
-        (package / "lyra.json5").write_text("{name:'test/http',version:'1.0.0'}")
+        (package / "lyra.json").write_text('{"name":"test/http","version":"1.0.0"}')
         (package / "src/main.ly").write_text(HTTP_HELPERS + r'''
 import std.http.{Listener}
 import std.io.{readLine}

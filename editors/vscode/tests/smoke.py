@@ -39,7 +39,7 @@ def main():
         shutil.copytree(EXAMPLES / 'jsonlines', project, ignore=ignores)
         shutil.copytree(EXAMPLES / 'http-service', http, ignore=ignores)
         (debug / 'src').mkdir(parents=True)
-        (debug / 'lyra.json5').write_text('{name:"debug/smoke",version:"0.1.0"}', encoding='utf-8')
+        (debug / 'lyra.json').write_text('{"name":"debug/smoke","version":"0.1.0"}', encoding='utf-8')
         debug_source = debug / 'src' / 'main.ly'
         debug_source.write_text(
             'async fn calculate(base: Int): Int {\n'

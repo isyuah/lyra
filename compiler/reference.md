@@ -5,7 +5,7 @@ lyra doc ./my-package --locked --offline -o build/package-reference.json
 lyra doc --stdlib -o build/lyra-reference.json
 ```
 
-默认将 UTF-8 JSON 写到 stdout，诊断写到 stderr。指定 `-o` 时，只有生成成功才替换文件。包路径要求 `lyra.json5`，workspace 根目录会生成所有成员的公开接口。依赖解析和锁的行为与 `lyra check` 相同。生成器会展开宏并检查类型，不生成可执行文件，也不执行包的准备脚本。
+默认将 UTF-8 JSON 写到 stdout，诊断写到 stderr。指定 `-o` 时，只有生成成功才替换文件。包路径要求 `lyra.json`，workspace 根目录会生成所有成员的公开接口。依赖解析和锁的行为与 `lyra check` 相同。生成器会展开宏并检查类型，不生成可执行文件，也不执行包的准备脚本。
 
 ## 写注释
 

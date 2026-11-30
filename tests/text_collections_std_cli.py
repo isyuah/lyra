@@ -16,7 +16,7 @@ class TextAndCollections(unittest.TestCase):
             package = Path(directory)
             sources = package / 'src'
             sources.mkdir()
-            (package / 'lyra.json5').write_text('{name:"test/text-collections",version:"0.1.0"}', encoding='utf-8')
+            (package / 'lyra.json').write_text('{"name":"test/text-collections","version":"0.1.0"}', encoding='utf-8')
             (sources / 'main.ly').write_text(source, encoding='utf-8')
             for profile, flags in (('debug', []), ('release', ['--release'])):
                 with self.subTest(profile=profile):

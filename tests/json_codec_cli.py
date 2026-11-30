@@ -21,9 +21,9 @@ class JsonCodecs(unittest.TestCase):
         self.env = {**os.environ, 'LYRA_CACHE': str(root / 'cache')}
         lib = root / 'models'
         (lib / 'src').mkdir(parents=True)
-        (lib / 'lyra.json5').write_text(json.dumps(dict(name='models', version='0.1.0', kind='lib')))
-        (self.app / 'lyra.json5').write_text(json.dumps(dict(name='app', version='0.1.0', dependencies={
-            'model': dict(name='models', version='^0.1.0', path='../models')})))
+        (lib / 'lyra.json').write_text(json.dumps(dict(name='test/models', version='0.1.0', kind='lib')))
+        (self.app / 'lyra.json').write_text(json.dumps(dict(name='test/app', version='0.1.0', dependencies={
+            'model': dict(name='test/models', version='^0.1.0', path='../models')})))
         (lib / 'src/user.ly').write_text('''import std.json.{JsonCodec}
 #derive(Json)
 pub struct User([jsonName("display-name")] pub val name: String = "guest", val secret: String = "private")

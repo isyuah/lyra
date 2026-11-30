@@ -125,17 +125,17 @@ async function checkSmoke() {
 
 async function checkManifest() {
     const [project] = vscode.workspace.workspaceFolders;
-    const uri = vscode.Uri.joinPath(project.uri, 'stats', 'lyra.json5');
+    const uri = vscode.Uri.joinPath(project.uri, 'stats', 'lyra.json');
     const document = await vscode.workspace.openTextDocument(uri);
     assert.equal(document.languageId, 'lyra-manifest');
     const editor = await vscode.window.showTextDocument(document);
     const original = await vscode.workspace.fs.readFile(uri);
-    const modified = "{name: 'example/stats', version: '0.1.0', kind: 'l'}";
+    const modified = '{"name": "example/stats", "version": "0.1.0", "kind": "l"}';
     assert.ok(await editor.edit(edit => edit.replace(new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length)), modified)));
     try {
         const issues = await waitForDiagnostics(uri, listing => listing.some(item => item.code === 'LYK0001'), 'missing manifest kind diagnostic');
-        assert.equal(document.getText(issues.find(item => item.code === 'LYK0001').range), "'l'");
-        const cursor = document.positionAt(modified.indexOf("'l'") + 2);
+        assert.equal(document.getText(issues.find(item => item.code === 'LYK0001').range), '"l"');
+        const cursor = document.positionAt(modified.indexOf('"l"') + 2);
         const result = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, cursor);
         assert.ok(result.items.some(item => item.label === 'lib' && item.kind === vscode.CompletionItemKind.EnumMember));
         assert.deepEqual(await vscode.workspace.fs.readFile(uri), original);

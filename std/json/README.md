@@ -1,6 +1,6 @@
 # `std.json` 与 `#derive(Json)`
 
-在有 `lyra.json5` 的包中，给结构体写 `#derive(Json)`，即可在当前模块使用 `encode类型名`、`decode类型名` 和 `jsonCodec类型名()`。三者均为模块私有。
+在有 `lyra.json` 的包中，给结构体写 `#derive(Json)`，即可在当前模块使用 `encode类型名`、`decode类型名` 和 `jsonCodec类型名()`。三者均为模块私有。
 
 ```lyra
 #derive(Json)

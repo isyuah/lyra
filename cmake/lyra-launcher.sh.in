@@ -1,8 +1,11 @@
 #!/bin/sh
 case $0 in
-    */*) directory=${0%/*} ;;
-    *) executable=$(command -v "$0"); directory=${executable%/*} ;;
+    */*) executable=$0 ;;
+    *) executable=$(command -v "$0") ;;
 esac
-directory=$(CDPATH= cd -- "$directory" && pwd)
+if [ -L "$executable" ]; then
+    executable=$(/usr/bin/readlink -f -- "$executable") || exit 1
+fi
+directory=$(CDPATH= cd -- "${executable%/*}" && pwd)
 export LD_LIBRARY_PATH="$directory/../lib/lyra/host${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$directory/lyra.real" "$@"

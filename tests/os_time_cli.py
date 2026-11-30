@@ -20,7 +20,7 @@ class OsTime(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         (self.root / 'src').mkdir()
-        (self.root / 'lyra.json5').write_text('{name:"test/os-time",version:"0.1.0"}', encoding='utf-8')
+        (self.root / 'lyra.json').write_text('{"name":"test/os-time","version":"0.1.0"}', encoding='utf-8')
 
     def build(self, source, *flags):
         (self.root / 'src/main.ly').write_text(source, encoding='utf-8')

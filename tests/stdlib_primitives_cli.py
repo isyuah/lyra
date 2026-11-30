@@ -69,7 +69,7 @@ async fn main(): Result<Unit, Error> {
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'src').mkdir()
-            (root / 'lyra.json5').write_text("{name:'test/stdlib-primitives',version:'1.0.0'}")
+            (root / 'lyra.json').write_text('{"name":"test/stdlib-primitives","version":"1.0.0"}')
             (root / 'src/main.ly').write_text(source, encoding='utf-8')
             for flags in ([], ['--release']):
                 with self.subTest(flags=flags):

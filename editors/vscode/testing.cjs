@@ -27,7 +27,7 @@ function registerTesting(context, command) {
     let disposed = false;
 
     async function discover() {
-        const manifests = await vscode.workspace.findFiles('**/lyra.json5', '**/{build,.lyra,.git,node_modules}/**');
+        const manifests = await vscode.workspace.findFiles('**/lyra.json', '**/{build,.lyra,.git,node_modules}/**');
         const directories = [...new Set(manifests.map(uri => dirname(uri.fsPath)))].sort((left, right) => left.localeCompare(right));
         const seen = new Set();
         const packages = new Map();
@@ -80,7 +80,7 @@ function registerTesting(context, command) {
         visit(controller.items);
         return count;
     }));
-    const manifests = vscode.workspace.createFileSystemWatcher('**/lyra.json5');
+    const manifests = vscode.workspace.createFileSystemWatcher('**/lyra.json');
     const tests = vscode.workspace.createFileSystemWatcher('**/tests/*.ly', false, true, false);
     for (const watcher of [manifests, tests]) {
         context.subscriptions.push(watcher, watcher.onDidCreate(scheduleRefresh), watcher.onDidChange(scheduleRefresh), watcher.onDidDelete(scheduleRefresh));

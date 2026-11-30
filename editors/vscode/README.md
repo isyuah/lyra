@@ -1,6 +1,6 @@
 # Lyra Language for VS Code
 
-为 `.ly` 和 `lyra.json5` 提供编辑支持。诊断、补全、语义高亮、导航和格式化由原生 SDK 的 `lyra lsp --stdio` 提供。扩展不下载 SDK 或包依赖，不编译或运行项目，也不启动准备脚本。
+为 `.ly` 和 `lyra.json` 提供编辑支持。诊断、补全、语义高亮、导航和格式化由原生 SDK 的 `lyra lsp --stdio` 提供。扩展不下载 SDK 或包依赖，不编译或运行项目，也不启动准备脚本。
 
 ## 本地打包和安装
 
@@ -25,9 +25,9 @@ code --install-extension lyra-language.vsix --force
 }
 ```
 
-在 Linux 上可改为 `/home/me/lyra-sdk/bin/lyra`。配置值只填路径，不添加额外引号或命令行参数。使用 WSL 或 SSH 时，在远程扩展宿主安装扩展，并配置远程的路径或 `PATH`。修改设置后执行 **Developer: Reload Window**。在受信任的工作区打开 `.ly` 或 `lyra.json5` 即可启动语言服务；启动报错可在 **Output → Lyra Language Server** 看日志。
+在 Linux 上可改为 `/home/me/lyra-sdk/bin/lyra`。配置值只填路径，不添加额外引号或命令行参数。使用 WSL 或 SSH 时，在远程扩展宿主安装扩展，并配置远程的路径或 `PATH`。修改设置后执行 **Developer: Reload Window**。在受信任的工作区打开 `.ly` 或 `lyra.json` 即可启动语言服务；启动报错可在 **Output → Lyra Language Server** 看日志。
 
-打开包含 `lyra.json5` 的包目录或其 workspace；对已有锁的外部依赖，先在终端执行 `lyra fetch <包目录> --locked`，让语言服务使用已下载的源码。多根工作区使用同一个语言进程，由服务端按当前文件所属的包分析。
+打开包含 `lyra.json` 的包目录或其 workspace；对已有锁的外部依赖，先在终端执行 `lyra fetch <包目录> --locked`，让语言服务使用已下载的源码。多根工作区使用同一个语言进程，由服务端按当前文件所属的包分析。
 
 工作区符号查询复用后台索引，收到文件变更批次后更新对应路径。成员补全和签名提示也在后台处理；只改当前函数体时可复用已经链接的声明。取消请求会中断分析，旧编辑版本的分析不会覆盖当前版本的诊断。
 
@@ -47,7 +47,7 @@ code --install-extension lyra-language.vsix --force
 
 语义高亮把解析出的参数、变量、字段、方法、模块等交给当前主题着色，尚未绑定的名字沿用 TextMate 高亮。**Outline** 和面包屑显示手写声明和成员，即使函数体有语法错误也可查看。编辑器可折叠块、连续导入和多行注释。**Go to Symbol in Workspace** 可搜索未打开的本地包，不搜索 SDK 和包缓存。
 
-编辑 `lyra.json5` 时，补全按包、workspace、依赖和脚本对象区分字段，`kind` 提示 `app` / `lib`。校验支持单引号、注释和尾逗号，问题指向对应的字段值或语法位置。未保存的清单只用于编辑器提示；依赖解析和宏输入授权仍以磁盘文件为准。
+编辑 `lyra.json` 时，补全按包、workspace、依赖和脚本对象区分字段，`kind` 提示 `app` / `lib`。补全插入双引号，校验按严格 JSON 报告字段值或语法位置。未保存的清单只用于编辑器提示；依赖解析和宏输入授权仍以磁盘文件为准。
 
 省略类型的 `val`、`var` 和函数／方法返回值会显示淡色的原生 Inlay Hints，例如 `val router: Router = http.Router()` 中的 `: Router`。提示不写入源码，可用 `editor.inlayHints.enabled` 控制显示。
 

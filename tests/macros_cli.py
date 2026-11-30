@@ -21,7 +21,7 @@ class Macros(unittest.TestCase):
         self.manifest()
 
     def manifest(self, **settings):
-        (self.pkg / 'lyra.json5').write_text(json.dumps({'name': 'example', 'version': '0.1.0', **settings}))
+        (self.pkg / 'lyra.json').write_text(json.dumps({'name': 'test/example', 'version': '0.1.0', **settings}))
 
     def cli(self, *args):
         return subprocess.run([COMPILER, *args], capture_output=True, timeout=40,
@@ -49,12 +49,12 @@ class Macros(unittest.TestCase):
     def library(self, name, **settings):
         package = self.root / name
         (package / 'src').mkdir(parents=True)
-        (package / 'lyra.json5').write_text(json.dumps({'name': name, 'version': '0.1.0', 'kind': 'lib', **settings}))
+        (package / 'lyra.json').write_text(json.dumps({'name': f'test/{name}', 'version': '0.1.0', 'kind': 'lib', **settings}))
         return package
 
     @staticmethod
     def dependency(name):
-        return {'name': name, 'version': '^0.1.0', 'path': '../' + name}
+        return {'name': f'test/{name}', 'version': '^0.1.0', 'path': '../' + name}
 
     def test_comment_queries_preserve_docs_trivia_and_original_locations(self):
         (self.src / '.macros/verify.ly').write_text(r'''fn verify(target: String, argument: String): Syntax {

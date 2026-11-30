@@ -257,11 +257,11 @@ class SqlContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'src').mkdir()
-            (root / 'lyra.json5').write_text(json.dumps({'name': 'test/sql-contracts', 'version': '1.0.0', 'dependencies': {
+            (root / 'lyra.json').write_text(json.dumps({'name': 'test/sql-contracts', 'version': '1.0.0', 'dependencies': {
                 'lookup': {'name': 'test/sql-lookup', 'version': '^1.0.0', 'path': 'lookup'},
             }}), encoding='utf-8')
             (root / 'lookup/src').mkdir(parents=True)
-            (root / 'lookup/lyra.json5').write_text('{name:"test/sql-lookup",version:"1.0.0",kind:"lib"}')
+            (root / 'lookup/lyra.json').write_text('{"name":"test/sql-lookup","version":"1.0.0","kind":"lib"}')
             (root / 'lookup/src/find.ly').write_text(LOOKUP, encoding='utf-8')
             (root / 'src/main.ly').write_text(CONTRACTS, encoding='utf-8')
             for flags in ([], ['--release']):

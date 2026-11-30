@@ -448,7 +448,7 @@ async fn main(): Unit {
 ''', 'body\nchild\ncleanup\n7\ntrue\ngroup failure\noutside\n')
 
     def test_parallel_domain_rendezvous_and_locked_gc_references(self):
-        (self.package / "lyra.json5").write_text("{name:'test/domains',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/domains","version":"1.0.0"}')
         self.run_source('''
 import std.sync.{AtomicInt}
 import std.sync.{Mutex}
@@ -487,7 +487,7 @@ async fn main(): Unit {
 ''', 'caught\n42\n42\n2\n42\ntrue\n4\n')
 
     def test_parallel_for_respects_runtime_worker_capacity(self):
-        (self.package / "lyra.json5").write_text("{name:'test/parallel-for',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/parallel-for","version":"1.0.0"}')
         source = '''
 import std.collections.{parallelFor}
 import std.sync.{AtomicInt}
@@ -519,7 +519,7 @@ async fn main(): Unit {
         self.run_source(source, '15\n1\n0\n1\n', env={**os.environ, "LYRA_PARALLEL_WORKERS": "1"})
 
     def test_parallel_for_empty_input_and_read_only_input_contract(self):
-        (self.package / "lyra.json5").write_text("{name:'test/parallel-for-input',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/parallel-for-input","version":"1.0.0"}')
         self.run_source('''
 import std.collections.{parallelFor}
 import std.sync.{AtomicInt}
@@ -550,7 +550,7 @@ async fn main(): Unit {
                        env={**os.environ, "LYRA_PARALLEL_WORKERS": "2"})
 
     def test_parallel_for_failure_propagates_and_runs_cleanup(self):
-        (self.package / "lyra.json5").write_text("{name:'test/parallel-for-failure',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/parallel-for-failure","version":"1.0.0"}')
         self.run_source('''
 import std.collections.{parallelFor}
 import std.sync.{AtomicInt}
@@ -572,7 +572,7 @@ async fn main(): Unit {
 ''', 'item 1 failed\n1\n0\n', env={**os.environ, "LYRA_PARALLEL_WORKERS": "2"})
 
     def test_parallel_for_cancellation_waits_for_worker_cleanup(self):
-        (self.package / "lyra.json5").write_text("{name:'test/parallel-for-cancel',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/parallel-for-cancel","version":"1.0.0"}')
         source = '''
 import std.collections.{parallelFor}
 import std.sync.{AtomicInt}
@@ -605,7 +605,7 @@ async fn main(): Unit {
         self.run_source(source, '2\n2\n0\n', env={**os.environ, "LYRA_PARALLEL_WORKERS": "2", "UV_THREADPOOL_SIZE": "3"})
 
     def test_cpu_loop_cooperatively_checks_cancellation(self):
-        (self.package / "lyra.json5").write_text("{name:'test/cooperative-cancel',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/cooperative-cancel","version":"1.0.0"}')
         self.run_source('''
 import std.sync.{AtomicInt}
 
@@ -644,7 +644,7 @@ async fn main(): Unit {
 ''', '2\ninner\nouter\n0\n2\n' * 2, env={**os.environ, "LYRA_PARALLEL_WORKERS": "1", "UV_THREADPOOL_SIZE": "1"})
 
     def test_locked_update_commits_before_observing_cancellation(self):
-        (self.package / "lyra.json5").write_text("{name:'test/locked-value',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/locked-value","version":"1.0.0"}')
         self.run_source('''
 import std.sync.{AtomicInt, Locked}
 
@@ -673,7 +673,7 @@ async fn main(): Unit {
 ''', '7\n8\n0\n', env={**os.environ, "LYRA_PARALLEL_WORKERS": "1"})
 
     def test_cancellation_check_observes_deadline_without_await(self):
-        (self.package / "lyra.json5").write_text("{name:'test/cpu-deadline',version:'1.0.0'}")
+        (self.package / "lyra.json").write_text('{"name":"test/cpu-deadline","version":"1.0.0"}')
         self.run_source('''
 import std.task.{withTimeout}
 
@@ -723,7 +723,7 @@ async fn main(): Unit {
                     self.assertEqual((run.returncode, run.stdout, run.stderr), (status, b"1\n", message))
 
     def test_blocking_io_leaves_domain_free(self):
-        (self.package / 'lyra.json5').write_text('{name:"test/blocking",version:"1.0.0"}')
+        (self.package / "lyra.json").write_text('{"name":"test/blocking","version":"1.0.0"}')
         self.main.write_text('''
 import std.io.{readLine}
 

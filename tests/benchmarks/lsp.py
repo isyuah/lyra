@@ -78,14 +78,14 @@ def workspace(root, count, functions):
         package = root / f'lib{index}'
         (package / 'src').mkdir(parents=True)
         name = f'bench/lib{index}'
-        (package / 'lyra.json5').write_text(json.dumps({'name': name, 'version': '0.1.0', 'kind': 'lib'}), encoding='utf-8')
+        (package / 'lyra.json').write_text(json.dumps({'name': name, 'version': '0.1.0', 'kind': 'lib'}), encoding='utf-8')
         source = ''.join(f'pub fn compute{number}(value: Int): Int {{ val result = value + {number}; result }}\n'
                          for number in range(functions))
         (package / 'src/api.ly').write_text(source, encoding='utf-8')
         dependencies[f'lib{index}'] = {'name': name, 'version': '^0.1.0', 'path': f'../lib{index}'}
         imports.append(f'import lib{index} as lib{index}\n')
         calls.append(f'    print(lib{index}.compute0(42))\n')
-    (app / 'lyra.json5').write_text(json.dumps({'name': 'bench/app', 'version': '0.1.0', 'dependencies': dependencies}), encoding='utf-8')
+    (app / 'lyra.json').write_text(json.dumps({'name': 'bench/app', 'version': '0.1.0', 'dependencies': dependencies}), encoding='utf-8')
     entry = app / 'src/main.ly'
     entry.write_text(''.join(imports) + 'fn main(): Unit {\n' + ''.join(calls) + '}\n', encoding='utf-8')
     return app, entry, root / 'lib0/src/api.ly'

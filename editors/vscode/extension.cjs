@@ -53,7 +53,7 @@ async function activate(context) {
         args: ['lsp', '--stdio'],
         options: { cwd: __dirname, shell: false, windowsHide: true },
     }, {
-        documentSelector: [{ scheme: 'file', language: 'lyra' }, { scheme: 'file', pattern: '**/lyra.json5' }],
+        documentSelector: [{ scheme: 'file', language: 'lyra' }, { scheme: 'file', pattern: '**/lyra.json' }],
     });
     await client.start();
 }
