@@ -18,6 +18,7 @@ module;
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -948,8 +949,8 @@ struct Store {
         if (!hasSource || !expandedMatches(root, files, node.hash)) {
             if (hasSource && !repair) fail("LYK0011", label + " 的展开源码缓存损坏，请运行 lyra fetch：" + pathText(root));
             StagingDirectory scratch(root.parent_path());
-            auto staged = scratch.path / "srcpkg";
-            fs::create_directories(staged / "src");
+            const auto& staged = scratch.path;
+            fs::create_directory(staged / "src");
             for (const auto& [file, body] : files) writeFile(staged / fromUtf8(file), body);
             if constexpr (windows) if (collect(staged) != files) invalid(label + "：源码包路径在 Windows 上重名");
             writeFile(staged / ".verified", node.hash + "\n" + hashOf(files.at(manifestFile)) + "\n");
@@ -975,10 +976,10 @@ struct Store {
         return {std::move(manifest), std::move(root)};
     }
 
-    Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency, string_view alias = {}) {
+    Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency, string_view alias = {}, bool requireManifest = true) {
         if (!dependency.path.empty()) {
             auto root = fs::weakly_canonical(directory / dependency.path);
-            if (!fs::is_regular_file(root / manifestFile))
+            if (requireManifest && !fs::is_regular_file(root / manifestFile))
                 fail("LYK0013", "本地依赖 " + dependency.name + " 缺少清单：" + pathText(root / manifestFile));
             return {localSource(root, workspace), dependency.name, dependency.range, root, string(alias)};
         }
@@ -990,10 +991,10 @@ struct Store {
         return {source, dependency.name, dependency.range, {}, string(alias)};
     }
 
-    std::vector<Request> dependencies(const Node& node) {
+    std::vector<Request> dependencies(const Node& node, bool requireManifest = true) {
         std::vector<Request> requests;
         if (const auto* local = std::get_if<LocalInput>(&node.input)) {
-            for (const auto& [alias, dep] : local->manifest.dependencies) requests.push_back(dependency(node.source, local->root, dep, alias));
+            for (const auto& [alias, dep] : local->manifest.dependencies) requests.push_back(dependency(node.source, local->root, dep, alias, requireManifest));
         } else for (const auto& dep : std::get<Release>(node.input).dependencies) {
             requests.push_back({dep.registry == "self" ? node.source : dep.registry, dep.name, dep.range, {}});
         }
@@ -1990,11 +1991,12 @@ constexpr auto dependencyUsage =
     "lyra add <包名>|--path <目录> [--version <范围>|--exact] [--registry <URL>] [--as <简称>] [--no-fetch]\n"
     "lyra remove <简称或包名> [--offline]\n"
     "lyra update [简称或包名] [--no-fetch]\n"
+    "lyra tree | why <简称或包名> | outdated [--all] [--exit-code] [--offline]\n"
     "使用 --package <成员路径> 选择 workspace 成员，--json 输出结构化数据";
 
 struct DependencyArguments {
     string_view command, target, version, alias, registry, path, member;
-    bool exact{}, noFetch{}, json{};
+    bool exact{}, noFetch{}, json{}, all{}, exitCode{};
     PackageOptions options;
 };
 
@@ -2012,7 +2014,9 @@ DependencyArguments dependencyArguments(const std::vector<string_view>& args) {
         if (arg == "--json" && !result.json) result.json = true;
         else if (arg == "--package" && result.member.empty()) result.member = value();
         else if (arg == "--locked" && !result.options.locked && (command == "lock" || command == "fetch")) result.options.locked = true;
-        else if (arg == "--offline" && !result.options.offline && (command == "lock" || command == "fetch" || command == "remove")) result.options.offline = true;
+        else if (arg == "--offline" && !result.options.offline && command != "add" && command != "update") result.options.offline = true;
+        else if (arg == "--all" && command == "outdated" && !result.all) result.all = true;
+        else if (arg == "--exit-code" && command == "outdated" && !result.exitCode) result.exitCode = true;
         else if (arg == "--update" && !result.options.update && command == "lock") result.options.update = true;
         else if (arg == "--no-fetch" && !result.noFetch && (command == "add" || command == "update")) result.noFetch = true;
         else if (arg == "--exact" && !result.exact && command == "add") result.exact = true;
@@ -2025,7 +2029,8 @@ DependencyArguments dependencyArguments(const std::vector<string_view>& args) {
     }
     if (command == "add" && (result.target.empty() == result.path.empty() ||
             (!result.path.empty() && !result.registry.empty()) || (result.exact && !result.version.empty()))) dependencyUsageError();
-    if (command == "remove" && result.target.empty()) dependencyUsageError();
+    if ((command == "remove" || command == "why") && result.target.empty()) dependencyUsageError();
+    if ((command == "tree" || command == "outdated") && !result.target.empty()) dependencyUsageError();
     if (result.options.locked && result.options.update) dependencyUsageError();
     return result;
 }
@@ -2200,10 +2205,272 @@ void fetchAfterCommit(Resolution& resolution) {
     catch (const fs::filesystem_error& error) { retry({"LYK0006", error.what()}); }
 }
 
+struct ExplainedEdge { string target, alias, range; };
+
+json::Value nullableString(const string& value) {
+    return value.empty() ? json::Value(nullptr) : json::Value(value);
+}
+
+struct DependencyQuery {
+    Resolution resolution;
+    std::map<string, string> members;
+    std::set<string> reachable;
+    std::map<string, std::vector<ExplainedEdge>> edges;
+
+    explicit DependencyQuery(const DependencyArguments& args)
+        : resolution(packageDirectory(fs::current_path()), {.locked = true, .readOnly = true}, args.member) {
+        resolution.loadLock();
+        const auto& lock = resolution.store.lock;
+        for (const auto& [member, id] : lock.members)
+            if (args.member.empty() || resolution.ws.root / fromUtf8(member) == resolution.ws.entry ||
+                (member == "." && resolution.ws.root == resolution.ws.entry)) members.emplace(member, id);
+        if (members.empty()) fail("LYK0003", "锁中缺少选定成员，请运行 lyra lock");
+        std::map<string, std::set<string>> lockedEdges;
+        for (const auto& [id, node] : lock.packages) lockedEdges.emplace(id, std::set<string>{node.dependencies.begin(), node.dependencies.end()});
+        std::set<string> visited;
+        Strings visiting;
+        for (const auto& [id, node] : lock.packages) visitGraph(id, lockedEdges, visited, visiting);
+        auto visit = [&](auto&& walk, const string& id) -> void {
+            if (!reachable.insert(id).second) return;
+            for (const auto& child : lock.packages.at(id).dependencies) walk(walk, child);
+        };
+        for (const auto& [member, id] : members) visit(visit, id);
+    }
+
+    const auto& packages() const { return resolution.store.lock.packages; }
+
+    std::vector<Request> declarations(const LockedNode& package, Store* online) {
+        auto& store = resolution.store;
+        if (package.source.starts_with("path:")) {
+            auto root = store.workspace / fromUtf8(package.source.substr(5));
+            if (fs::is_regular_file(root / manifestFile)) return store.dependencies(store.local(root), false);
+            return {};
+        }
+        Request request{package.source, package.name, package.version, {}};
+        auto tryRead = [&](Store& source) -> std::vector<Request> {
+            auto* record = pinnedRecord(source.records(request), request, package);
+            if (!record) return {};
+            const auto& node = source.released(request, *record);
+            if (source.options.readOnly && record->status != ReleaseStatus::Banned) {
+                try {
+                    auto [manifest, root] = source.materialize(node, false);
+                    std::vector<Request> dependencies;
+                    for (const auto& [alias, dep] : manifest.dependencies)
+                        dependencies.push_back(source.dependency(node.source, root, dep, alias));
+                    return dependencies;
+                } catch (const RegistryError& error) {
+                    if (error.code != "offline_missing") throw;
+                }
+            }
+            return source.dependencies(node);
+        };
+        try { return tryRead(store); }
+        catch (const RegistryError& error) {
+            if (error.code != "offline_missing" && error.code != "authentication_required") throw;
+            if (online) return tryRead(*online);
+            return {};
+        }
+    }
+
+    void explain(Store* online = nullptr, bool allPackages = false) {
+        for (const auto& [id, package] : packages()) {
+            if (!allPackages && !reachable.contains(id)) continue;
+            auto& explained = edges[id];
+            if (package.dependencies.empty()) continue;
+            std::map<string, std::vector<ExplainedEdge>> byTarget;
+            for (const auto& request : declarations(package, online)) {
+                auto target = identity(request.source, request.name);
+                byTarget[target].push_back({target, request.alias, request.range});
+            }
+            for (const auto& target : package.dependencies) {
+                auto known = byTarget.find(target);
+                if (known == byTarget.end()) explained.push_back({target, {}, {}});
+                else explained.insert(explained.end(), known->second.begin(), known->second.end());
+            }
+            std::ranges::sort(explained, [](const auto& left, const auto& right) {
+                return std::tie(left.target, left.alias, left.range) < std::tie(right.target, right.alias, right.range);
+            });
+        }
+    }
+};
+
+json::Object queryPackage(const string& id, const LockedNode& package) {
+    return json::Object{{"id", id}, {"name", package.name}, {"version", package.version}, {"source", package.source}};
+}
+
+json::Object queryEdge(const DependencyQuery& query, const string& owner, const ExplainedEdge& edge) {
+    auto result = queryPackage(edge.target, query.packages().at(edge.target));
+    result["requester"] = owner;
+    result["alias"] = nullableString(edge.alias);
+    result["range"] = nullableString(edge.range);
+    return result;
+}
+
+string queryLabel(const LockedNode& package) { return package.name + '@' + package.version + " (" + package.source + ')'; }
+
+int queryTree(DependencyQuery& query, bool jsonOutput) {
+    query.explain();
+    if (jsonOutput) {
+        json::Array members, packages;
+        for (const auto& [member, id] : query.members) members.emplace_back(json::Object{{"path", member}, {"id", id}});
+        for (const auto& id : query.reachable) {
+            auto package = queryPackage(id, query.packages().at(id));
+            json::Array edges;
+            for (const auto& edge : query.edges.at(id)) edges.emplace_back(queryEdge(query, id, edge));
+            package["dependencies"] = std::move(edges);
+            packages.emplace_back(std::move(package));
+        }
+        std::cout << render(json::Value(json::Object{{"members", std::move(members)}, {"packages", std::move(packages)}}));
+        return 0;
+    }
+    auto print = [&](auto&& visit, const string& id, const string& prefix, std::set<string>& expanded) -> void {
+        for (const auto& edge : query.edges.at(id)) {
+            std::cout << prefix << (edge.alias.empty() ? "?" : edge.alias) << " -> " << queryLabel(query.packages().at(edge.target));
+            if (!edge.range.empty()) std::cout << " [" << edge.range << ']';
+            if (!expanded.insert(edge.target).second) { std::cout << " (已列出)\n"; continue; }
+            std::cout << '\n';
+            visit(visit, edge.target, prefix + "  ", expanded);
+        }
+    };
+    for (const auto& [member, id] : query.members) {
+        std::cout << member << "  " << queryLabel(query.packages().at(id)) << '\n';
+        std::set<string> expanded{id};
+        print(print, id, "  ", expanded);
+    }
+    return 0;
+}
+
+int queryWhy(DependencyQuery& query, string_view target, bool jsonOutput) {
+    query.explain();
+    std::set<string> targets;
+    for (const auto& [member, id] : query.members)
+        for (const auto& edge : query.edges.at(id)) if (edge.alias == target) targets.insert(edge.target);
+    if (targets.empty()) for (const auto& id : query.reachable)
+        if (id == target || query.packages().at(id).name == target) targets.insert(id);
+    if (targets.empty()) fail("LYK0002", "依赖图中找不到：" + string(target));
+    std::map<string, bool> reachesTarget;
+    auto useful = [&](auto&& visit, const string& id) -> bool {
+        if (auto found = reachesTarget.find(id); found != reachesTarget.end()) return found->second;
+        auto match = targets.contains(id);
+        for (const auto& edge : query.edges.at(id)) if (visit(visit, edge.target)) match = true;
+        reachesTarget.emplace(id, match);
+        return match;
+    };
+    json::Array chains;
+    Strings display;
+    std::size_t count = 0;
+    std::vector<std::pair<string, ExplainedEdge>> path;
+    auto explain = [&](auto&& visit, const string& member, const string& root, const string& id) -> void {
+        if (!path.empty() && targets.contains(id)) {
+            if (++count > 10000) fail("LYK0002", "依赖链超过 10000 条，请用 --package 缩小范围");
+            if (jsonOutput) {
+                json::Array steps;
+                for (const auto& [requester, edge] : path) steps.emplace_back(queryEdge(query, requester, edge));
+                chains.emplace_back(json::Object{{"path", member}, {"id", root}, {"steps", std::move(steps)}});
+            } else {
+                auto line = member + "  " + queryLabel(query.packages().at(root));
+                for (const auto& [requester, edge] : path) {
+                    line += " -> " + (edge.alias.empty() ? "?" : edge.alias);
+                    if (!edge.range.empty()) line += '[' + edge.range + ']';
+                    line += ' ' + queryLabel(query.packages().at(edge.target));
+                }
+                display.push_back(std::move(line));
+            }
+        }
+        for (const auto& edge : query.edges.at(id)) if (reachesTarget.at(edge.target)) {
+            path.emplace_back(id, edge);
+            visit(visit, member, root, edge.target);
+            path.pop_back();
+        }
+    };
+    for (const auto& [member, id] : query.members) if (useful(useful, id)) explain(explain, member, id, id);
+    if (!count) fail("LYK0002", "依赖图中找不到：" + string(target));
+    if (jsonOutput) std::cout << render(json::Value(json::Object{{"target", string(target)}, {"chains", std::move(chains)}}));
+    else for (const auto& line : display) std::cout << line << '\n';
+    return 0;
+}
+
+struct OutdatedRow { string wanted, latest, status, hint{}; };
+
+OutdatedRow availableVersions(Store& store, const LockedNode& locked, const std::vector<Range>& ranges) {
+    auto accepted = [&](const Version& version) {
+        return std::ranges::all_of(ranges, [&](const Range& range) { return range.accepts(version); });
+    };
+    if (locked.source.starts_with("path:")) {
+        auto root = store.workspace / fromUtf8(locked.source.substr(5));
+        if (!fs::is_regular_file(root / manifestFile)) return {{}, {}, "missing", "检查路径或重新运行 lyra add --path"};
+        const auto& node = store.local(root);
+        if (node.name != locked.name || !accepted(versionOf(node.version)))
+            return {{}, node.version, "incompatible", "使用 lyra add --path 更新路径依赖声明"};
+        return {node.version, node.version, "path"};
+    }
+    const auto& records = store.records({locked.source, locked.name, locked.version, {}});
+    OutdatedRow row{{}, {}, "missing"};
+    for (const auto& record : records) {
+        if (record.version.text == locked.version) {
+            switch (record.status) {
+            case ReleaseStatus::Active: row.status = "active"; break;
+            case ReleaseStatus::Yanked: row.status = "yanked"; break;
+            case ReleaseStatus::Banned: row.status = "banned"; row.hint = record.banReason; break;
+            }
+        }
+        if (record.status != ReleaseStatus::Active) continue;
+        if (row.latest.empty()) row.latest = record.version.text;
+        if (row.wanted.empty() && !ranges.empty() && accepted(record.version)) row.wanted = record.version.text;
+    }
+    return row;
+}
+
+int queryOutdated(DependencyQuery& query, const DependencyArguments& args, AnalysisDiagnostics& diagnostics) {
+    auto offline = args.options.offline;
+    Store store(query.resolution.ws.root, {.offline = offline});
+    query.explain(&store, true);
+    std::set<string> checked;
+    if (args.all) {
+        for (const auto& id : query.reachable) for (const auto& edge : query.edges.at(id)) checked.insert(edge.target);
+    } else {
+        for (const auto& [member, id] : query.members) for (const auto& edge : query.edges.at(id)) checked.insert(edge.target);
+    }
+    std::map<string, std::vector<Range>> ranges;
+    for (const auto& [owner, edges] : query.edges) for (const auto& edge : edges)
+        if (checked.contains(edge.target) && !edge.range.empty()) ranges[edge.target].push_back(rangeOf(edge.range));
+    if (offline && std::ranges::any_of(checked, [&](const auto& id) { return isNetworkRegistry(query.packages().at(id).source); }))
+        diagnostics.warnings.push_back({"LYK0009", "离线使用上次缓存的版本状态，联网后可重新检查撤回和封禁"});
+    json::Array rows;
+    bool outdated = false;
+    for (const auto& id : checked) {
+        const auto& package = query.packages().at(id);
+        auto row = availableVersions(store, package, ranges[id]);
+        auto higher = !row.latest.empty() && versionOf(row.latest).compare(versionOf(package.version)) > 0;
+        outdated |= higher;
+        if (args.json) {
+            json::Object item{{"id", id}, {"name", package.name}, {"source", package.source}, {"current", package.version},
+                {"wanted", nullableString(row.wanted)}, {"latest", nullableString(row.latest)}, {"status", row.status}, {"outdated", higher}};
+            if (!row.hint.empty()) item["hint"] = row.hint;
+            rows.emplace_back(std::move(item));
+        } else {
+            std::cout << id << "  current=" << package.version << "  wanted=" << (row.wanted.empty() ? "-" : row.wanted)
+                      << "  latest=" << (row.latest.empty() ? "-" : row.latest) << "  " << row.status;
+            if (!row.hint.empty()) std::cout << "  " << row.hint;
+            std::cout << '\n';
+        }
+    }
+    if (args.json) std::cout << render(json::Value(json::Object{{"packages", std::move(rows)}}));
+    return args.exitCode && outdated ? 1 : 0;
+}
+
+int readDependencyCommand(const DependencyArguments& args, AnalysisDiagnostics& diagnostics) {
+    DependencyQuery query(args);
+    if (args.command == "tree") return queryTree(query, args.json);
+    if (args.command == "why") return queryWhy(query, args.target, args.json);
+    return queryOutdated(query, args, diagnostics);
+}
+
 int dependencyCommand(const std::vector<string_view>& words, AnalysisDiagnostics& diagnostics) {
     if (words.size() == 2 && words[1] == "--help") { std::cout << dependencyUsage << '\n'; return 0; }
     auto args = dependencyArguments(words);
     auto command = args.command;
+    if (command == "tree" || command == "why" || command == "outdated") return readDependencyCommand(args, diagnostics);
     auto lockCommand = command == "lock" || command == "fetch";
     auto root = packageDirectory(lockCommand && !args.target.empty() ? fromUtf8(args.target) : fs::current_path());
     if (command == "update" && args.target.empty()) args.options.update = true;
@@ -2272,7 +2539,7 @@ int dependencyCommand(const std::vector<string_view>& words, AnalysisDiagnostics
 }
 
 bool dependencyCommandName(string_view command) {
-    constexpr std::array commands{"add", "remove", "update", "lock", "fetch"};
+    constexpr std::array commands{"add", "remove", "update", "lock", "fetch", "tree", "why", "outdated"};
     return std::ranges::find(commands, command) != commands.end();
 }
 

@@ -454,6 +454,51 @@ class Packages(unittest.TestCase):
         self.assertEqual((manifest.read_bytes(), lock.read_bytes()), (old_manifest, old_lock))
         self.assertFalse(journal.exists())
 
+    def test_dependency_queries_show_locked_graph_without_downloading(self):
+        self.publish('acme/core', '1.0.0')
+        self.publish('acme/tool', '1.0.0', {'implementation': self.dep('acme/core', '^1.0.0', 'self')})
+        server, base = self.serve()
+        deps = {alias: self.dep('acme/tool', '^1.0.0', base) for alias in ('tool', 'alternate')}
+        local = self.pkg('local', 'acme/local', '0.1.0')
+        deps['local'] = {'name': 'acme/local', 'version': '^0.1.0', 'path': '../local'}
+        app = self.pkg('app', 'acme/app', deps=deps)
+        self.cli('lock', app)
+        manifest, lockfile = app / 'lyra.json', app / 'lyra.lock'
+        before = manifest.read_bytes(), lockfile.read_bytes()
+        requests = server.requests[:]
+        tree = json.loads(self.cli('tree', '--json', cwd=app).stdout)
+        nodes = {node['name']: node for node in tree['packages']}
+        self.assertEqual([edge['alias'] for edge in nodes['acme/app']['dependencies'] if edge['name'] == 'acme/tool'], ['alternate', 'tool'])
+        self.assertIsNone(nodes['acme/tool']['dependencies'][0]['alias'])
+        self.assertEqual(nodes['acme/tool']['dependencies'][0]['range'], '^1.0.0')
+        reason = json.loads(self.cli('why', 'acme/core', '--json', cwd=app).stdout)
+        self.assertEqual([[step['alias'] for step in chain['steps']] for chain in reason['chains']],
+                         [['alternate', None], ['tool', None]])
+        self.assertEqual(self.cli('why', 'acme/unknown', cwd=app, good=False).returncode, 1)
+        self.assertEqual(server.requests, requests)
+        self.assertFalse((self.cache / 'artifacts').exists())
+        self.cli('fetch', app, '--locked')
+        reason = json.loads(self.cli('why', 'acme/core', '--json', cwd=app).stdout)
+        self.assertEqual([chain['steps'][-1]['alias'] for chain in reason['chains']], ['implementation', 'implementation'])
+        self.publish('acme/tool', '1.1.0', {'core': self.dep('acme/core', '^1.0.0', 'self')})
+        self.publish('acme/tool', '2.0.0')
+        self.publish('acme/core', '1.1.0')
+        self.pkg('local', 'acme/local', '0.2.0')
+        result = self.cli('outdated', '--json', '--all', '--exit-code', cwd=app, good=False)
+        self.assertEqual(result.returncode, 1)
+        rows = {row['name']: row for row in json.loads(result.stdout)['packages']}
+        self.assertEqual((rows['acme/tool']['current'], rows['acme/tool']['wanted'], rows['acme/tool']['latest']),
+                         ('1.0.0', '1.1.0', '2.0.0'))
+        self.assertEqual(rows['acme/core']['wanted'], '1.1.0')
+        self.assertEqual(rows['acme/local']['status'], 'incompatible')
+        self.assertIn('lyra add --path', rows['acme/local']['hint'])
+        requests = server.requests[:]
+        result = self.cli('outdated', '--offline', '--json', '--diagnostics=json', cwd=app)
+        self.assertEqual({row['name'] for row in json.loads(result.stdout)['packages']}, {'acme/local', 'acme/tool'})
+        self.assertEqual(json.loads(result.stderr)[0]['severity'], 'warning')
+        self.assertEqual(server.requests, requests)
+        self.assertEqual((manifest.read_bytes(), lockfile.read_bytes()), before)
+
     def test_targeted_update_moves_shared_transitive_dependencies_and_keeps_other_direct_pins(self):
         self.publish('acme/core', '1.0.0')
         self.publish('acme/tool', '1.0.0', {'core': self.dep('acme/core', '1.0.0', 'self')})
