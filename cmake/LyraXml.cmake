@@ -9,7 +9,9 @@ function(lyra_add_xml runtime)
     set(EXPAT_BUILD_PKGCONFIG OFF)
     set(EXPAT_ENABLE_INSTALL OFF)
     FetchContent_Declare(lyra_expat
-        URL https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.gz
+        URL
+            https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.gz
+            https://downloads.sourceforge.net/project/expat/expat/2.11.0/expat-2.11.0.tar.gz
         URL_HASH SHA256=b3e3fcbb629e4d357a9cc0af5b146b85959bcf1cefe87e529d2c0a9234be737f
         DOWNLOAD_EXTRACT_TIMESTAMP FALSE EXCLUDE_FROM_ALL)
     FetchContent_MakeAvailable(lyra_expat)
