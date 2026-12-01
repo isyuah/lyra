@@ -4,14 +4,16 @@
 #include <array>
 #include <cstddef>
 #include <optional>
-#include <set>
 #include <string_view>
+#include <unordered_set>
 
 #include <lyra/utf8.hpp>
 
 namespace lyra::httpRoute {
 
 inline constexpr std::size_t maxTarget = 8192;
+
+enum class SegmentKind { Literal, Parameter, Rest };
 
 inline int hex(char byte) {
     if (byte >= '0' && byte <= '9') return byte - '0';
@@ -57,21 +59,30 @@ inline bool identifier(std::string_view input) {
 template<class Visit>
 bool parse(std::string_view pattern, Visit visit) {
     if (pattern.size() > maxTarget || !pattern.starts_with('/') || pattern.find_first_of("?#") != pattern.npos) return false;
-    std::set<std::string_view> parameters;
+    std::unordered_set<std::string_view> parameters;
     std::array<char, maxTarget> bytes;
-    return split(pattern.substr(1), '/', [&](std::string_view part) {
+    pattern.remove_prefix(1);
+    for (;;) {
+        auto slash = pattern.find('/');
+        auto part = pattern.substr(0, slash);
         if (part.find_first_of("{}") != part.npos) {
             if (!part.starts_with('{') || !part.ends_with('}')) return false;
             auto name = part.substr(1, part.size() - 2);
+            const bool rest = name.starts_with('*');
+            if (rest) {
+                if (slash != pattern.npos) return false;
+                name.remove_prefix(1);
+            }
             if (!identifier(name) || !parameters.insert(name).second) return false;
-            visit(true, name);
+            visit(rest ? SegmentKind::Rest : SegmentKind::Parameter, name);
         } else {
             auto value = decode(part, false, bytes);
             if (!value) return false;
-            visit(false, *value);
+            visit(SegmentKind::Literal, *value);
         }
-        return true;
-    });
+        if (slash == pattern.npos) return true;
+        pattern.remove_prefix(slash + 1);
+    }
 }
 
 }

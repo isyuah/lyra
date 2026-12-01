@@ -97,6 +97,10 @@ LyraList* lyraListSliceRange(const LyraList* source, std::int64_t start, std::in
 
 const void* lyraListGet(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    return lyraFrozenListGet(list, index, errorType, error);
+}
+
+const void* lyraFrozenListGet(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
     *error = checkIndex(list, index, errorType);
     return *error ? nullptr : list->items[index];
 }

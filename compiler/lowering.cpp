@@ -994,8 +994,8 @@ struct Emitter {
         guard(error, handlers.size(), site, "call");
     }
 
-    Value listItem(Value list, Value index, Span site) {
-        auto item = NativeLists{builder, &gc}.get(list, index, layouts.typeToken(builder, boundsError), errorSlot);
+    Value listItem(Value list, Value index, Span site, bool frozen = false) {
+        auto item = NativeLists{builder, &gc}.get(list, index, layouts.typeToken(builder, boundsError), errorSlot, frozen);
         gc.rememberReference(item);
         guardSlot(site);
         return item;
@@ -1662,7 +1662,8 @@ struct Emitter {
         if (!live()) return unit();
         auto* result = layouts.native(builder, rawType(id));
         auto owner = fn.expressions[index.receiver].type;
-        if (owner.kind == Type::List || owner.kind == Type::FrozenList) return builder.CreateLoad(result, listItem(receiver, offset, index.site));
+        if (owner.kind == Type::List || owner.kind == Type::FrozenList)
+            return builder.CreateLoad(result, listItem(receiver, offset, index.site, owner.kind == Type::FrozenList));
         auto pointer = builder.getPtrTy(); auto integer = builder.getInt64Ty();
         auto access = module.getOrInsertFunction(owner == Type::String ? "lyraStringIndex" : "lyraBytesIndex", result, pointer, integer, pointer, pointer);
         auto item = builder.CreateCall(access, {receiver, offset, layouts.typeToken(builder, boundsError), errorSlot});
@@ -2772,7 +2773,7 @@ struct Emitter {
         NativeLists lists{builder};
         auto type = layouts.native(builder, iteration.element);
         return countedLoop(loop, pattern, builder.getInt64(0), lists.size(input), nullptr, [&](Value index) {
-            return builder.CreateLoad(type, listItem(input, index, site));
+            return builder.CreateLoad(type, listItem(input, index, site, owner.kind == Type::FrozenList));
         });
     }
 

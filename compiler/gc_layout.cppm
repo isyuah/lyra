@@ -405,7 +405,7 @@ export bool gcRuntimeNoSafepoint(const llvm::CallBase& call) {
         .Cases("lyraTaskCreateDescribed", "lyraTaskSetCleanupOffset", "lyraTaskCreatedAt", "lyraTaskSharedCopy", true)
         .Cases("lyraTaskOutcome", "lyraTaskException", "lyraTaskState", true)
         .Cases("lyraStringEqual", "lyraStringLength", "lyraListSize", "lyraFrozenListItem", true)
-        .Cases("lyraHttpMethod", "lyraHttpDisconnected", "lyraHttpRouteMatch", "lyraHttpRouteBind", "lyraHttpRouteMoreSpecific", true)
+        .Cases("lyraHttpMethod", "lyraHttpDisconnected", "lyraHttpRouteDispatch", true)
         .Default(false);
 }
 

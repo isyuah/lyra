@@ -17,10 +17,10 @@ struct Endpoint;
 struct Connection;
 struct Reactor;
 struct Request;
+struct RoutePattern;
 struct Wire;
 struct Field { const void* name; const void* value; };
-struct Segment { const void* text; bool parameter; };
-struct RoutePattern { Segment* segments; std::size_t count; };
+struct RequestPath { const void** segments; std::size_t count; };
 struct ResponseFields { Field* fields; std::size_t count; std::size_t wireSize; const void* trailerNames{}; };
 
 enum class Delivery { Pending, Offered, Claimed, Closing, Closed };
@@ -51,7 +51,7 @@ struct Request {
     const void* method{};
     const void* target{};
     const void* body{};
-    RoutePattern path{};
+    RequestPath path{};
     Field* query{};
     std::size_t queryCount{};
     std::atomic<const RoutePattern*> route{};
@@ -70,7 +70,7 @@ inline Field* fieldArray(std::size_t count) {
 
 inline Request* requestStorage() {
     return lyraGcAllocTyped<Request, offsetof(Request, session), offsetof(Request, method), offsetof(Request, target),
-        offsetof(Request, body), offsetof(Request, path) + offsetof(RoutePattern, segments), offsetof(Request, query),
+        offsetof(Request, body), offsetof(Request, path) + offsetof(RequestPath, segments), offsetof(Request, query),
         offsetof(Request, route), offsetof(Request, headers), offsetof(Request, trailers), offsetof(Request, responseTrailerNames)>();
 }
 

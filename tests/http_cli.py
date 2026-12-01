@@ -819,6 +819,226 @@ async fn main(): Unit {
                 self.assertEqual((status, fields["Access-Control-Allow-Origin"], body), (200, "*", b"options"))
                 self.assertEqual(request("DELETE", "/missing")[0], 404)
 
+    def test_wide_router_matches_complete_paths_and_keeps_handler_snapshots(self):
+        package = self.root / 'wide-router'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/http-wide-router","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+import std.http.{Request, RouteRegistration, Router, serve}
+
+fn catalogRoute(index: Int): RouteRegistration {
+    RouteRegistration("GET", "/catalog/branch-${index}/items/{item}", async (request: Request): Response => {
+        Response.text(200, "${index}:" + request.path("item").unwrap())
+    })
+}
+
+async fn marker(request: Request): Response { Response.text(200, "marker") }
+
+async fn main(): Unit {
+    val router = Router()
+    val catalog: List<RouteRegistration> = []
+    for index in 0..<1024 { catalog.add(catalogRoute(index)) }
+    router.mount(catalog)
+
+    router.post("/select/{posted}/done", async (request: Request) => { Response.text(201, request.path("posted").unwrap()) })
+    router.delete("/select/fixed/done", marker)
+    router.get("/select/{result}/done", marker)
+    router.options("/select/fixed/done", marker)
+    router.head("/select/{selected}/done", async (request: Request) => { Response.text(202, request.path("selected").unwrap()) })
+    router.get("/select/fixed/done", async (request: Request) => { Response.text(200, "literal") })
+    router.post("/select/fixed/done", marker)
+    router.patch("/select/{other}/done", marker)
+    router.get("/select/{fallback}/complete", async (request: Request) => { Response.text(200, request.path("fallback").unwrap()) })
+
+    router.get("/priority/{first}/marked/tail", marker)
+    router.get("/priority/fixed/{second}/{third}", async (request: Request) => { Response.text(200, request.path("second").unwrap()) })
+
+    router.mount([RouteRegistration("GET", "/escape/caf%C3%A9/a%2Fb/{captured}", async (request: Request): Response => {
+        Response.text(200, request.path("captured").unwrap())
+    }, origin: "primary lookup")])
+    val aliasConflict = try {
+        router.mount([
+            RouteRegistration("GET", "/leaked-alias", marker),
+            RouteRegistration("GET", "/escape/%63af%c3%a9/a%2fb/{different}", marker, origin: "alias lookup"),
+        ])
+        false
+    } catch error: Exception {
+        #assert(error.message == "conflicting HTTP routes: GET /escape/caf%C3%A9/a%2Fb/{captured} (primary lookup) and GET /escape/%63af%c3%a9/a%2fb/{different} (alias lookup)")
+        true
+    }
+    #assert(aliasConflict)
+    val batchConflict = try {
+        router.mount([
+            RouteRegistration("POST", "/leaked-batch/{first}", marker),
+            RouteRegistration("POST", "/leaked-batch/{second}", marker),
+        ])
+        false
+    } catch error: Exception {
+        #assert(error.message == "conflicting HTTP routes: POST /leaked-batch/{first} (manual registration) and POST /leaked-batch/{second} (manual registration)")
+        true
+    }
+    #assert(batchConflict)
+
+    val previous = router.handler()
+    router.mount([
+        RouteRegistration("GET", "/mounted-later", marker),
+        RouteRegistration("GET", "/catalog/branch-512/items/fixed", marker),
+    ])
+    val current = router.handler()
+    val listener = requireHttp(listen(0))
+    print(listener.port())
+    await serve(listener, (request: Request) => {
+        if request.queryAll("previous").size == 0 { current(request) } else { previous(request) }
+    })
+}
+''', encoding='utf-8')
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile), server(app) as (port, _, _):
+                for index in (0, 17, 511, 1023):
+                    path = f'/catalog/branch-{index}/items/part'
+                    self.assertEqual(exchange(port, 'GET', path)[::2], (200, f'{index}:part'.encode()))
+                for method, target, status, body in (
+                    ('GET', '/catalog/branch-1024/items/part', 404, b'not found'),
+                    ('GET', '/catalog/branch-17/items/', 404, b'not found'),
+                    ('GET', '/select/fixed/complete', 200, b'fixed'),
+                    ('GET', '/select/fixed/done', 200, b'literal'),
+                    ('POST', '/select/other/done', 201, b'other'),
+                    ('HEAD', '/select/fixed/done', 202, b''),
+                    ('GET', '/priority/fixed/marked/tail', 200, b'marked'),
+                    ('GET', '/escape/%63af%c3%a9/a%2fb/x%2Fy+z?key=value', 200, b'x/y+z'),
+                    ('GET', '/escape/caf%C3%A9/a/b/part', 404, b'not found'),
+                    ('GET', '/leaked-alias', 404, b'not found'),
+                    ('POST', '/leaked-batch/part', 404, b'not found'),
+                    ('GET', '/mounted-later', 200, b'marker'),
+                    ('GET', '/mounted-later?previous=1', 404, b'not found'),
+                    ('GET', '/catalog/branch-512/items/fixed', 200, b'marker'),
+                    ('GET', '/catalog/branch-512/items/fixed?previous=1', 200, b'512:fixed'),
+                ):
+                    with self.subTest(method=method, target=target):
+                        self.assertEqual(exchange(port, method, target)[::2], (status, body))
+                with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as connection:
+                    connection.request('PUT', '/select/fixed/done')
+                    response = connection.getresponse()
+                    self.assertEqual((response.status, response.getheader('Allow'), response.read()),
+                                     (405, 'POST, DELETE, GET, HEAD, OPTIONS, PATCH', b'method not allowed'))
+
+    def test_router_prefix_wildcards_metadata_and_fallback_handlers(self):
+        package = self.root / 'router-api'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/http-router-api","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+import std.http.{Request, RouteRegistration, Router, serve}
+import std.text.{StringOps}
+
+async fn marker(request: Request): Response { Response.text(200, "marker") }
+
+async fn catchAll(request: Request): Response {
+    val route = request.routeInfo().unwrap()
+    #assert(route.path == "/café/{team}/assets/{*rest}")
+    #assert(route.name == Some("assets") && route.origin == "framework routes")
+    #assert(request.path("rest") == None && request.pathRest("team") == None)
+    val parts = request.pathRest("rest").unwrap()
+    var body = request.path("team").unwrap()
+    for part in parts { body = body + "[" + part + "]" }
+    Response.text(200, body)
+}
+
+async fn main(): Unit {
+    val router = Router()
+    router.mount("/café/{team}/", [
+        RouteRegistration("POST", "/assets/{file}", marker),
+        RouteRegistration("GET", "/assets/{*rest}", catchAll, origin: "framework routes", name: Some("assets")),
+        RouteRegistration("GET", "/assets/{file}", async (request: Request): Response => {
+            Response.text(200, "param:" + request.path("file").unwrap())
+        }),
+        RouteRegistration("GET", "/assets/readme", async (request: Request): Response => { Response.text(200, "literal") }),
+        RouteRegistration("GET", "/assets/fixed/ready", marker),
+        RouteRegistration("HEAD", "/assets/{file}", async (request: Request): Response => { Response.text(202, "head") }),
+        RouteRegistration("OPTIONS", "/assets/readme", marker),
+    ])
+    router.mount("/", [RouteRegistration("GET", "/root", marker)])
+    val listed = router.routes()
+    #assert(listed.size == 8 && listed[1].name == Some("assets"))
+    #assert(listed[1].path == "/café/{team}/assets/{*rest}" && listed[2].name == None)
+    #assert(listed[7].path == "/root")
+    val old = router.handler()
+
+    val conflict = try {
+        router.mount("/caf%C3%A9/{group}", [
+            RouteRegistration("GET", "/leaked-route", marker),
+            RouteRegistration("GET", "/assets/{*suffix}", marker),
+        ])
+        false
+    } catch error: Exception {
+        #assert(error.message.startsWith("conflicting HTTP routes: GET /café/{team}/assets/{*rest}"))
+        true
+    }
+    #assert(conflict)
+    for pattern in ["/invalid/{*rest}/end", "/invalid/{team}", "/invalid/{*team}"] {
+        val invalid = try {
+            router.mount("/café/{team}", [RouteRegistration("GET", pattern, marker)])
+            false
+        } catch error: Exception { error.message.startsWith("invalid HTTP route: ") }
+        #assert(invalid)
+    }
+
+    router.notFound(async (request: Request): Response => {
+        #assert(request.routeInfo() == None)
+        Response.text(404, "custom 404")
+    })
+    router.methodNotAllowed(async (request: Request, methods: FrozenList<String>): Response => {
+        #assert(request.routeInfo() == None)
+        var body = ""
+        for method in methods { body = body + "[" + method + "]" }
+        Response.text(405, body).withHeader("allow", "wrong").withHeader("ALLOW", "wrong again").withHeader("X-Custom", "yes")
+    })
+    router.get("/later", marker)
+    #assert(listed.size == 8 && router.routes().size == 9)
+    val current = router.handler()
+    val listener = requireHttp(listen(0))
+    print(listener.port())
+    await serve(listener, async (request: Request): Response => {
+        val response = if request.queryAll("old").size == 0 { await current(request) } else { await old(request) }
+        if let Some(route) = request.routeInfo() { response.withHeader("X-Route-Method", route.method) } else { response }
+    })
+}
+''', encoding='utf-8')
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile), server(app) as (port, _, _):
+                base = '/caf%C3%A9/demo'
+                for target, status, body in (
+                    (base + '/assets/readme', 200, b'literal'),
+                    (base + '/assets/fixed', 200, b'param:fixed'),
+                    (base + '/assets/fixed/missing', 200, b'demo[fixed][missing]'),
+                    (base + '/assets/a%2Fb/c//', 200, b'demo[a/b][c][][]'),
+                    (base + '/assets/', 200, b'demo'),
+                    (base + '/assets', 404, b'custom 404'),
+                    (base + '/leaked-route', 404, b'custom 404'),
+                    ('/root', 200, b'marker'),
+                    ('/later', 200, b'marker'),
+                    ('/later?old=1', 404, b'not found'),
+                ):
+                    with self.subTest(target=target):
+                        self.assertEqual(exchange(port, 'GET', target)[::2], (status, body))
+                with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as connection:
+                    for path, status, registered in (
+                        ('/assets/readme', 202, 'HEAD'),
+                        ('/assets/a/b', 200, 'GET'),
+                    ):
+                        connection.request('HEAD', base + path)
+                        response = connection.getresponse()
+                        self.assertEqual((response.status, response.getheader('X-Route-Method'), response.read()),
+                                         (status, registered, b''))
+                    for query, custom, body in (
+                        ('', 'yes', b'[POST][GET][HEAD][OPTIONS]'),
+                        ('?old=1', None, b'method not allowed'),
+                    ):
+                        connection.request('PUT', base + '/assets/readme' + query)
+                        response = connection.getresponse()
+                        allow = [value for name, value in response.getheaders() if name.lower() == 'allow']
+                        self.assertEqual((response.status, allow, response.getheader('X-Custom'), response.read()),
+                                         (405, ['POST, GET, HEAD, OPTIONS'], custom, body))
+
     def test_shared_listener_and_request_lifetimes(self):
         package = self.root / "lifetimes"
         (package / "src").mkdir(parents=True)

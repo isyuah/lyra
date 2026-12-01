@@ -115,19 +115,18 @@ const void* decoded(std::string_view input, bool query) {
     return value ? lyraStringFromBytes(value->data(), value->size()) : nullptr;
 }
 
-Segment* pathSegments(std::string_view path) {
-    auto count = static_cast<std::size_t>(std::ranges::count(path, '/')) + 1;
-    return lyraGcAllocTyped<Segment, offsetof(Segment, text)>(count);
-}
-
-bool pathParts(RoutePattern& result, std::string_view input) {
+bool pathParts(RequestPath& result, std::string_view input) {
     if (!input.starts_with('/')) return false;
     input.remove_prefix(1);
-    result.segments = pathSegments(input);
+    auto count = static_cast<std::size_t>(std::ranges::count(input, '/')) + 1;
+    auto* segments = lyraGcAllocRefs<const void*>(count);
+    gcWrite(&result);
+    result.segments = segments;
     return split(input, '/', [&](std::string_view part) {
         auto value = decoded(part, false);
         if (!value) return false;
-        result.segments[result.count++] = {value, false};
+        gcWrite(result.segments);
+        result.segments[result.count++] = value;
         return true;
     });
 }
@@ -370,66 +369,6 @@ extern "C" const void* lyraHttpCookie(const Request* req, const void* name) {
     return nullptr;
 }
 extern "C" const void* lyraHttpCookieValue(const void* value) { return value; }
-extern "C" uint8_t lyraHttpRouteMethodValid(const void* method) {
-    auto name = text(method);
-    if (name == "CONNECT") return false;
-#define LYRA_HTTP_METHOD(number, identifier, spelling) if (name == #spelling) return true;
-    HTTP_METHOD_MAP(LYRA_HTTP_METHOD)
-#undef LYRA_HTTP_METHOD
-    return false;
-}
-extern "C" RoutePattern* lyraHttpRoutePattern(const void* route) {
-    auto* pattern = ::new (lyraGcAllocTyped<RoutePattern, offsetof(RoutePattern, segments)>()) RoutePattern{};
-    auto source = text(route);
-    if (source.size() > maxTarget || !source.starts_with('/')) return pattern;
-    pattern->segments = pathSegments(source.substr(1));
-    if (!lyra::httpRoute::parse(source, [&](bool parameter, std::string_view part) {
-        pattern->segments[pattern->count++] = {lyraStringFromBytes(part.data(), part.size()), parameter};
-    })) pattern->count = 0;
-    return pattern;
-}
-
-extern "C" uint8_t lyraHttpRouteValid(const RoutePattern* route) { return route->count > 0; }
-
-extern "C" uint8_t lyraHttpRouteSameShape(const RoutePattern* left, const RoutePattern* right) {
-    if (left->count != right->count) return false;
-    for (std::size_t index = 0; index < left->count; ++index) {
-        const auto& before = left->segments[index];
-        const auto& after = right->segments[index];
-        if (before.parameter != after.parameter || (!before.parameter && !lyraStringEqual(before.text, after.text))) return false;
-    }
-    return true;
-}
-
-extern "C" uint8_t lyraHttpRouteMoreSpecific(const RoutePattern* left, const RoutePattern* right) {
-    for (std::size_t index = 0; index < left->count; ++index) {
-        auto parameter = left->segments[index].parameter;
-        if (parameter != right->segments[index].parameter) return !parameter;
-    }
-    return false;
-}
-
-extern "C" uint8_t lyraHttpRouteMatch(const Request* req, const RoutePattern* route) {
-    if (req->path.count != route->count) return false;
-    for (std::size_t index = 0; index < route->count; ++index) {
-        auto part = route->segments[index];
-        auto received = req->path.segments[index].text;
-        if (part.parameter ? lyraStringLength(received) == 0 : !lyraStringEqual(part.text, received)) return false;
-    }
-    return true;
-}
-
-extern "C" void lyraHttpRouteBind(Request* req, const RoutePattern* route) { gcWrite(req); req->route.store(route); }
-
-extern "C" int64_t lyraHttpPathIndex(const Request* req, const void* name) {
-    if (auto* route = req->route.load()) for (std::size_t index = 0; index < route->count; ++index) {
-        auto part = route->segments[index];
-        if (part.parameter && lyraStringEqual(part.text, name)) return static_cast<int64_t>(index);
-    }
-    return -1;
-}
-
-extern "C" const void* lyraHttpPathValue(const Request* req, int64_t index) { return req->path.segments[index].text; }
 extern "C" PathInteger* lyraHttpParseInt(const void* value) {
     auto input = text(value);
     auto* integer = ::new (lyraGcAllocAtomic(sizeof(PathInteger))) PathInteger{};

@@ -126,9 +126,9 @@ struct NativeLists {
         builder.CreateCall(module().getOrInsertFunction("lyraListExtendAny", builder.getVoidTy(), pointer, pointer, pointer), {list, values, type});
     }
 
-    llvm::Value* get(llvm::Value* list, llvm::Value* index, llvm::Value* errorType, llvm::Value* errorSlot) const {
+    llvm::Value* get(llvm::Value* list, llvm::Value* index, llvm::Value* errorType, llvm::Value* errorSlot, bool frozen) const {
         auto pointer = builder.getPtrTy(); auto integer = builder.getInt64Ty();
-        auto access = module().getOrInsertFunction("lyraListGet", pointer, pointer, integer, pointer, pointer);
+        auto access = module().getOrInsertFunction(frozen ? "lyraFrozenListGet" : "lyraListGet", pointer, pointer, integer, pointer, pointer);
         return reference(builder.CreateCall(access, {list, index, errorType, errorSlot}));
     }
 

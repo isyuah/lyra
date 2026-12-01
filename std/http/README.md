@@ -39,8 +39,9 @@ val handled = await server.withAccepted<Unit>(5000, async (request: Request) => 
 - `target()` 和 `url()` 保留原始路径、查询与转义。`path(name)` 读取路由模板绑定，`pathInt(name)` 区分未绑定、合法整数、非法或越界的值。`queryAll(name)` 保留重复值及出现顺序。
 - `headerFields()` 返回有序的 `Header` 列表，`headerValues(name)` 读取指定字段的原始字节值。字段名按 ASCII 大小写无关匹配。文本便捷入口 `header(name)` 读取单值，缺失为 `Ok(None)`，重复返回 `DuplicateHeader`，非法 UTF-8 返回 `InvalidUtf8`。`headers(name)` 返回能解码为 UTF-8 的同名值。`cookie(name)` 查找 `Cookie` 内的同名项，Cookie 名区分大小写。
 - `body()` 提供原始 `Bytes`，保留 NUL 和非 UTF-8 字节；`text()` 显式验证 UTF-8，`json(codec)` 在此基础上按 codec 解码，两者都返回 `Result`。用 `Response.text`、`Response.bytes` 或 `Response.json` 创建响应；`withHeader` 返回带新增字段的独立响应。响应写出时验证字段名和值，`Content-Length`、`Content-Type`、`Connection` 等由库维护。
-- `Router.get/post/put/delete/patch/options/head(pattern, handler)` 都调用 `route(method, pattern, handler)`；方法区分大小写。同方法的路径同时匹配时，从左往右比较，在首个有区别的段优先选字面量。显式 `HEAD` 优先于回退到 `GET`，两者都只发送响应头。存在路径但方法不符返回 `405` 和 `Allow`，不存在路径返回 `404`。
-- `Router.mount` 原子安装一批路由。相同方法和路径形状构成冲突，诊断列出两条路由；已启动的 `serve` 持有启动时的快照。外部包可以提供生成 `RouteRegistration` 的工厂，由应用挂载。 [HTTP 服务示例](../../examples/http-service/README.md)
+- `Router.get/post/put/delete/patch/options/head(pattern, handler)` 都调用 `route(method, pattern, handler)`；方法区分大小写。同方法的路径同时匹配时，从左往右比较，首个有区别的段按字面量、`{name}`、`{*name}` 的顺序选择。`{name}` 匹配一个非空段，`{*name}` 只允许出现在末尾。`/assets/{*rest}` 匹配 `/assets/`，此时 `request.pathRest("rest")` 返回空列表。`%2F` 解码后留在原段内。显式 `HEAD` 优先于回退到 `GET`，两者都只发送响应头。
+- `Router.mount` 原子安装一批路由，按解码后的路径段建立索引。`mount("/api/{team}", registrations)` 将路由挂载到绝对前缀下，子路由 `/` 挂载为 `/api/{team}/`。同方法同路径形状构成冲突，诊断列出两条路由。外部包可以提供 `RouteRegistration` 列表。注册时可指定 `name`，`router.routes()` 按注册顺序返回元数据，`request.routeInfo()` 返回当前命中的模板和名称。 [HTTP 服务示例](../../examples/http-service/README.md)
+- 路径无匹配时默认返回 `404`，仅方法不符时默认返回 `405` 和 `Allow`。用 `router.notFound(handler)` 和 `router.methodNotAllowed(handler)` 定制响应。后者接收允许的方法，返回 `405` 时 Router 将这些方法写入唯一的 `Allow` 首部。`handler()` 和已启动的 `serve` 持有不可变的路由及回调快照。
 
 `Request.mediaType()`、`ClientResponse.mediaType()` 和 `ClientStream.mediaType()` 解析单个 `Content-Type` 字段。`MediaType` 按原顺序保留参数，支持带引号的值和原始字节，并通过 `toHeader()` 生成字段。`SetCookie` 解析或创建单个 `Set-Cookie` 字段。`CookieJar` 逐个保存响应字段，依照域、路径、过期时间、`Secure` 和 `SameSite` 生成下一次请求的 `Cookie`。调用方逐跳传入响应与对应 URL，可用 `allowDomain` 接入公共后缀策略来启用跨子域 cookie。
 

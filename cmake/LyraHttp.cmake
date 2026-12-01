@@ -41,7 +41,7 @@ function(lyra_enable_http runtime)
     target_include_directories(lyraLlhttp PUBLIC "${source}/include")
     set_target_properties(lyraLlhttp PROPERTIES OUTPUT_NAME llhttp ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
     target_sources(${runtime} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/http.cpp" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/http_reactor.cpp"
-        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/http2.cpp")
+        "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/http_routes.cpp" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/http2.cpp")
     target_link_libraries(${runtime} PUBLIC lyraLlhttp)
     install(TARGETS lyraLlhttp ARCHIVE DESTINATION lib)
     install(FILES "${source}/LICENSE" "${source}/LICENSE-MIT" DESTINATION share/lyra/licenses/llhttp)
