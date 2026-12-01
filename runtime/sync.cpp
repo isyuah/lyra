@@ -10,6 +10,8 @@ struct LyraMutex {
     uv_mutex_t handle;
 };
 
+struct LyraRwLock { uv_rwlock_t handle; };
+
 struct LyraAtomicInt {
     std::atomic<int64_t> value;
 };
@@ -35,6 +37,32 @@ void lyraMutexUnlock(LyraMutex *mutex) {
     uv_mutex_unlock(&mutex->handle);
     lyraCancellationShieldLeave();
     lyraGcKeepAlive(mutex);
+}
+
+extern "C" LyraRwLock *lyraRwLockCreate() {
+    auto *lock = ::new (lyraGcAllocAtomic(sizeof(LyraRwLock))) LyraRwLock{};
+    if (uv_rwlock_init(&lock->handle)) std::abort();
+    lyraGcFinalizeUnordered(lock, [](void *object, void *) {
+        uv_rwlock_destroy(&static_cast<LyraRwLock *>(object)->handle);
+    });
+    return lock;
+}
+
+extern "C" void lyraRwLockAcquire(LyraRwLock *lock, uint8_t writing) {
+    {
+        lyraRuntime::GcBlocking gc;
+        if (writing) uv_rwlock_wrlock(&lock->handle);
+        else uv_rwlock_rdlock(&lock->handle);
+    }
+    lyraCancellationShieldEnter();
+    lyraGcKeepAlive(lock);
+}
+
+extern "C" void lyraRwLockRelease(LyraRwLock *lock, uint8_t writing) {
+    if (writing) uv_rwlock_wrunlock(&lock->handle);
+    else uv_rwlock_rdunlock(&lock->handle);
+    lyraCancellationShieldLeave();
+    lyraGcKeepAlive(lock);
 }
 
 LyraAtomicInt *lyraAtomicIntCreate(int64_t value) {

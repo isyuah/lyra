@@ -173,9 +173,12 @@ async fn main(): Unit {
         (package / "src/main.ly").write_text(HTTP_HELPERS + '''
 import std.http.{Request, Router}
 import std.io.{readLine}
+import std.os.{args}
 
 async fn main(): Unit {
-    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 2, idleReadTimeoutMs: Some(2000))))
+    val overload = args().unwrap().firstOrNone() == Some("overload")
+    val idle: Int? = if overload { None } else { Some(2000) }
+    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 2, idleReadTimeoutMs: idle)))
     val router = Router()
     router.get("/hold", async (request: Request) => {
         await blocking {
@@ -214,7 +217,7 @@ async fn main(): Unit {
                 process.stdin.flush()
                 self.assertEqual(response(held), (200, None, b"released"))
                 self.assertEqual(response(slow), (408, None, b""))
-            with self.subTest(profile=profile, phase="overload"), server(app) as (port, _, _), contextlib.ExitStack() as clients:
+            with self.subTest(profile=profile, phase="overload"), server(app, "overload") as (port, _, _), contextlib.ExitStack() as clients:
                 for _ in range(4):
                     clients.enter_context(connect(port, partial))
                 with connect(port, None) as overloaded:

@@ -4,8 +4,12 @@ extern fn lyraBytesReadView(bytes: Bytes): ManagedHandle;
 extern fn lyraByteSlicePart(view: ManagedHandle, start: Int, size: Int): ManagedHandle;
 extern fn lyraByteBorrowStart(view: ManagedHandle, writing: Bool): ManagedHandle;
 extern fn lyraByteBorrowEnd(lease: ManagedHandle): Unit;
+extern fn lyraByteNativeRange(view: ManagedHandle): CPtr;
 extern fn lyraIoViewSnapshot(view: ManagedHandle): ManagedHandle;
+extern fn lyraIoViewGet(view: ManagedHandle, index: Int): Int;
+extern fn lyraIoViewFind(view: ManagedHandle, value: UInt8): Int;
 extern fn lyraIoViewSet(view: ManagedHandle, index: Int, value: UInt8): Int;
+extern fn lyraIoViewFill(view: ManagedHandle, value: UInt8): Int;
 extern fn lyraIoViewCopy(destination: ManagedHandle, source: ManagedHandle): Int;
 
 fn checkRange(start: Int, end: Int, size: Int): Unit {
@@ -57,6 +61,29 @@ pub struct ByteView(
         else { ByteView(lyraByteSlicePart(handle, start, end - start), end - start) }
     }
 
+    /// Read one byte directly. A conflicting writable lease reports `Busy`.
+    pub fn get(index: Int): Result<UInt8, IoError> {
+        if index < 0 || index >= size { throw BoundsError("byte index ${index} out of bounds for size ${size}") }
+        val value = lyraIoViewGet(handle, index)
+        if value < 0 { Err(ioError("ByteView.get", value)) } else { Ok(value.toUInt8Checked().unwrap()) }
+    }
+
+    /// Find a single byte without copying the range.
+    pub fn indexOf(value: UInt8): Result<Int?, IoError> {
+        val offset = lyraIoViewFind(handle, value)
+        if offset == -1 { Ok(None) }
+        else if offset < 0 { Err(ioError("ByteView.indexOf", offset)) }
+        else { Ok(Some(offset)) }
+    }
+
+    /// Borrow an opaque native range for a synchronous C adapter. The pointer is valid only in `use`.
+    pub fn withNativeRange<T>(use: (CPtr) -> T): Result<T, IoError> {
+        val lease = lyraByteBorrowStart(handle, false)
+        if lease.isNull() { return Err(IoError(IoErrorKind.Busy, "ByteView.withNativeRange")) }
+        defer lyraByteBorrowEnd(lease)
+        Ok(use(lyraByteNativeRange(lease)))
+    }
+
     /// Retain an independent immutable copy of the contents.
     pub fn snapshot(): Result<Bytes, IoError> {
         val result = lyraIoViewSnapshot(handle)
@@ -96,6 +123,19 @@ pub struct MutableByteView(
     pub fn set(index: Int, value: UInt8): Result<Unit, IoError> {
         if index < 0 || index >= size { throw BoundsError("byte index ${index} out of bounds for size ${size}") }
         written("MutableByteView.set", lyraIoViewSet(handle, index, value))
+    }
+
+    /// Fill the entire range under one writable lease.
+    pub fn fill(value: UInt8): Result<Unit, IoError> {
+        written("MutableByteView.fill", lyraIoViewFill(handle, value))
+    }
+
+    /// Borrow a writable opaque native range for a synchronous C adapter. The pointer must stay inside `use`.
+    pub fn withNativeRange<T>(use: (CPtr) -> T): Result<T, IoError> {
+        val lease = lyraByteBorrowStart(handle, true)
+        if lease.isNull() { return Err(IoError(IoErrorKind.Busy, "MutableByteView.withNativeRange")) }
+        defer lyraByteBorrowEnd(lease)
+        Ok(use(lyraByteNativeRange(lease)))
     }
 
     /// Copy into the prefix of this view. Overlapping read/write ranges report `Busy`.

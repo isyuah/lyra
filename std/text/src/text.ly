@@ -236,4 +236,27 @@ pub extension StringOps for String {
         if overflow { return Err(ParseIntError.Overflow) }
         Ok(if negative { value } else { -value })
     }
+
+    /// Parse an unsigned 64-bit value. Leading `+` is accepted and `-` is an invalid digit.
+    fn parseUInt(radix: Int = 10): Result<UInt, ParseIntError> {
+        if radix < 2 || radix > 36 { return Err(ParseIntError.InvalidRadix) }
+        val bytes = this.toBytes()
+        if bytes.size == 0 { return Err(ParseIntError.Empty) }
+        val start = if bytes[0] == 0x2b { 1 } else { 0 }
+        if start == bytes.size { return Err(ParseIntError.Empty) }
+        val maximum: UInt = 18446744073709551615
+        val base = radix.toUInt64Checked().unwrap()
+        var value: UInt = 0
+        var overflow = false
+        for index in start..<bytes.size {
+            val digit = asciiDigit(bytes[index])
+            if digit < 0 || digit >= radix { return Err(ParseIntError.InvalidDigit(index)) }
+            if !overflow {
+                val addend = digit.toUInt64Checked().unwrap()
+                if value > (maximum - addend) / base { overflow = true }
+                else { value = value * base + addend }
+            }
+        }
+        if overflow { Err(ParseIntError.Overflow) } else { Ok(value) }
+    }
 }

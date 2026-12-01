@@ -1,0 +1,7 @@
+# `std.archive`
+
+`ArchiveReader.open(source, length)` reads TAR/PAX and ZIP/ZIP64 from any `ReaderAt`. Call `next()` for an entry and use `readInto` or `std.io.copy` for its contents. `mountArchive` indexes headers and supports `std.fs.FileSystem`, `ReadDirFileSystem` and `StatFileSystem`. The directory index includes empty directories and parents inferred from entry paths. Hard-link aliases open the regular target and report its metadata. Symbolic links are visible in metadata. The caller keeps the source open and unchanged while using either API.
+
+`ArchiveWriter.open(sink, format)` writes PAX or ZIP to a `Writer`. `add` consumes the specified size of a regular file. `addEntry` writes directory and link headers. PAX preserves hard links and nanosecond times. ZIP writes UTF-8 filenames and uses ZIP64 when needed. `zip64: true` forces ZIP64 when applicable. `finish` writes the footer and leaves the sink open.
+
+`extractArchive` expands into a fresh directory and publishes it after restoration succeeds. It rejects escaping paths, duplicate entries and link parents, and limits total logical file bytes. It creates links after ordinary entries. Ownership and special permission bits are explicit restoration options. POSIX metadata is applied on Linux, and link creation on Windows uses the host's filesystem permissions. A failed restoration includes the affected entry and underlying error. When cleanup fails, the `Restore` error carries the staging path, the primary failure and the suppressed cleanup error.

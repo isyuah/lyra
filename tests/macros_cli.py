@@ -632,7 +632,7 @@ fn main(): Unit {
     print(try { encodeMeasure(Measure(infinity, [], None)) } catch error: Exception { error.message })
     print(try { encodeMeasure(Measure(0, [[Some((-infinity).toFloat32())]], None)) } catch error: Exception { error.message })
     print(try { encodeMeasure(Measure(0, [], Some(Some(zero / zero)))) } catch error: Exception { error.message })
-    print(invalid("9223372036854775808")); print(invalid("1e400")); print(invalid("NaN"))
+    print(invalid("18446744073709551616")); print(invalid("1e400")); print(invalid("NaN"))
 }''', ['{"wide-real":-0.0,"entries":[[0.125,null],[2.0]],"extra":null}', '{"wide-real":125.0,"entries":[[]]}',
        '{"wide-real":17.0,"entries":[],"extra":0.12345678901234568}', '$["wide-real"]: expected Float64',
        '$.entries[0][1]: expected Float32', '$.entries[1][0]: out of range for Float32', '{"wide-real":0.0,"entries":[[-0.0]]}',
@@ -640,11 +640,17 @@ fn main(): Unit {
        'JSON cannot encode a non-finite Float64', 'JSON cannot encode a non-finite Float32', 'JSON cannot encode a non-finite Float64',
        'parse rejected', 'parse rejected', 'parse rejected'])
 
-    def test_json_uint64_requires_an_explicit_representation(self):
-        for annotation in ('UInt', 'List<UInt64?>'):
-            with self.subTest(annotation=annotation):
-                (self.src / 'main.ly').write_text('#derive(Json)\nstruct Bad(pub val value: ' + annotation + ')\nfn main(): Unit {}')
-                self.diagnostic('LYM0002', 'UInt/UInt64')
+    def test_json_uint64_derives_roundtrip_without_rounding(self):
+        self.native(r'''#derive(Json)
+struct Packet(pub val sequence: UInt, pub val slots: List<UInt64?>, pub val signed: Int64 = 0)
+fn show(text: String): String { match decodePacket(text) { Ok(value) => encodePacket(value), Err(error) => error } }
+fn main(): Unit {
+    print(show(r#"{"sequence":18446744073709551615,"slots":[0,null,9223372036854775808],"signed":-9223372036854775808}"#))
+    print(show(r#"{"sequence":0,"slots":[-1]}"#))
+    print(show(r#"{"sequence":1.0,"slots":[]}"#))
+    print(show(r#"{"sequence":0,"slots":[],"signed":9223372036854775808}"#))
+}''', ['{"sequence":18446744073709551615,"slots":[0,null,9223372036854775808],"signed":-9223372036854775808}',
+       '$.slots[0]: out of range for UInt64', '$.sequence: expected UInt64', '$.signed: out of range for Int64'])
 
     def test_json_char_is_exactly_one_unicode_scalar(self):
         expected_char = ': expected Char (a string containing one Unicode scalar)'

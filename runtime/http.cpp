@@ -1,3 +1,4 @@
+#include "http_fields.h"
 #include "http_protocol.h"
 #include "managed.h"
 #include "strings.h"
@@ -35,7 +36,6 @@ int append(RequestParser& parsed, std::string& storage, std::size_t limit, const
 
 int appendHeader(llhttp_t* parser, const char* data, std::size_t size, bool name) {
     auto& parsed = *static_cast<RequestParser*>(parser->data);
-    if (parsed.headersComplete) return 0;
     if (parsed.headerCount == maxHeaderFields) { parsed.error = EMSGSIZE; return -1; }
     auto& header = parsed.headers[parsed.headerCount];
     (name ? header.nameSize : header.valueSize) += size;
@@ -68,14 +68,15 @@ constexpr auto parserSettings = [] {
     config.on_header_value = [](llhttp_t* parser, const char* bytes, std::size_t count) { return appendHeader(parser, bytes, count, false); };
     config.on_header_value_complete = [](llhttp_t* parser) {
         auto& parsed = *static_cast<RequestParser*>(parser->data);
-        if (!parsed.headersComplete) ++parsed.headerCount;
+        ++parsed.headerCount;
         return 0;
     };
     config.on_headers_complete = [](llhttp_t* parser) {
         auto& parsed = *static_cast<RequestParser*>(parser->data);
-        parsed.headersComplete = true;
         parsed.error = setRequestHead(*parser, parsed);
         if (parsed.error) return -1;
+        parsed.trailersBegin = parsed.headerCount;
+        parsed.trailersOffset = parsed.headerBytes.size();
         parsed.headersPaused = parsed.request.streamingBody && ((parser->flags & F_CHUNKED) ||
             ((parser->flags & F_CONTENT_LENGTH) && parser->content_length != 0));
         return parsed.headersPaused ? static_cast<int>(HPE_PAUSED) : 0;
@@ -202,13 +203,30 @@ int parseHeaders(const llhttp_t& parser, const RequestParser& parsed) {
             host = true;
         }
         if (fieldEqual(name, "Expect")) expect = true;
-        request.headers[request.headerCount++] = {
-            lyraStringFromBytes(name.data(), nameSize), lyraStringFromBytes(raw.data(), raw.size()),
-        };
+        storeHeader(request.headers, request.headerCount++, name, raw);
         start += nameSize + valueSize;
     }
     if (parser.http_minor == 1 && !host) return EPROTO;
     return expect ? unsupportedExpectation : 0;
+}
+
+int parseTrailers(RequestParser& parsed) {
+    auto& request = parsed.request;
+    if (parsed.trailersBegin != parsed.headerCount) {
+        gcWrite(&request);
+        request.trailers = fieldArray(parsed.headerCount - parsed.trailersBegin);
+        auto start = parsed.trailersOffset;
+        for (auto index = parsed.trailersBegin; index < parsed.headerCount; ++index) {
+            const auto [nameSize, valueSize] = parsed.headers[index];
+            const std::string_view name{parsed.headerBytes.data() + start, nameSize};
+            const std::string_view raw{name.data() + nameSize, valueSize};
+            if (!validFieldName(name) || !validFieldValue(raw)) return EPROTO;
+            if (trailerAllowed(name)) storeHeader(request.trailers, request.trailerCount++, name, raw);
+            start += nameSize + valueSize;
+        }
+    }
+    request.trailersComplete.store(true);
+    return 0;
 }
 
 int setRequestHead(const llhttp_t& parser, const RequestParser& parsed) {
@@ -233,8 +251,9 @@ const char* reason(int64_t status) {
         case 303: return "See Other"; case 304: return "Not Modified"; case 307: return "Temporary Redirect";
         case 308: return "Permanent Redirect"; case 400: return "Bad Request"; case 401: return "Unauthorized";
         case 403: return "Forbidden"; case 404: return "Not Found"; case 405: return "Method Not Allowed";
-        case 408: return "Request Timeout"; case 409: return "Conflict"; case 413: return "Content Too Large";
-        case 415: return "Unsupported Media Type"; case 417: return "Expectation Failed"; case 422: return "Unprocessable Content"; case 429: return "Too Many Requests";
+        case 408: return "Request Timeout"; case 409: return "Conflict"; case 412: return "Precondition Failed"; case 413: return "Content Too Large";
+        case 415: return "Unsupported Media Type"; case 416: return "Range Not Satisfiable"; case 417: return "Expectation Failed";
+        case 422: return "Unprocessable Content"; case 429: return "Too Many Requests";
         case 500: return "Internal Server Error"; case 502: return "Bad Gateway"; case 503: return "Service Unavailable";
         case 504: return "Gateway Timeout"; default: return "Response";
     }
@@ -245,6 +264,14 @@ const char* reason(int64_t status) {
 namespace lyraRuntime::http {
 
 std::string_view text(const void* value) { return {lyraStringBytes(value), lyraStringLength(value)}; }
+
+void storeHeader(Field* fields, std::size_t index, std::string_view name, std::string_view value) {
+    const auto* savedName = lyraStringFromBytes(name.data(), name.size());
+    lyraRuntime::GcNativeRoots roots(savedName);
+    const auto* savedValue = lyraStringFromBytes(value.data(), value.size());
+    gcWrite(fields);
+    fields[index] = {savedName, savedValue};
+}
 
 int populateRequest(Request& request, std::string_view method, std::string_view target, std::span<const Field> fields) {
     if (fields.size() > maxHeaderFields || target.size() > maxTarget) return EMSGSIZE;
@@ -286,9 +313,12 @@ int RequestParser::feed(std::string_view bytes) {
     total += consumed;
     if (total > maxWireBytes) return EMSGSIZE;
     if (code != HPE_OK && !paused) return error ? error : EPROTO;
-    if (complete && !request.streamingBody) {
-        gcWrite(&request);
-        request.body = lyraStringFromBytes(body.data(), body.size());
+    if (complete) {
+        if (auto status = parseTrailers(*this)) return status;
+        if (!request.streamingBody) {
+            gcWrite(&request);
+            request.body = lyraStringFromBytes(body.data(), body.size());
+        }
     }
     return 0;
 }
@@ -315,6 +345,11 @@ extern "C" uint8_t lyraHttpHeaderMatches(const Request* req, int64_t index, cons
 }
 extern "C" const void* lyraHttpHeaderValue(const Request* req, int64_t index) { return req->headers[index].value; }
 extern "C" const void* lyraHttpHeaderName(const Request* req, int64_t index) { return req->headers[index].name; }
+extern "C" int64_t lyraHttpRequestTrailerCount(const Request* req) {
+    return req->trailersComplete.load() ? static_cast<int64_t>(req->trailerCount) : -1;
+}
+extern "C" const void* lyraHttpRequestTrailerName(const Request* req, int64_t index) { return req->trailers[index].name; }
+extern "C" const void* lyraHttpRequestTrailerValue(const Request* req, int64_t index) { return req->trailers[index].value; }
 extern "C" uint8_t lyraHttpHeaderNameEqual(const void* left, const void* right) { return fieldEqual(text(left), text(right)); }
 extern "C" const void* lyraHttpCookie(const Request* req, const void* name) {
     auto key = text(name);
@@ -407,7 +442,9 @@ extern "C" int64_t lyraHttpIntegerValue(const PathInteger* parsed) { return pars
 extern "C" ResponseFields* lyraHttpResponseHeaders(int64_t count) {
     if (count < 0 || count > static_cast<int64_t>(maxHeaderFields)) return nullptr;
     auto* fields = count ? fieldArray(count) : nullptr;
-    return ::new (lyraGcAllocTyped<ResponseFields, offsetof(ResponseFields, fields)>()) ResponseFields{fields, static_cast<std::size_t>(count), 0};
+    lyraRuntime::GcNativeRoots roots(fields);
+    return ::new (lyraGcAllocTyped<ResponseFields, offsetof(ResponseFields, fields), offsetof(ResponseFields, trailerNames)>())
+        ResponseFields{fields, static_cast<std::size_t>(count), 0};
 }
 
 extern "C" int64_t lyraHttpResponseHeaderSet(ResponseFields* headers, int64_t index, const void* fieldName, const void* fieldValue) {
@@ -426,12 +463,45 @@ extern "C" int64_t lyraHttpResponseHeaderSet(ResponseFields* headers, int64_t in
     return 0;
 }
 
+extern "C" int64_t lyraHttpResponseTrailerNames(ResponseFields* headers, const void* names) {
+    const auto value = text(names);
+    constexpr std::size_t overhead = sizeof("Trailer: \r\n") - 1;
+    if (headers->wireSize + overhead > maxHeaderBytes || value.size() > maxHeaderBytes - headers->wireSize - overhead) return EMSGSIZE;
+    if (value.empty() || !split(value, ',', [](std::string_view item) {
+        const auto name = trimField(item);
+        return validFieldName(name) && trailerAllowed(name);
+    })) return EINVAL;
+    gcWrite(headers);
+    headers->trailerNames = names;
+    headers->wireSize += value.size() + overhead;
+    return 0;
+}
+
+int lyraRuntime::http::validateResponseTrailers(const Request& request, const ResponseFields* fields) {
+    if (!fields || !fields->count) return 0;
+    if (!request.responseTrailerNames || request.http10 || text(request.method) == "HEAD" || fields->trailerNames) return EINVAL;
+    const auto advertised = text(request.responseTrailerNames);
+    for (std::size_t index = 0; index < fields->count; ++index) {
+        const auto name = text(fields->fields[index].name);
+        if (!trailerAllowed(name) || split(advertised, ',', [&](std::string_view item) { return !fieldEqual(trimField(item), name); })) return EINVAL;
+    }
+    return 0;
+}
+
+void lyraRuntime::http::appendResponseFields(std::string& wire, const ResponseFields& headers) {
+    for (std::size_t index = 0; index < headers.count; ++index) {
+        const auto& [name, value] = headers.fields[index];
+        wire.append(text(name)).append(": ").append(text(value)).append("\r\n");
+    }
+}
+
 int lyraRuntime::http::formatResponse(std::string& wire, int64_t status, const void* mediaType, const void* body, const ResponseFields& headers,
     bool keepAlive, bool chunked, bool streaming) {
     auto type = text(mediaType);
     auto length = lyraStringLength(body);
     auto noBody = status == 204 || status == 304;
-    if (status < 200 || status > 599 || type.empty() || type.size() > 200 || ((noBody || status == 205) && (length || streaming)) ||
+    if (status < 200 || status > 599 || type.empty() || type.size() > 200 || (!streaming && headers.trailerNames) ||
+        ((noBody || status == 205) && (length || streaming)) ||
         !std::ranges::all_of(type, [](unsigned char byte) { return byte >= 0x20 && byte <= 0x7e; })) return EINVAL;
     char basic[512];
     auto count = std::snprintf(basic, sizeof(basic), "HTTP/1.1 %lld %s\r\nContent-Type: %.*s\r\nConnection: %s\r\n",
@@ -443,10 +513,8 @@ int lyraRuntime::http::formatResponse(std::string& wire, int64_t status, const v
         auto fieldSize = std::snprintf(basic, sizeof(basic), "Content-Length: %zu\r\n", length);
         wire.append(basic, fieldSize);
     }
-    for (std::size_t index = 0; index < headers.count; ++index) {
-        const auto& [name, value] = headers.fields[index];
-        wire.append(text(name)).append(": ").append(text(value)).append("\r\n");
-    }
+    if (headers.trailerNames) wire.append("Trailer: ").append(text(headers.trailerNames)).append("\r\n");
+    appendResponseFields(wire, headers);
     wire.append("\r\n");
     return 0;
 }

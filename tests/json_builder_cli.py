@@ -100,6 +100,91 @@ fn main(): Unit {
 }''')
         self.assertEqual(lines, ['true', 'JSON nesting exceeds 128 levels'])
 
+    def test_bounded_json_streams_share_the_document_codec(self):
+        source = r'''
+import std.io.{BlockingReader, BlockingWriter, BufferWriter, ByteBuffer, ByteView, MemoryReader, MutableByteView, ReadResult, TransferFailure}
+import std.json.{jsonUInt, readJson, readJsonAsync, writeJson, writeJsonAsync}
+
+class DelayedEnd(val reader: MemoryReader) {
+    pub fn readInto(destination: MutableByteView): ReadResult {
+        match reader.readInto(destination) {
+            End(count) => if count == 0 { ReadResult.End(count) } else { ReadResult.Data(count) },
+            other => other,
+        }
+    }
+}
+
+class ShortWriter(val sink: BufferWriter) {
+    pub fn writeSome(source: ByteView): Result<Int,TransferFailure> {
+        sink.writeSome(source.slice(0, if source.size < 3 { source.size } else { 3 }))
+    }
+}
+
+class BrokenSource {
+    pub fn readInto(destination: MutableByteView): ReadResult {
+        destination.copyFrom(ByteView.of(b"null")).unwrap()
+        ReadResult.Failed(4, Error("source stopped"))
+    }
+}
+
+class BrokenSink {
+    var first: Bool = true
+    pub fn writeSome(source: ByteView): Result<Int,TransferFailure> {
+        if first { first = false; return Ok(source.size) }
+        Err(TransferFailure(1, Error("sink stopped"), uncertain: true))
+    }
+}
+
+async fn main(): Result<Unit, Error> {
+    val max: UInt64 = 18446744073709551615
+    val text = "  " + r#"{"n":18446744073709551615,"cells":[-0.0,1.125e-2,"\ud83d\ude42\u0000\n雪",true,false,null,{}]}"# + "\n"
+    val original = parseJson(text)?
+    #assert(original.field("n").readUInt64("$.n")? == max)
+    #assert(jsonUInt(max).encode() == "18446744073709551615")
+    #assert(original.field("cells").item(2).readString("$.cells[2]")? == "🙂\0\n雪")
+    val pretty = original.encode(pretty: true)
+    val decoded = readJson(DelayedEnd(MemoryReader(text.toBytes())), maxBytes: text.byteSize, buffer: ByteBuffer(1))?
+    #assert(decoded.encode(pretty: true) == pretty)
+    val decodedAsync = (await readJsonAsync(BlockingReader(MemoryReader(text.toBytes())), buffer: ByteBuffer(1)))?
+    gcCollect()
+    #assert(decodedAsync.encode() == original.encode())
+
+    val target = ByteBuffer(pretty.byteSize)
+    val count = (await writeJsonAsync(BlockingWriter(ShortWriter(BufferWriter(target.writable()))), decodedAsync,
+                                      pretty: true, maxBytes: pretty.byteSize, buffer: ByteBuffer(7)))?
+    #assert(count == pretty.byteSize && target.view().snapshot()? == pretty.toBytes())
+    val prefixTarget = ByteBuffer(20)
+    match writeJson(ShortWriter(BufferWriter(prefixTarget.writable())), original, maxBytes: 20, buffer: ByteBuffer(4)) {
+        Err(error) => #assert(error.count == 20 && !error.uncertain && error.message() == "JSON exceeds its byte limit"),
+        _ => throw Exception("oversize encoding succeeded"),
+    }
+    #assert(prefixTarget.view().snapshot()? == ByteView.of(original.encode().toBytes()).slice(0, 20).snapshot()?)
+    match writeJson(BrokenSink(), original, buffer: ByteBuffer(4)) {
+        Err(error) => #assert(error.count == 5 && error.uncertain && error.message() == "sink stopped"),
+        _ => throw Exception("sink failure was lost"),
+    }
+    #assert(match readJson(BrokenSource()) { Err(error) => error.message == "source stopped", _ => false })
+    #assert(match readJson(MemoryReader(text.toBytes()), maxBytes: text.byteSize - 1) {
+        Err(error) => error.message == "JSON exceeds its byte limit", _ => false,
+    })
+    #assert(match readJson(MemoryReader(b"\"\xff\""), buffer: ByteBuffer(1)) {
+        Err(error) => error.message == "JSON 1:3: string is not UTF-8", _ => false,
+    })
+    for bad in [r#"{"id":1,"\u0069d":2}"#, r#"{"\u0000":1}"#, r#""\ud83d""#, r#""\ude42""#,
+                "18446744073709551616", "-9223372036854775809", "-01", "1.", "1e+", "[true,]", "{}{}", "[false"] {
+        val expected = match parseJson(bad) { Err(error) => error, _ => throw Exception("malformed JSON accepted") }
+        #assert(match readJson(MemoryReader(bad.toBytes()), buffer: ByteBuffer(1)) {
+            Err(error) => error.message == expected, _ => false,
+        })
+    }
+    print("JSON streams passed")
+    Ok({})
+}
+'''
+        for flags in ([], ['--release']):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.run_source(source, *flags), ['JSON streams passed'])
+
 
 if __name__ == '__main__':
     unittest.main()

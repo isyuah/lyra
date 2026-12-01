@@ -1,3 +1,5 @@
+import std.time.{Date, DateTime, LocalDateTime, TimeOfDay}
+
 extern fn lyraTomlParse(source: String): ManagedHandle;
 extern fn lyraTomlKind(node: ManagedHandle): Int;
 extern fn lyraTomlSize(node: ManagedHandle): Int;
@@ -24,7 +26,10 @@ pub struct TomlValue(val handle: ManagedHandle,
     /// 判断是否为数组，包括数组表。
     pub fn isArray(): Bool { lyraTomlKind(handle) == 2 }
     /// 判断是否为 TOML 日期、时间或日期时间节点。
-    pub fn isTemporal(): Bool { lyraTomlKind(handle) == 7 }
+    pub fn isTemporal(): Bool {
+        val kind = lyraTomlKind(handle)
+        kind >= 7 && kind <= 10
+    }
     /// 表的键数或数组长度；其他节点返回 `0`。
     pub fn size(): Int { lyraTomlSize(handle) }
     /// 按零基下标读取表的键；用 `size()` 限定遍历范围。
@@ -87,12 +92,32 @@ pub struct TomlValue(val handle: ManagedHandle,
         if lyraTomlIsFinite(number) && !lyraTomlIsFinite(narrowed) { return Err(path + ": out of range for Float32") }
         Ok(narrowed)
     }
+    /// 读取没有时间部分的公历日期。
+    pub fn readDate(path: String): Result<Date,String> {
+        if lyraTomlKind(handle) != 7 { return Err(path + ": expected Date") }
+        match Date.parse(lyraTomlText(handle)) { Ok(value) => Ok(value), Err(_) => Err(path + ": invalid Date") }
+    }
+    /// 读取没有日期和 UTC 偏移的当地时间，精度为纳秒。
+    pub fn readTimeOfDay(path: String): Result<TimeOfDay,String> {
+        if lyraTomlKind(handle) != 8 { return Err(path + ": expected TimeOfDay") }
+        match TimeOfDay.parse(lyraTomlText(handle)) { Ok(value) => Ok(value), Err(_) => Err(path + ": invalid TimeOfDay") }
+    }
+    /// 读取没有 UTC 偏移的当地日期与时间，精度为纳秒。
+    pub fn readLocalDateTime(path: String): Result<LocalDateTime,String> {
+        if lyraTomlKind(handle) != 9 { return Err(path + ": expected LocalDateTime") }
+        match LocalDateTime.parse(lyraTomlText(handle)) { Ok(value) => Ok(value), Err(_) => Err(path + ": invalid LocalDateTime") }
+    }
+    /// 读取带明确 UTC 偏移的日期和时间，保留纳秒与偏移分钟数。
+    pub fn readDateTime(path: String): Result<DateTime,String> {
+        if lyraTomlKind(handle) != 10 { return Err(path + ": expected DateTime") }
+        match DateTime.parse(lyraTomlText(handle)) { Ok(value) => Ok(value), Err(_) => Err(path + ": invalid DateTime") }
+    }
 }
 
 /// 解析最多 `16 MiB` 的完整 TOML 1.0 文档，返回根表；解析错误为文本诊断。
 pub fn parseToml(text: String): Result<TomlValue,String> {
     val handle = lyraTomlParse(text)
-    if lyraTomlKind(handle) == 8 { Err(lyraTomlText(handle)) } else { Ok(TomlValue(handle, true)) }
+    if lyraTomlKind(handle) == 11 { Err(lyraTomlText(handle)) } else { Ok(TomlValue(handle, true)) }
 }
 
 /// 转义文本并加双引号，生成 TOML 基本字符串字面量。

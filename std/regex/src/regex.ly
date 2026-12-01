@@ -1,16 +1,25 @@
+import std.text.{StringBuilder}
+
 extern fn lyraRegexCompile(pattern: String, caseSensitive: Bool): ManagedHandle;
 extern fn lyraRegexValid(regex: ManagedHandle): Bool;
 extern fn lyraRegexError(regex: ManagedHandle): String;
 extern fn lyraRegexMatch(regex: ManagedHandle, input: String, full: Bool): Bool;
 extern fn lyraRegexFind(regex: ManagedHandle, input: String, limit: Int): ManagedHandle;
+extern fn lyraRegexFindFrom(regex: ManagedHandle, input: String, startByte: Int, startScalar: Int): ManagedHandle;
+extern fn lyraRegexNextByte(matches: ManagedHandle): Int;
+extern fn lyraRegexNextScalar(matches: ManagedHandle): Int;
+extern fn lyraRegexByteStart(matches: ManagedHandle): Int;
+extern fn lyraRegexByteEnd(matches: ManagedHandle): Int;
 extern fn lyraRegexCount(matches: ManagedHandle): Int;
 extern fn lyraRegexGroups(matches: ManagedHandle): Int;
 extern fn lyraRegexStart(matches: ManagedHandle, matchIndex: Int, group: Int): Int;
 extern fn lyraRegexEnd(matches: ManagedHandle, matchIndex: Int, group: Int): Int;
 extern fn lyraRegexCapture(matches: ManagedHandle, matchIndex: Int, group: Int): String;
 extern fn lyraRegexRewriteValid(regex: ManagedHandle, rewrite: String): Bool;
-extern fn lyraRegexReplace(regex: ManagedHandle, input: String, rewrite: String): String;
+extern fn lyraRegexReplace(regex: ManagedHandle, input: String, rewrite: String, firstOnly: Bool): String;
 extern fn lyraRegexNamedGroup(regex: ManagedHandle, name: String): Int;
+extern fn lyraRegexQuote(input: String): String;
+extern fn lyraTextCopyRange(text: String, start: Int, end: Int): String;
 
 /// A malformed expression, unsupported syntax or invalid replacement template.
 pub struct RegexError(
@@ -52,6 +61,40 @@ fn matchAt(matches: ManagedHandle, index: Int): Match {
     Match(capture(matches, index, 0, lyraRegexStart(matches, index, 0)), FrozenList<Capture?>(groups))
 }
 
+/// An independent lazy cursor over disjoint matches, taking one match per call.
+pub class MatchIterator {
+    val handle: ManagedHandle
+    val input: String
+    var byteOffset: Int = 0
+    var scalarOffset: Int = 0
+
+    init(handle: ManagedHandle, input: String) { this.handle = handle; this.input = input }
+
+    fn take(): ManagedHandle? {
+        if byteOffset > input.byteSize { return None }
+        val found = lyraRegexFindFrom(handle, input, byteOffset, scalarOffset)
+        if lyraRegexCount(found) == 0 {
+            byteOffset = input.byteSize + 1
+            return None
+        }
+        byteOffset = lyraRegexNextByte(found)
+        scalarOffset = lyraRegexNextScalar(found)
+        Some(found)
+    }
+
+    /// Return the next match. Empty matches advance one Unicode scalar.
+    pub fn next(): Match? { Some(matchAt(take()?, 0)) }
+}
+
+/// A lazy searchable input. Each `for` loop creates a fresh cursor.
+pub struct Matches(val handle: ManagedHandle, val input: String) {
+    /// Start an independent scan at the beginning of the input.
+    pub fn iterator(): MatchIterator { MatchIterator(handle, input) }
+}
+
+/// Escape text so it can be inserted in an RE2 expression as a literal.
+pub fn quoteLiteral(input: String): String { lyraRegexQuote(input) }
+
 /// A compiled RE2 expression over UTF-8 text.
 pub class Regex {
     val handle: ManagedHandle
@@ -82,6 +125,11 @@ pub class Regex {
         else { Err(RegexError(lyraRegexError(expression))) }
     }
 
+    /// Search for literal text rather than parsing regex syntax.
+    pub static fn literal(text: String, caseSensitive: Bool = true): Result<Regex, RegexError> {
+        Regex.compile(quoteLiteral(text), caseSensitive)
+    }
+
     /// Check whether the expression matches anywhere in `input`.
     pub fn matches(input: String): Bool { lyraRegexMatch(handle, input, false) }
     /// Check whether a match covers the entire input.
@@ -107,9 +155,56 @@ pub class Regex {
         result
     }
 
+    /// Evaluate matches lazily. This collection can be traversed multiple times.
+    pub fn findMatches(input: String): Matches { Matches(handle, input) }
+
+    /// Split at matches, preserving empty fields. Negative limit allows all fields; zero returns none.
+    pub fn split(input: String, limit: Int = -1): List<String> {
+        val fields: List<String> = []
+        if limit == 0 { return fields }
+        val iterator = findMatches(input).iterator()
+        var previous = 0
+        while limit < 0 || fields.size + 1 < limit {
+            val found = match iterator.take() { None => { break }, Some(value) => value }
+            fields.add(lyraTextCopyRange(input, previous, lyraRegexByteStart(found)))
+            previous = lyraRegexByteEnd(found)
+        }
+        fields.add(lyraTextCopyRange(input, previous, input.byteSize))
+        fields
+    }
+
     /// Replace using RE2 rewrite syntax. `\0` is the whole match and `\1`–`\9` are captures.
     pub fn replaceAll(input: String, rewrite: String): Result<String, RegexError> {
         if !lyraRegexRewriteValid(handle, rewrite) { return Err(RegexError("invalid regex replacement")) }
-        Ok(lyraRegexReplace(handle, input, rewrite))
+        Ok(lyraRegexReplace(handle, input, rewrite, false))
+    }
+
+    /// Replace the first match with an RE2 rewrite template.
+    pub fn replaceFirst(input: String, rewrite: String): Result<String, RegexError> {
+        if !lyraRegexRewriteValid(handle, rewrite) { return Err(RegexError("invalid regex replacement")) }
+        Ok(lyraRegexReplace(handle, input, rewrite, true))
+    }
+
+    /// Replace matches using a literal string, with no expansion of capture references.
+    pub fn replaceLiteral(input: String, replacement: String, limit: Int = -1): String {
+        replaceWith(input, (_: Match) => { replacement }, limit)
+    }
+
+    /// Replace matches in encounter order with the callback result.
+    pub fn replaceWith(input: String, replacement: (Match) -> String, limit: Int = -1): String {
+        val iterator = findMatches(input).iterator()
+        val result = StringBuilder()
+        var previous = 0
+        var replaced = 0
+        while limit < 0 || replaced < limit {
+            val found = match iterator.take() { None => { break }, Some(value) => value }
+            result.append(lyraTextCopyRange(input, previous, lyraRegexByteStart(found)))
+            result.append(replacement(matchAt(found, 0)))
+            previous = lyraRegexByteEnd(found)
+            replaced += 1
+        }
+        if replaced == 0 { return input }
+        result.append(lyraTextCopyRange(input, previous, input.byteSize))
+        result.toString()
     }
 }

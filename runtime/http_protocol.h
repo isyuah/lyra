@@ -21,7 +21,7 @@ struct Wire;
 struct Field { const void* name; const void* value; };
 struct Segment { const void* text; bool parameter; };
 struct RoutePattern { Segment* segments; std::size_t count; };
-struct ResponseFields { Field* fields; std::size_t count; std::size_t wireSize; };
+struct ResponseFields { Field* fields; std::size_t count; std::size_t wireSize; const void* trailerNames{}; };
 
 enum class Delivery { Pending, Offered, Claimed, Closing, Closed };
 
@@ -57,6 +57,10 @@ struct Request {
     std::atomic<const RoutePattern*> route{};
     Field* headers{};
     std::size_t headerCount{};
+    Field* trailers{};
+    std::size_t trailerCount{};
+    std::atomic<bool> trailersComplete{};
+    const void* responseTrailerNames{};
     int32_t streamId{};
 };
 
@@ -67,7 +71,7 @@ inline Field* fieldArray(std::size_t count) {
 inline Request* requestStorage() {
     return lyraGcAllocTyped<Request, offsetof(Request, session), offsetof(Request, method), offsetof(Request, target),
         offsetof(Request, body), offsetof(Request, path) + offsetof(RoutePattern, segments), offsetof(Request, query),
-        offsetof(Request, route), offsetof(Request, headers)>();
+        offsetof(Request, route), offsetof(Request, headers), offsetof(Request, trailers), offsetof(Request, responseTrailerNames)>();
 }
 
 inline constexpr std::size_t maxHeaderFields = 100;
@@ -80,8 +84,9 @@ struct RequestParser {
     std::string target, body, headerBytes;
     std::array<HeaderSpan, maxHeaderFields> headers{};
     std::size_t total{}, headerCount{}, consumed{}, maxBodyBytes, maxWireBytes, bodyBytes{};
+    std::size_t trailersBegin{}, trailersOffset{};
     int error{};
-    bool headersComplete{}, headersPaused{}, complete{};
+    bool headersPaused{}, complete{};
 
     explicit RequestParser(Request&, std::size_t maxBodyBytes, std::size_t maxWireBytes);
     int feed(std::string_view bytes);
@@ -90,7 +95,10 @@ struct RequestParser {
 };
 
 std::string_view text(const void* value);
+void storeHeader(Field*, std::size_t, std::string_view name, std::string_view value);
 int populateRequest(Request&, std::string_view method, std::string_view target, std::span<const Field> fields);
+int validateResponseTrailers(const Request&, const ResponseFields*);
+void appendResponseFields(std::string& wire, const ResponseFields& fields);
 int formatResponse(std::string& wire, int64_t status, const void* type, const void* body, const ResponseFields& headers,
     bool keepAlive, bool chunked, bool streaming = false);
 

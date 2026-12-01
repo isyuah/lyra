@@ -1,0 +1,36 @@
+include(FetchContent)
+
+function(lyra_add_archive runtime)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
+    set(BUILD_SHARED_LIBS OFF)
+    set(POSIX_REGEX_LIB NONE)
+    foreach(feature IN ITEMS WERROR TEST INSTALL TAR CPIO CAT UNZIP ACL XATTR OPENSSL MD LIBB2
+            LZ4 LZO LZMA ZSTD BZip2 LIBXML2 BSDXML EXPAT WIN32_XMLLITE PCREPOSIX PCRE2POSIX LIBGCC CNG)
+        set(ENABLE_${feature} OFF)
+    endforeach()
+    set(ENABLE_ZLIB ON)
+    if(WIN32)
+        set(ENABLE_ICONV OFF)
+        set(ZLIB_LIBRARY "${prefix}/lib/libzs.a")
+        set(ZLIB_INCLUDE_DIR "${prefix}/include")
+    else()
+        set(ZLIB_USE_STATIC_LIBS TRUE)
+        find_library(lyraArchiveZlib NAMES libz.a REQUIRED)
+        set(ZLIB_LIBRARY "${lyraArchiveZlib}")
+    endif()
+    FetchContent_Declare(lyra_libarchive
+        URL https://codeload.github.com/libarchive/libarchive/tar.gz/refs/tags/v3.8.11
+        URL_HASH SHA256=6e9560b2e0659ff688c5efb7717a68bb06b28ef65a69addcd6c424eaf9c319b1
+        DOWNLOAD_EXTRACT_TIMESTAMP FALSE EXCLUDE_FROM_ALL)
+    FetchContent_MakeAvailable(lyra_libarchive)
+    set_target_properties(archive_static PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+    add_library(lyraArchive STATIC "${runtime}/archive.cpp")
+    target_compile_definitions(lyraArchive PRIVATE LIBARCHIVE_STATIC)
+    target_compile_options(lyraArchive PRIVATE -fno-exceptions -fno-rtti)
+    target_link_libraries(lyraArchive PRIVATE archive_static)
+    set_target_properties(lyraArchive PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+    install(TARGETS lyraArchive archive_static ARCHIVE DESTINATION lib)
+    install(FILES "${lyra_libarchive_SOURCE_DIR}/COPYING" DESTINATION share/lyra/licenses/libarchive)
+endfunction()

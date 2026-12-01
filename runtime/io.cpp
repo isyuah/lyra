@@ -5,6 +5,7 @@
 #include "strings.h"
 #include "sigpipe.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -14,15 +15,23 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include <winternl.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <linux/openat2.h>
+#include <linux/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -42,6 +51,7 @@ struct LyraIoFile {
     std::atomic_flag busy{};
     std::FILE* stream;
     bool writing;
+    bool append;
 };
 
 struct LyraIoFileOpen {
@@ -58,6 +68,7 @@ struct LyraFsDirectory {
     int status;
     int64_t count;
     const void** names;
+    const uint8_t* kinds;
 };
 
 struct LyraFsTempFile {
@@ -66,16 +77,26 @@ struct LyraFsTempFile {
     LyraIoFile* file;
 };
 
+struct FsTime { int64_t tv_sec, tv_nsec; };
+
 struct LyraFsInfo {
     int status, kind;
-    int64_t size, modifiedSeconds, modifiedNanosecond;
+    int64_t size;
+    FsTime modified, accessed, changed, created;
+    uint64_t device, file, links, mode, uid, gid;
+    bool hasCreation;
+    int64_t windowsAttributes = -1;
 };
 
 LyraIoText* lyraIoDecode(const char* data, std::size_t size, int status);
 
 namespace {
 
-enum FileStatus : int { fileEof = -1, fileClosed = -2, fileBusy = -3, fileInvalid = -4, fileInvalidUtf8 = -5, fileLineTooLong = -6 };
+enum FileStatus : int {
+    fileEof = -1, fileClosed = -2, fileBusy = -3, fileInvalid = -4, fileInvalidUtf8 = -5,
+    fileLineTooLong = -6, fileLimitExceeded = -7, fileUnsupported = -8, filePermission = -9,
+    fileCrossDevice = -10, fileNotFound = -11
+};
 enum class FileMode : int64_t { Read, Write, Append };
 
 struct FileLease {
@@ -214,7 +235,7 @@ std::size_t componentEnd(Path path, std::size_t start) {
     return start;
 }
 
-struct PathRoot { std::size_t name, first; bool absolute; };
+struct PathRoot { std::size_t name, first; bool rooted; };
 
 PathRoot pathRoot(Path path) {
     std::size_t name = 0;
@@ -235,6 +256,21 @@ PathRoot pathRoot(Path path) {
     return {name, first, first != name || name > 2};
 }
 
+std::size_t filenameStart(Path path, std::size_t first) {
+    auto start = path.size();
+    while (start > first && !separator(path[start - 1])) --start;
+    return start;
+}
+
+std::size_t extensionStart(Path path, std::size_t name) {
+    const auto filename = path.substr(name);
+    const auto dot = filename.rfind('.');
+    if (dot == Path::npos || dot == 0 || filename == "..") return path.size();
+    return name + dot;
+}
+
+enum class PathIndex : int64_t { PrefixEnd, RootEnd, FirstComponent, ParentEnd, NameStart, ExtensionStart };
+
 bool appendPath(ByteBuffer& result, Path directory, Path name) {
     auto needsSeparator = !directory.empty() && !separator(directory.back());
 #ifdef _WIN32
@@ -251,6 +287,16 @@ struct FsRequest {
 
 int fsStatus(int status) { return status < 0 ? -status : 0; }
 
+int metadataStatus(int status) {
+    switch (status) {
+        case UV_ENOSYS: case UV_ENOTSUP: return fileUnsupported;
+        case UV_EACCES: case UV_EPERM: return filePermission;
+        case UV_EXDEV: return fileCrossDevice;
+        case UV_ENOENT: return fileNotFound;
+        default: return fsStatus(status);
+    }
+}
+
 int nativePath(const void* value, ByteBuffer& buffer) {
     auto path = pathView(value);
     if (!validPath(path)) return fileInvalid;
@@ -264,6 +310,90 @@ wchar_t* widePath(const char* path) {
     auto* output = static_cast<wchar_t*>(memory(std::malloc(static_cast<std::size_t>(count) * sizeof(wchar_t))));
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, output, count);
     return output;
+}
+
+HANDLE openAttributes(const char* path, bool follow, DWORD access) {
+    auto* name = widePath(path);
+    if (!name) return INVALID_HANDLE_VALUE;
+    auto flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
+    auto handle = CreateFileW(name, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, flags, nullptr);
+    const auto status = GetLastError();
+    std::free(name);
+    SetLastError(status);
+    return handle;
+}
+
+int windowsStatus(DWORD status) {
+    if (status == ERROR_PRIVILEGE_NOT_HELD) return filePermission;
+    return metadataStatus(uv_translate_sys_error(status));
+}
+
+bool fileTime(int64_t seconds, int64_t nanos, FILETIME& time) {
+    constexpr int64_t epochDelta = 11644473600;
+    constexpr uint64_t ticksPerSecond = 10000000;
+    constexpr uint64_t maximum = std::numeric_limits<int64_t>::max();
+    if (seconds < -epochDelta || seconds > static_cast<int64_t>(maximum / ticksPerSecond) - epochDelta) return false;
+    const auto ticks = static_cast<uint64_t>(seconds + epochDelta) * ticksPerSecond + static_cast<uint64_t>(nanos / 100);
+    if (ticks > maximum) return false;
+    time = {static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+    return true;
+}
+
+int setTimes(HANDLE file, int64_t accessSec, int64_t accessNs, int64_t modifySec, int64_t modifyNs) {
+    FILETIME accessed{}, modified{};
+    if ((accessNs >= 0 && !fileTime(accessSec, accessNs, accessed)) ||
+        (modifyNs >= 0 && !fileTime(modifySec, modifyNs, modified))) return fileInvalid;
+    return SetFileTime(file, nullptr, accessNs >= 0 ? &accessed : nullptr, modifyNs >= 0 ? &modified : nullptr)
+        ? 0 : windowsStatus(GetLastError());
+}
+#else
+timespec metadataTime(int64_t seconds, int64_t nanos) {
+    return {seconds, nanos < 0 ? UTIME_OMIT : nanos};
+}
+#endif
+
+void fileInfo(LyraFsInfo& result, const uv_stat_t& stat) {
+    if (stat.st_size > std::numeric_limits<int64_t>::max()) { result.status = EOVERFLOW; return; }
+    switch (stat.st_mode & S_IFMT) {
+        case S_IFREG: result.kind = 1; break;
+        case S_IFDIR: result.kind = 2; break;
+        case S_IFLNK: result.kind = 3; break;
+        default: result.kind = 4; break;
+    }
+    result.size = static_cast<int64_t>(stat.st_size);
+    result.modified = {stat.st_mtim.tv_sec, stat.st_mtim.tv_nsec};
+    result.accessed = {stat.st_atim.tv_sec, stat.st_atim.tv_nsec};
+    result.changed = {stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec};
+    result.device = stat.st_dev;
+    result.file = stat.st_ino;
+    result.links = stat.st_nlink;
+#ifdef _WIN32
+    result.created = {stat.st_birthtim.tv_sec, stat.st_birthtim.tv_nsec};
+    result.hasCreation = true;
+#else
+    result.mode = stat.st_mode & 07777;
+    result.uid = stat.st_uid;
+    result.gid = stat.st_gid;
+#endif
+}
+
+#ifdef _WIN32
+void windowsInfo(LyraFsInfo& result, HANDLE file) {
+    FILE_BASIC_INFO info;
+    if (GetFileInformationByHandleEx(file, FileBasicInfo, &info, sizeof(info)))
+        result.windowsAttributes = info.FileAttributes;
+}
+#else
+void linuxCreation(LyraFsInfo& result, int fd, const char* path, int flags) {
+    struct statx extra{};
+    if (syscall(SYS_statx, fd, path, flags, STATX_BTIME | STATX_INO | STATX_CTIME, &extra) == 0 &&
+        (extra.stx_mask & (STATX_BTIME | STATX_INO | STATX_CTIME)) == (STATX_BTIME | STATX_INO | STATX_CTIME) &&
+        extra.stx_ino == result.file && extra.stx_ctime.tv_sec == result.changed.tv_sec &&
+        extra.stx_ctime.tv_nsec == result.changed.tv_nsec) {
+        result.created = {extra.stx_btime.tv_sec, extra.stx_btime.tv_nsec};
+        result.hasCreation = true;
+    }
 }
 #endif
 
@@ -283,6 +413,9 @@ struct TempStream { int status; const void* path; std::FILE* stream; };
 
 TempStream openTemp(Path directory, Path prefix) {
     if (!validPath(directory) || prefix.find_first_of("/\\:\0", 0, 4) != Path::npos) return {fileInvalid, nullptr, nullptr};
+#ifdef _WIN32
+    if (!lyraUtf8Valid(directory.data(), directory.size())) return {fileInvalidUtf8, nullptr, nullptr};
+#endif
     ByteBuffer name;
     if (!appendPath(name, directory, prefix) || !name.append("XXXXXX", sizeof("XXXXXX"))) return {EOVERFLOW, nullptr, nullptr};
     FsRequest create;
@@ -327,6 +460,13 @@ int readLine(std::FILE* stream, int64_t maximum, ByteBuffer& line) {
     }
 }
 
+uv_mutex_t& stdinMutex() {
+    static uv_once_t initialized = UV_ONCE_INIT;
+    static uv_mutex_t input;
+    uv_once(&initialized, [] { lyraRuntime::initMutex(input); });
+    return input;
+}
+
 int readAll(const void* path, ByteBuffer& data) {
     lyraRuntime::GcNativeRoots roots(path);
     lyraRuntime::GcBlocking blocked;
@@ -358,13 +498,15 @@ int writeAll(const void* path, const void* content) {
 }
 
 LyraIoBytes* bytes(const char* data, std::size_t size, int status) {
+    const auto* value = status ? nullptr : lyraStringFromBytes(data, size);
+    lyraRuntime::GcNativeRoots roots(value);
     auto out = lyraGcAllocTyped<LyraIoBytes, offsetof(LyraIoBytes, value)>();
-    *out = {status, status ? nullptr : lyraStringFromBytes(data, size)};
+    *out = {status, value};
     return out;
 }
 
-LyraIoFile* wrapFile(std::FILE* stream, bool writing) {
-    return ::new (lyraGcAllocTyped<LyraIoFile>()) LyraIoFile{{}, stream, writing};
+LyraIoFile* wrapFile(std::FILE* stream, bool writing, bool append = false) {
+    return ::new (lyraGcAllocTyped<LyraIoFile>()) LyraIoFile{{}, stream, writing, append};
 }
 
 LyraIoPosition* position(int status, int64_t offset = 0) {
@@ -389,14 +531,11 @@ uint8_t lyraIoInvalidUtf8(int64_t status) { return status == EILSEQ; }
 const void* lyraIoTextValue(const LyraIoText* result) { return result->value; }
 
 LyraIoText* lyraIoReadLine(int64_t maximum) {
-    static uv_once_t initialized = UV_ONCE_INIT;
-    static uv_mutex_t input;
-    uv_once(&initialized, [] { lyraRuntime::initMutex(input); });
     ByteBuffer line;
     int status;
     {
         lyraRuntime::GcBlocking blocked;
-        lyraRuntime::Lock lock(input);
+        lyraRuntime::Lock lock(stdinMutex());
         status = readLine(stdin, maximum, line);
     }
     return lyraIoDecode(line.data, line.length, status);
@@ -426,12 +565,16 @@ LyraIoFileOpen* lyraIoFileOpen(const void* path, int64_t mode) {
     auto stream = valid ? openFile(path, operation) : nullptr;
     auto status = stream ? 0 : valid ? systemStatus() : fileInvalid;
     auto result = lyraGcAllocTyped<LyraIoFileOpen, offsetof(LyraIoFileOpen, file)>();
-    *result = {status, stream ? wrapFile(stream, operation != FileMode::Read) : nullptr};
+    *result = {status, stream ? wrapFile(stream, operation != FileMode::Read, operation == FileMode::Append) : nullptr};
     return result;
 }
 
 int64_t lyraIoFileOpenStatus(const LyraIoFileOpen* result) { return result->status; }
 LyraIoFile* lyraIoFileOpened(const LyraIoFileOpen* result) { return result->file; }
+
+extern "C" LyraIoFileOpen* lyraIoFileOpenBytes(const void* path, int64_t mode) {
+    return lyraIoFileOpen(path, mode);
+}
 
 LyraIoBytes* lyraIoFileRead(LyraIoFile* file, int64_t maximum) {
     FileLease lease(*file);
@@ -458,12 +601,61 @@ extern "C" LyraIoBytes* lyraIoViewSnapshot(const LyraByteSlice* view) {
     return bytes(storage.data(), view->size, 0);
 }
 
+extern "C" int64_t lyraIoViewGet(const LyraByteSlice* view, int64_t index) {
+    const auto item = LyraByteSlice{view->buffer, view->bytes, view->start + static_cast<std::size_t>(index), 1, view->borrow};
+    lyraRuntime::BufferLease storage(item, false);
+    if (!storage) return fileBusy;
+    return static_cast<unsigned char>(*storage.data());
+}
+
+extern "C" int64_t lyraIoViewFind(const LyraByteSlice* view, uint8_t value) {
+    lyraRuntime::BufferLease storage(*view, false);
+    if (!storage) return fileBusy;
+    const auto* found = static_cast<const char*>(std::memchr(storage.data(), value, view->size));
+    return found ? found - storage.data() : -1;
+}
+
 extern "C" int64_t lyraIoViewSet(const LyraByteSlice* view, int64_t index, uint8_t value) {
     auto item = LyraByteSlice{view->buffer, nullptr, view->start + static_cast<std::size_t>(index), 1, view->borrow};
     lyraRuntime::BufferLease storage(item, true);
     if (!storage) return fileBusy;
     *storage.writableData() = static_cast<char>(value);
     return 0;
+}
+
+extern "C" int64_t lyraIoViewFill(const LyraByteSlice* view, uint8_t value) {
+    lyraRuntime::BufferLease storage(*view, true);
+    if (!storage) return fileBusy;
+    std::memset(storage.writableData(), value, view->size);
+    return 0;
+}
+
+extern "C" ByteBuffer* lyraIoGrowingCreate(int64_t capacity) {
+    auto* buffer = ::new (lyraGcAllocTyped<ByteBuffer>()) ByteBuffer{};
+    lyraRuntime::GcNativeRoots roots(buffer);
+    if (capacity) {
+        buffer->data = static_cast<char*>(memory(std::malloc(static_cast<std::size_t>(capacity))));
+        buffer->capacity = static_cast<std::size_t>(capacity);
+    }
+    lyraGcFinalizeUnordered(buffer, [](void* object, void*) { static_cast<ByteBuffer*>(object)->~ByteBuffer(); });
+    return buffer;
+}
+
+extern "C" int64_t lyraIoGrowingWrite(ByteBuffer* buffer, const LyraByteSlice* slice, int64_t limit) {
+    lyraRuntime::BufferLease storage(*slice, false);
+    if (!storage) return fileBusy;
+    const auto maximum = static_cast<std::size_t>(limit);
+    const auto count = std::min(slice->size, maximum - buffer->length);
+    if (slice->size && !count) return fileLimitExceeded;
+    buffer->append(storage.data(), count, maximum);
+    return static_cast<int64_t>(count);
+}
+
+extern "C" int64_t lyraIoGrowingSize(const ByteBuffer* buffer) { return static_cast<int64_t>(buffer->length); }
+extern "C" void lyraIoGrowingClear(ByteBuffer* buffer) { buffer->length = 0; }
+extern "C" const void* lyraIoGrowingSnapshot(const ByteBuffer* buffer) {
+    lyraRuntime::GcNativeRoots roots(buffer);
+    return lyraStringFromBytes(buffer->data, buffer->length);
 }
 
 extern "C" int64_t lyraIoViewCopy(const LyraByteSlice* destination, const LyraByteSlice* source) {
@@ -495,6 +687,23 @@ extern "C" LyraIoPosition* lyraIoFileReadInto(LyraIoFile* file, const LyraByteSl
     return position(status, count);
 }
 
+extern "C" LyraIoPosition* lyraIoReadStdin(const LyraByteSlice* view) {
+    if (!view->size) return position(0);
+    lyraRuntime::GcNativeRoots roots(view);
+    lyraRuntime::BufferLease storage(*view, true);
+    if (!storage) return position(fileBusy);
+    int status;
+    std::size_t count;
+    {
+        lyraRuntime::GcBlocking blocked;
+        lyraRuntime::Lock lock(stdinMutex());
+        errno = 0;
+        count = std::fread(storage.writableData(), 1, view->size, stdin);
+        status = std::ferror(stdin) ? systemStatus() : std::feof(stdin) ? fileEof : 0;
+    }
+    return position(status, count);
+}
+
 extern "C" LyraIoPosition* lyraIoFileWriteSome(LyraIoFile* file, const LyraByteSlice* view) {
     FileLease lease(*file);
     if (auto status = lease.access(true)) return position(status);
@@ -509,6 +718,70 @@ extern "C" LyraIoPosition* lyraIoFileWriteSome(LyraIoFile* file, const LyraByteS
         return std::ferror(file->stream) || count == 0 ? systemStatus() : 0;
     });
     return position(status, count);
+}
+
+extern "C" LyraIoPosition* lyraIoWriteStandard(const LyraByteSlice* view, uint8_t errorStream) {
+    if (!view->size) return position(0);
+    lyraRuntime::GcNativeRoots roots(view);
+    lyraRuntime::BufferLease storage(*view, false);
+    if (!storage) return position(fileBusy);
+    auto* stream = errorStream ? stderr : stdout;
+    std::size_t count;
+    const auto status = streamOutput([&] {
+        errno = 0;
+        count = std::fwrite(storage.data(), 1, view->size, stream);
+        return std::ferror(stream) || count == 0 ? systemStatus() : 0;
+    });
+    return position(status, count);
+}
+
+extern "C" int64_t lyraIoFlushStandard(uint8_t errorStream) { return flushFile(errorStream ? stderr : stdout); }
+
+namespace {
+
+int descriptor(std::FILE* stream) {
+#ifdef _WIN32
+    return _fileno(stream);
+#else
+    return fileno(stream);
+#endif
+}
+
+LyraIoPosition* transferAt(LyraIoFile* file, int64_t offset, const LyraByteSlice* view, bool writing) {
+    FileLease lease(*file);
+    if (auto status = lease.access(writing)) return position(status);
+    if (offset < 0 || (writing && file->append)) return position(fileInvalid);
+    if (!view->size) return position(0);
+    lyraRuntime::GcNativeRoots roots(file, view);
+    lyraRuntime::BufferLease storage(*view, !writing);
+    if (!storage) return position(fileBusy);
+    if (writing) {
+        if (auto status = flushFile(file->stream)) return position(status);
+    }
+    auto* data = writing ? const_cast<char*>(storage.data()) : storage.writableData();
+    const auto size = static_cast<unsigned int>(std::min(view->size, static_cast<std::size_t>(INT_MAX)));
+    auto buffer = uv_buf_init(data, size);
+    int count;
+    {
+        lyraRuntime::GcBlocking blocked;
+        FsRequest request;
+        const auto fd = descriptor(file->stream);
+        count = writing ? uv_fs_write(nullptr, &request.request, fd, &buffer, 1, offset, nullptr)
+                        : uv_fs_read(nullptr, &request.request, fd, &buffer, 1, offset, nullptr);
+    }
+    if (count < 0) return position(metadataStatus(count));
+    if (count == 0) return position(writing ? EIO : fileEof);
+    return position(0, count);
+}
+
+}
+
+extern "C" LyraIoPosition* lyraIoFileReadAt(LyraIoFile* file, int64_t offset, const LyraByteSlice* view) {
+    return transferAt(file, offset, view, false);
+}
+
+extern "C" LyraIoPosition* lyraIoFileWriteAt(LyraIoFile* file, int64_t offset, const LyraByteSlice* view) {
+    return transferAt(file, offset, view, true);
 }
 
 extern "C" LyraIoText* lyraIoFileReadLine(LyraIoFile* file, int64_t maximum) {
@@ -556,6 +829,16 @@ int64_t lyraIoFileFlush(LyraIoFile* file) {
     return flushFile(file->stream);
 }
 
+extern "C" int64_t lyraIoFileSync(LyraIoFile* file) {
+    FileLease lease(*file);
+    if (auto status = lease.access(true)) return status;
+    lyraRuntime::GcNativeRoots roots(file);
+    if (auto status = flushFile(file->stream)) return status;
+    lyraRuntime::GcBlocking blocked;
+    FsRequest request;
+    return metadataStatus(uv_fs_fsync(nullptr, &request.request, descriptor(file->stream), nullptr));
+}
+
 int64_t lyraIoFileClose(LyraIoFile* file) {
     FileLease lease(*file);
     if (!lease.held) return fileBusy;
@@ -573,30 +856,37 @@ extern "C" const void* lyraFsPathJoin(const void* base, const void* segment) {
     ByteBuffer result;
 #ifdef _WIN32
     const auto parent = pathRoot(directory);
-    if (root.name && (root.absolute || parent.name != root.name || asciiLower(directory[0]) != asciiLower(name[0])))
+    if (root.name && (root.rooted || parent.name != root.name || asciiLower(directory[0]) != asciiLower(name[0])))
         return segment;
-    if (root.absolute) {
+    if (root.rooted) {
         if (!parent.name) return segment;
         if (!result.append(directory.data(), parent.name) || !result.append(name.data(), name.size())) std::abort();
         return lyraStringFromBytes(result.data, result.length);
     }
 #else
-    if (root.absolute) return segment;
+    if (root.rooted) return segment;
 #endif
     if (root.name == name.size()) return base;
     if (!appendPath(result, directory, Path{name.data() + root.name, name.size() - root.name})) std::abort();
     return lyraStringFromBytes(result.data, result.length);
 }
 
-extern "C" LyraFsDirectory* lyraFsListDir(const void* path) {
+namespace {
+
+LyraFsDirectory* listDirectory(const void* path, bool requireUtf8) {
     auto* result = lyraGcAllocTyped<LyraFsDirectory, offsetof(LyraFsDirectory, names)>();
     *result = {};
+    lyraRuntime::GcNativeRoots roots(result);
     const auto source = pathView(path);
     if (!validPath(source)) { result->status = fileInvalid; return result; }
     ByteBuffer name;
     if (!name.append(source.data(), source.size()) || !name.append("", 1)) { result->status = EOVERFLOW; return result; }
     FsRequest scan;
-    const auto count = uv_fs_scandir(nullptr, &scan.request, name.data, 0, nullptr);
+    int count;
+    {
+        lyraRuntime::GcBlocking blocked;
+        count = uv_fs_scandir(nullptr, &scan.request, name.data, 0, nullptr);
+    }
     if (count < 0) { result->status = fsStatus(count); return result; }
     if (count == 0) return result;
     result->names = lyraGcAllocRefs<const void*>(static_cast<std::size_t>(count));
@@ -607,16 +897,110 @@ extern "C" LyraFsDirectory* lyraFsListDir(const void* path) {
             return result;
         }
         const auto length = std::strlen(entry.name);
-        if (!lyraUtf8Valid(entry.name, length)) { result->status = fileInvalidUtf8; return result; }
-        result->names[index] = lyraStringFromBytes(entry.name, length);
+        if (requireUtf8 && !lyraUtf8Valid(entry.name, length)) { result->status = fileInvalidUtf8; return result; }
+        const auto item = lyraStringFromBytes(entry.name, length);
+        lyraRuntime::gcWrite(result->names + index);
+        result->names[index] = item;
     }
     result->count = count;
     return result;
 }
 
+}
+
+extern "C" LyraFsDirectory* lyraFsListDir(const void* path) { return listDirectory(path, true); }
+extern "C" LyraFsDirectory* lyraFsListDirBytes(const void* path) { return listDirectory(path, false); }
+
 extern "C" int64_t lyraFsDirStatus(const LyraFsDirectory* directory) { return directory->status; }
 extern "C" int64_t lyraFsDirCount(const LyraFsDirectory* directory) { return directory->count; }
 extern "C" const void* lyraFsDirName(const LyraFsDirectory* directory, int64_t index) { return directory->names[index]; }
+extern "C" const void* lyraFsDirNameBytes(const LyraFsDirectory* directory, int64_t index) { return directory->names[index]; }
+
+extern "C" const void* lyraFsJoinBytes(const void* joined, const void* part) { return lyraFsPathJoin(joined, part); }
+
+extern "C" int64_t lyraFsPathIndex(const void* value, int64_t index) {
+    const auto path = pathView(value);
+    const auto root = pathRoot(path);
+    switch (static_cast<PathIndex>(index)) {
+        case PathIndex::PrefixEnd: return root.name;
+        case PathIndex::RootEnd: return root.rooted ? root.first : 0;
+        case PathIndex::FirstComponent: return root.first;
+        case PathIndex::ParentEnd: {
+            auto end = filenameStart(path, root.first);
+            while (end > root.first && separator(path[end - 1])) --end;
+            return end;
+        }
+        case PathIndex::NameStart: return filenameStart(path, root.first);
+        case PathIndex::ExtensionStart: return extensionStart(path, filenameStart(path, root.first));
+    }
+    std::abort();
+}
+
+extern "C" int64_t lyraFsPathComponentStart(const void* value, int64_t after) {
+    return skipSeparators(pathView(value), after);
+}
+
+extern "C" int64_t lyraFsPathComponentEnd(const void* value, int64_t start) {
+    return componentEnd(pathView(value), start);
+}
+
+extern "C" int64_t lyraFsPathNameStatus(const void* value) {
+    const auto name = pathView(value);
+    if (!validPath(name) || name == "." || name == ".." || componentEnd(name, 0) != name.size())
+        return fileInvalid;
+#ifdef _WIN32
+    if (name.find(':') != Path::npos) return fileInvalid;
+    if (!lyraUtf8Valid(name.data(), name.size())) return fileInvalidUtf8;
+#endif
+    return 0;
+}
+
+extern "C" const void* lyraFsPathNormalize(const void* value) {
+    const auto path = pathView(value);
+    const auto root = pathRoot(path);
+    std::vector<Path> parts;
+    bool trailingSeparator = false;
+    for (auto start = root.first; start < path.size();) {
+        const auto end = componentEnd(path, start);
+        const auto part = path.substr(start, end - start);
+        if (part == ".") {
+            trailingSeparator = true;
+        } else if (part == ".." && !parts.empty() && parts.back() != "..") {
+            parts.pop_back();
+            trailingSeparator = true;
+        } else if (part != ".." || !root.rooted) {
+            parts.push_back(part);
+            trailingSeparator = end < path.size();
+        }
+        start = skipSeparators(path, end);
+    }
+
+    std::string normalized(path.substr(0, root.name));
+#ifdef _WIN32
+    std::replace(normalized.begin(), normalized.end(), '/', pathSeparator);
+#endif
+    if (root.first != root.name) normalized.push_back(pathSeparator);
+    for (auto part = parts.begin(); part != parts.end(); ++part) {
+        if (part != parts.begin()) normalized.push_back(pathSeparator);
+        normalized.append(*part);
+    }
+    if (trailingSeparator && !parts.empty() && parts.back() != "..") normalized.push_back(pathSeparator);
+    if (normalized.empty()) normalized = ".";
+#ifdef _WIN32
+    // A filename followed by an alternate stream can look like a drive prefix at the start.
+    if (root.first == 0 && drive(normalized)) normalized.insert(0, ".\\");
+#endif
+    return lyraStringFromBytes(normalized.data(), normalized.size());
+}
+
+extern "C" uint8_t lyraFsPathAbsolute(const void* value) {
+    const auto root = pathRoot(pathView(value));
+#ifdef _WIN32
+    return root.name != 0 && root.rooted;
+#else
+    return root.rooted;
+#endif
+}
 
 extern "C" int64_t lyraFsMkdirAll(const void* path) {
     const auto source = pathView(path);
@@ -652,31 +1036,496 @@ extern "C" int64_t lyraFsRemoveFile(const void* path) {
 extern "C" LyraFsInfo* lyraFsStat(const void* path, uint8_t follow) {
     auto* result = static_cast<LyraFsInfo*>(lyraGcAllocAtomic(sizeof(LyraFsInfo)));
     *result = {};
+    lyraRuntime::GcNativeRoots roots(result);
     ByteBuffer name;
     if (auto status = nativePath(path, name)) { result->status = status; return result; }
+    lyraRuntime::GcBlocking blocked;
     FsRequest info;
     auto status = follow ? uv_fs_stat(nullptr, &info.request, name.data, nullptr) : uv_fs_lstat(nullptr, &info.request, name.data, nullptr);
     if (status == UV_ENOENT || status == UV_ENOTDIR) return result;
-    if (status < 0) { result->status = fsStatus(status); return result; }
-    const auto& data = info.request.statbuf;
-    if (data.st_size > std::numeric_limits<int64_t>::max()) { result->status = EOVERFLOW; return result; }
-    switch (data.st_mode & S_IFMT) {
-        case S_IFREG: result->kind = 1; break;
-        case S_IFDIR: result->kind = 2; break;
-        case S_IFLNK: result->kind = 3; break;
-        default: result->kind = 4; break;
+    if (status < 0) { result->status = metadataStatus(status); return result; }
+    fileInfo(*result, info.request.statbuf);
+#ifdef _WIN32
+    auto file = openAttributes(name.data, follow != 0, FILE_READ_ATTRIBUTES);
+    if (file != INVALID_HANDLE_VALUE) {
+        windowsInfo(*result, file);
+        CloseHandle(file);
     }
-    result->size = static_cast<int64_t>(data.st_size);
-    result->modifiedSeconds = data.st_mtim.tv_sec;
-    result->modifiedNanosecond = data.st_mtim.tv_nsec;
+#else
+    linuxCreation(*result, AT_FDCWD, name.data, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+#endif
+    return result;
+}
+
+extern "C" LyraFsInfo* lyraFsFileStat(LyraIoFile* file) {
+    lyraRuntime::GcNativeRoots input(file);
+    auto* result = static_cast<LyraFsInfo*>(lyraGcAllocAtomic(sizeof(LyraFsInfo)));
+    *result = {};
+    lyraRuntime::GcNativeRoots roots(result);
+    FileLease lease(*file);
+    if (auto status = lease.access()) { result->status = status; return result; }
+    lyraRuntime::GcBlocking blocked;
+    FsRequest request;
+    auto fd = descriptor(file->stream);
+    auto status = uv_fs_fstat(nullptr, &request.request, fd, nullptr);
+    if (status < 0) { result->status = metadataStatus(status); return result; }
+    fileInfo(*result, request.request.statbuf);
+#ifdef _WIN32
+    windowsInfo(*result, reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
+#else
+    linuxCreation(*result, fd, "", AT_EMPTY_PATH);
+#endif
     return result;
 }
 
 extern "C" int64_t lyraFsInfoStatus(const LyraFsInfo* info) { return info->status; }
 extern "C" int64_t lyraFsInfoKind(const LyraFsInfo* info) { return info->kind; }
 extern "C" int64_t lyraFsInfoSize(const LyraFsInfo* info) { return info->size; }
-extern "C" int64_t lyraFsInfoModifiedSeconds(const LyraFsInfo* info) { return info->modifiedSeconds; }
-extern "C" int64_t lyraFsInfoModifiedNanosecond(const LyraFsInfo* info) { return info->modifiedNanosecond; }
+extern "C" int64_t lyraFsInfoModifiedSeconds(const LyraFsInfo* info) { return info->modified.tv_sec; }
+extern "C" int64_t lyraFsInfoModifiedNanosecond(const LyraFsInfo* info) { return info->modified.tv_nsec; }
+extern "C" int64_t lyraFsInfoAccessedSeconds(const LyraFsInfo* info) { return info->accessed.tv_sec; }
+extern "C" int64_t lyraFsInfoAccessedNanosecond(const LyraFsInfo* info) { return info->accessed.tv_nsec; }
+extern "C" int64_t lyraFsInfoChangedSeconds(const LyraFsInfo* info) { return info->changed.tv_sec; }
+extern "C" int64_t lyraFsInfoChangedNanosecond(const LyraFsInfo* info) { return info->changed.tv_nsec; }
+extern "C" uint8_t lyraFsInfoHasCreation(const LyraFsInfo* info) { return info->hasCreation; }
+extern "C" int64_t lyraFsInfoCreatedSeconds(const LyraFsInfo* info) { return info->created.tv_sec; }
+extern "C" int64_t lyraFsInfoCreatedNanosecond(const LyraFsInfo* info) { return info->created.tv_nsec; }
+extern "C" uint64_t lyraFsInfoDevice(const LyraFsInfo* info) { return info->device; }
+extern "C" uint64_t lyraFsInfoFile(const LyraFsInfo* info) { return info->file; }
+extern "C" uint64_t lyraFsInfoLinks(const LyraFsInfo* info) { return info->links; }
+extern "C" uint64_t lyraFsInfoMode(const LyraFsInfo* info) { return info->mode; }
+extern "C" uint64_t lyraFsInfoUid(const LyraFsInfo* info) { return info->uid; }
+extern "C" uint64_t lyraFsInfoGid(const LyraFsInfo* info) { return info->gid; }
+extern "C" int64_t lyraFsInfoWindowsAttributes(const LyraFsInfo* info) { return info->windowsAttributes; }
+
+extern "C" LyraIoBytes* lyraFsReadlink(const void* path) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return bytes(nullptr, 0, status);
+    FsRequest request;
+    int status;
+    {
+        lyraRuntime::GcBlocking blocked;
+        status = uv_fs_readlink(nullptr, &request.request, name.data, nullptr);
+    }
+    if (status < 0) return bytes(nullptr, 0, metadataStatus(status));
+    const auto* target = static_cast<const char*>(request.request.ptr);
+    return bytes(target, std::strlen(target), 0);
+}
+
+extern "C" int64_t lyraFsSymlink(const void* target, const void* path, uint8_t directory) {
+    ByteBuffer targetName, linkName;
+    if (auto status = nativePath(target, targetName)) return status;
+    if (auto status = nativePath(path, linkName)) return status;
+    lyraRuntime::GcBlocking blocked;
+#ifdef _WIN32
+    auto* targetWide = widePath(targetName.data);
+    auto* linkWide = widePath(linkName.data);
+    int status = fileInvalidUtf8;
+    if (targetWide && linkWide) {
+        const DWORD flags = directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+        if (CreateSymbolicLinkW(linkWide, targetWide, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+            status = 0;
+        } else {
+            auto error = GetLastError();
+            if (error == ERROR_INVALID_PARAMETER) {
+                error = CreateSymbolicLinkW(linkWide, targetWide, flags) ? ERROR_SUCCESS : GetLastError();
+            }
+            status = windowsStatus(error);
+        }
+    }
+    std::free(targetWide);
+    std::free(linkWide);
+    return status;
+#else
+    (void) directory;
+    return ::symlink(targetName.data, linkName.data) == 0 ? 0 : metadataStatus(-systemStatus());
+#endif
+}
+
+extern "C" int64_t lyraFsLink(const void* existing, const void* path) {
+    ByteBuffer source, target;
+    if (auto status = nativePath(existing, source)) return status;
+    if (auto status = nativePath(path, target)) return status;
+    lyraRuntime::GcBlocking blocked;
+    FsRequest request;
+    return metadataStatus(uv_fs_link(nullptr, &request.request, source.data, target.data, nullptr));
+}
+
+extern "C" int64_t lyraFsChmod(const void* path, uint64_t mode, uint8_t follow) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return status;
+    if (mode > 07777) return fileInvalid;
+#ifdef _WIN32
+    (void) follow;
+    return fileUnsupported;
+#else
+    lyraRuntime::GcBlocking blocked;
+    return fchmodat(AT_FDCWD, name.data, static_cast<mode_t>(mode), follow ? 0 : AT_SYMLINK_NOFOLLOW) == 0
+        ? 0 : metadataStatus(-systemStatus());
+#endif
+}
+
+extern "C" int64_t lyraFsChown(const void* path, int64_t uid, int64_t gid, uint8_t follow) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return status;
+#ifdef _WIN32
+    (void) uid; (void) gid; (void) follow;
+    return fileUnsupported;
+#else
+    if (uid < -1 || uid >= std::numeric_limits<uid_t>::max() ||
+        gid < -1 || gid >= std::numeric_limits<gid_t>::max()) return fileInvalid;
+    lyraRuntime::GcBlocking blocked;
+    return fchownat(AT_FDCWD, name.data, static_cast<uid_t>(uid), static_cast<gid_t>(gid), follow ? 0 : AT_SYMLINK_NOFOLLOW) == 0
+        ? 0 : metadataStatus(-systemStatus());
+#endif
+}
+
+extern "C" int64_t lyraFsUtimes(const void* path, int64_t accessSec, int64_t accessNs,
+    int64_t modifySec, int64_t modifyNs, uint8_t follow) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return status;
+    if (accessNs < -1 || accessNs >= 1000000000 || modifyNs < -1 || modifyNs >= 1000000000) return fileInvalid;
+    lyraRuntime::GcBlocking blocked;
+#ifdef _WIN32
+    auto file = openAttributes(name.data, follow != 0, FILE_WRITE_ATTRIBUTES);
+    if (file == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
+    auto status = setTimes(file, accessSec, accessNs, modifySec, modifyNs);
+    CloseHandle(file);
+    return status;
+#else
+    const timespec times[] = {metadataTime(accessSec, accessNs), metadataTime(modifySec, modifyNs)};
+    return utimensat(AT_FDCWD, name.data, times, follow ? 0 : AT_SYMLINK_NOFOLLOW) == 0 ? 0 : metadataStatus(-systemStatus());
+#endif
+}
+
+extern "C" int64_t lyraFsSetWindowsAttributes(const void* path, uint64_t attributes, uint8_t follow) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return status;
+#ifdef _WIN32
+    constexpr DWORD settable = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+        FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    if (attributes > std::numeric_limits<DWORD>::max()) return fileInvalid;
+    lyraRuntime::GcBlocking blocked;
+    auto file = openAttributes(name.data, follow != 0, FILE_WRITE_ATTRIBUTES);
+    if (file == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
+    FILE_BASIC_INFO info{};
+    info.FileAttributes = static_cast<DWORD>(attributes) & settable;
+    if (info.FileAttributes == 0) info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    const auto status = SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info)) ? 0 : windowsStatus(GetLastError());
+    CloseHandle(file);
+    return status;
+#else
+    (void) attributes; (void) follow;
+    return fileUnsupported;
+#endif
+}
+
+namespace {
+
+bool relativeFilePath(Path path, bool allowRoot = false) {
+    if (allowRoot && path == ".") return true;
+    if (!validPath(path) || path.find_first_of("\\:") != Path::npos) return false;
+    while (true) {
+        const auto slash = path.find('/');
+        const auto part = path.substr(0, slash);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (slash == Path::npos) return true;
+        path.remove_prefix(slash + 1);
+    }
+}
+
+int rootedPaths(const void* root, const void* relative, bool allowRoot, ByteBuffer& base, ByteBuffer& name) {
+    if (!relativeFilePath(pathView(relative), allowRoot)) return fileInvalid;
+    if (auto status = nativePath(root, base)) return status;
+    if (auto status = nativePath(relative, name)) return status;
+    // A trailing separator must not turn a symbolic-link root into its referent.
+    const auto input = pathView(root);
+    const auto first = pathRoot(input).first;
+    auto end = input.size();
+    while (end > first && separator(input[end - 1])) --end;
+    base.data[end] = '\0';
+    return 0;
+}
+
+enum class RootedMode { Read, Create, Directory, Metadata };
+struct RootedChild { std::string name; uint8_t kind; };
+
+#ifdef _WIN32
+struct RootedHandle {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    ~RootedHandle() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    HANDLE release() { return std::exchange(handle, INVALID_HANDLE_VALUE); }
+};
+
+bool plainEntry(HANDLE entry, bool directory) {
+    FILE_BASIC_INFO info;
+    if (!GetFileInformationByHandleEx(entry, FileBasicInfo, &info, sizeof(info))) return false;
+    const auto flags = info.FileAttributes;
+    return (flags & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && ((flags & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
+}
+
+int openRooted(const char* root, const char* relative, RootedMode mode, RootedHandle& opened) {
+    const bool atRoot = std::strcmp(relative, ".") == 0;
+    const bool create = mode == RootedMode::Create;
+    const bool directory = mode == RootedMode::Directory;
+    const bool regular = mode == RootedMode::Read || create;
+    const DWORD access = (regular ? (create ? FILE_GENERIC_WRITE : FILE_GENERIC_READ) : (directory ? FILE_LIST_DIRECTORY : 0)) |
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    RootedHandle anchor{openAttributes(root, false, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | (atRoot ? access : 0))};
+    if (anchor.handle == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
+    if (!plainEntry(anchor.handle, true)) return fileInvalid;
+    if (atRoot) { opened.handle = anchor.release(); return 0; }
+
+    auto* wide = widePath(relative);
+    if (!wide) return fileInvalidUtf8;
+    std::wstring path(wide);
+    std::free(wide);
+    if (path.size() > USHRT_MAX / sizeof(wchar_t)) return fileInvalid;
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    const auto length = static_cast<USHORT>(path.size() * sizeof(wchar_t));
+    UNICODE_STRING name{length, length, path.data()};
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, anchor.handle, nullptr);
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto openRelative = reinterpret_cast<decltype(&NtCreateFile)>(GetProcAddress(ntdll, "NtCreateFile"));
+    const auto dosStatus = reinterpret_cast<decltype(&RtlNtStatusToDosError)>(GetProcAddress(ntdll, "RtlNtStatusToDosError"));
+    if (!openRelative || !dosStatus) return fileUnsupported;
+    IO_STATUS_BLOCK result{};
+    const auto flags = (regular ? FILE_NON_DIRECTORY_FILE : (directory ? FILE_DIRECTORY_FILE : 0)) |
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT;
+    const auto sharing = regular ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const auto nativeStatus = openRelative(&opened.handle, access, &attributes, &result, nullptr, FILE_ATTRIBUTE_NORMAL,
+        sharing, create ? FILE_CREATE : FILE_OPEN, flags, nullptr, 0);
+    if (nativeStatus < 0) return windowsStatus(dosStatus(nativeStatus));
+    if ((regular || directory) && !plainEntry(opened.handle, directory)) return fileInvalid;
+    return GetFileType(opened.handle) == FILE_TYPE_DISK ? 0 : fileInvalid;
+}
+
+uint8_t rootedKind(DWORD attributes, DWORD tag) {
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT ? 3 : 4;
+    return attributes & FILE_ATTRIBUTE_DIRECTORY ? 2 : 1;
+}
+
+int rootedChildren(RootedHandle& opened, std::vector<RootedChild>& children) {
+    alignas(FILE_FULL_DIR_INFO) char buffer[32768];
+    auto infoClass = FileFullDirectoryRestartInfo;
+    while (GetFileInformationByHandleEx(opened.handle, infoClass, buffer, sizeof(buffer))) {
+        const char* current = buffer;
+        for (;;) {
+            const auto& entry = *reinterpret_cast<const FILE_FULL_DIR_INFO*>(current);
+            const auto length = static_cast<int>(entry.FileNameLength / sizeof(wchar_t));
+            const std::wstring_view filename(entry.FileName, length);
+            if (filename != L"." && filename != L"..") {
+                auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, filename.data(), length, nullptr, 0, nullptr, nullptr);
+                if (!count) return fileInvalidUtf8;
+                std::string name(static_cast<std::size_t>(count), '\0');
+                if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, filename.data(), length, name.data(), count, nullptr, nullptr))
+                    return fileInvalidUtf8;
+                children.push_back({std::move(name), rootedKind(entry.FileAttributes, entry.EaSize)});
+            }
+            if (!entry.NextEntryOffset) break;
+            current += entry.NextEntryOffset;
+        }
+        infoClass = FileFullDirectoryInfo;
+    }
+    const auto status = GetLastError();
+    return status == ERROR_NO_MORE_FILES ? 0 : windowsStatus(status);
+}
+
+FsTime rootedTime(LARGE_INTEGER ticks) {
+    if (ticks.QuadPart == 0) return {0, -1};
+    constexpr int64_t resolution = 10000000;
+    constexpr int64_t unixEpoch = 11644473600;
+    return {ticks.QuadPart / resolution - unixEpoch, ticks.QuadPart % resolution * 100};
+}
+
+int rootedInfo(RootedHandle& opened, LyraFsInfo& info) {
+    FILE_BASIC_INFO basic;
+    FILE_STANDARD_INFO standard;
+    if (!GetFileInformationByHandleEx(opened.handle, FileBasicInfo, &basic, sizeof(basic)) ||
+        !GetFileInformationByHandleEx(opened.handle, FileStandardInfo, &standard, sizeof(standard)))
+        return windowsStatus(GetLastError());
+    DWORD tag = 0;
+    if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        FILE_ATTRIBUTE_TAG_INFO reparse;
+        if (!GetFileInformationByHandleEx(opened.handle, FileAttributeTagInfo, &reparse, sizeof(reparse)))
+            return windowsStatus(GetLastError());
+        tag = reparse.ReparseTag;
+    }
+    info.kind = rootedKind(basic.FileAttributes, tag);
+    info.size = standard.EndOfFile.QuadPart;
+    info.windowsAttributes = basic.FileAttributes;
+    info.links = standard.NumberOfLinks;
+    info.modified = rootedTime(basic.LastWriteTime);
+    info.changed = rootedTime(basic.ChangeTime);
+    info.accessed = rootedTime(basic.LastAccessTime);
+    info.created = rootedTime(basic.CreationTime);
+    info.hasCreation = basic.CreationTime.QuadPart != 0;
+    BY_HANDLE_FILE_INFORMATION identity;
+    if (GetFileInformationByHandle(opened.handle, &identity)) {
+        info.device = identity.dwVolumeSerialNumber;
+        info.file = (static_cast<uint64_t>(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow;
+    }
+    return 0;
+}
+#else
+struct RootedHandle {
+    int handle = -1;
+    ~RootedHandle() { if (handle >= 0) close(handle); }
+    int release() { return std::exchange(handle, -1); }
+};
+
+int rootedStatus(int status) {
+    if (status == ELOOP) return fileInvalid;
+    if (status == ENOSYS) return fileUnsupported;
+    return metadataStatus(-status);
+}
+
+int openRooted(const char* root, const char* relative, RootedMode mode, RootedHandle& opened) {
+    RootedHandle anchor{open(root, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (anchor.handle < 0) return errno == ENOTDIR ? fileInvalid : rootedStatus(systemStatus());
+    int flags = O_CLOEXEC;
+    switch (mode) {
+        case RootedMode::Read: flags |= O_RDONLY | O_NONBLOCK; break;
+        case RootedMode::Create: flags |= O_WRONLY | O_CREAT | O_EXCL | O_NONBLOCK; break;
+        case RootedMode::Directory: flags |= O_RDONLY | O_DIRECTORY; break;
+        case RootedMode::Metadata: flags |= O_PATH | O_NOFOLLOW; break;
+    }
+    const open_how how{
+        .flags = static_cast<uint64_t>(flags),
+        .mode = mode == RootedMode::Create ? 0666U : 0U,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    opened.handle = static_cast<int>(syscall(SYS_openat2, anchor.handle, relative, &how, sizeof(how)));
+    if (opened.handle < 0) return rootedStatus(systemStatus());
+    if (mode == RootedMode::Read || mode == RootedMode::Create) {
+        struct stat info;
+        if (fstat(opened.handle, &info) != 0) return rootedStatus(systemStatus());
+        if (!S_ISREG(info.st_mode)) return fileInvalid;
+    }
+    return 0;
+}
+
+int rootedChildren(RootedHandle& opened, std::vector<RootedChild>& children) {
+    auto* directory = fdopendir(opened.handle);
+    if (!directory) return rootedStatus(systemStatus());
+    opened.release();
+    int status = 0;
+    for (;;) {
+        errno = 0;
+        const auto* entry = readdir(directory);
+        if (!entry) { if (errno) status = rootedStatus(errno); break; }
+        const std::string_view name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        uint8_t kind;
+        switch (entry->d_type) {
+            case DT_UNKNOWN: kind = 0; break;
+            case DT_REG: kind = 1; break;
+            case DT_DIR: kind = 2; break;
+            case DT_LNK: kind = 3; break;
+            default: kind = 4; break;
+        }
+        children.push_back({std::string(name), kind});
+    }
+    if (closedir(directory) && !status) status = rootedStatus(systemStatus());
+    return status;
+}
+
+int rootedInfo(RootedHandle& opened, LyraFsInfo& info) {
+    FsRequest request;
+    const auto status = uv_fs_fstat(nullptr, &request.request, opened.handle, nullptr);
+    if (status < 0) return metadataStatus(status);
+    fileInfo(info, request.request.statbuf);
+    linuxCreation(info, opened.handle, "", AT_EMPTY_PATH);
+    return info.status;
+}
+#endif
+
+}
+
+extern "C" int64_t lyraFsMkdir(const void* path) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return status;
+    FsRequest request;
+    return fsStatus(uv_fs_mkdir(nullptr, &request.request, name.data, 0777, nullptr));
+}
+
+extern "C" LyraIoFileOpen* lyraFsOpenRooted(const void* root, const void* relative, uint8_t create) {
+    auto* result = lyraGcAllocTyped<LyraIoFileOpen, offsetof(LyraIoFileOpen, file)>();
+    *result = {};
+    lyraRuntime::GcNativeRoots roots(result, root, relative);
+    ByteBuffer base, name;
+    if (auto status = rootedPaths(root, relative, false, base, name)) { result->status = status; return result; }
+    std::FILE* stream = nullptr;
+    {
+        lyraRuntime::GcBlocking blocked;
+        RootedHandle opened;
+        result->status = openRooted(base.data, name.data, create ? RootedMode::Create : RootedMode::Read, opened);
+        if (result->status) return result;
+#ifdef _WIN32
+        auto fd = _open_osfhandle(reinterpret_cast<intptr_t>(opened.handle), _O_BINARY | (create ? _O_WRONLY : _O_RDONLY));
+        if (fd < 0) { result->status = systemStatus(); return result; }
+        opened.release();
+        stream = _fdopen(fd, create ? "wb" : "rb");
+        if (!stream) { result->status = systemStatus(); _close(fd); }
+#else
+        stream = fdopen(opened.handle, create ? "wb" : "rb");
+        if (stream) opened.release();
+        else result->status = systemStatus();
+#endif
+    }
+    if (stream) result->file = wrapFile(stream, create != 0);
+    return result;
+}
+
+extern "C" uint8_t lyraFsRelativePathValid(const void* relative, uint8_t allowRoot) {
+    return relativeFilePath(pathView(relative), allowRoot != 0);
+}
+
+extern "C" LyraFsInfo* lyraFsStatRooted(const void* root, const void* relative) {
+    auto* result = ::new (lyraGcAllocAtomic(sizeof(LyraFsInfo))) LyraFsInfo{};
+    lyraRuntime::GcNativeRoots roots(result, root, relative);
+    ByteBuffer base, name;
+    if (auto status = rootedPaths(root, relative, true, base, name)) { result->status = status; return result; }
+    lyraRuntime::GcBlocking blocked;
+    RootedHandle opened;
+    auto status = openRooted(base.data, name.data, RootedMode::Metadata, opened);
+    if (status == fileNotFound || status == ENOTDIR) return result;
+    result->status = status ? status : rootedInfo(opened, *result);
+    return result;
+}
+
+extern "C" LyraFsDirectory* lyraFsListDirRooted(const void* root, const void* relative) {
+    auto* result = lyraGcAllocTyped<LyraFsDirectory, offsetof(LyraFsDirectory, names), offsetof(LyraFsDirectory, kinds)>();
+    *result = {};
+    lyraRuntime::GcNativeRoots roots(result, root, relative);
+    ByteBuffer base, name;
+    if (auto status = rootedPaths(root, relative, true, base, name)) { result->status = status; return result; }
+    std::vector<RootedChild> children;
+    {
+        lyraRuntime::GcBlocking blocked;
+        RootedHandle opened;
+        auto status = openRooted(base.data, name.data, RootedMode::Directory, opened);
+        result->status = status ? status : rootedChildren(opened, children);
+    }
+    if (result->status || children.empty()) return result;
+    result->names = lyraGcAllocRefs<const void*>(children.size());
+    auto* kinds = static_cast<uint8_t*>(lyraGcAllocAtomic(children.size()));
+    lyraRuntime::gcWrite(result);
+    result->kinds = kinds;
+    for (std::size_t index = 0; index < children.size(); ++index) {
+        const auto& child = children[index];
+        const auto* value = lyraStringFromBytes(child.name.data(), child.name.size());
+        lyraRuntime::gcWrite(result->names + index);
+        result->names[index] = value;
+        kinds[index] = child.kind;
+    }
+    result->count = children.size();
+    return result;
+}
+
+extern "C" int64_t lyraFsDirEntryKind(const LyraFsDirectory* directory, int64_t index) { return directory->kinds[index]; }
 
 extern "C" int64_t lyraFsRename(const void* from, const void* to, uint8_t replace) {
     ByteBuffer source, target;
@@ -714,18 +1563,38 @@ extern "C" int64_t lyraFsRemoveDir(const void* path) {
     return fsStatus(uv_fs_rmdir(nullptr, &remove.request, name.data, nullptr));
 }
 
-extern "C" LyraIoText* lyraFsCwd() {
+extern "C" int64_t lyraFsRemoveFileBytes(const void* path) { return lyraFsRemoveFile(path); }
+extern "C" int64_t lyraFsRemoveDirBytes(const void* path) { return lyraFsRemoveDir(path); }
+
+extern "C" LyraIoBytes* lyraFsMkdtemp(const void* directory, const void* prefix) {
+    const auto parent = pathView(directory);
+    const auto stem = pathView(prefix);
+    if (!validPath(parent) || stem.find_first_of("/\\:\0", 0, 4) != Path::npos) return bytes(nullptr, 0, fileInvalid);
+    ByteBuffer name;
+    if (!appendPath(name, parent, stem) || !name.append("XXXXXX", sizeof("XXXXXX"))) return bytes(nullptr, 0, EOVERFLOW);
+    FsRequest request;
+    int status;
+    {
+        lyraRuntime::GcBlocking blocked;
+        status = uv_fs_mkdtemp(nullptr, &request.request, name.data, nullptr);
+    }
+    if (status < 0) return bytes(nullptr, 0, metadataStatus(status));
+    const auto* path = uv_fs_get_path(&request.request);
+    return bytes(path, std::strlen(path), 0);
+}
+
+extern "C" LyraIoBytes* lyraFsCwd() {
     char buffer[4096];
     std::size_t size = sizeof(buffer);
     auto status = uv_cwd(buffer, &size);
     if (status == UV_ENOBUFS) {
         auto* large = static_cast<char*>(memory(std::malloc(size)));
         status = uv_cwd(large, &size);
-        auto* result = lyraIoDecode(large, status == 0 ? size : 0, fsStatus(status));
+        auto* result = bytes(large, status == 0 ? size : 0, fsStatus(status));
         std::free(large);
         return result;
     }
-    return lyraIoDecode(buffer, status == 0 ? size : 0, fsStatus(status));
+    return bytes(buffer, status == 0 ? size : 0, fsStatus(status));
 }
 
 extern "C" LyraFsTempFile* lyraFsCreateTempFile(const void* directory, const void* prefix) {

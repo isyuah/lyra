@@ -44,11 +44,16 @@ function(lyra_stage_windows_sdk)
             "-DCMAKE_PREFIX_PATH=${LYRA_WINDOWS_TARGET_PORTS}" "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
             "-DBUILD_TESTING=${BUILD_TESTING}" "-DLYRA_TEST_PRECISE_ROOTS=${LYRA_TEST_PRECISE_ROOTS}" "-DLYRA_PRECISE_GC=${LYRA_PRECISE_GC}" "-DLYRA_LLHTTP_SOURCE_DIR=${LYRA_LLHTTP_SOURCE_DIR}"
             "-DLYRA_LLHTTP_OFFLINE=${LYRA_LLHTTP_OFFLINE}" "-DFETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17=${FETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17}"
-            "-DFETCHCONTENT_SOURCE_DIR_LYRA_RE2=${FETCHCONTENT_SOURCE_DIR_LYRA_RE2}"
+            "-DFETCHCONTENT_SOURCE_DIR_LYRA_RE2=${FETCHCONTENT_SOURCE_DIR_LYRA_RE2}" "-DFETCHCONTENT_SOURCE_DIR_LYRA_ZSTD=${FETCHCONTENT_SOURCE_DIR_LYRA_ZSTD}"
+            "-DFETCHCONTENT_SOURCE_DIR_LYRA_LIBARCHIVE=${FETCHCONTENT_SOURCE_DIR_LYRA_LIBARCHIVE}"
+            "-DFETCHCONTENT_SOURCE_DIR_LYRA_EXPAT=${FETCHCONTENT_SOURCE_DIR_LYRA_EXPAT}"
+            "-DFETCHCONTENT_SOURCE_DIR_LYRA_UTF8PROC=${FETCHCONTENT_SOURCE_DIR_LYRA_UTF8PROC}"
+            "-DFETCHCONTENT_SOURCE_DIR_LYRA_ADA_IDNA=${FETCHCONTENT_SOURCE_DIR_LYRA_ADA_IDNA}"
             "-DFETCHCONTENT_FULLY_DISCONNECTED=${FETCHCONTENT_FULLY_DISCONNECTED}" "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
         BUILD_ALWAYS TRUE)
     foreach(archive IN ITEMS liblyraRuntime.a libllhttp.a libre2.a libuv.a libjansson.a
-            liblyraHttpClient.a liblyraHttpTls.a liblyraCompression.a libcurl.a libcares.a libnghttp2.a libssl.a libcrypto.a libzs.a)
+            liblyraHttpClient.a liblyraHttpTls.a liblyraCompression.a liblyraArchive.a libarchive.a liblyraXml.a libexpat.a
+            libcurl.a libcares.a libnghttp2.a libssl.a libcrypto.a libzs.a libzstd.a)
         install(FILES "${CMAKE_BINARY_DIR}/lib/${archive}" DESTINATION lib)
     endforeach()
     install(PROGRAMS "${CMAKE_BINARY_DIR}/libexec/lyra/lyra-registry-download.exe" DESTINATION libexec/lyra)
@@ -56,7 +61,7 @@ function(lyra_stage_windows_sdk)
         install(FILES "${CMAKE_BINARY_DIR}/lib/libgc.a" DESTINATION lib)
         install(DIRECTORY "${CMAKE_BINARY_DIR}/share/lyra/licenses/bdwgc" DESTINATION share/lyra/licenses)
     endif()
-    foreach(port IN ITEMS libuv jansson llhttp re2 tomlc17 curl c-ares nghttp2 openssl zlib)
+    foreach(port IN ITEMS libuv jansson llhttp re2 tomlc17 curl c-ares nghttp2 openssl zlib utf8proc ada-idna zstd libarchive tzdata expat)
         install(DIRECTORY "${CMAKE_BINARY_DIR}/share/lyra/licenses/${port}" DESTINATION share/lyra/licenses)
     endforeach()
 endfunction()

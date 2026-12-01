@@ -152,6 +152,10 @@ class Http2Peer:
         if end and not payload:
             self.send(0, 1, stream)
 
+    def trailers(self, stream, fields):
+        block = b''.join(b'\x00' + literal(name) + literal(value) for name, value in fields)
+        self.send(1, 5, stream, block)
+
     def body(self, stream):
         self.until(lambda: stream in self.ended or stream in self.resets)
         if stream not in self.ended:
@@ -169,7 +173,7 @@ class Http2(unittest.TestCase):
             source.parent.mkdir()
             (root / 'lyra.json').write_text('{"name":"test/http2","version":"0.1.0"}', encoding='utf-8')
             source.write_text('''
-import std.http.{Request, Response, ResponseWriter, Router, Shutdown}
+import std.http.{Header, HttpError, Request, Response, ResponseWriter, Router, Shutdown}
 import std.httpTls.{HttpServerOptions, listenTls}
 import std.http.{ClientResponse, HttpClientOptions, httpRequest}
 import std.io.{readBytes}
@@ -205,6 +209,11 @@ async fn checkHeaders(ca: String, port: String): Unit {
     val binary = await fetch("GET", base + "/binary", options)
     #assert(binary.status == 200 && binary.body == b"\\x00\\xffAB")
     #assert(binary.header("content-type") == Some(b"application/octet-stream"))
+    val streamed = await fetch("GET", base + "/trailers-out", options)
+    #assert(streamed.body == b"abc" && streamed.header("x-checksum") == None)
+    #assert(streamed.header("trailer") == Some(b"X-Checksum"))
+    #assert(streamed.trailers.size == 2 && streamed.trailers[0].matches("X-Checksum") && streamed.trailers[1].matches("X-Checksum"))
+    #assert(streamed.trailers[0].value == b"one" && streamed.trailers[1].value == b"two")
     print("client-headers-ok")
 }
 
@@ -245,6 +254,49 @@ async fn main(): Int {
             }
         }
         Response.text(200, "${total}")
+    })
+    router.post("/trailers", async (request: Request) => {
+        #assert(request.trailers() == None)
+        var content = b""
+        while true {
+            match await request.readBody() {
+                Ok(Some(bytes)) => { content += bytes },
+                Ok(None) => break,
+                Err(error) => throw Exception(error.message()),
+            }
+        }
+        #assert(content == b"abc" && request.headerValues("x-checksum").size == 0)
+        val trailers = request.trailers().unwrap()
+        #assert(trailers.size == 2 && trailers[0].matches("X-Checksum") && trailers[1].matches("X-Checksum"))
+        #assert(trailers[0].value == b"one" && trailers[1].value == b"two")
+        Response.text(200, "trailers-ok")
+    })
+    router.get("/trailers-out", async (request: Request) => {
+        Response.streamWithTrailers(200, "text/plain", FrozenList(["X-Checksum"]), async (writer: ResponseWriter): Result<FrozenList<Header>, HttpError> => {
+            await writer.write(b"abc")?
+            Ok(FrozenList([Header.text("X-Checksum", "one"), Header.text("x-checksum", "two")]))
+        })
+    })
+    router.get("/trailers-forbidden", async (request: Request) => {
+        Response.streamWithTrailers(200, "text/plain", FrozenList(["Content-Length"]), async (writer: ResponseWriter): Result<FrozenList<Header>, HttpError> => {
+            #assert(false)
+            Ok(FrozenList<Header>([]))
+        })
+    })
+    router.get("/trailers-undeclared", async (request: Request) => {
+        Response.streamWithTrailers(200, "text/plain", FrozenList(["X-Checksum"]), async (writer: ResponseWriter): Result<FrozenList<Header>, HttpError> => {
+            await writer.write(b"abc")?
+            Ok(FrozenList([Header.text("X-Other", "undeclared")]))
+        })
+    })
+    router.get("/trailers-cancel", async (request: Request) => {
+        Response.streamWithTrailers(200, "text/plain", FrozenList(["X-Checksum"]), async (writer: ResponseWriter): Result<FrozenList<Header>, HttpError> => {
+            defer { if Task.cancelled() { print("trailer-cancelled") } }
+            await writer.write(b"abc")?
+            print("trailer-written")
+            await sleepMs(30000)
+            Ok(FrozenList([Header.text("X-Checksum", "unreachable")]))
+        })
     })
     router.post("/blocked", async (request: Request) => {
         defer print("blocked-cleaned")
@@ -300,6 +352,22 @@ async fn main(): Int {
                             upload = peer.request('/upload', 'POST', [('content-length', str(len(payload)))], end=False)
                             peer.data(upload, payload, end=True)
                             self.assertEqual(peer.body(upload), str(len(payload)).encode())
+                            trailers = peer.request('/trailers', 'POST', end=False)
+                            peer.data(trailers, b'abc')
+                            peer.trailers(trailers, [('x-checksum', 'one'), ('x-checksum', 'two'), ('content-type', 'invalid')])
+                            self.assertEqual(peer.body(trailers), b'trailers-ok')
+                            forbidden = peer.request('/trailers-forbidden')
+                            self.assertEqual(peer.body(forbidden), b'internal server error')
+                            undeclared = peer.request('/trailers-undeclared')
+                            peer.until(lambda: undeclared in peer.resets)
+                            self.assertEqual(peer.bodies[undeclared], b'abc')
+                            self.assertNotIn(undeclared, peer.ended)
+                            cancelled = peer.request('/trailers-cancel')
+                            self.assertEqual(output.line(), b'trailer-written\n')
+                            peer.until(lambda: cancelled in peer.bodies)
+                            peer.send(3, 0, cancelled, struct.pack('!I', 8))
+                            self.assertEqual(output.line(), b'trailer-cancelled\n')
+                            self.assertNotIn(cancelled, peer.ended)
                             early = peer.request('/early', 'POST', end=False)
                             self.assertEqual(peer.body(early), b'finished-early')
                             peer.until(lambda: early in peer.resets)
@@ -316,6 +384,12 @@ async fn main(): Int {
                         client = subprocess.run([app, 'client', ca, str(port)], capture_output=True, timeout=20)
                         self.assertEqual(client.returncode, 0, client.stderr.decode())
                         self.assertEqual(client.stdout, b'client-headers-ok\n')
+
+                        with contextlib.closing(Http2Peer(port, ca, response_window=3)) as peer:
+                            peer.response_window = 0  # Hold the response DATA window at zero after the payload.
+                            stream = peer.request('/trailers-out')
+                            self.assertEqual(peer.body(stream), b'abc')
+                            self.assertTrue(any(kind == 1 and flags & 1 and identifier == stream for kind, flags, identifier, _ in peer.frames))
 
                         with contextlib.closing(Http2Peer(port, ca)) as peer:
                             healthy = peer.request('/health')
@@ -345,6 +419,43 @@ async fn main(): Int {
                                 response.extend(chunk)
                             self.assertTrue(response.startswith(b'HTTP/1.1 200 '), response)
                             self.assertTrue(response.endswith(b'healthy'), response)
+                        with fallback.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=6), server_hostname='localhost') as connection:
+                            connection.sendall(b'POST /trailers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'
+                                               b'Transfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n3\r\nabc\r\n'
+                                               b'0\r\nX-Checksum: one\r\nx-checksum: two\r\nContent-Type: invalid\r\n\r\n')
+                            response = bytearray()
+                            while chunk := connection.recv(16384):
+                                response.extend(chunk)
+                            self.assertTrue(response.startswith(b'HTTP/1.1 200 '), response)
+                            self.assertTrue(response.endswith(b'trailers-ok'), response)
+                        for path, status, tail in (
+                            ('/trailers-out', b'200', b'3\r\nabc\r\n0\r\nX-Checksum: one\r\nx-checksum: two\r\n\r\n'),
+                            ('/trailers-forbidden', b'500', b'internal server error'),
+                            ('/trailers-undeclared', b'200', b'3\r\nabc\r\n'),
+                        ):
+                            with fallback.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=6), server_hostname='localhost') as connection:
+                                connection.sendall(f'GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'.encode())
+                                response = bytearray()
+                                try:
+                                    while chunk := connection.recv(16384):
+                                        response.extend(chunk)
+                                except ssl.SSLEOFError:
+                                    if path != '/trailers-undeclared':
+                                        raise
+                                self.assertTrue(response.startswith(b'HTTP/1.1 ' + status + b' '), response)
+                                self.assertTrue(response.endswith(tail), response)
+                                if path == '/trailers-out':
+                                    self.assertIn(b'Trailer: X-Checksum\r\n', response)
+                        with fallback.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=6), server_hostname='localhost') as connection:
+                            connection.sendall(b'GET /trailers-cancel HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                            self.assertEqual(output.line(), b'trailer-written\n')
+                            response = bytearray()
+                            while not response.endswith(b'3\r\nabc\r\n'):
+                                chunk = connection.recv(16384)
+                                self.assertTrue(chunk)
+                                response.extend(chunk)
+                            self.assertNotIn(b'\r\n0\r\n', response)
+                        self.assertEqual(output.line(), b'trailer-cancelled\n')
 
                         with contextlib.closing(Http2Peer(port, ca)) as peer:
                             stopped = peer.request('/stop')

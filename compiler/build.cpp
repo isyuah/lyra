@@ -209,23 +209,28 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
     };
     auto client = uses("lyraHttpClient");
     auto serverTls = uses("lyraHttpTls") || uses("lyraTls");
-    auto compression = uses("lyraGzip");
+    auto streamCompression = uses("lyraCompression");
+    auto compression = streamCompression || uses("lyraGzip");
+    auto archive = uses("lyraArchive");
     auto tls = client || serverTls;
-    auto crypto = tls || uses("lyraSha256");
+    auto crypto = tls || uses("lyraHash") || uses("lyraCrypto") || uses("lyraBigNumber");
     if (uses("lyraRegex")) append(lib, {"libre2.a"});
     if (compression) append(lib, {"liblyraCompression.a"});
-    if (client) {
-        append(lib, {"liblyraHttpClient.a", "libcurl.a", "libcares.a"});
-    }
+    if (streamCompression) append(lib, {"libzstd.a"});
+    if (archive) append(lib, {"liblyraArchive.a", "libarchive.a"});
+    if (uses("lyraXml")) append(lib, {"liblyraXml.a", "libexpat.a"});
+    if (client) append(lib, {"liblyraHttpClient.a", "libcurl.a"});
+    if (client || uses("lyraDns")) append(lib, {"libcares.a"});
     append(lib, {"libnghttp2.a"});
     if constexpr (windows) {
-        if (client || compression) append(lib, {"libzs.a"});
-    } else if (client || compression) append(lib, {"libz.a"});
+        if (client || compression || archive) append(lib, {"libzs.a"});
+    } else if (client || compression || archive) append(lib, {"libz.a"});
     if (serverTls) append(lib, {"liblyraHttpTls.a"});
     if (tls) append(lib, {"libssl.a"});
     if (crypto) append(lib, {"libcrypto.a"});
     if constexpr (windows) {
-        if (crypto) append(target, {"libbcrypt.a", "libcrypt32.a", "libgdi32.a", "libsecur32.a"});
+        if (crypto || archive) append(target, {"libbcrypt.a"});
+        if (crypto) append(target, {"libcrypt32.a", "libgdi32.a", "libsecur32.a"});
         append(target, {"libc++.a", "libunwind.a", "libmingw32.a", "libmingwex.a", "libmoldname.a", "libmsvcrt.a",
             "libclang_rt.builtins.a", "libws2_32.a", "libiphlpapi.a", "libuserenv.a", "libpsapi.a", "libadvapi32.a",
             "libuser32.a", "libdbghelp.a", "libole32.a", "libshell32.a", "libkernel32.a", "crtend.o"});
@@ -280,7 +285,7 @@ std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vec
     llvm::LLVMContext context;
     const bool symbols = !options.release || options.debugInfo;
     auto machine = nativeMachine(options.release);
-    auto module = lower(functions, sources, context, machine->createDataLayout(), options.release, symbols);
+    auto module = lower(functions, sources, context, machine->createDataLayout(), options.release, symbols, options.coverage);
     llvm::ModuleAnalysisManager analyses;
     llvm::GlobalDCEPass{}.run(*module, analyses);
     return emitExecutable(*module, *machine, fs::absolute(output).lexically_normal(), options.release, symbols, libraries);

@@ -8,6 +8,11 @@
 
 namespace lyraRuntime::net {
 
+std::mutex& libraryInitializationMutex() {
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+
 int error() {
 #ifdef _WIN32
     auto status = WSAGetLastError();

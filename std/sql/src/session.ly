@@ -171,7 +171,8 @@ class Session {
     }
 
     async fn query(scope: ResourceScope, query: Query, giveBack: Bool = false): Result<Rows, SqlError> {
-        await openRows(scope, this, giveBack, (acquired: Acquisition<dyn DriverRows>) => { native.query(query, acquired) })
+        await openRows(scope, this, giveBack, (acquired: Acquisition<dyn DriverRows>) => { native.query(query, acquired) },
+            multipleResults: query.multipleResults)
     }
 }
 
@@ -184,10 +185,14 @@ class CursorLease {
     var statement: Permit? = None
     var published: Bool = false
     var native: Option<dyn DriverRows> = None
+    val multipleResults: Bool
+    var columns: FrozenList<Column> = FrozenList<Column>([])
+    var exhausted: Bool = false
 
-    init(session: Session, giveBack: Bool) {
+    init(session: Session, giveBack: Bool, multipleResults: Bool) {
         this.session = session
         this.giveBack = giveBack
+        this.multipleResults = multipleResults
     }
 
     async fn closeNative(reusable: Bool): Unit {
@@ -215,13 +220,35 @@ class CursorLease {
         })
     }
 
-    async fn step(): Result<Option<FrozenList<Value>>, SqlError> {
+    async fn step(): Result<Row?, SqlError> {
         val reading = Permit(gate)
         defer reading.finish()
         gate.enter(reading, "rows.next")?
+        if exhausted { reading.reusable = true; return Ok(None) }
         val cursor = native.unwrap()
         val result = await session.entry.run(() => { cursor.next() })
         reading.reusable = isReusable(result)
+        match result {
+            Ok(Some(values)) => {
+                if values.size != columns.size { throw Exception("driver row width does not match its columns") }
+                Ok(Some(Row(columns, values)))
+            },
+            Ok(None) => { exhausted = true; Ok(None) },
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn advance(): Result<FrozenList<Column>?, SqlError> {
+        val advancing = Permit(gate)
+        defer advancing.finish()
+        gate.enter(advancing, "rows.nextResult")?
+        advancing.reusable = true
+        if !multipleResults { return Err(SqlError(SqlErrorKind.Unsupported, "rows.nextResult", "query did not request multiple results")) }
+        if !exhausted { return Err(busy("rows.nextResult")) }
+        val cursor = native.unwrap()
+        val result = await session.entry.run(() => { cursor.nextResult() })
+        advancing.reusable = isReusable(result)
+        if let Ok(Some(fields)) = result { columns = fields; exhausted = false }
         result
     }
 }
@@ -229,9 +256,10 @@ class CursorLease {
 async fn closeUnpublished(cursor: CursorLease): Unit { if !cursor.published { await cursor.finish() } }
 
 async fn openRows(owner: ResourceScope, session: Session, giveBack: Bool,
-    start: (Acquisition<dyn DriverRows>) -> Task<Result<Unit, SqlError>>, statement: PreparedBinding? = None): Result<Rows, SqlError> {
+    start: (Acquisition<dyn DriverRows>) -> Task<Result<Unit, SqlError>>, statement: PreparedBinding? = None,
+    multipleResults: Bool = false): Result<Rows, SqlError> {
     await withResources<Result<Rows, SqlError>>(async (scope: ResourceScope): Result<Rows, SqlError> => {
-        val lease = scope.adopt(CursorLease(session, giveBack), (cursor: CursorLease) => { closeUnpublished(cursor) })
+        val lease = scope.adopt(CursorLease(session, giveBack, multipleResults), (cursor: CursorLease) => { closeUnpublished(cursor) })
         val opening = Permit(lease.gate)
         defer opening.finish()
         lease.gate.enter(opening, "query")?
@@ -251,7 +279,8 @@ async fn openRows(owner: ResourceScope, session: Session, giveBack: Bool,
         result?
         val native = lease.acquired.take().unwrap()
         lease.native = Some(native)
-        val rows = Rows(lease, native.columns())
+        lease.columns = native.columns()
+        val rows = Rows(lease)
         val _ = owner.adopt(lease, (cursor: CursorLease) => { cursor.finish() })
         lease.published = true
         Ok(rows)
@@ -263,23 +292,34 @@ async fn openRows(owner: ResourceScope, session: Session, giveBack: Bool,
 pub class Rows {
     val lease: CursorLease
     /// Column metadata in the driver's result order, with duplicate names intact.
-    pub val columns: FrozenList<Column>
-    init(lease: CursorLease, columns: FrozenList<Column>) { this.lease = lease; this.columns = columns }
+    pub val columns: FrozenList<Column> get() { lease.columns }
+    init(lease: CursorLease) { this.lease = lease }
 
-    /// Fetch one independent row. EOF releases the cursor and any implicit pool checkout.
+    /// Fetch one independent row. In a multiple-result query, EOF ends the current result only.
     pub async fn next(): Result<Row?, SqlError> {
         val result = await lease.step()
         match result {
-            Ok(Some(values)) => {
-                if values.size != columns.size { throw Exception("driver row width does not match its columns") }
-                Ok(Some(Row(columns, values)))
-            },
-            Ok(None) => { await close(); Ok(None) },
+            Ok(None) => { if !lease.multipleResults { await close() } },
             Err(error) => {
                 if error.kind != SqlErrorKind.Busy { await close() }
-                Err(error)
             },
+            _ => {},
         }
+        result
+    }
+
+    /// After exhausting the current result, return the next result's column metadata.
+    /// `None` ends the cursor and releases any implicit pool checkout.
+    pub async fn nextResult(): Result<FrozenList<Column>?, SqlError> {
+        val result = await lease.advance()
+        match result {
+            Ok(None) => { await close() },
+            Err(error) => {
+                if error.kind != SqlErrorKind.Busy && error.kind != SqlErrorKind.Unsupported { await close() }
+            },
+            _ => {},
+        }
+        result
     }
 
     /// Close the cursor and return its implicit pool checkout, if any.
@@ -305,7 +345,7 @@ pub class Connection {
 
     /// Run one transaction on this physical session and optionally record its final outcome.
     pub async fn transaction<T>(body: (Transaction) -> Task<Result<T, SqlError>>,
-        receipt: TransactionReceipt = TransactionReceipt()): Result<T, SqlError> {
-        await runTransaction(session, body, receipt)
+        receipt: TransactionReceipt = TransactionReceipt(), options: TransactionOptions = TransactionOptions()): Result<T, SqlError> {
+        await runTransaction(session, body, receipt, options)
     }
 }

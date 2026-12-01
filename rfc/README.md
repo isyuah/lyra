@@ -27,9 +27,9 @@
 
 字节流与异步资源作用域支撑网络、HTTP 和 SQL 的实现。SQL 公共接口定下来后，SQLite 驱动可以作为普通包迁出。 [标准包交付](../docs/adr/0001-standard-library-distribution.md) · [HTTP 核心](../docs/adr/0002-http-core.md) · [字节流](../docs/adr/0003-shared-byte-streams.md) · [异步资源作用域](../docs/adr/0006-async-resource-scopes.md) · [SQL 接口与驱动](../docs/adr/0004-sql-interfaces-and-drivers.md)
 
-网络统一地址、URL 和传输接口。TLS 复用传输接口，UDP 保留数据报边界。实现从 TCP 和 DNS 开始。日志接收、只读文件系统和可注入时钟是下一批公共接口的候选。 [网络地址和传输](../docs/adr/0007-network-addresses-and-transports.md)
+网络统一地址、URL 和传输接口。TLS 复用传输接口，UDP 保留数据报边界。日志 sink、只读文件系统和可注入时钟为应用及测试夹具提供共同接口。 [网络地址和传输](../docs/adr/0007-network-addresses-and-transports.md)
 
-其余标准库能力可以分批补齐，包括 Hex、Base64、SHA-256、可设种子的伪随机、系统安全随机、UUID v4 的生成与解析，以及正则匹配、查找和替换。 [正则匹配](../docs/adr/0005-linear-regex-matching.md)
+数据格式、归档和协议复用共享流及资源作用域。算法模块提供字节编解码、摘要、密码学、系统安全随机、UUID 和线性正则。 [标准库索引](../std/README.md) · [正则匹配](../docs/adr/0005-linear-regex-matching.md)
 
 ## 第二轮取舍：GC 语言的日常写法
 

@@ -1,4 +1,6 @@
+#include "http_fields.h"
 #include "native_async.h"
+#include "net.h"
 #include "sigpipe.h"
 #include "strings.h"
 
@@ -27,6 +29,11 @@ namespace {
 
 using std::chrono::milliseconds;
 using Clock = std::chrono::steady_clock;
+
+void cleanupCurl() {
+    std::lock_guard lock(lyraRuntime::net::libraryInitializationMutex());
+    curl_global_cleanup();
+}
 using Url = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
 using Easy = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
 using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
@@ -82,6 +89,7 @@ struct Transfer {
     Job& job;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    std::vector<std::pair<std::string, std::string>> trailers;
     long status{};
     bool followRedirects{};
     bool discardBody{};
@@ -104,7 +112,7 @@ struct Job {
     CURL* active{};
     bool streaming{};
     bool closed{};
-    Failure terminal{};
+    const Response* terminal{};
     const void* chunk{};
     StreamOperation* reader{};
 };
@@ -147,7 +155,8 @@ Response* responseStorage() {
 }
 
 Job* jobStorage() {
-    return lyraGcAllocTyped<Job, offsetof(Job, request), offsetof(Job, result), offsetof(Job, task), offsetof(Job, chunk), offsetof(Job, reader)>();
+    return lyraGcAllocTyped<Job, offsetof(Job, request), offsetof(Job, result), offsetof(Job, task),
+        offsetof(Job, terminal), offsetof(Job, chunk), offsetof(Job, reader)>();
 }
 
 void setResponse(const Response** slot, const Response* response) {
@@ -259,6 +268,7 @@ size_t headerCallback(char* bytes, size_t width, size_t items, void* context) {
     if (line.ends_with('\r')) line.remove_suffix(1);
     if (line.starts_with("HTTP/")) {
         transfer.headers.clear();
+        transfer.trailers.clear();
         transfer.body.clear();
         auto fields = line.find(' ');
         transfer.status = 0;
@@ -270,10 +280,12 @@ size_t headerCallback(char* bytes, size_t width, size_t items, void* context) {
     } else if (line.empty()) {
         if (transfer.readingHeaders) acceptHead(transfer);
         transfer.readingHeaders = false;
-    } else if (transfer.readingHeaders) {
+    } else if (transfer.readingHeaders || (transfer.status >= 200 && !transfer.discardBody)) {
+        auto& fields = transfer.readingHeaders ? transfer.headers : transfer.trailers;
         if (line.starts_with(' ') || line.starts_with('\t')) {
-            if (!transfer.headers.empty()) {
-                auto& value = transfer.headers.back().second;
+            if (!transfer.readingHeaders) return 0;
+            if (!fields.empty()) {
+                auto& value = fields.back().second;
                 value += ' ';
                 value += trimOws(line);
             }
@@ -281,7 +293,9 @@ size_t headerCallback(char* bytes, size_t width, size_t items, void* context) {
             const auto separator = line.find(':');
             const auto name = line.substr(0, separator);
             if (separator == line.npos || !token(name)) return 0;
-            transfer.headers.emplace_back(name, trimOws(line.substr(separator + 1)));
+            if (transfer.readingHeaders || lyraRuntime::http::trailerAllowed(name)) {
+                fields.emplace_back(name, trimOws(line.substr(separator + 1)));
+            }
         }
     }
     return count;
@@ -420,14 +434,33 @@ const Response* failed(Failure failure) {
     return output;
 }
 
-const Response* received(long status, const Transfer& transfer, Job* stream) {
-    auto* fields = headerArray(transfer.headers.size());
-    for (size_t index = 0; index < transfer.headers.size(); ++index) {
-        const auto& [name, value] = transfer.headers[index];
-        fields[index] = Field{lyraBytes(name), lyraBytes(value)};
+Field* copyFields(const std::vector<std::pair<std::string, std::string>>& input) {
+    auto* fields = headerArray(input.size());
+    lyraRuntime::GcNativeRoots roots(fields);
+    for (size_t index = 0; index < input.size(); ++index) {
+        const auto& [name, value] = input[index];
+        const auto* nativeName = lyraBytes(name);
+        lyraRuntime::GcNativeRoots keepName(nativeName);
+        const auto* nativeValue = lyraBytes(value);
+        lyraRuntime::gcWrite(fields);
+        fields[index] = Field{nativeName, nativeValue};
     }
+    return fields;
+}
+
+const Response* received(long status, const Transfer& transfer, Job* stream) {
+    auto* fields = copyFields(transfer.headers);
+    lyraRuntime::GcNativeRoots roots(fields);
     auto* output = responseStorage();
     *output = Response{{}, status, fields, transfer.headers.size(), stream ? nullptr : lyraBytes(transfer.body), stream};
+    return output;
+}
+
+const Response* terminalResponse(const Transfer& transfer) {
+    auto* fields = copyFields(transfer.trailers);
+    lyraRuntime::GcNativeRoots roots(fields);
+    auto* output = responseStorage();
+    *output = Response{.headers = fields, .headerCount = transfer.trailers.size()};
     return output;
 }
 
@@ -557,15 +590,18 @@ class ClientLoop {
 
     Failure open() {
         if (curl_global_sslset(CURLSSLBACKEND_OPENSSL, nullptr, nullptr) != CURLSSLSET_OK) return {Status::Tls};
-        if (auto code = curl_global_init(CURL_GLOBAL_DEFAULT); code != CURLE_OK) return curlFailure(code);
+        {
+            std::lock_guard lock(lyraRuntime::net::libraryInitializationMutex());
+            if (auto code = curl_global_init(CURL_GLOBAL_DEFAULT); code != CURLE_OK) return curlFailure(code);
+        }
         multi = curl_multi_init();
         auto startedLoop = uv_loop_init(&loop);
         if (startedLoop != 0) {
             if (multi) curl_multi_cleanup(multi);
-            curl_global_cleanup();
+            cleanupCurl();
             return {Status::Network, startedLoop};
         }
-        if (!multi) { uv_loop_close(&loop); curl_global_cleanup(); return {Status::Network, CURLE_OUT_OF_MEMORY}; }
+        if (!multi) { uv_loop_close(&loop); cleanupCurl(); return {Status::Network, CURLE_OUT_OF_MEMORY}; }
         auto opened = uv_async_init(&loop, &wake, [](auto* handle) { lyraRuntime::GcCallbackScope gc; static_cast<ClientLoop*>(handle->data)->dispatch(); });
         bool wakeOpen = opened == 0;
         if (!opened) opened = uv_timer_init(&loop, &timer);
@@ -600,7 +636,7 @@ class ClientLoop {
             if (wakeOpen) uv_close(reinterpret_cast<uv_handle_t*>(&wake), nullptr);
             uv_run(&loop, UV_RUN_DEFAULT);
             uv_loop_close(&loop);
-            curl_global_cleanup();
+            cleanupCurl();
             return {Status::Network, opened};
         }
         running = true;
@@ -655,14 +691,15 @@ class ClientLoop {
             auto* result = responseStorage();
             *result = Response{.body = std::exchange(job.chunk, nullptr)};
             finishRead(*reader, result);
-        } else finishRead(*reader, failed(job.terminal));
+        } else finishRead(*reader, job.terminal);
         return true;
     }
 
-    void finish(Job& job, const Response* response) {
+    void finish(Job& job, const Response* response, const Response* terminal = nullptr) {
         auto* task = std::exchange(job.task, nullptr);
         job.closed = true;
-        job.terminal = response->failure;
+        lyraRuntime::gcWrite(&job);
+        job.terminal = terminal ? terminal : response;
         if (job.request->upload) closeUpload(*job.request->upload);
         {
             std::lock_guard lock(mutex);
@@ -742,7 +779,8 @@ class ClientLoop {
         }
         job.chunk = nullptr;
         job.closed = true;
-        job.terminal = {Status::Closed};
+        lyraRuntime::gcWrite(&job);
+        job.terminal = failed({Status::Closed});
         deliver(job);
         finishRead(operation, failed({}));
     }
@@ -753,6 +791,7 @@ class ClientLoop {
         if (timeout <= 0) return {Status::TimedOut};
         auto& transfer = active->transfer;
         transfer.headers.clear();
+        transfer.trailers.clear();
         transfer.body.clear();
         transfer.status = 0;
         transfer.discardBody = transfer.paused = false;
@@ -799,8 +838,11 @@ class ClientLoop {
             if (failure.status == Status::Ok) return;
         }
         auto* response = failure.status == Status::Ok ? received(status, active->transfer, job.streaming ? &job : nullptr) : failed(failure);
+        lyraRuntime::GcNativeRoots keepResponse(response);
+        auto* terminal = failure.status == Status::Ok && job.streaming ? terminalResponse(active->transfer) : nullptr;
+        lyraRuntime::GcNativeRoots keepTerminal(terminal);
         active.reset();
-        finish(job, response);
+        finish(job, response, terminal);
     }
 
     void advance(curl_socket_t socket, int events) {
@@ -832,7 +874,7 @@ public:
             notify();
         }
         uv_thread_join(&thread);
-        curl_global_cleanup();
+        cleanupCurl();
     }
 
     bool submit(LyraNativeAsync* task, Job& job) {

@@ -1,8 +1,3 @@
-extern fn lyraBase64Encode(bytes: Bytes, url: Bool, padded: Bool): String;
-extern fn lyraBase64Decode(text: String, url: Bool, padded: Bool): ManagedHandle;
-extern fn lyraBase64Invalid(result: ManagedHandle): Int;
-extern fn lyraBase64Value(result: ManagedHandle): Bytes;
-
 /// Select the RFC 4648 regular alphabet or the URL-safe alphabet.
 pub enum Base64Alphabet {
     /// Uses `+` and `/` for the last two symbols.
@@ -55,25 +50,52 @@ pub struct Base64(
 }
 
 /// Encode each byte as two lowercase hexadecimal digits.
-pub fn encodeHex(bytes: Bytes): String { bytes.toHex() }
+pub fn encodeHex(bytes: Bytes): String { RadixCodec(RadixAlphabet.Hex).encode(bytes) }
 
 /// Decode pairs of hexadecimal digits, accepting upper and lower case.
-pub fn decodeHex(text: String): Result<Bytes, DecodeError> {
-    match Bytes.fromHex(text) {
-        Some(bytes) => Ok(bytes),
-        None => Err(DecodeError("hexadecimal", None)),
-    }
-}
+pub fn decodeHex(text: String): Result<Bytes, DecodeError> { RadixCodec(RadixAlphabet.Hex).decode(text) }
 
 /// Encode raw bytes. The alphabet and padding policy are independent.
 pub fn encodeBase64(bytes: Bytes, alphabet: Base64Alphabet = Base64Alphabet.Standard, padded: Bool = true): String {
-    lyraBase64Encode(bytes, alphabet == Base64Alphabet.UrlSafe, padded)
+    base64Codec(alphabet, padded).encode(bytes)
 }
 
 /// Decode canonical Base64, with strictly checked padding and unused bits.
 pub fn decodeBase64(text: String, alphabet: Base64Alphabet = Base64Alphabet.Standard, padded: Bool = true): Result<Bytes, DecodeError> {
-    val result = lyraBase64Decode(text, alphabet == Base64Alphabet.UrlSafe, padded)
-    val invalid = lyraBase64Invalid(result)
-    if invalid < 0 { Ok(lyraBase64Value(result)) }
-    else { Err(DecodeError("base64", Some(invalid))) }
+    base64Codec(alphabet, padded).decode(text)
 }
+
+fn base64Codec(alphabet: Base64Alphabet, padded: Bool): RadixCodec {
+    RadixCodec(if alphabet == Base64Alphabet.UrlSafe { RadixAlphabet.Base64Url } else { RadixAlphabet.Base64 }, padded)
+}
+
+/// A reusable RFC 4648 Base32 codec. Set `hex` to select the extended Hex alphabet.
+pub struct Base32(
+    /// Use the RFC 4648 Base32hex alphabet when true, or the standard Base32 alphabet otherwise.
+    pub val hex: Bool = false,
+    /// Emit `=` padding and require it for incomplete groups when decoding. When false, padding is omitted and rejected.
+    pub val padded: Bool = true,
+) {
+    /// Encode bytes using the selected uppercase alphabet.
+    pub fn encode(bytes: Bytes): String { base32Codec(hex, padded).encode(bytes) }
+    /// Decode canonical Base32 in the selected alphabet.
+    pub fn decode(text: String): Result<Bytes, DecodeError> { base32Codec(hex, padded).decode(text) }
+}
+
+fn base32Codec(hex: Bool, padded: Bool): RadixCodec {
+    RadixCodec(if hex { RadixAlphabet.Base32Hex } else { RadixAlphabet.Base32 }, padded)
+}
+
+/// Encode bytes using RFC 4648 Base32 or Base32hex.
+pub fn encodeBase32(bytes: Bytes, hex: Bool = false, padded: Bool = true): String { base32Codec(hex, padded).encode(bytes) }
+
+/// Decode RFC 4648 Base32 or Base32hex with canonical unused bits.
+pub fn decodeBase32(text: String, hex: Bool = false, padded: Bool = true): Result<Bytes, DecodeError> {
+    base32Codec(hex, padded).decode(text)
+}
+
+/// Encode raw ASCII85 with the `z` abbreviation for four zero bytes.
+pub fn encodeAscii85(bytes: Bytes): String { RadixCodec(RadixAlphabet.Ascii85).encode(bytes) }
+
+/// Decode raw ASCII85. ASCII whitespace is allowed between symbols.
+pub fn decodeAscii85(text: String): Result<Bytes, DecodeError> { RadixCodec(RadixAlphabet.Ascii85).decode(text) }

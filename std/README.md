@@ -5,22 +5,35 @@
 | 场景 | 标准库入口 |
 |---|---|
 | 可空值和业务错误 | 无需导入的 [`Option` / `Result` 方法](core/README.md)；如 `map`、`orElse`、`expect`、`toResult` 和 `transpose` |
-| 文本、排序、去重 | [`std.text`](text/README.md) 的 `StringOps`；[`std.collections`](collections/README.md) 的 `ListOps`、`sortedBy`、`distinct`、`HashMap` |
-| 标准流、文件和目录 | [`std.io`](io/README.md) 的 `LineReader`、`File`；[`std.fs`](fs/README.md) 的 `stat`、`rename`、`copy`、`listDir`、`atomicWrite` |
-| 程序参数、环境与子进程 | [`std.os`](os/README.md) 的 `args`、`env`、`runProcess`；入口函数可用 `Int` 返回退出状态 |
+| 文本、Unicode、集合 | [`std.text`](text/README.md) 的构建器、Unicode 归一化和字素迭代，以及 [`std.collections`](collections/README.md) 的惰性迭代、稳定排序、哈希和有序 Map/Set、Deque、Heap |
+| 标准流、文件和目录 | [`std.io`](io/README.md) 的 `Reader`、`Writer`、文件定位读写和管道，以及 [`std.fs`](fs/README.md) 的原生 `Path`、文件元数据、链接和只读文件系统 |
+| 程序参数、环境与子进程 | [`std.os`](os/README.md) 的环境快照、宿主路径、作用域进程和可取消管线 |
 | 选项与部署配置 | [`std.cli`](cli/README.md) 的 `Command`、`parseArgs`；[`std.config`](config/README.md) 的 `Config`、类型化配置键 |
-| 日期、延时与日志 | [`std.time`](time/README.md) 的 `Clock`、`Date`、`DateTime`；内置 `await sleepMs(...)`；[`std.log`](log/README.md) 的 `Logger` |
+| 日期、延时与日志 | [`std.time`](time/README.md) 的 `Duration`、注入时钟和 IANA 时区，以及 [`std.log`](log/README.md) 的结构化记录及 sink |
 | 并发、上下文与同步 | 内置 `Channel<T>`、`select`、`for await`、`awaitOutcome` 和 `FrozenList<T>`；[`std.task`](task/README.md) 的 `TaskLocal` 用法；[`std.sync`](sync/README.md) 的 `Locked<T>` 和原子操作 |
-| JSON、JSONL 和 TOML | [`std.json`](json/README.md) 的构造器和 codec；[`std.jsonl`](jsonl/README.md) 的 `jsonlReader`；[`std.toml`](toml/README.md) 的 TOML 值和 codec |
+| 结构化数据 | [`std.json`](json/README.md) 的有界流与精确整数，[`std.jsonl`](jsonl/README.md) 的按行编解码，[`std.toml`](toml/README.md) 的日期时间映射，[`std.csv`](csv/README.md)、[`std.xml`](xml/README.md) 和 [`std.cbor`](cbor/README.md) 的流 API |
 | SQL | [`std.sql`](sql/README.md) 的连接池、事务、预编译语句和驱动接口 |
-| HTTP 与 TLS | [`std.http`](http/README.md) 的服务和客户端；`std.net` 的 TCP、UDP 和 DNS；`std.tls` 的任意双向传输包装；`std.url` 的 URL 和相对引用 |
-| 字节与标识符 | `std.encoding` 的 Hex 和 Base64，`std.hash` 的 SHA-256，`std.rand` 的伪随机和安全随机，`std.uuid` 的 v4，`std.regex` 的线性正则 |
-| 流式上传与压缩 | [`std.httpMultipart`](httpMultipart/README.md) 的 `MultipartReader`；[`std.compression`](compression/README.md) 的 `GzipEncoder` 和 `GzipDecoder`；[`std.httpCompression`](httpCompression/README.md) 的 `gzipResponse` 和 `GzipRequestReader` |
-| 测试断言 | 内置 `#assert(condition, message)`，失败位置指向调用处 |
+| 网络、HTTP 与 TLS | [`std.net`](net/README.md) 的 TCP、UDP、CIDR 和 DNS，[`std.url`](url/README.md) 的 URL、相对引用和 IDNA，[`std.tls`](tls/README.md) 的双向传输、mTLS 与 SNI，以及 [`std.http`](http/README.md) 的请求和响应核心 |
+| 字节、摘要与安全 | [`std.encoding`](encoding/README.md) 的字节编码与增量转码，[`std.hash`](hash/README.md) 的摘要和校验和，[`std.crypto`](crypto/README.md) 的消息鉴别、密钥、证书和认证加密 |
+| 标识符、匹配和数值 | [`std.rand`](rand/README.md) 的伪随机和系统随机，[`std.uuid`](uuid/README.md) 的 v4、v5、v7，[`std.regex`](regex/README.md) 的线性正则，[`std.math`](math/README.md) 的常用数学及 BigInt，以及 [`std.decimal`](decimal/README.md) 的十进制运算 |
+| 压缩、归档和上传 | [`std.compression`](compression/README.md) 的 gzip、zlib、DEFLATE、Zstd，[`std.archive`](archive/README.md) 的 TAR/PAX、ZIP64，[`std.httpMultipart`](httpMultipart/README.md) 和 [`std.httpCompression`](httpCompression/README.md) 的正文适配器 |
+| 测试工具 | 内置 `#assert`，[`std.testing`](testing/README.md) 的夹具以及 `lyra test` 的基准、fuzz 和 LCOV 行覆盖率 |
 
 JSON 与 TOML 都使用显式 `#derive(Json)` / `#derive(Toml)` 生成静态编解码实现；格式不能表示的多层空值、对象身份图等仍需显式映射，不会静默丢信息。
 
 需要按运行时类型检查公开字段时，可显式导入 `std.reflect.typeName`、`fieldCount`、`fieldNames` 和 `field`。反射 API 不替代静态 JSON/TOML 派生，也不暴露私有字段。
+
+## 宿主平台
+
+SDK 的目标为 Windows x64 和 Linux x86-64。共享流和文件系统接口在两端使用相同的字节计数、资源生命周期和错误类型。宿主路径、文件权限、信号、进程组和时区数据保留平台语义。Linux 文件系统可包含非 UTF-8 路径及 POSIX 所有者和权限。Windows 使用宽字符路径、Win32 文件属性和 Job Object，符号链接创建受系统权限约束。Linux 上受根目录约束的读写依赖 5.6 及以上内核的 `openat2`。 [文件系统](fs/README.md) · [系统接口](os/README.md) · [时区](time/README.md)
+
+## 从 0.1.0-alpha.2 迁移
+
+- 自定义 `ClientTransport` 可以通过 `ClientStream` 的可选尾部读取回调报告响应 trailers。HTTP 便捷函数新增可注入的传输参数，TCP 和 UDP 入口新增套接字或拨号选项。把这些函数赋给显式类型的回调时，按新签名调整类型或用闭包转发所需参数。
+- `Rows.columns` 反映当前结果集。需要跨多个结果集时，运行查询前选择 `multipleResults`，读完当前结果集后调用 `nextResult()`。维护穷举分支时处理新增的 `TransactionOutcome.NotStarted`、`SqlErrorKind` 及 `IoErrorKind` 取值。
+- 新的 `Path`、字节流和只读文件系统接口可以与现有的文本路径调用一起使用。处理宿主原生路径时，从 `cwdPath()` 或 `listDir(Path)` 取得 `Path`，把原生名称保留到真正需要显示时。
+
+## C 接口
 
 在低层绑定中可以按原 C 符号显式声明 `extern fn`。例如，Linux x86-64 的 libc `llabs` 使用 64 位整数：
 

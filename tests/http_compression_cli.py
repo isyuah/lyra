@@ -16,9 +16,10 @@ from platform_cli import WINDOWS, assert_linkage, executable, running
 COMPILER = Path(sys.argv.pop(1)).resolve()
 
 SOURCE = r'''
-import std.http.{HttpError, HttpErrorKind, HttpServerOptions, listen, Request, Response, ResponseWriter, Router}
+import std.compression.{GzipEncoder}
+import std.http.{Body, HttpError, HttpErrorKind, HttpServerOptions, bodyReader, listen, Request, Response, ResponseWriter, Router}
 import std.httpCompression.{gzipResponse, GzipRequestReader}
-import std.io.{IoError, readBytes}
+import std.io.{ByteBuffer, IoError, readAllAsync, readBytes}
 import std.sync.{AtomicInt, Locked}
 
 fn requireHttp<T>(result: Result<T, HttpError>): T {
@@ -60,6 +61,11 @@ async fn echo(request: Request): Response {
 }
 
 async fn main(): Unit {
+    val encoder = GzipEncoder.open().unwrap()
+    val data = b"memory\0\xff"
+    val encoded = encoder.push(data).unwrap() + encoder.finish().unwrap()
+    val decoded = GzipRequestReader.fromReader(bodyReader(Body.Buffered(encoded)), buffer: ByteBuffer(2)).unwrap()
+    #assert((await readAllAsync(decoded, 64)).unwrap() == data)
     val listener = requireHttp(listen(0, options: HttpServerOptions(streamRequestBody: true)))
     val router = Router()
     val large = requireIo(readBytes("原始 🙂.bin"))

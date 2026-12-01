@@ -1,8 +1,8 @@
 import std.io.{AsyncReader, ByteView, TransferFailure, writeError}
 import std.json.{JsonCodec}
-import std.sync.{Locked}
+import std.sync.{AtomicInt, Locked}
 import std.task.{withTimeout}
-import std.text.{StringOps}
+import std.text.{StringBuilder, StringOps}
 import std.url.{Url}
 
 extern fn lyraHttpListen(host: String, port: Int, options: ManagedHandle): ManagedHandle;
@@ -35,9 +35,11 @@ extern fn lyraHttpDrop(request: ManagedHandle): Unit;
 extern fn lyraHttpRequestCloseAsync(request: ManagedHandle): Task<Unit>;
 extern fn lyraHttpResponseHeaders(count: Int): ManagedHandle;
 extern fn lyraHttpResponseHeaderSet(headers: ManagedHandle, index: Int, name: String, value: Bytes): Int;
+extern fn lyraHttpResponseTrailerNames(headers: ManagedHandle, names: String): Int;
 extern fn lyraHttpRespondAsync(request: ManagedHandle, code: Int, mediaType: String, body: Bytes, headers: ManagedHandle): Task<Int>;
 extern fn lyraHttpStartStreamAsync(request: ManagedHandle, code: Int, mediaType: String, headers: ManagedHandle): Task<Int>;
 extern fn lyraHttpWriteStreamAsync(request: ManagedHandle, body: Bytes, final: Bool): Task<Int>;
+extern fn lyraHttpFinishStreamAsync(request: ManagedHandle, trailers: ManagedHandle): Task<Int>;
 extern fn lyraHttpRouteMethodValid(method: String): Bool;
 extern fn lyraHttpRoutePattern(route: String): ManagedHandle;
 extern fn lyraHttpRouteValid(route: ManagedHandle): Bool;
@@ -57,6 +59,9 @@ extern fn lyraHttpHeaderCount(request: ManagedHandle): Int;
 extern fn lyraHttpHeaderMatches(request: ManagedHandle, index: Int, name: String): Bool;
 extern fn lyraHttpHeaderValue(request: ManagedHandle, index: Int): Bytes;
 extern fn lyraHttpHeaderName(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpRequestTrailerCount(request: ManagedHandle): Int;
+extern fn lyraHttpRequestTrailerName(request: ManagedHandle, index: Int): String;
+extern fn lyraHttpRequestTrailerValue(request: ManagedHandle, index: Int): Bytes;
 extern fn lyraHttpHeaderNameEqual(left: String, right: String): Bool;
 extern fn lyraHttpCookie(request: ManagedHandle, name: String): ManagedHandle;
 extern fn lyraHttpCookieValue(value: ManagedHandle): String;
@@ -91,6 +96,8 @@ pub enum HttpErrorKind {
     HandshakeTimeout,
     /// 收到了服务端不支持的 `Expect` 请求头。
     UnsupportedExpectation,
+    /// 借用的正文流读取失败。
+    BodySource,
 }
 
 /// 服务端操作失败，保留操作名、分类和可选详情。
@@ -100,7 +107,7 @@ pub struct HttpError(
     /// 失败的操作，如 `accept` 或 `request.readBody`。
     pub val operation: String,
     /// 具体失败说明；为空时，`message()` 根据分类生成说明。
-    pub val detail: String = ""
+    pub val detail: String = "",
 ) {
     /// 返回带操作名前缀的可读错误，优先采用 `detail`。
     pub fn message(): String {
@@ -120,6 +127,7 @@ pub struct HttpError(
             HandshakeFailed => "TLS handshake failed",
             HandshakeTimeout => "TLS handshake timed out",
             UnsupportedExpectation => "unsupported HTTP expectation",
+            BodySource => "HTTP body source failed",
         }
     }
 }
@@ -264,6 +272,8 @@ pub enum ResponseBody {
     Buffered(Bytes),
     /// 首部写出后才调用的正文生产函数；`HEAD` 不执行它。
     Streaming((ResponseWriter) -> Task<Result<Unit, HttpError>>),
+    /// Stream the body and return its trailing fields at successful completion.
+    StreamingWithTrailers(FrozenList<String>, (ResponseWriter) -> Task<Result<FrozenList<Header>, HttpError>>),
 }
 
 /// 等待写出的 HTTP 响应；首部与状态会在写出时校验，不会在构造时发送。
@@ -285,6 +295,12 @@ pub struct Response(
     pub static fn stream(code: Int, contentType: String, produce: (ResponseWriter) -> Task<Result<Unit, HttpError>>): Response {
         Response(code, contentType, ResponseBody.Streaming(produce))
     }
+    /// Advertise trailer field names with the response head and compute their values while streaming the body.
+    /// Use HTTP/1.1 or HTTP/2. The producer is skipped for HEAD requests as with `stream`.
+    pub static fn streamWithTrailers(code: Int, contentType: String, names: FrozenList<String>,
+        produce: (ResponseWriter) -> Task<Result<FrozenList<Header>, HttpError>>): Response {
+        Response(code, contentType, ResponseBody.StreamingWithTrailers(names, produce))
+    }
     /// 立即用指定 codec 编码正文，媒体类型为 `application/json`，状态默认 `200`。
     pub static fn json<T>(value: T, codec: JsonCodec<T>, code: Int = 200): Response {
         Response.bytes(code, "application/json", codec.encode(value).toBytes())
@@ -293,6 +309,8 @@ pub struct Response(
     pub fn withHeader(name: String, value: String): Response {
         withHeaderBytes(name, value.toBytes())
     }
+    /// Return a response with a prepared field appended in order.
+    pub fn withHeader(field: Header): Response { withHeaderBytes(field.name, field.value) }
     /// 返回附加一个原始字节首部的响应，保留原有首部顺序。
     pub fn withHeaderBytes(name: String, value: Bytes): Response {
         val fields: List<Header> = []
@@ -302,13 +320,43 @@ pub struct Response(
     }
 }
 
+fn outgoingFields(fields: FrozenList<Header>, operation: String): Result<ManagedHandle, HttpError> {
+    val headers = lyraHttpResponseHeaders(fields.size)
+    if headers.isNull() { return Err(HttpError(HttpErrorKind.TooLarge, operation)) }
+    for index in 0..<fields.size {
+        val field = fields[index]
+        val status = lyraHttpResponseHeaderSet(headers, index, field.name, field.value)
+        if status != 0 { return Err(httpError(operation, status)) }
+    }
+    Ok(headers)
+}
+
+fn announceResponseTrailers(headers: ManagedHandle, names: FrozenList<String>): Result<Unit, HttpError> {
+    if names.size == 0 || names.size > 100 { return Err(HttpError(HttpErrorKind.Invalid, "response.trailers", "expected 1 through 100 trailer names")) }
+    val list = StringBuilder()
+    for index in 0..<names.size {
+        val name = names[index]
+        if !httpToken(name.toBytes()) { return Err(HttpError(HttpErrorKind.Invalid, "response.trailers", "invalid trailer field name")) }
+        if index != 0 { list.append(", ") }
+        list.append(name)
+    }
+    val status = lyraHttpResponseTrailerNames(headers, list.toString())
+    if status == 0 { Ok({}) } else { Err(httpError("response.trailers", status)) }
+}
+
 /// 一个服务端请求，包含路由绑定、首部、正文和响应生命周期。
 pub class Request {
     val handle: ManagedHandle
     val streamed: BodyReader
+    val bodyFinished: AtomicInt = AtomicInt()
     init(handle: ManagedHandle) {
         this.handle = handle
-        this.streamed = BodyReader(async (): Result<Bytes?, Error> => { Ok((await readRequestChunk(handle))?) })
+        val ended = bodyFinished
+        this.streamed = BodyReader(async (): Result<Bytes?, Error> => {
+            val chunk = (await readRequestChunk(handle))?
+            if chunk == None { ended.store(1) }
+            Ok(chunk)
+        })
     }
 
     /// 返回客户端发送的 HTTP 方法。
@@ -399,6 +447,16 @@ pub class Request {
         }
         values
     }
+    /// Read the single Content-Type field as a structured media type.
+    pub fn mediaType(): Result<MediaType?, HttpError> { readMediaType(headerValues("Content-Type")) }
+    /// Evaluate this request's conditional fields for the selected representation.
+    pub fn preconditions(exists: Bool, validators: HttpValidators = HttpValidators()): Result<Preconditions, HttpError> {
+        evaluatePreconditions(method(), headerFields(), exists, validators)
+    }
+    /// Select full or partial content after ordinary preconditions have succeeded.
+    pub fn byteRanges(length: Int, validators: HttpValidators = HttpValidators(), maxRanges: Int = 16): Result<ByteRangeSelection, HttpError> {
+        selectByteRanges(method(), headerFields(), length, validators, maxRanges)
+    }
     /// 返回有序的只读首部快照，保留重复字段及字节值。
     pub fn headerFields(): FrozenList<Header> {
         val fields: List<Header> = []
@@ -406,6 +464,17 @@ pub class Request {
             fields.add(Header(lyraHttpHeaderName(handle, index), lyraHttpHeaderValue(handle, index)))
         }
         FrozenList(fields)
+    }
+    /// Read incoming trailing fields after a buffered message or successful streaming EOF.
+    pub fn trailers(): FrozenList<Header>? {
+        if bodyStreaming() && bodyFinished.load() == 0 { return None }
+        val count = lyraHttpRequestTrailerCount(handle)
+        if count < 0 { return None }
+        val fields: List<Header> = []
+        for index in 0..<count {
+            fields.add(Header(lyraHttpRequestTrailerName(handle, index), lyraHttpRequestTrailerValue(handle, index)))
+        }
+        Some(FrozenList(fields))
     }
     /// 按区分大小写的 Cookie 名称查找值；找不到时返回 `None`。
     pub fn cookie(name: String): String? {
@@ -435,13 +504,7 @@ pub class Request {
     }
     /// 校验并发送响应，成功后释放请求；并发响应至多一个成功，写前校验失败时可修正重试。
     pub async fn respond(response: Response): Result<Unit, HttpError> {
-        val headers = lyraHttpResponseHeaders(response.headers.size)
-        if headers.isNull() { return Err(HttpError(HttpErrorKind.TooLarge, "respond")) }
-        for index in 0..<response.headers.size {
-            val field = response.headers[index]
-            val status = lyraHttpResponseHeaderSet(headers, index, field.name, field.value)
-            if status != 0 { return Err(httpError("respond", status)) }
-        }
+        val headers = outgoingFields(response.headers, "respond")?
         val status = match response.body {
             Buffered(content) => await lyraHttpRespondAsync(handle, response.code, response.contentType, content, headers),
             Streaming(produce) => {
@@ -451,15 +514,29 @@ pub class Request {
                     val writer = ResponseWriter.fromSink((content: Bytes) => { writeResponseChunk(handle, content) })
                     (await produce(writer))?
                 }
-                await lyraHttpWriteStreamAsync(handle, "".toBytes(), true)
+                await lyraHttpWriteStreamAsync(handle, b"", true)
+            },
+            StreamingWithTrailers(names, produce) => {
+                announceResponseTrailers(headers, names)?
+                val started = await lyraHttpStartStreamAsync(handle, response.code, response.contentType, headers)
+                if started != 0 { return Err(httpError("respond", started)) }
+                if method() == "HEAD" { return finishStream(await lyraHttpWriteStreamAsync(handle, b"", true), "respond") }
+                val writer = ResponseWriter.fromSink((content: Bytes) => { writeResponseChunk(handle, content) })
+                val fields = (await produce(writer))?
+                val trailers = outgoingFields(fields, "response.trailers")?
+                return finishStream(await lyraHttpFinishStreamAsync(handle, trailers), "response.trailers")
             },
         }
-        if status == 0 { Ok({}) } else { Err(httpError("respond", status)) }
+        finishStream(status, "respond")
     }
     /// 请求关闭或放弃当前请求，可重复调用，不会关闭同一连接上的下一条请求。
     pub fn close(): Unit { lyraHttpDrop(handle) }
     /// 关闭当前请求并等待原生回收。
     pub async fn closeAndWait(): Unit { await lyraHttpRequestCloseAsync(handle) }
+}
+
+fn finishStream(status: Int, operation: String): Result<Unit, HttpError> {
+    if status == 0 { Ok({}) } else { Err(httpError(operation, status)) }
 }
 
 async fn readRequestChunk(handle: ManagedHandle): Result<Bytes?, HttpError> {

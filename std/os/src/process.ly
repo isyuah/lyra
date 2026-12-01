@@ -1,11 +1,60 @@
 extern fn lyraProcessArgs(count: Int): ManagedHandle;
 extern fn lyraProcessArg(args: ManagedHandle, index: Int, value: String): Unit;
-extern fn lyraProcessRun(args: ManagedHandle, count: Int, cwd: String, timeoutMs: Int, maxBytes: Int, input: Bytes): ManagedHandle;
+extern fn lyraProcessRun(args: ManagedHandle, count: Int, cwd: String, timeoutMs: Int, maxBytes: Int, input: Bytes,
+    environment: ManagedHandle, environmentCount: Int, environmentMode: Int): ManagedHandle;
 extern fn lyraProcessStatus(result: ManagedHandle): Int;
 extern fn lyraProcessExitCode(result: ManagedHandle): Int;
 extern fn lyraProcessSignal(result: ManagedHandle): Int;
 extern fn lyraProcessStdout(result: ManagedHandle): Bytes;
 extern fn lyraProcessStderr(result: ManagedHandle): Bytes;
+
+/// Set or unset an environment variable for a child process.
+pub struct EnvironmentChange(
+    /// Environment variable name to update.
+    pub val name: String,
+    /// Replacement text. Use `None` to remove the variable.
+    pub val value: String?,
+) {}
+
+/// Select the child's environment. Changes apply in list order, with the last change winning.
+pub enum ProcessEnvironment {
+    /// Start the child with the current process environment.
+    Inherit,
+    /// Build the child environment from the given variables.
+    Replace(FrozenList<EnvironmentVariable>),
+    /// Apply additions, replacements and removals to the inherited environment.
+    Overlay(FrozenList<EnvironmentChange>),
+}
+
+struct NativeEnvironment(pub val values: ManagedHandle, pub val count: Int, pub val mode: Int) {}
+
+fn nativeEnvironment(environment: ProcessEnvironment): NativeEnvironment {
+    match environment {
+        Inherit => NativeEnvironment(lyraProcessArgs(0), 0, 0),
+        Replace(entries) => {
+            val values = lyraProcessArgs(entries.size * 2)
+            for index in 0..<entries.size {
+                lyraProcessArg(values, index * 2, entries[index].name)
+                lyraProcessArg(values, index * 2 + 1, entries[index].value)
+            }
+            NativeEnvironment(values, entries.size, 1)
+        },
+        Overlay(changes) => {
+            val values = lyraProcessArgs(changes.size * 2)
+            for index in 0..<changes.size {
+                lyraProcessArg(values, index * 2, changes[index].name)
+                if let Some(value) = changes[index].value { lyraProcessArg(values, index * 2 + 1, value) }
+            }
+            NativeEnvironment(values, changes.size, 2)
+        },
+    }
+}
+
+fn nativeArguments(argv: FrozenList<String>): ManagedHandle {
+    val arguments = lyraProcessArgs(argv.size)
+    for index in 0..<argv.size { lyraProcessArg(arguments, index, argv[index]) }
+    arguments
+}
 
 /// 子进程的运行时限、I/O 预算和运行目录。
 pub struct ProcessOptions(
@@ -16,7 +65,9 @@ pub struct ProcessOptions(
     /// 子进程工作目录；未设置时继承调用进程的工作目录。
     pub val cwd: String? = None,
     /// 发送到 stdin 的字节；写完即关闭输入，缺省不发送数据。
-    pub val stdin: Bytes = b""
+    pub val stdin: Bytes = b"",
+    /// Environment policy for the child, applied without modifying the parent.
+    pub val environment: ProcessEnvironment = ProcessEnvironment.Inherit,
 )
 
 /// 直接子进程的结束状态和捕获的输出。非零退出码仍是一个结果。
@@ -44,7 +95,9 @@ pub enum ProcessError {
 }
 
 async fn collectProcess(arguments: ManagedHandle, count: Int, options: ProcessOptions): Result<ProcessResult, ProcessError> {
-    val result = await blocking { lyraProcessRun(arguments, count, options.cwd ?? "", options.timeoutMs, options.maxOutputBytes, options.stdin) }
+    val environment = nativeEnvironment(options.environment)
+    val result = await blocking { lyraProcessRun(arguments, count, options.cwd ?? "", options.timeoutMs,
+        options.maxOutputBytes, options.stdin, environment.values, environment.count, environment.mode) }
     match lyraProcessStatus(result) {
         0 => {
             val signal = lyraProcessSignal(result)
@@ -66,8 +119,7 @@ pub async fn runProcess(argv: List<String>, options: ProcessOptions = ProcessOpt
     val snapshot = FrozenList(argv)
     val count = snapshot.size
     if count == 0 { return Err(ProcessError.Invalid) }
-    val arguments = lyraProcessArgs(count)
-    for index in 0..<count { lyraProcessArg(arguments, index, snapshot[index]) }
+    val arguments = nativeArguments(snapshot)
     val results = Channel<Result<ProcessResult, ProcessError>>(1)
     val worker = spawn async { await results.send(await collectProcess(arguments, count, options)) }
     await select {

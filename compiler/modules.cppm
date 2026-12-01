@@ -27,8 +27,10 @@ import lyra.syntax;
 export namespace lyra {
 struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> macroInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; };
 
+enum class TestSuite { Tests, Benchmarks, Fuzz };
+const char* testDirectory(TestSuite suite);
 bool isTestEntry(const std::filesystem::path& root, const std::filesystem::path& path);
-std::vector<std::filesystem::path> testEntries(const std::filesystem::path& root);
+std::vector<std::filesystem::path> testEntries(const std::filesystem::path& root, TestSuite suite = TestSuite::Tests);
 struct ParsedFileSyntax { std::string text; RecoveredSyntax parsed; };
 struct ParseCache { std::map<std::string, ParsedFileSyntax> files; };
 struct EditorProbeEnvironment;
@@ -1446,12 +1448,25 @@ std::string editorCatalogKey(const Source& source, EditorParseCache& cache) {
     return file.catalogKey.emplace(reinterpret_cast<const char*>(digest.data()), digest.size());
 }
 
-bool isTestEntry(const fs::path& root, const fs::path& path) {
-    return path.parent_path() == root / "tests" && path.extension() == ".ly";
+const char* testDirectory(TestSuite suite) {
+    switch (suite) {
+        case TestSuite::Tests: return "tests";
+        case TestSuite::Benchmarks: return "benchmarks";
+        case TestSuite::Fuzz: return "fuzz";
+    }
+    std::unreachable();
 }
 
-std::vector<fs::path> testEntries(const fs::path& root) {
-    return sourcePaths(root / "tests", nullptr, true, false);
+bool isTestEntry(const fs::path& root, const fs::path& path) {
+    if (path.extension() != ".ly") return false;
+    auto parent = path.parent_path();
+    return parent.parent_path() == root && std::ranges::any_of(
+        std::array{TestSuite::Tests, TestSuite::Benchmarks, TestSuite::Fuzz},
+        [&](TestSuite suite) { return parent.filename() == testDirectory(suite); });
+}
+
+std::vector<fs::path> testEntries(const fs::path& root, TestSuite suite) {
+    return sourcePaths(root / testDirectory(suite), nullptr, true, false);
 }
 
 Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* diagnostics, ParseCache* parseCache) {

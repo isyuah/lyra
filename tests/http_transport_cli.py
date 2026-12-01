@@ -9,7 +9,7 @@ from tls_fixture import OPENSSL, tls_fixture
 
 COMPILER = Path(sys.argv.pop(1)).resolve()
 PROGRAM = r'''
-import std.http.{Body, ClientRequest, ClientStream, ClientTransport, Header, HttpClientError, HttpClientOptions, HttpError, HttpServerOptions, Request, Response, ResponseWriter, Shutdown, bodyReader, exchange, serveTransport}
+import std.http.{Body, ClientRequest, ClientStream, ClientTransport, Header, HttpClientError, HttpClientErrorKind, HttpClientOptions, HttpError, HttpServerOptions, Request, Response, ResponseWriter, Shutdown, bodyReader, exchange, httpGet, serveTransport, withHttpResponse}
 import std.io.{AsyncReader, ByteBuffer, ByteView, MutableByteView, ReadResult, TransferFailure, copyAsync, readBytes, readExactAsync, writeAllAsync}
 import std.net.{Endpoint, IpAddress, Listener, NetError, NetErrorKind, SocketAddress, TcpConnection, TcpListener, Transport, withTcp, withTcpListener}
 import std.os.{args}
@@ -42,8 +42,13 @@ class Substitute {
     pub async fn exchange(request: ClientRequest, options: HttpClientOptions,
         consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError> {
         #assert(request.url.requestTarget() == "/sent%2Fhere?")
+        var read = false
         val response = ClientStream(299, FrozenList([Header("X-Fake", b"yes")]),
-            async (): Result<Bytes?, HttpClientError> => { Ok(None) }, async (): Unit => {})
+            async (): Result<Bytes?, HttpClientError> => {
+                if read { return Ok(None) }
+                read = true
+                Ok(Some(b"data"))
+            }, async (): Unit => {})
         await consume(response)
     }
 }
@@ -241,16 +246,154 @@ async fn probe(ca: Bytes?, config: ServerConfig?): Result<Unit, Error> {
 }
 
 async fn main(): Result<Unit, Error> {
-    val mock = ClientRequest("GET", Url.parse("http://local/sent%2Fhere?")?)
+    val url = "http://local/sent%2Fhere?"
+    val mock = ClientRequest("GET", Url.parse(url)?)
+    val substitute = Substitute() as dyn ClientTransport
     await exchange(mock, async (response: ClientStream): Result<Unit, HttpClientError> => {
         #assert(response.status == 299 && response.header("x-fake") == Some(b"yes"))
         Ok({})
-    }, transport: Substitute() as dyn ClientTransport)?
+    }, transport: substitute)?
+    val buffered = await httpGet(url, transport: substitute)?
+    #assert(buffered.status == 299 && buffered.body == b"data")
+    val status = await withHttpResponse<Int>("GET", url, async (response: ClientStream): Result<Int, HttpClientError> => { Ok(response.status) }, transport: substitute)?
+    #assert(status == 299)
+    #assert(match await httpGet(url, options: HttpClientOptions(maxResponseBytes: 3), transport: substitute) {
+        Err(error) => error.kind == HttpClientErrorKind.TooLarge,
+        _ => false,
+    })
     val pem = args()?
     if pem.size == 0 { return await withTimeout(12000, probe(None, None)) }
     val ca = readBytes(pem[0])?
     val config = ServerConfig(readBytes(pem[1])?, readBytes(pem[2])?, FrozenList([b"h2", b"http/1.1"]))
     await withTimeout(12000, probe(Some(ca), Some(config)))
+}
+'''
+
+
+TLS_IDENTITIES = r'''
+import std.crypto.{Certificate, TrustStore}
+import std.io.{ByteBuffer, ByteView, readBytes, readExactAsync, readFile, writeAllAsync}
+import std.net.{Endpoint, IpAddress, Listener, SocketAddress, TcpConnection, TcpListener, Transport, withTcp, withTcpListener}
+import std.os.{args}
+import std.task.{ResourceScope, withResources}
+import std.tls.{ClientAuthentication, ClientConfig, NamedIdentity, ServerConfig, TlsIdentity, TlsListener, accept, connect}
+
+async fn server(listener: TcpListener, config: ServerConfig, expected: Bytes): Result<Unit, Error> {
+    await withResources<Result<Unit, Error>>(async (scope: ResourceScope): Result<Unit, Error> => {
+        val plain = await listener.acceptTransport(scope)?
+        val secured = await accept(scope, plain, config)?
+        #assert(secured.peerCertificate().unwrap().toDer()? == expected)
+        #assert(secured.negotiatedProtocol() == Some(b"lyra-test"))
+        await writeAllAsync(secured, ByteView.of(b"ok"))?
+        await secured.shutdownWrite()?
+        Ok({})
+    })
+}
+
+async fn main(): Result<Unit, Error> {
+    val files = args()?
+    val trust = TrustStore.empty()?
+    trust.addRoot(Certificate.fromPem(readFile(files[0])?)?)?
+    val client = TlsIdentity(readBytes(files[3])?, readBytes(files[4])?)
+    val alternate = TlsIdentity(readBytes(files[5])?, readBytes(files[6])?)
+    val offered = FrozenList([b"lyra-test"])
+    val config = ServerConfig(readBytes(files[1])?, readBytes(files[2])?, offered, Some(ClientAuthentication(trust)),
+        FrozenList([NamedIdentity("ALTERNATE.TEST", alternate)]))
+    val serverCert = (Certificate.fromPem(readFile(files[5])?)?).toDer()?
+    val clientCert = (Certificate.fromPem(readFile(files[3])?)?).toDer()?
+    val address = SocketAddress(IpAddress.parse("127.0.0.1")?, 0)
+    (await withTcpListener<Result<Unit, Error>>(address, async (listener: TcpListener): Result<Unit, Error> => {
+        val serving = spawn server(listener, config, clientCert)
+        (await withTcp<Result<Unit, Error>>(Endpoint.Address(listener.localAddress()), async (base: TcpConnection): Result<Unit, Error> => {
+            await withResources<Result<Unit, Error>>(async (scope: ResourceScope): Result<Unit, Error> => {
+                val secured = await connect(scope, base as dyn Transport,
+                    ClientConfig("alternate.test", protocols: offered, identity: Some(client), trustStore: Some(trust)))?
+                #assert(secured.peerCertificate().unwrap().toDer()? == serverCert)
+                val bytes = ByteBuffer(2)
+                await readExactAsync(secured, bytes.writable())?
+                #assert(bytes.view().snapshot()? == b"ok")
+                Ok({})
+            })
+        })?)?
+        await serving
+    })?)?
+    Ok({})
+}
+'''
+
+
+HEADER_VALUES = r'''
+import std.http.{ByteRangeSelection, CookieJar, CookieSameSite, CookieSiteContext, EntityTag, Header, HttpValidators, MediaType, Preconditions, SetCookie, evaluatePreconditions, formatHttpDate, parseHttpDate, selectByteRanges}
+import std.io.{ByteView}
+import std.time.{Instant}
+import std.url.{Url}
+
+async fn main(): Result<Unit, Error> {
+    val media = MediaType.parse(b"Text/Plain; CHARSET=utf-8; field=\"a;\\\"b\\\\c\"; raw=\"\xff\"")?
+    #assert(media.type == "text" && media.subtype == "plain" && media.parameter("CHARSET") == Some(b"utf-8"))
+    #assert(media.parameter("field") == Some(b"a;\"b\\c") && media.parameter("raw") == Some(b"\xff"))
+    #assert((MediaType.parse(media.toBytes())?).toBytes() == media.toBytes())
+    #assert(match MediaType.parse("text/plain; x=a; X=b") { Err(_) => true, _ => false })
+    #assert(match MediaType.parse("text/plain; x=\"a\r\nb\"") { Err(_) => true, _ => false })
+
+    val now = Instant.parse("2026-04-11T04:30:00Z").unwrap()
+    val modified = parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT", now)?
+    #assert(formatHttpDate(modified) == "Sun, 06 Nov 1994 08:49:37 GMT")
+    #assert((parseHttpDate("Sunday, 06-Nov-94 08:49:37 GMT", now)?).unixSeconds == modified.unixSeconds)
+    #assert((parseHttpDate("Sun Nov  6 08:49:37 1994", now)?).unixSeconds == modified.unixSeconds)
+    #assert(formatHttpDate(Instant.parse("1969-12-31T23:59:59Z").unwrap()) == "Wed, 31 Dec 1969 23:59:59 GMT")
+    val validators = HttpValidators(Some(EntityTag.create(b"current")?), Some(modified), modifiedStrong: true)
+    val matching = FrozenList([Header.text("If-None-Match", "W/\"current\", \"some,tag\"")])
+    #assert((evaluatePreconditions("GET", matching, true, validators)?) == Preconditions.NotModified)
+    #assert((evaluatePreconditions("PUT", matching, true, validators)?) == Preconditions.Failed)
+    val ambiguous = FrozenList([Header.text("If-Match", "W/\"current\""), Header.text("If-None-Match", "*")])
+    #assert((evaluatePreconditions("GET", ambiguous, true, validators)?) == Preconditions.Failed)
+    val modifiedSince = Header.text("If-Modified-Since", formatHttpDate(modified))
+    #assert((evaluatePreconditions("HEAD", FrozenList([modifiedSince]), true, validators)?) == Preconditions.NotModified)
+    #assert((evaluatePreconditions("GET", FrozenList([Header.text("If-None-Match", "\"other\""), modifiedSince]), true, validators)?) == Preconditions.Proceed)
+
+    val ranges = Header.text("Range", "bytes=0-2, 500-, -2")
+    val selection = selectByteRanges("GET", FrozenList([ranges, Header.text("If-Range", "\"current\"")]), 7, validators)?
+    #assert(match selection {
+        Partial(items) => items.size == 2 && items[0].select(ByteView.of(b"ABCDEFG")).snapshot().unwrap() == b"ABC" &&
+            items[1].contentRange(7).value == b"bytes 5-6/7",
+        _ => false,
+    })
+    #assert(match selectByteRanges("GET", FrozenList([ranges, Header.text("If-Range", "W/\"current\"")]), 7, validators)? { Full => true, _ => false })
+    #assert(match selectByteRanges("GET", FrozenList([Header.text("Range", "bytes=999999999999999999999-")]), 7)? {
+        Unsatisfiable(header) => header.value == b"bytes */7", _ => false,
+    })
+    #assert(match selectByteRanges("GET", FrozenList([Header.text("Range", "bytes=-999999999999999999999")]), 7)? {
+        Partial(items) => items[0].start == 0 && items[0].end == 7, _ => false,
+    })
+
+    val url = Url.parse("https://shop.example.test/account/index")?
+    val subdomain = Url.parse("https://cdn.example.test/account/")?
+    val insecure = Url.parse("http://shop.example.test/account/")?
+    val rootPath = Url.parse("https://shop.example.test/")?
+    val jar = CookieJar(allowDomain: (domain: String): Bool => { domain == "example.test" })
+    val fields = FrozenList([
+        Header.text("Set-Cookie", "all=site; Domain=.example.test; Path=/; Secure; SameSite=None"),
+        Header.text("Set-Cookie", "token=abc; HttpOnly; Secure; SameSite=Strict"),
+        Header.text("Set-Cookie", "all=local; Path=/account; Max-Age=60; Expires=Sun, 06 Nov 1994 08:49:37 GMT"),
+        Header.text("Set-Cookie", "__Host-bad=v; Secure; Path=/account"),
+        Header.text("Set-Cookie", "global=v; Domain=test"),
+    ])
+    #assert(jar.store(url, fields, now) == 3)
+    #assert(jar.header(url, now: now).unwrap().value == b"token=abc; all=local; all=site")
+    #assert(jar.header(url, CookieSiteContext.CrossSite, now).unwrap().value == b"all=site")
+    #assert(jar.header(subdomain, now: now).unwrap().value == b"all=site")
+    #assert(jar.header(insecure, now: now).unwrap().value == b"all=local")
+    #assert(jar.header(rootPath, now: now).unwrap().value == b"all=site")
+    #assert(jar.store(insecure, FrozenList([Header.text("Set-Cookie", "token=override; Path=/account")]), now) == 0)
+    #assert(jar.store(url, FrozenList([Header.text("Set-Cookie", "all=local; Path=/account; Max-Age=0")]), now) == 1)
+    #assert(jar.header(url, now: now).unwrap().value == b"token=abc; all=site")
+    val hostOnly = CookieJar()
+    #assert(hostOnly.store(url, fields, now) == 2)
+    #assert(hostOnly.header(subdomain, now: now) == None)
+    val serialized = SetCookie("__Host-token", "v", path: Some("/"), secure: true, sameSite: CookieSameSite.Strict).toHeader()?
+    #assert(serialized.value == b"__Host-token=v; Path=/; Secure; SameSite=Strict")
+    Ok({})
 }
 '''
 
@@ -274,9 +417,33 @@ class HttpTransport(unittest.TestCase):
     def test_plain_transport_and_streaming_exchange(self):
         self.run_program(False)
 
+    def test_structured_header_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'src').mkdir()
+            (root / 'lyra.json').write_text('{"name":"test/http-fields","version":"1.0.0"}')
+            (root / 'src/main.ly').write_text(HEADER_VALUES, encoding='utf-8')
+            for flags in ([], ['--release']):
+                with self.subTest(flags=flags):
+                    result = subprocess.run([COMPILER, 'run', root, *flags], capture_output=True, timeout=50)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     @unittest.skipUnless(OPENSSL, 'requires openssl for the local certificate fixtures')
     def test_tls_transport_and_tunnel_identity(self):
         self.run_program(True)
+
+    @unittest.skipUnless(OPENSSL, 'requires openssl for certificate fixtures')
+    def test_mutual_tls_and_named_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'src').mkdir()
+            (root / 'lyra.json').write_text('{"name":"test/tls-identities","version":"1.0.0"}')
+            (root / 'src/main.ly').write_text(TLS_IDENTITIES, encoding='utf-8')
+            credentials = tls_fixture(root / 'certs', identities=True)
+            for flags in ([], ['--release']):
+                with self.subTest(flags=flags):
+                    result = subprocess.run([COMPILER, 'run', root, *flags, '--', *credentials], capture_output=True, timeout=50)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode())
 
 
 if __name__ == '__main__':

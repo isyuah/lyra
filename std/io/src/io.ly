@@ -10,17 +10,22 @@ extern fn lyraIoWriteBytes(path: String, content: Bytes): Int;
 extern fn lyraIoBytesStatus(result: ManagedHandle): Int;
 extern fn lyraIoBytesValue(result: ManagedHandle): Bytes;
 extern fn lyraIoFileOpen(path: String, mode: Int): ManagedHandle;
+extern fn lyraIoFileOpenBytes(path: Bytes, mode: Int): ManagedHandle;
+extern fn lyraFsOpenRooted(root: Bytes, relative: String, create: Bool): ManagedHandle;
 extern fn lyraIoFileOpenStatus(result: ManagedHandle): Int;
 extern fn lyraIoFileOpened(result: ManagedHandle): ManagedHandle;
 extern fn lyraIoFileRead(file: ManagedHandle, maximum: Int): ManagedHandle;
 extern fn lyraIoFileReadInto(file: ManagedHandle, destination: ManagedHandle): ManagedHandle;
+extern fn lyraIoFileReadAt(file: ManagedHandle, offset: Int, destination: ManagedHandle): ManagedHandle;
 extern fn lyraIoFileReadLine(file: ManagedHandle, maximum: Int): ManagedHandle;
 extern fn lyraIoFileSeek(file: ManagedHandle, offset: Int, origin: Int): ManagedHandle;
 extern fn lyraIoPositionStatus(result: ManagedHandle): Int;
 extern fn lyraIoPositionValue(result: ManagedHandle): Int;
 extern fn lyraIoFileWrite(file: ManagedHandle, content: Bytes): Int;
 extern fn lyraIoFileWriteSome(file: ManagedHandle, source: ManagedHandle): ManagedHandle;
+extern fn lyraIoFileWriteAt(file: ManagedHandle, offset: Int, source: ManagedHandle): ManagedHandle;
 extern fn lyraIoFileFlush(file: ManagedHandle): Int;
+extern fn lyraIoFileSync(file: ManagedHandle): Int;
 extern fn lyraIoFileClose(file: ManagedHandle): Int;
 
 /// I/O 操作失败的类别；文件结尾用 `Ok(None)` 表示，不是错误。
@@ -37,6 +42,16 @@ pub enum IoErrorKind {
     InvalidUtf8,
     /// 一行的正文超过允许的字节数。
     LineTooLong,
+    /// 输出或输入超过调用方设定的字节预算。
+    LimitExceeded,
+    /// 当前平台或资源不提供此操作。
+    Unsupported,
+    /// 当前进程没有执行该操作的权限。
+    PermissionDenied,
+    /// 操作要求两个路径处于同一个文件系统。
+    CrossDevice,
+    /// 没有此名称的条目。
+    NotFound,
 }
 
 /// 结构化 I/O 错误，包含失败类型和操作名。
@@ -57,6 +72,11 @@ pub struct IoError(
             Invalid => "invalid I/O argument or file mode",
             InvalidUtf8 => "input is not UTF-8",
             LineTooLong => "line exceeds its byte limit",
+            LimitExceeded => "stream exceeds its byte limit",
+            Unsupported => "operation is not supported on this resource",
+            PermissionDenied => "permission denied",
+            CrossDevice => "paths are on different filesystems",
+            NotFound => "entry was not found",
         }
     }
 }
@@ -73,6 +93,11 @@ fn ioError(operation: String, status: Int): IoError {
         -4 => IoError(IoErrorKind.Invalid, operation),
         -5 => IoError(IoErrorKind.InvalidUtf8, operation),
         -6 => IoError(IoErrorKind.LineTooLong, operation),
+        -7 => IoError(IoErrorKind.LimitExceeded, operation),
+        -8 => IoError(IoErrorKind.Unsupported, operation),
+        -9 => IoError(IoErrorKind.PermissionDenied, operation),
+        -10 => IoError(IoErrorKind.CrossDevice, operation),
+        -11 => IoError(IoErrorKind.NotFound, operation),
         _ => IoError(if lyraIoInvalidUtf8(status) { IoErrorKind.InvalidUtf8 } else { IoErrorKind.System(status) }, operation),
     }
 }
@@ -159,14 +184,49 @@ pub enum SeekOrigin {
     End,
 }
 
+fn readProgress(result: ManagedHandle, operation: String): ReadResult {
+    val count = lyraIoPositionValue(result)
+    match lyraIoPositionStatus(result) {
+        0 => ReadResult.Data(count),
+        -1 => ReadResult.End(count),
+        status => ReadResult.Failed(count, Error(ioError(operation, status))),
+    }
+}
+
+fn writeProgress(result: ManagedHandle, operation: String): Result<Int, TransferFailure> {
+    val count = lyraIoPositionValue(result)
+    val status = lyraIoPositionStatus(result)
+    if status == 0 { Ok(count) } else { Err(TransferFailure(count, Error(ioError(operation, status)))) }
+}
+
 /// 同步文件句柄，多个引用共享位置和关闭状态；使用 `withRead` 等方法可自动清理。
 pub class File(val handle: ManagedHandle) {
+    /// File I/O error reported when the host cannot flush buffered data.
+    pub type FlushError = IoError
+    /// Opaque file handle for native SDK bindings which preserve the stream lease.
+    pub fn nativeHandle(): ManagedHandle { handle }
+
     /// 打开已存在的文件供二进制读取。
     pub static fn openRead(path: String): Result<File, IoError> { openFile(path, 0, "openRead") }
     /// 打开文件供写入；不存在则创建，已存在则截断。
     pub static fn openWrite(path: String): Result<File, IoError> { openFile(path, 1, "openWrite") }
     /// 创建或打开文件供追加，写入始终发生在文件末尾。
     pub static fn openAppend(path: String): Result<File, IoError> { openFile(path, 2, "openAppend") }
+
+    /// Open a host path supplied as native bytes, preserving non-UTF-8 Linux filenames.
+    pub static fn openRead(path: Bytes): Result<File, IoError> { fileResult(lyraIoFileOpenBytes(path, 0), "openRead") }
+
+    /// Create or truncate a file at a native byte path.
+    pub static fn openWrite(path: Bytes): Result<File, IoError> { fileResult(lyraIoFileOpenBytes(path, 1), "openWrite") }
+
+    /// Open or create a file at a native byte path with all writes at EOF.
+    pub static fn openAppend(path: Bytes): Result<File, IoError> { fileResult(lyraIoFileOpenBytes(path, 2), "openAppend") }
+
+    /// Open a regular file beneath `root`. With `create` set, create a new entry exclusively.
+    /// The relative path uses `/` separators. Resolution rejects symbolic links.
+    pub static fn openWithin(root: Bytes, path: String, create: Bool = false): Result<File, IoError> {
+        fileResult(lyraFsOpenRooted(root, path, create), if create { "createInRoot" } else { "openInRoot" })
+    }
 
     /// 打开只读文件交给回调，回调返回或抛异常时都会关闭文件。
     pub static fn withRead<T>(path: String, body: (File) -> Result<T, IoError>): Result<T, IoError> { openAndUse<T>(path, 0, "openRead", body) }
@@ -187,27 +247,31 @@ pub class File(val handle: ManagedHandle) {
 
     /// Fill caller storage, retaining any bytes read before EOF or a system error.
     pub fn readInto(destination: MutableByteView): ReadResult {
-        val result = lyraIoFileReadInto(handle, destination.handle)
-        val count = lyraIoPositionValue(result)
-        match lyraIoPositionStatus(result) {
-            0 => ReadResult.Data(count),
-            -1 => ReadResult.End(count),
-            status => ReadResult.Failed(count, Error(ioError("readInto", status))),
-        }
+        readProgress(lyraIoFileReadInto(handle, destination.handle), "readInto")
+    }
+
+    /// Read at an absolute byte offset while leaving the sequential cursor intact.
+    pub fn readAt(offset: Int, destination: MutableByteView): ReadResult {
+        readProgress(lyraIoFileReadAt(handle, offset, destination.handle), "readAt")
     }
 
     /// Write from caller storage and report the accepted byte count.
     pub fn writeSome(source: ByteView): Result<Int, TransferFailure> {
-        val result = lyraIoFileWriteSome(handle, source.handle)
-        val count = lyraIoPositionValue(result)
-        val status = lyraIoPositionStatus(result)
-        if status == 0 { Ok(count) } else { Err(TransferFailure(count, Error(ioError("writeSome", status)))) }
+        writeProgress(lyraIoFileWriteSome(handle, source.handle), "writeSome")
+    }
+
+    /// Write at an absolute byte offset while preserving the sequential cursor. Append handles reject this operation.
+    pub fn writeAt(offset: Int, source: ByteView): Result<Int, TransferFailure> {
+        writeProgress(lyraIoFileWriteAt(handle, offset, source.handle), "writeAt")
     }
 
     /// 写入原始字节；追加模式下写到末尾，与此前的定位无关。
     pub fn write(content: Bytes): Result<Unit, IoError> { written("write", lyraIoFileWrite(handle, content)) }
     /// 刷新输出缓冲并报告写入失败，不承诺数据已持久化到磁盘。
     pub fn flush(): Result<Unit, IoError> { written("flush", lyraIoFileFlush(handle)) }
+
+    /// Flush buffered writes and request persistence from the underlying filesystem.
+    pub fn sync(): Result<Unit, IoError> { written("sync", lyraIoFileSync(handle)) }
 
     /// 按 `origin` 和有符号字节偏移定位，返回从文件开头计算的新位置。
     pub fn seek(offset: Int, origin: SeekOrigin = SeekOrigin.Start): Result<Int, IoError> {
@@ -236,7 +300,10 @@ fn openAndUse<T>(path: String, mode: Int, operation: String, body: (File) -> Res
 }
 
 fn openFile(path: String, mode: Int, operation: String): Result<File, IoError> {
-    val result = lyraIoFileOpen(path, mode)
+    fileResult(lyraIoFileOpen(path, mode), operation)
+}
+
+fn fileResult(result: ManagedHandle, operation: String): Result<File, IoError> {
     val status = lyraIoFileOpenStatus(result)
     if status == 0 { Ok(File(lyraIoFileOpened(result))) } else { Err(ioError(operation, status)) }
 }

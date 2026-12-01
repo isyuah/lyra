@@ -82,6 +82,22 @@ pub struct Row(
         }
         Ok(found)
     }
+
+    /// Decode the unique column with this name. A missing column differs from SQL NULL.
+    pub fn read<T>(name: String, codec: SqlCodec<T>): Result<T, SqlError> {
+        match get(name)? {
+            Some(value) => codec.decode(value),
+            None => Err(SqlError(SqlErrorKind.MissingColumn, "row.read", name)),
+        }
+    }
+
+    /// Decode a zero-based column, including when names are repeated.
+    pub fn readAt<T>(index: Int, codec: SqlCodec<T>): Result<T, SqlError> {
+        match values.getOrNone(index) {
+            Some(value) => codec.decode(value),
+            None => Err(SqlError(SqlErrorKind.MissingColumn, "row.readAt", "column ${index}")),
+        }
+    }
 }
 
 /// Text and bound inputs are handled independently by the driver's SQL dialect.
@@ -90,6 +106,8 @@ pub struct Query(
     pub val text: String,
     /// Values to bind separately from the SQL text.
     pub val parameters: FrozenList<Value> = FrozenList<Value>([]),
+    /// Retain the cursor across result-set boundaries for explicit `Rows.nextResult` calls.
+    pub val multipleResults: Bool = false,
 )
 
 /// Completion information reported by a driver's execution operation.

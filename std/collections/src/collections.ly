@@ -59,7 +59,13 @@ fn mergeLimit(start: Int, width: Int, count: Int): Int {
 }
 
 fn sortedItems<Items: IndexedItems>(values: Items, key: (Items.Item) -> Int): List<Items.Item> {
-    var source = mapItems<Items, SortEntry<Items.Item>>(values) { item => SortEntry(key(item), item) }
+    val decorated = mapItems<Items, SortEntry<Items.Item>>(values) { item => SortEntry(key(item), item) }
+    val ordered = stableSort(decorated, (left: SortEntry<Items.Item>, right: SortEntry<Items.Item>) => { left.key.compareTo(right.key) })
+    mapItems<List<SortEntry<Items.Item>>, Items.Item>(ordered) { it.item }
+}
+
+fn stableSort<T>(items: List<T>, compare: (T, T) -> Int): List<T> {
+    var source = items
     val count = source.size
     var target = source.slice(0..<count)
     var width = 1
@@ -71,7 +77,7 @@ fn sortedItems<Items: IndexedItems>(values: Items, key: (Items.Item) -> Int): Li
             var left = first
             var right = middle
             for index in first..<end {
-                if right == end || (left < middle && source[left].key <= source[right].key) {
+                if right == end || (left < middle && compare(source[left], source[right]) <= 0) {
                     target[index] = source[left]
                     left += 1
                 } else {
@@ -86,7 +92,37 @@ fn sortedItems<Items: IndexedItems>(values: Items, key: (Items.Item) -> Int): Li
         target = previous
         width = mergeLimit(width, width, count)
     }
-    mapItems<List<SortEntry<Items.Item>>, Items.Item>(source) { it.item }
+    source
+}
+
+/// Return a stable sorted copy. A negative comparison orders the left item first.
+pub fn sortedWith<T>(values: List<T>, compare: (T, T) -> Int): List<T> {
+    stableSort(values.slice(0..<values.size), compare)
+}
+
+/// Return a stable sorted copy of an immutable list.
+pub fn sortedWith<T>(values: FrozenList<T>, compare: (T, T) -> Int): List<T> {
+    stableSort(mapItems<FrozenList<T>, T>(values) { it }, compare)
+}
+
+/// Return a stable sorted copy in total order.
+pub fn sorted<T: Ord>(values: List<T>): List<T> { sortedWith(values, (left: T, right: T) => { left.compareTo(right) }) }
+
+/// Return the first index whose ordered item is not less than `target`, or the length.
+pub fn lowerBound<T: Ord>(values: List<T>, target: T): Int {
+    var begin = 0
+    var end = values.size
+    while begin < end {
+        val middle = begin + (end - begin) / 2
+        if values[middle] < target { begin = middle + 1 } else { end = middle }
+    }
+    begin
+}
+
+/// Find the first occurrence of `target` in a list already sorted in total order.
+pub fn binarySearch<T: Ord>(values: List<T>, target: T): Int? {
+    val index = lowerBound(values, target)
+    if index < values.size && values[index] == target { Some(index) } else { None }
 }
 
 /// 按输入顺序转换每个元素，返回一个新列表。

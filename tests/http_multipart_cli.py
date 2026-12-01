@@ -15,10 +15,30 @@ BOUNDARY = b'test: upload'
 MEDIA = 'Multipart/Form-Data; ignored=token; BOUNDARY="test: upload"'
 
 SOURCE = r'''
-import std.http.{HttpError, HttpServerOptions, Request, Response, Router, listen}
-import std.httpMultipart.{MultipartError, MultipartErrorKind, MultipartLimit, MultipartOptions, MultipartReader}
-import std.io.{File, IoError, readLine}
+import std.http.{Body, HttpError, HttpServerOptions, Request, Response, Router, bodyReader, listen}
+import std.httpMultipart.{MultipartError, MultipartErrorKind, MultipartLimit, MultipartOptions, MultipartReader, MultipartWriter}
+import std.io.{AsyncWriter, BlockingWriter, ByteBuffer, File, GrowingBuffer, IoError, readLine}
 import std.os.{args}
+
+async fn verifyMemoryRoundTrip(): Result<Unit, Error> {
+    val buffer = GrowingBuffer(8192)
+    val sink = BlockingWriter(buffer) as dyn AsyncWriter
+    val writer = MultipartWriter.create(sink)?
+    #assert(match await writer.writePart("bad\r\nfield", bodyReader(Body.Buffered(b""))) { Err(_) => true, _ => false })
+    await writer.writePart("name", bodyReader(Body.Buffered(b"data")), Some("a\"b.bin"), Some("application/octet-stream"))?
+    await writer.finish()?
+    await writer.finish()?
+    val reader = MultipartReader.fromReader(bodyReader(Body.Buffered(buffer.snapshot())), writer.contentType(), buffer: ByteBuffer(3))?
+    val part = ((await reader.next())?).unwrap()
+    #assert(part.name == "name" && part.filename == Some("a\"b.bin"))
+    val first = ByteBuffer(1)
+    #assert(match await part.readInto(first.writable()) { Data(1) => first.view().snapshot().unwrap() == b"d", _ => false })
+    var remaining = b""
+    while let Some(bytes) = (await part.read())? { remaining += bytes }
+    #assert(remaining == b"ata")
+    #assert(match await reader.next() { Ok(None) => true, _ => false })
+    Ok({})
+}
 
 fn requireHttp<T>(result: Result<T, HttpError>): T {
     match result { Ok(value) => value, Err(error) => throw Exception(error.message()) }
@@ -138,6 +158,7 @@ async fn cancelRead(request: Request): Response {
 }
 
 async fn main(): Unit {
+    (await verifyMemoryRoundTrip()).unwrap()
     val arguments = requireIo(args())
     val destination = arguments[0]
     val stream = arguments.size == 1

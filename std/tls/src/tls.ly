@@ -1,9 +1,16 @@
+import std.crypto.{Certificate, TrustStore}
 import std.io.{ByteBuffer, ByteView, MutableByteView, ReadResult, TransferFailure, writeAllAsync}
-import std.net.{Listener, NetError, NetErrorKind, Transport}
+import std.net.{IpAddress, Listener, NetError, NetErrorKind, Transport, domainToAscii}
 import std.sync.{Mutex, withLock}
 import std.task.{ResourceScope, withResources, withTimeout}
+import std.text.{StringOps}
 
-extern fn lyraTlsEngine(server: Bool, name: String, firstPem: Bytes, secondPem: Bytes, alpn: Bytes): ManagedHandle;
+extern fn lyraTlsEngine(server: Bool, name: String, firstPem: Bytes, secondPem: Bytes, alpn: Bytes, customTrust: Bool): ManagedHandle;
+extern fn lyraTlsTrustStore(engine: ManagedHandle, store: ManagedHandle): Bool;
+extern fn lyraTlsClientIdentity(engine: ManagedHandle, chain: Bytes, key: Bytes): Bool;
+extern fn lyraTlsClientAuthentication(engine: ManagedHandle, store: ManagedHandle, required: Bool): Bool;
+extern fn lyraTlsNamedIdentity(engine: ManagedHandle, name: String, chain: Bytes, key: Bytes): Bool;
+extern fn lyraTlsPeerDer(engine: ManagedHandle): Bytes;
 extern fn lyraTlsHandshake(engine: ManagedHandle): Int;
 extern fn lyraTlsShutdown(engine: ManagedHandle): Int;
 extern fn lyraTlsEndInput(engine: ManagedHandle): Unit;
@@ -27,6 +34,10 @@ pub struct ClientConfig(
     pub val trustPem: Bytes = b"",
     /// ALPN identifiers offered during negotiation, in preference order.
     pub val protocols: FrozenList<Bytes> = FrozenList<Bytes>([]),
+    /// Client certificate chain and private key offered when requested by the server.
+    pub val identity: TlsIdentity? = None,
+    /// Explicit trust anchors shared with other TLS connections and X.509 verification.
+    pub val trustStore: TrustStore? = None,
 )
 
 /// Server certificate chain, private key and ALPN configuration.
@@ -37,6 +48,34 @@ pub struct ServerConfig(
     pub val privateKey: Bytes,
     /// Supported ALPN identifiers in server preference order.
     pub val protocols: FrozenList<Bytes> = FrozenList<Bytes>([]),
+    /// Validate client certificates during the handshake when configured.
+    pub val clientAuthentication: ClientAuthentication? = None,
+    /// Choose a certificate by exact SNI name or a single leftmost wildcard label.
+    pub val namedIdentities: FrozenList<NamedIdentity> = FrozenList<NamedIdentity>([]),
+)
+
+/// A leaf-first PEM certificate chain and matching private key.
+pub struct TlsIdentity(
+    /// PEM certificate chain beginning with the end-entity certificate.
+    pub val certificateChain: Bytes,
+    /// PEM private key corresponding to the end-entity certificate.
+    pub val privateKey: Bytes,
+)
+
+/// Certificate settings associated with one server name for SNI.
+pub struct NamedIdentity(
+    /// Exact DNS name or a pattern with `*` for the single leftmost label.
+    pub val name: String,
+    /// Certificate chain and key selected when the handshake's SNI name matches.
+    pub val identity: TlsIdentity,
+)
+
+/// TLS server policy for accepting certificates from clients.
+pub struct ClientAuthentication(
+    /// Reusable trust anchors against which the client certificate is verified.
+    pub val trust: TrustStore,
+    /// Reject clients that do not present a certificate when `true`.
+    pub val required: Bool = true,
 )
 
 fn problem(operation: String, detail: String, kind: NetErrorKind = NetErrorKind.Transport): NetError {
@@ -44,6 +83,12 @@ fn problem(operation: String, detail: String, kind: NetErrorKind = NetErrorKind.
 }
 
 fn earlyEnd(): NetError { problem("read", "transport ended before close_notify", NetErrorKind.Truncated) }
+
+fn tlsName(name: String): Result<String, NetError> {
+    if let Ok(ip) = IpAddress.parse(name) { return Ok(ip.toString()) }
+    val ascii = domainToAscii(name)?
+    Ok(if ascii.endsWith(".") { ascii.substring(0, ascii.size - 1) } else { ascii })
+}
 
 fn alpnWire(protocols: FrozenList<Bytes>): Result<Bytes, NetError> {
     var total = 0
@@ -122,6 +167,15 @@ pub class TlsConnection {
 
     /// Return the negotiated ALPN identifier if one was selected.
     pub fn negotiatedProtocol(): Bytes? { if selected.size == 0 { None } else { Some(selected) } }
+
+    /// The negotiated peer's leaf certificate, available while this connection is open.
+    pub fn peerCertificate(): Certificate? {
+        withLock(mutex) {
+            if closed { return None }
+            val der = lyraTlsPeerDer(engine)
+            if der.size == 0 { None } else { Some(Certificate.fromDer(der).unwrap()) }
+        }
+    }
 
     fn start(flight: Flight, operation: String): Result<Unit, NetError> {
         withLock(mutex) {
@@ -289,12 +343,13 @@ class Handshake {
 }
 
 async fn open(owner: ResourceScope, base: dyn Transport, server: Bool, name: String, first: Bytes, second: Bytes,
-    protocols: FrozenList<Bytes>): Result<TlsConnection, NetError> {
+    protocols: FrozenList<Bytes>, configure: (ManagedHandle) -> Bool, customTrust: Bool = false): Result<TlsConnection, NetError> {
     await withResources<Result<TlsConnection, NetError>>(async (scope: ResourceScope): Result<TlsConnection, NetError> => {
         val wire = alpnWire(protocols)?
         val opened = await blocking {
-            val engine = lyraTlsEngine(server, name, first, second, wire)
+            val engine = lyraTlsEngine(server, name, first, second, wire, customTrust)
             if engine.isNull() { return None }
+            if !configure(engine) { lyraTlsRelease(engine); return None }
             Some(scope.adopt(Handshake(TlsConnection(base, engine)), (value: Handshake) => { value.abandon() }))
         }
         val handoff = match opened {
@@ -311,12 +366,35 @@ async fn open(owner: ResourceScope, base: dyn Transport, server: Bool, name: Str
 
 /// Perform a verified client handshake and transfer TLS cleanup to `scope`.
 pub async fn connect(scope: ResourceScope, transport: dyn Transport, config: ClientConfig): Result<TlsConnection, NetError> {
-    await open(scope, transport, false, config.serverName, config.trustPem, b"", config.protocols)
+    if config.trustPem.size != 0 && config.trustStore != None {
+        return Err(problem("configure", "choose either trustPem or trustStore", NetErrorKind.Invalid))
+    }
+    await open(scope, transport, false, tlsName(config.serverName)?, config.trustPem, b"", config.protocols, (engine: ManagedHandle): Bool => {
+        if let Some(trust) = config.trustStore {
+            if !lyraTlsTrustStore(engine, trust.nativeHandle()) { return false }
+        }
+        if let Some(identity) = config.identity { return lyraTlsClientIdentity(engine, identity.certificateChain, identity.privateKey) }
+        true
+    }, customTrust: config.trustStore != None)
 }
 
 /// Perform a server handshake over an accepted transport and transfer cleanup to `scope`.
 pub async fn accept(scope: ResourceScope, transport: dyn Transport, config: ServerConfig): Result<TlsConnection, NetError> {
-    await open(scope, transport, true, "", config.certificateChain, config.privateKey, config.protocols)
+    await open(scope, transport, true, "", config.certificateChain, config.privateKey, config.protocols, (engine: ManagedHandle): Bool => {
+        if let Some(authentication) = config.clientAuthentication {
+            if !lyraTlsClientAuthentication(engine, authentication.trust.nativeHandle(), authentication.required) { return false }
+        }
+        for named in config.namedIdentities {
+            val wildcard = named.name.startsWith("*.")
+            val name = match tlsName(if wildcard { named.name.substring(2) } else { named.name }) {
+                Ok(value) => value,
+                Err(_) => { return false },
+            }
+            val pattern = if wildcard { "*." + name } else { name }
+            if !lyraTlsNamedIdentity(engine, pattern, named.identity.certificateChain, named.identity.privateKey) { return false }
+        }
+        true
+    })
 }
 
 /// Adapts an existing listener to accept TLS instead of plaintext.

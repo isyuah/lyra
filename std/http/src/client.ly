@@ -1,12 +1,12 @@
-import std.io.{AsyncReader, ByteBuffer, MutableByteView, ReadResult}
-import std.sync.{AtomicInt}
+import std.io.{AsyncReader, ByteBuffer, IoError, IoErrorKind, MutableByteView, ReadResult, readAllAsync}
+import std.sync.{AtomicInt, Locked}
+import std.task.{ResourceScope, withResources}
 import std.url.{Url}
 
 extern fn lyraHttpClientPrepare(method: String, url: String, target: String, body: Bytes, proxy: String, caPem: Bytes,
     connectTimeoutMs: Int, timeoutMs: Int, maxResponseBytes: Int, maxRedirects: Int,
     hasBody: Bool, hasProxy: Bool, hasCa: Bool, streamed: Bool, count: Int): ManagedHandle;
 extern fn lyraHttpClientSetHeader(request: ManagedHandle, index: Int, name: String, value: Bytes): Unit;
-extern fn lyraHttpClientSendAsync(request: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraHttpClientOpenAsync(request: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraHttpClientReadAsync(response: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraHttpClientCloseAsync(response: ManagedHandle): Task<ManagedHandle>;
@@ -44,6 +44,8 @@ pub enum HttpClientErrorKind {
     Closed,
     /// The request's body producer failed.
     Body,
+    /// A custom transport violated the response consumption contract.
+    InvalidResponse,
 }
 
 /// 结构化的客户端操作错误，不携带目标或代理 URL。
@@ -69,6 +71,7 @@ pub struct HttpClientError(
             Busy => "HTTP client request capacity reached",
             Closed => "HTTP response stream is closed",
             Body => (cause ?? Error("request body failed")).message,
+            InvalidResponse => "invalid response from HTTP client transport",
         }
     }
 }
@@ -111,12 +114,16 @@ pub struct ClientResponse(
     /// 按收到的顺序保存首部，包括同名的重复字段。
     pub val headers: FrozenList<Header>,
     /// 已接收的完整正文，不做文本解码。
-    pub val body: Bytes
+    pub val body: Bytes,
+    /// Additional fields received at the end of the body, separate from the response head.
+    pub val trailers: FrozenList<Header> = FrozenList<Header>([]),
 ) {
     /// 按 ASCII 大小写无关匹配返回首个同名值；未出现时返回 `None`。
     pub fn header(name: String): Bytes? { firstHeader(headers, name) }
     /// 按响应中的顺序返回所有同名值，不把它们合并。
     pub fn headerValues(name: String): List<Bytes> { matchingHeaders(headers, name) }
+    /// Read the single Content-Type field as a structured media type.
+    pub fn mediaType(): Result<MediaType?, HttpError> { readMediaType(headerValues("Content-Type")) }
     /// 用 UTF-8 解码正文；非法字节返回 `None`，空正文是 `Some("")`。
     pub fn text(): String? { body.toString() }
 }
@@ -126,23 +133,37 @@ pub class ClientStream {
     val closeStream: () -> Task<Unit>
     val reader: BodyReader
     val closed: AtomicInt = AtomicInt()
+    val completed: Locked<FrozenList<Header>?> = Locked<FrozenList<Header>?>(None)
     /// 在打开流时已收到的最终 HTTP 状态码。
     pub val status: Int
     /// 最终响应的只读首部快照，保留出现顺序和重复字段。
     pub val headers: FrozenList<Header>
 
     /// Construct a response for a custom transport from its read and close operations.
-    pub init(status: Int, headers: FrozenList<Header>, read: () -> Task<Result<Bytes?, HttpClientError>>, close: () -> Task<Unit>) {
+    pub init(status: Int, headers: FrozenList<Header>, read: () -> Task<Result<Bytes?, HttpClientError>>, close: () -> Task<Unit>,
+        readTrailers: () -> FrozenList<Header> = () => { FrozenList<Header>([]) }) {
         this.status = status
         this.headers = headers
         this.closeStream = close
-        this.reader = BodyReader(async (): Result<Bytes?, Error> => { Ok((await read())?) })
+        val snapshot = completed
+        this.reader = BodyReader(async (): Result<Bytes?, Error> => {
+            val bytes = (await read())?
+            if bytes == None {
+                val fields = readTrailers()
+                snapshot.update { _ => Some(fields) }
+            }
+            Ok(bytes)
+        })
     }
 
     /// 按 ASCII 大小写无关匹配返回首个同名首部值。
     pub fn header(name: String): Bytes? { firstHeader(headers, name) }
     /// 按出现顺序返回所有同名值，不消费正文。
     pub fn headerValues(name: String): List<Bytes> { matchingHeaders(headers, name) }
+    /// Read the single Content-Type field as a structured media type.
+    pub fn mediaType(): Result<MediaType?, HttpError> { readMediaType(headerValues("Content-Type")) }
+    /// Trailing fields become available once consumption reaches a successful EOF.
+    pub fn trailers(): FrozenList<Header>? { completed.snapshot() }
     /// 等待下一字节块；正常结束为 `Ok(None)`。同时只允许一个挂起读取，取消会关闭传输。
     pub async fn read(): Result<Bytes?, HttpClientError> {
         if closed.load() != 0 { return Err(HttpClientError(HttpClientErrorKind.Closed, 0)) }
@@ -162,12 +183,6 @@ pub class ClientStream {
     pub async fn close(): Unit { markClosed(); await closeStream() }
 
     fn markClosed(): Unit { closed.store(1) }
-}
-
-async fn readClientChunk(handle: ManagedHandle): Result<Bytes?, HttpClientError> {
-    val result = await lyraHttpClientReadAsync(handle)
-    if lyraHttpClientErrorKind(result) != 0 { return Err(responseError(result)) }
-    Ok(if lyraHttpClientHasBody(result) { Some(lyraHttpClientBody(result)) } else { None })
 }
 
 async fn closeClientStream(handle: ManagedHandle): Unit { val _ = await lyraHttpClientCloseAsync(handle) }
@@ -226,27 +241,50 @@ fn prepareRequest(method: String, url: String, headers: List<Header>, body: Byte
 /// 启动时向绝对 HTTP/HTTPS URL 发送请求并读完响应；`GET` 和 `HEAD` 不接受请求体。
 /// HTTP 错误状态码仍返回响应，连接、校验或传输失败才返回 `HttpClientError`。
 pub async fn httpRequest(method: String, url: String, headers: List<Header> = [], body: Bytes? = None,
-                         options: HttpClientOptions = HttpClientOptions()): Result<ClientResponse, HttpClientError> {
-    val request = clientConfig(prepareRequest(method, url, headers, body)?, options)?
-    val response = await lyraHttpClientSendAsync(request)
-    if lyraHttpClientErrorKind(response) != 0 { return Err(responseError(response)) }
-    Ok(ClientResponse(lyraHttpClientStatus(response), responseHeaders(response), lyraHttpClientBody(response)))
+    options: HttpClientOptions = HttpClientOptions(), transport: dyn ClientTransport = DefaultClientTransport() as dyn ClientTransport): Result<ClientResponse, HttpClientError> {
+    await httpRequest(prepareRequest(method, url, headers, body)?, options, transport)
+}
+
+/// Send a buffered or streaming request and collect its response within the configured limit.
+pub async fn httpRequest(request: ClientRequest, options: HttpClientOptions = HttpClientOptions(),
+    transport: dyn ClientTransport = DefaultClientTransport() as dyn ClientTransport): Result<ClientResponse, HttpClientError> {
+    if options.maxResponseBytes <= 0 { return Err(HttpClientError(HttpClientErrorKind.InvalidRequest, 0)) }
+    await exchange<ClientResponse>(request, async (response: ClientStream): Result<ClientResponse, HttpClientError> => {
+        match await readAllAsync(response, options.maxResponseBytes) {
+            Ok(body) => Ok(ClientResponse(response.status, response.headers, body, response.trailers().unwrap())),
+            Err(failure) => {
+                if let Some(error) = failure.cause.original as? HttpClientError { return Err(error) }
+                if let Some(error) = failure.cause.original as? IoError {
+                    if error.kind == IoErrorKind.LimitExceeded { return Err(HttpClientError(HttpClientErrorKind.TooLarge, 0)) }
+                }
+                Err(HttpClientError(HttpClientErrorKind.InvalidResponse, 0, Some(failure.cause)))
+            },
+        }
+    }, options, transport)
 }
 
 /// 收到最终响应头后调用 `consume`。回调退出时等待连接交接或关闭，未完成传输不会逃出作用域。
 pub async fn withHttpResponse<T>(method: String, url: String, consume: (ClientStream) -> Task<Result<T, HttpClientError>>,
-    headers: List<Header> = [], body: Bytes? = None, options: HttpClientOptions = HttpClientOptions()): Result<T, HttpClientError> {
-    val request = clientConfig(prepareRequest(method, url, headers, body)?, options)?
-    await consumeClient(request, consume)
+    headers: List<Header> = [], body: Bytes? = None, options: HttpClientOptions = HttpClientOptions(),
+    transport: dyn ClientTransport = DefaultClientTransport() as dyn ClientTransport): Result<T, HttpClientError> {
+    await exchange<T>(prepareRequest(method, url, headers, body)?, consume, options, transport)
 }
 
 /// 构造不带正文的冷 GET 请求，完成时返回已缓冲的完整响应。
-pub fn httpGet(url: String, options: HttpClientOptions = HttpClientOptions()): Task<Result<ClientResponse, HttpClientError>> {
-    httpRequest("GET", url, options: options)
+pub fn httpGet(url: String, options: HttpClientOptions = HttpClientOptions(),
+    transport: dyn ClientTransport = DefaultClientTransport() as dyn ClientTransport): Task<Result<ClientResponse, HttpClientError>> {
+    httpRequest("GET", url, options: options, transport: transport)
 }
 
 fn nativeResponse(response: ManagedHandle): ClientStream {
-    ClientStream(lyraHttpClientStatus(response), responseHeaders(response), () => { readClientChunk(response) }, () => { closeClientStream(response) })
+    var trailerFields = FrozenList<Header>([])
+    ClientStream(lyraHttpClientStatus(response), responseHeaders(response), async (): Result<Bytes?, HttpClientError> => {
+        val result = await lyraHttpClientReadAsync(response)
+        if lyraHttpClientErrorKind(result) != 0 { return Err(responseError(result)) }
+        if lyraHttpClientHasBody(result) { return Ok(Some(lyraHttpClientBody(result))) }
+        trailerFields = responseHeaders(result)
+        Ok(None)
+    }, () => { closeClientStream(response) }, () => { trailerFields })
 }
 
 /// Outbound request metadata and an optional buffered or streaming payload.
@@ -263,7 +301,7 @@ pub struct ClientRequest(
 
 /// The transport owns a response until `consume` and its structured children finish.
 pub trait ClientTransport {
-    /// Execute the request, call `consume` with the response and finish transport cleanup.
+    /// Execute the request, call `consume` once with the final response and return its result after cleanup.
     async fn exchange(request: ClientRequest, options: HttpClientOptions,
         consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError>
 }
@@ -272,25 +310,34 @@ async fn upload(request: ManagedHandle, source: dyn AsyncReader): Result<Unit, H
     val buffer = ByteBuffer(16384)
     while true {
         val read = await source.readInto(buffer.writable())
-        val count = match read { Data(size) => size, End(size) => size,
-            Failed(_, error) => { return Err(HttpClientError(HttpClientErrorKind.Body, 0, Some(error))) } }
-        val eof = match read { End(_) => true, _ => false }
-        if count < 0 || count > buffer.capacity || (!eof && count == 0) { throw Exception("invalid request body read count") }
-        if count > 0 {
+        val count = match read { Data(size) => size, End(size) => size, Failed(size, _) => size }
+        if count < 0 || count > buffer.capacity { throw Exception("invalid request body read count") }
+        val accepted = if count > 0 {
             val bytes = buffer.view(0, count).snapshot().unwrap()
-            if (await lyraHttpClientUploadAsync(request, bytes, false)) == 0 { return Ok({}) }
+            (await lyraHttpClientUploadAsync(request, bytes, false)) != 0
+        } else { true }
+        match read {
+            Data(_) => {
+                if count == 0 { throw Exception("invalid request body read count") }
+                if !accepted { return Ok({}) }
+            },
+            End(_) => {
+                if accepted { val _ = await lyraHttpClientUploadAsync(request, b"", true) }
+                return Ok({})
+            },
+            Failed(_, error) => { return Err(HttpClientError(HttpClientErrorKind.Body, 0, Some(error))) },
         }
-        if eof { val _ = await lyraHttpClientUploadAsync(request, b"", true); return Ok({}) }
     }
     Ok({})
 }
 
-async fn consumeClient<T>(request: ManagedHandle, consume: (ClientStream) -> Task<Result<T, HttpClientError>>): Result<T, HttpClientError> {
-    val response = await lyraHttpClientOpenAsync(request)
-    if lyraHttpClientErrorKind(response) != 0 { return Err(responseError(response)) }
-    val stream = nativeResponse(response)
-    defer stream.markClosed()
-    await consume(stream)
+async fn consumeClient(request: ManagedHandle, consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError> {
+    await withResources<Result<Unit, HttpClientError>>(async (scope: ResourceScope): Result<Unit, HttpClientError> => {
+        val response = await lyraHttpClientOpenAsync(request)
+        if lyraHttpClientErrorKind(response) != 0 { return Err(responseError(response)) }
+        val stream = scope.adopt(nativeResponse(response), async (value: ClientStream): Unit => { value.markClosed() })
+        await consume(stream)
+    })
 }
 
 async fn uploadAndAbortOnFailure(request: ManagedHandle, source: dyn AsyncReader,
@@ -327,8 +374,15 @@ pub class DefaultClientTransport {
     }
 }
 
-/// Send a request through a replaceable HTTP transport and consume its response.
-pub async fn exchange(request: ClientRequest, consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>,
-    options: HttpClientOptions = HttpClientOptions(), transport: dyn ClientTransport = DefaultClientTransport() as dyn ClientTransport): Result<Unit, HttpClientError> {
-    await transport.exchange(request, options, consume)
+/// Send a request through a replaceable HTTP transport and return the consumer's result.
+pub async fn exchange<T>(request: ClientRequest, consume: (ClientStream) -> Task<Result<T, HttpClientError>>,
+    options: HttpClientOptions = HttpClientOptions(), transport: dyn ClientTransport = DefaultClientTransport() as dyn ClientTransport): Result<T, HttpClientError> {
+    val consumed = AtomicInt()
+    var output: T? = None
+    (await transport.exchange(request, options, async (stream: ClientStream): Result<Unit, HttpClientError> => {
+        if !consumed.compareExchange(0, 1) { return Err(HttpClientError(HttpClientErrorKind.InvalidResponse, 0)) }
+        output = Some((await consume(stream))?)
+        Ok({})
+    }))?
+    match output { Some(value) => Ok(value), None => Err(HttpClientError(HttpClientErrorKind.InvalidResponse, 0)) }
 }

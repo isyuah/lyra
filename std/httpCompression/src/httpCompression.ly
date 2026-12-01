@@ -1,5 +1,6 @@
 import std.compression.{GzipDecoder, GzipEncoder, GzipError, GzipErrorKind}
-import std.http.{Header, HttpError, HttpErrorKind, Request, Response, ResponseWriter}
+import std.http.{BodyReader, Header, HttpError, HttpErrorKind, Request, Response, ResponseWriter, bodyReader}
+import std.io.{AsyncReader, ByteBuffer, ByteView, MutableByteView, ReadResult}
 import std.sync.{AtomicInt}
 import std.text.{StringOps}
 
@@ -175,7 +176,7 @@ async fn writeEncoded(encoder: GzipEncoder, writer: ResponseWriter, content: Byt
 }
 
 /// 按请求的 `Accept-Encoding` 协商 gzip 或原响应；两种编码均被拒绝时返回 `406`。
-/// 不修改已有内容编码、范围响应和禁止转换的响应；应由调用方决定哪些正文适合压缩。
+/// 已有内容编码、范围响应、禁止转换的响应和带尾部字段的流保留原正文。
 pub fn gzipResponse(request: Request, response: Response, level: Int = -1): Result<Response, HttpError> {
     if level < -1 || level > 9 { return Err(HttpError(HttpErrorKind.Invalid, "gzipResponse", "compression level must be -1 through 9")) }
     if response.code == 204 || response.code == 205 || response.code == 206 || response.code == 304 ||
@@ -190,7 +191,11 @@ pub fn gzipResponse(request: Request, response: Response, level: Int = -1): Resu
         Unacceptable => { return Ok(varied(Response.text(406, "no acceptable content encoding"))) },
         Gzip => {},
     }
-    val body = response.body
+    val produce: (ResponseWriter) -> Task<Result<Unit, HttpError>> = match response.body {
+        Buffered(content) => (writer: ResponseWriter) => { writer.write(content) },
+        Streaming(produce) => produce,
+        StreamingWithTrailers(_, _) => { return Ok(selected) },
+    }
     val compressed = Response.stream(selected.code, selected.contentType, async (writer: ResponseWriter) => {
         val encoder = checked(GzipEncoder.open(level, maxInputChunkBytes: 16384))?
         defer { val _ = encoder.close() }
@@ -203,10 +208,7 @@ pub fn gzipResponse(request: Request, response: Response, level: Int = -1): Resu
             await writeEncoded(encoder, writer, content)
         })
         defer active.store(0)
-        match body {
-            Buffered(content) => (await downstream.write(content))?,
-            Streaming(produce) => (await produce(downstream))?,
-        }
+        (await produce(downstream))?
         if !busy.compareExchange(0, 1) {
             active.store(0)
             return Err(HttpError(HttpErrorKind.Busy, "gzipResponse.finish"))
@@ -224,13 +226,15 @@ enum ReadState { Open, Finished, Failed(HttpError), Closed }
 
 /// 对流式 HTTP 请求正文做增量 gzip 解压，解压预算独立于监听器的正文上限。
 pub class GzipRequestReader {
-    val request: Request
+    val source: BodyReader
     val decoder: GzipDecoder
     val access: AtomicInt = AtomicInt()
     var state: ReadState = ReadState.Open
+    var pending: Bytes = b""
+    var offset: Int = 0
 
-    init(request: Request, decoder: GzipDecoder) {
-        this.request = request
+    init(source: BodyReader, decoder: GzipDecoder) {
+        this.source = source
         this.decoder = decoder
     }
 
@@ -243,14 +247,59 @@ pub class GzipRequestReader {
         if !equalAscii(trimHttp(encoding ?? ""), "gzip") {
             return Err(HttpError(HttpErrorKind.Invalid, "GzipRequestReader", "expected a single gzip content encoding"))
         }
-        val decoder = checked(GzipDecoder.open(maxOutputBytes, maxInputChunkBytes: 8192))?
-        Ok(GzipRequestReader(request, decoder))
+        GzipRequestReader.fromReader(bodyReader(request.payload()), maxOutputBytes)
+    }
+
+    /// 解压任意异步字节流。可传入复用缓冲区，调用方管理源流的关闭。
+    pub static fn fromReader(source: dyn AsyncReader, maxOutputBytes: Int = 8388608,
+        buffer: ByteBuffer = ByteBuffer(8192)): Result<GzipRequestReader, HttpError> {
+        val decoder = checked(GzipDecoder.open(maxOutputBytes, maxInputChunkBytes: buffer.capacity))?
+        Ok(GzipRequestReader(BodyReader.fromReader(source, buffer), decoder))
     }
 
     /// 返回下一解压块；只有 HTTP 正文结束且 gzip 校验完成才返回 `Ok(None)`。并发读取返回 `Busy`。
     pub async fn read(): Result<Bytes?, HttpError> {
         if !access.compareExchange(0, 1) { return Err(HttpError(HttpErrorKind.Busy, "GzipRequestReader.read")) }
         defer access.store(0)
+        if offset < pending.size {
+            val rest = pending.slice(offset..<pending.size)
+            pending = b""
+            offset = 0
+            return Ok(Some(rest))
+        }
+        await nextChunk()
+    }
+
+    /// 写入调用者的缓冲区，与 `read` 共用同一解压游标。
+    pub async fn readInto(destination: MutableByteView): ReadResult {
+        if destination.size == 0 { return ReadResult.Data(0) }
+        if !access.compareExchange(0, 1) { return ReadResult.Failed(0, Error(HttpError(HttpErrorKind.Busy, "GzipRequestReader.read"))) }
+        defer access.store(0)
+        match await destination.withWriteLease<ReadResult>((view: MutableByteView) => { copyChunk(view) }) {
+            Ok(result) => result,
+            Err(error) => ReadResult.Failed(0, Error(error)),
+        }
+    }
+
+    async fn copyChunk(destination: MutableByteView): ReadResult {
+        if offset == pending.size {
+            match await nextChunk() {
+                Ok(Some(content)) => { pending = content; offset = 0 },
+                Ok(None) => { return ReadResult.End(0) },
+                Err(error) => { return ReadResult.Failed(0, Error(error)) },
+            }
+        }
+        val remaining = pending.size - offset
+        val count = if destination.size < remaining { destination.size } else { remaining }
+        if let Err(error) = destination.copyFrom(ByteView.of(pending).slice(offset, offset + count)) {
+            return ReadResult.Failed(0, Error(error))
+        }
+        offset += count
+        if offset == pending.size { pending = b""; offset = 0 }
+        ReadResult.Data(count)
+    }
+
+    async fn nextChunk(): Result<Bytes?, HttpError> {
         match this.state {
             Open => {},
             Finished => { return Ok(None) },
@@ -280,11 +329,14 @@ pub class GzipRequestReader {
                 Some(content) => { return Ok(Some(content)) },
                 None => {},
             }
-            match (await request.readBody())? {
-                Some(content) => checked(decoder.push(content))?,
-                None => {
+            match await source.readChunk() {
+                Ok(Some(content)) => checked(decoder.push(content))?,
+                Ok(None) => {
                     checked(decoder.finish())?
                     return Ok(None)
+                },
+                Err(error) => {
+                    return Err((error.original as? HttpError) ?? HttpError(HttpErrorKind.BodySource, "http.gzip", error.message))
                 },
             }
         }
@@ -296,6 +348,8 @@ pub class GzipRequestReader {
         if !access.compareExchange(0, 1) { return Err(HttpError(HttpErrorKind.Busy, "GzipRequestReader.close")) }
         defer access.store(0)
         checked(decoder.close())?
+        pending = b""
+        offset = 0
         this.state = ReadState.Closed
         Ok({})
     }

@@ -15,6 +15,12 @@ pub enum SqlErrorKind {
     AmbiguousColumn,
     /// The database's final transaction state could not be confirmed.
     TransactionUnknown,
+    /// The driver does not implement a requested optional database operation.
+    Unsupported,
+    /// A named or indexed column requested by a decoder was absent.
+    MissingColumn,
+    /// A value does not match the SQL codec's declared type.
+    ValueType,
 }
 
 /// Classification supplied by the driver at the point of failure.
@@ -79,6 +85,13 @@ pub trait DriverConnection {
     async fn prepare(text: String, acquired: Acquisition<dyn DriverStatement>): Result<Unit, SqlError>
     /// Begin a transaction on this physical session.
     async fn begin(): Result<Unit, SqlError>
+    /// Begin with explicit settings, or report `Unsupported` before sending a statement.
+    async fn beginTransaction(options: TransactionOptions): Result<Unit, SqlError> {
+        if options.isolation != IsolationLevel.Default || options.readOnly {
+            return Err(SqlError(SqlErrorKind.Unsupported, "begin", "transaction settings unsupported by driver"))
+        }
+        await this.begin()
+    }
     /// Check the permit before sending COMMIT and report the resulting database outcome.
     async fn commit(permit: CommitPermit): CommitResult
     /// Also valid after an interrupted BEGIN, when no transaction may be open.
@@ -105,6 +118,8 @@ pub trait DriverRows {
     fn columns(): FrozenList<Column>
     /// Return values of one independent row in column order, or `None` at EOF.
     async fn next(): Result<Option<FrozenList<Value>>, SqlError>
+    /// Advance after the current result is exhausted. The default has only one result.
+    async fn nextResult(): Result<FrozenList<Column>?, SqlError> { Ok(None) }
     /// End the cursor and finish restoring its physical session.
     async fn close(): Unit
 }
@@ -132,6 +147,8 @@ pub enum CommitResult {
 pub enum TransactionOutcome {
     /// A transaction has yet to report a terminal outcome.
     Pending,
+    /// The transaction could not start and no BEGIN was sent.
+    NotStarted,
     /// The database confirmed COMMIT.
     Committed,
     /// The database confirmed rollback.

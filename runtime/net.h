@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <uv.h>
 
 #ifdef _WIN32
@@ -25,5 +26,6 @@ bool retry(int status);
 Socket open(int family);
 Socket accept(Socket socket);
 void close(Socket socket);
+std::mutex& libraryInitializationMutex();
 
 }

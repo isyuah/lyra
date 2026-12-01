@@ -1,6 +1,10 @@
 # `std.compression`
 
-Incremental gzip encoding and decoding, using the static zlib in the SDK:
+`CompressionTransform` provides incremental gzip, zlib, raw DEFLATE, and Zstandard processing. `update` uses caller-provided input and output views. Advance by the reported byte counts and keep the unconsumed suffix when the codec asks for output space. `finish` produces the final encoder bytes or verifies decoder completion. The decoder bounds total expanded bytes and the Zstandard window, and it accepts concatenated gzip members and Zstandard frames.
+
+`CompressionReader` and `AsyncCompressionReader` adapt the transform to the shared `std.io` readers. Use `copy` or `copyAsync` to drive the codec and forward its output to the writer. A late checksum failure can follow already delivered bytes. Callers that need validated input before publishing it can use a staging sink.
+
+`GzipEncoder` and `GzipDecoder` also expose the bounded chunk API used by HTTP. `push` supports explicit gzip flushing.
 
 ```lyra
 import std.compression.{GzipEncoder, GzipError}

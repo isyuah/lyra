@@ -1,4 +1,4 @@
-import std.io.{IoError, IoErrorKind, LineReader}
+import std.io.{AsyncLineScanner, AsyncReader, AsyncWriter, ByteView, IoError, IoErrorKind, LineReader, LineScanner, Reader, TransferFailure, Writer, writeAll, writeAllAsync}
 import std.json.{JsonCodec}
 
 /// 单条记录的失败原因；与无法继续读流的 I/O 错误分开。
@@ -66,4 +66,78 @@ pub fn jsonlReader<T>(input: LineReader, decode: (String) -> Result<T,String>): 
 /// 使用同一个 JSON codec 解码每行独立的 JSON 值。
 pub fn jsonlReader<T>(input: LineReader, codec: JsonCodec<T>): JsonlReader<T> {
     JsonlReader<T>(input, (line) => { codec.decode(line) })
+}
+
+class RowDecoder<T>(val codec: JsonCodec<T>) {
+    var lineNumber: Int = 0
+
+    fn next(line: Result<String?, Error>): Result<JsonlRow<T>?, Error> {
+        val item: Result<T, JsonlError> = match line {
+            Ok(None) => { return Ok(None) },
+            Ok(Some(text)) => match codec.decode(text) {
+                Ok(value) => Ok(value),
+                Err(detail) => Err(JsonlError(JsonlErrorKind.Decode(detail))),
+            },
+            Err(error) => match error.original as? IoError {
+                Some(problem) => match problem.kind {
+                    IoErrorKind.InvalidUtf8 => Err(JsonlError(JsonlErrorKind.InvalidUtf8)),
+                    IoErrorKind.LineTooLong => Err(JsonlError(JsonlErrorKind.LineTooLong)),
+                    _ => { return Err(error) },
+                },
+                None => { return Err(error) },
+            },
+        }
+        lineNumber += 1
+        Ok(Some(JsonlRow(lineNumber, item)))
+    }
+}
+
+/// Decode one JSON value per line from any synchronous byte reader.
+pub class JsonlStream<R: Reader, T> {
+    val input: LineScanner<R>
+    val decoder: RowDecoder<T>
+
+    /// Borrow a byte source and bound the size of each physical record.
+    pub init(source: R, codec: JsonCodec<T>, maxLineBytes: Int = 1048576) {
+        input = LineScanner<R>(source, maxLineBytes)
+        decoder = RowDecoder<T>(codec)
+    }
+
+    /// Read the next record, preserving malformed records and transport failures separately.
+    pub fn next(): Result<JsonlRow<T>?, Error> { decoder.next(input.readLine()) }
+}
+
+/// Decode one JSON value per line from any asynchronous byte reader.
+pub class AsyncJsonlStream<R: AsyncReader, T> {
+    val input: AsyncLineScanner<R>
+    val decoder: RowDecoder<T>
+
+    /// Borrow an asynchronous byte source and bound each physical record.
+    pub init(source: R, codec: JsonCodec<T>, maxLineBytes: Int = 1048576) {
+        input = AsyncLineScanner<R>(source, maxLineBytes)
+        decoder = RowDecoder<T>(codec)
+    }
+
+    /// Read the next record, preserving malformed records and transport failures separately.
+    pub async fn next(): Result<JsonlRow<T>?, Error> { decoder.next(await input.readLine()) }
+}
+
+fn encodedLine<T>(codec: JsonCodec<T>, value: T, maxBytes: Int): Result<Bytes, TransferFailure> {
+    val text = codec.encode(value)
+    if text.byteSize > maxBytes { return Err(TransferFailure(0, Error(IoError(IoErrorKind.LimitExceeded, "writeJsonl")))) }
+    val bytes = text.toBytes()
+    if (ByteView.of(bytes).indexOf(10).unwrap() != None) || (ByteView.of(bytes).indexOf(13).unwrap() != None) {
+        return Err(TransferFailure(0, Error(IoError(IoErrorKind.Invalid, "writeJsonl"))))
+    }
+    Ok(bytes + b"\n")
+}
+
+/// Encode and write a single JSONL record ending in LF.
+pub fn writeJsonl<W: Writer, T>(sink: W, codec: JsonCodec<T>, value: T, maxLineBytes: Int = 1048576): Result<Unit, TransferFailure> {
+    writeAll(sink, ByteView.of(encodedLine(codec, value, maxLineBytes)?))
+}
+
+/// Encode and write one record to an asynchronous sink, including its LF terminator.
+pub async fn writeJsonlAsync<W: AsyncWriter, T>(sink: W, codec: JsonCodec<T>, value: T, maxLineBytes: Int = 1048576): Result<Unit, TransferFailure> {
+    await writeAllAsync(sink, ByteView.of(encodedLine(codec, value, maxLineBytes)?))
 }

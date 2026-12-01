@@ -1,6 +1,7 @@
 #include "managed.h"
 #include "strings.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <limits>
@@ -71,6 +72,30 @@ extern "C" const Decimal* lyraDecimalParse(const void* source) {
 
 extern "C" const void* lyraDecimalCoefficient(const Decimal* value) { return value->coefficient; }
 extern "C" int64_t lyraDecimalScale(const Decimal* value) { return value->scale; }
+
+extern "C" int64_t lyraDecimalCompare(const void* left, int64_t leftScale, const void* right, int64_t rightScale) {
+    auto a = text(left);
+    auto b = text(right);
+    if (a == "0" || b == "0") {
+        const auto sign = [](std::string_view value) { return value == "0" ? 0 : value.starts_with('-') ? -1 : 1; };
+        return (sign(a) > sign(b)) - (sign(a) < sign(b));
+    }
+    const bool negative = a.starts_with('-');
+    if (negative != b.starts_with('-')) return negative ? -1 : 1;
+    a.remove_prefix(negative);
+    b.remove_prefix(negative);
+    const __int128 aOrder = static_cast<__int128>(a.size()) - leftScale;
+    const __int128 bOrder = static_cast<__int128>(b.size()) - rightScale;
+    const auto direction = negative ? -1 : 1;
+    if (aOrder != bOrder) return aOrder < bOrder ? -direction : direction;
+    const auto size = std::max(a.size(), b.size());
+    for (std::size_t index = 0; index < size; ++index) {
+        const auto aDigit = index < a.size() ? a[index] : '0';
+        const auto bDigit = index < b.size() ? b[index] : '0';
+        if (aDigit != bDigit) return aDigit < bDigit ? -direction : direction;
+    }
+    return 0;
+}
 
 extern "C" const void* lyraDecimalFormat(const void* coefficient, int64_t scale) {
     if (!scale) return coefficient;

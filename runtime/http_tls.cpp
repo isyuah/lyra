@@ -12,12 +12,15 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <wincrypt.h>
 #endif
+
+extern "C" X509_STORE* lyraCryptoTrustStoreRetain(void* store);
 
 namespace {
 
@@ -227,7 +230,56 @@ bool loadTrust(SSL_CTX* state, std::string_view pem) {
 struct Engine {
     Connection* wire{};
     std::vector<unsigned char> protocols;
+    struct NamedContext { std::string name; ContextPtr context; };
+    std::vector<NamedContext> named;
 };
+
+bool validIdentityName(std::string_view name) {
+    if (name.empty() || name.size() > 253) return false;
+    if (name.starts_with("*.")) {
+        name.remove_prefix(2);
+        if (name.find('.') == name.npos) return false;
+    }
+    for (;;) {
+        const auto dot = name.find('.');
+        const auto label = name.substr(0, dot);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') return false;
+        if (!std::ranges::all_of(label, [](char byte) {
+            return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '-';
+        })) return false;
+        if (dot == name.npos) return true;
+        name.remove_prefix(dot + 1);
+    }
+}
+
+void lowerAscii(std::string& name) {
+    for (auto& byte : name) if (byte >= 'A' && byte <= 'Z') byte += 'a' - 'A';
+}
+
+bool useIdentity(SSL* ssl, SSL_CTX* credentials) {
+    STACK_OF(X509)* intermediates = nullptr;
+    SSL_CTX_get0_chain_certs(credentials, &intermediates);
+    return SSL_use_cert_and_key(ssl, SSL_CTX_get0_certificate(credentials),
+        SSL_CTX_get0_privatekey(credentials), intermediates, 1) == 1;
+}
+
+int chooseIdentity(SSL* ssl, int*, void* data) {
+    const auto& engine = *static_cast<Engine*>(data);
+    const auto* raw = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (!raw) return SSL_TLSEXT_ERR_OK;
+    std::string name(raw);
+    lowerAscii(name);
+    const auto exact = std::ranges::find(engine.named, name, &Engine::NamedContext::name);
+    auto selected = exact;
+    const auto dot = name.find('.');
+    if (selected == engine.named.end() && dot != name.npos) {
+        const auto wildcard = "*" + name.substr(dot);
+        selected = std::ranges::find(engine.named, wildcard, &Engine::NamedContext::name);
+    }
+    if (selected == engine.named.end()) return SSL_TLSEXT_ERR_OK;
+    // Keep the connection's trust store and verification policy when SNI selects a certificate.
+    return useIdentity(ssl, selected->context.get()) ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
+}
 
 bool validAlpn(std::string_view wire) {
     if (wire.size() > UINT16_MAX) return false;
@@ -275,7 +327,8 @@ extern "C" void* lyraHttpTlsListen(const void* host, std::int64_t port, const vo
     return lyraHttpListenWithTransport(host, port, options, &transport, state.release());
 }
 
-extern "C" Engine* lyraTlsEngine(uint8_t server, const void* hostname, const void* firstPem, const void* secondPem, const void* alpn) {
+extern "C" Engine* lyraTlsEngine(uint8_t server, const void* hostname, const void* firstPem, const void* secondPem, const void* alpn,
+                                 uint8_t customTrust) {
     auto first = text(firstPem), second = text(secondPem), name = text(hostname), offers = text(alpn);
     if (first.size() > pemLimit || second.size() > pemLimit || !validAlpn(offers)) return nullptr;
     auto state = context(server);
@@ -286,7 +339,7 @@ extern "C" Engine* lyraTlsEngine(uint8_t server, const void* hostname, const voi
         if (!loadChain(state.get(), first) || !loadKey(state.get(), second)) return nullptr;
         if (!offers.empty()) SSL_CTX_set_alpn_select_cb(state.get(), selectAlpn, result.get());
     } else {
-        if (name.empty() || name.find('\0') != name.npos || !loadTrust(state.get(), first)) return nullptr;
+        if (name.empty() || name.find('\0') != name.npos || (!customTrust && !loadTrust(state.get(), first))) return nullptr;
         SSL_CTX_set_verify(state.get(), SSL_VERIFY_PEER, nullptr);
     }
     auto connection = std::unique_ptr<Connection, decltype(&releaseConnection)>(openConnection(state.get(), server), releaseConnection);
@@ -298,7 +351,7 @@ extern "C" Engine* lyraTlsEngine(uint8_t server, const void* hostname, const voi
         if (uv_inet_pton(AF_INET, host.c_str(), ip.data()) == 0 || uv_inet_pton(AF_INET6, host.c_str(), ip.data()) == 0) {
             if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str())) return nullptr;
         } else {
-            SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
             if (!SSL_set1_host(ssl, host.c_str()) || !SSL_set_tlsext_host_name(ssl, host.c_str())) return nullptr;
         }
         if (!offers.empty() && SSL_set_alpn_protos(ssl, result->protocols.data(), static_cast<unsigned>(offers.size())) != 0) return nullptr;
@@ -315,8 +368,44 @@ extern "C" Engine* lyraTlsEngine(uint8_t server, const void* hostname, const voi
     return engine;
 }
 
+extern "C" uint8_t lyraTlsClientIdentity(Engine* engine, const void* certificateChain, const void* privateKey) {
+    const auto chain = text(certificateChain), key = text(privateKey);
+    if (chain.empty() || chain.size() > pemLimit || key.empty() || key.size() > pemLimit) return false;
+    auto selected = context(false);
+    if (!selected || !loadChain(selected.get(), chain) || !loadKey(selected.get(), key)) return false;
+    return useIdentity(engine->wire->ssl, selected.get());
+}
+
+extern "C" uint8_t lyraTlsTrustStore(Engine* engine, void* store) {
+    auto retained = std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)>(lyraCryptoTrustStoreRetain(store), X509_STORE_free);
+    return retained && SSL_set1_verify_cert_store(engine->wire->ssl, retained.get()) == 1;
+}
+
+extern "C" uint8_t lyraTlsClientAuthentication(Engine* engine, void* store, uint8_t required) {
+    if (!lyraTlsTrustStore(engine, store)) return false;
+    SSL_set_verify(engine->wire->ssl, SSL_VERIFY_PEER | (required ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), nullptr);
+    return true;
+}
+
+extern "C" uint8_t lyraTlsNamedIdentity(Engine* engine, const void* serverName, const void* certificateChain, const void* privateKey) {
+    const auto name = text(serverName), chain = text(certificateChain), key = text(privateKey);
+    if (!validIdentityName(name) || chain.empty() || chain.size() > pemLimit || key.empty() || key.size() > pemLimit || engine->named.size() >= 64)
+        return false;
+    std::string canonical(name);
+    lowerAscii(canonical);
+    if (std::ranges::find(engine->named, canonical, &Engine::NamedContext::name) != engine->named.end()) return false;
+    auto selected = context(true);
+    if (!selected || !loadChain(selected.get(), chain) || !loadKey(selected.get(), key)) return false;
+    engine->named.push_back({std::move(canonical), std::move(selected)});
+    auto* state = SSL_get_SSL_CTX(engine->wire->ssl);
+    SSL_CTX_set_tlsext_servername_callback(state, chooseIdentity);
+    SSL_CTX_set_tlsext_servername_arg(state, engine);
+    return true;
+}
+
 extern "C" void lyraTlsRelease(Engine* engine) {
     if (engine->wire) releaseConnection(std::exchange(engine->wire, nullptr));
+    engine->named.clear();
 }
 
 extern "C" int64_t lyraTlsHandshake(Engine* engine) { return outcome(handshake(engine->wire)); }
@@ -348,4 +437,14 @@ extern "C" const void* lyraTlsAlpn(Engine* engine) {
     unsigned size = 0;
     SSL_get0_alpn_selected(engine->wire->ssl, &selected, &size);
     return lyraStringFromBytes(reinterpret_cast<const char*>(selected), size);
+}
+
+extern "C" const void* lyraTlsPeerDer(Engine* engine) {
+    auto cert = std::unique_ptr<X509, decltype(&X509_free)>(SSL_get1_peer_certificate(engine->wire->ssl), X509_free);
+    const auto bytes = cert ? i2d_X509(cert.get(), nullptr) : 0;
+    if (bytes <= 0) return lyraStringFromBytes(nullptr, 0);
+    std::vector<unsigned char> output(bytes);
+    auto* cursor = output.data();
+    if (i2d_X509(cert.get(), &cursor) != bytes) return lyraStringFromBytes(nullptr, 0);
+    return lyraStringFromBytes(reinterpret_cast<const char*>(output.data()), output.size());
 }

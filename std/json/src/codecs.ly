@@ -40,6 +40,8 @@ pub fn jsonCodecUInt8(): JsonCodec<UInt8> { jsonCodec<UInt8>((value) => { intTex
 pub fn jsonCodecUInt16(): JsonCodec<UInt16> { jsonCodec<UInt16>((value) => { intText(value) }, (node, path) => { node.readUInt16(path) }) }
 /// 编码为非负 JSON 整数；解码检查 `UInt32` 范围。
 pub fn jsonCodecUInt32(): JsonCodec<UInt32> { jsonCodec<UInt32>((value) => { intText(value) }, (node, path) => { node.readUInt32(path) }) }
+/// 映射完整范围的无符号 64 位整数，数字以十进制字面量写出。
+pub fn jsonCodecUInt64(): JsonCodec<UInt64> { jsonCodec<UInt64>((value) => { value.toString() }, (node, path) => { node.readUInt64(path) }) }
 /// 映射 JSON 原生布尔值，不做数字或字符串转换。
 pub fn jsonCodecBool(): JsonCodec<Bool> { jsonCodec<Bool>(boolText, (value, path) => { value.readBool(path) }) }
 /// 映射有限单精度浮点值；读取整数或小数，检查是否溢出为无穷大。

@@ -45,8 +45,14 @@ fn main(): Unit {
 ```
 
 - `put(key, value)` 和 `add(value)` 修改构造器并返回自身；`build()` 返回独立的不可变 `JsonValue` 快照。后续修改同一个构造器时，已有快照保持原样。对象保持插入顺序，写入同一键时替换原位置的值。
-- `jsonString`、`jsonInt`、`jsonFloat`、`jsonBool`、`jsonNull` 创建标量，可与 `parseJson` 得到的节点混用。整数保留完整的有符号 64 位精度。空字符串可作键，NUL 只能出现在字符串值中。
+- `jsonString`、`jsonInt`、`jsonUInt`、`jsonFloat`、`jsonBool`、`jsonNull` 创建标量，可与 `parseJson` 得到的节点混用。`jsonInt` 和 `jsonUInt` 分别保留有符号和无符号 64 位整数的精度。空字符串可作键，NUL 只能出现在字符串值中。
 - `JsonValue.encode()` 默认紧凑输出，`pretty: true` 用两个空格缩进。读取缺失字段或越界数组项得到的是 Missing，不是 `jsonNull()`；把 Missing 插入容器或直接编码会抛出 `Exception`。`jsonFloat` 拒绝 NaN 和无穷；编码拒绝超过解析器的 128 层嵌套上限。
+
+### 通过流读写 JSON
+
+`readJson(reader)` 和 `readJsonAsync(reader)` 逐块读取一个 UTF-8 文档，检查根值之后的内容直到 EOF，然后返回 `JsonValue`。通过 `maxBytes` 控制输入总字节数，空白计入上限，默认 16 MiB。`buffer` 可传入调用方的非空 `ByteBuffer`，该次读取独占暂存区。需要类型化解码时，用 `codec.read(node, "$")` 读取返回的节点。
+
+`writeJson(writer, node)` 和 `writeJsonAsync(writer, node)` 逐块编码并写入，支持同样的 `maxBytes`、`buffer` 和 `pretty`。成功返回写入总字节数。发生错误时 `TransferFailure.count` 是目标确认收到的前缀长度，`uncertain` 表示目标可能额外收到字节。输出超过限额时，写到限额即返回失败。读写过程都由调用方管理流的生命周期。
 
 ### 跨包复用编解码器
 
@@ -87,10 +93,11 @@ struct Article([jsonCodec("userFormat")] pub val authors: List<Author?>)
 
 | Lyra 字段类型 | 接受的 JSON 输入与失败行为 |
 |---|---|
-| `Int8`、`Int16`、`Int32`、`Int`/`Int64`、`UInt8`、`UInt16`、`UInt32` | 只接受不带小数点或指数的 JSON 整数，不把 `1.0`、`1e0` 或字符串 `"1"` 当成整数。落在目标类型范围外返回带路径的 `Err`，如 `$.rows[0]: out of range for UInt8`。 |
+| `Int8`、`Int16`、`Int32`、`Int`/`Int64`、`UInt8`、`UInt16`、`UInt32`、`UInt`/`UInt64` | 只接受不带小数点或指数的 JSON 整数，不把 `1.0`、`1e0` 或字符串 `"1"` 当成整数。落在目标类型范围外返回带路径的 `Err`，如 `$.rows[0]: out of range for UInt8`。 |
 | `Float`/`Float64`、`Float32` | 接受 JSON 整数或小数。整数直接按目标精度舍入；小数先读为双精度，再按字段类型舍入。过大而舍入成无穷的 `Float32` 返回带路径的 `Err`；很小的数可舍入成次正规数或带符号的零。 |
-| `UInt`/`UInt64` | 不自动派生。Jansson 的整数字面量范围是 `-9223372036854775808` 到 `9223372036854775807`；超出时在解析阶段报行列错误，不会退到浮点。需交换无符号 64 位全范围的协议应约定十进制字符串等显式表示。 |
+
+完整文本和流式解析都支持从 `-9223372036854775808` 到 `18446744073709551615` 的整数字面量。超出该范围时返回行列诊断；需要和只支持双精度 JSON 数值的系统交换大整数时，按该系统的协议选择值的表示。
 
 有限浮点按其自身精度写出可往返的十进制；整数值的浮点保留小数或指数语法，`-0.0` 的符号也保留。JSON 没有 NaN 或正负无穷。为了让现有 `encode类型名(value): String` 调用保持简单，传入这些值（含列表元素、可空字段的非空值）会抛可捕获的 `Exception`，不会输出 `null`。手写编码时用 `float32Text(value)`、`float64Text(value)` 遵守同一规则；解码失败仍返回 `Result.Err`。
 
-[标准派生器](../meta/macros/derive.ly)本身用 Lyra 编写，根据实际声明生成代码，与手写函数一起做名称解析和静态检查。底层采用构建机 `libjansson-dev` 中的静态 Jansson；部署 CLI 不需要安装 Jansson、Lyra 或 LLVM。
+[标准派生器](../meta/macros/derive.ly)本身用 Lyra 编写，根据实际声明生成代码，与手写函数一起做名称解析和静态检查。运行时静态链接 Jansson，用于浮点数的十进制转换。

@@ -4,8 +4,19 @@
 - `env(name): Result<String?, IoError>` 区分未设置 `Ok(None)`、已设置为空 `Ok(Some(""))` 和读取失败。名称不能是空字符串或含 `=`／NUL。错误不包含环境变量的值。
 - 使用 `fn main(): Int` 或 `async fn main(): Int` 返回 `0..255`。先执行 `defer`，异步入口还会等待结构化子任务收尾；范围外的结果打印诊断并退出 `1`。
 - `platform()` 返回 `Platform.Windows` 或 `Platform.Linux`；编译期常量 `architecture` 当前为 `"x86_64"`。
+- `executablePath()`、`homeDir()` 和 `tempDir()` 查询宿主路径，并提供对应的 `Bytes` 入口以保留 Linux 非 UTF-8 路径。`hostname()`、`processId()` 和 `parentProcessId()` 查询宿主及进程信息。
 - `waitSignal(signal)` 是一次性冷 Task。Linux 支持 `Interrupt`（SIGINT）、`Terminate`（SIGTERM）；Windows 控制台支持 `Interrupt`（Ctrl+C）、`Break`（Ctrl+Break）。其他组合返回 `Err(Unsupported)`。任务激活后才订阅；收到信号或取消时先移除监听再完成任务。Windows 强制结束进程不会发送可捕获的信号。
 
 `await runProcess(["git", "status"], ProcessOptions(timeoutMs: 5000))` 把程序和参数分别交给 libuv，不把参数拼成 shell 命令；程序查找和可执行文件格式遵循宿主规则。子进程继承环境，默认 stdin 关闭。指定 `ProcessOptions(stdin: bytes)` 后，输入与 stdout / stderr 同时传输，写完自动发送 EOF；子进程提前关闭 stdin 不会替代它本身的退出状态。stdout 和 stderr 分别以 `Bytes` 返回，合计最多 `maxOutputBytes`。非零退出码和信号属于 `Ok(ProcessResult)`，启动、管道、超时和超限属于 `Err(ProcessError)`。
 
 `runProcess` 返回冷任务，激活时获取参数快照。默认超时 30 秒、输出预算 1 MiB；允许 1 毫秒至 7 天和 1 字节至 64 MiB，可设置 `cwd`。超时包含等待阻塞池的时间；超时、取消和超限会关闭捕获管道，终止并回收已经启动的直接子进程。不管理子进程自己创建的后代。主动取消使用 Task 的取消终态，由 `awaitOutcome` 观察。
+
+`environment()` 返回当前环境的快照。`ProcessOptions.environment` 和 `ChildOptions.environment` 可使用 `Inherit`、`Replace(entries)` 或 `Overlay(changes)`。`Overlay` 的 `None` 删除该变量，多次变更以最后一次为准。Windows 可能从父进程补入 libuv 所需的系统变量，例如 `SystemRoot` 和 `PATH`。启动子进程不会修改父进程的环境。
+
+`withProcess(argv, body, options)` 传递带有 `stdin`、`stdout` 和 `stderr` 的子进程句柄。可用 `writeAllAsync` 向 stdin 传输，写完调用 `stdin.close()` 发送 EOF。两个输出接口都可用于 `copyAsync` 和 `readExactAsync`。每条管道允许一个在途传输。构建双向管道程序时可以同时驱动三个方向，避免一端填满缓冲后互相等待。
+
+`wait()` 只等待进程退出，输出管道仍可读到 EOF。作用域结束后关闭管道，终止仍运行的子进程并等待系统回收。手动管理共享作用域时可调用 `startProcess(scope, argv, options)`。启动、等待和管道操作均可取消。读到数据但尚未交付的读操作可由下次读取取回，未知进度的写操作则关闭 stdin。
+
+`ChildOptions(isolated: true)` 让作用域管理 Linux 进程组或 Windows Job Object。作用域退出时，即使首个进程已退出，仍会终止组内的进程。Linux 上主动迁出进程组的进程拥有自己的生命周期。Windows 在子进程开始运行前把它绑定到 Job。
+
+`withPipeline(commands, body)` 把相邻命令的输出与输入连接起来。回调可使用首个命令的 `stdin`、最后一个命令的 `stdout` 和各个命令的 `stderr`。`wait()` 按命令顺序返回退出状态，并报告转发失败。按需并行消费输出。一条命令启动失败或回调被取消时，作用域回收已启动的各段。`ProcessCommand` 默认启用隔离进程组。

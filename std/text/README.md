@@ -24,3 +24,15 @@ fn main(): Unit {
 ## Bytes
 
 `Bytes` 的以下操作无需导入：`bytes.slice(range)` 按字节切片，切片越界抛 `BoundsError`；`left + right` 拼接原始字节；`bytes.toHex()` 编码成小写、无前缀的十六进制；`Bytes.fromHex(text): Bytes?` 接受大小写，每两个十六进制字符解码一个字节，非法字符或奇数长度返回 `None`。空文本解码成空字节串。切片和拼接不要求 UTF-8 有效。
+
+导入 `BytesOps` 可按原始字节搜索前缀、后缀和子序列。`indexOf(fragment, start)` 从指定字节开始，`lastIndexOf(fragment)` 包含重叠匹配。
+
+## 文本构建与数字
+
+`StringBuilder` 追加 `String` 或 `Char`，`toString()` 返回独立快照，`clear()` 保留容量。`parseUInt` 支持 `UInt` 全范围。`formatInt`、`formatUInt` 使用 2 到 36 进制，`formatFloat` 支持常规、定点和科学计数法，可指定精度。
+
+## Unicode
+
+`normalization` 通过 `normalize(text, form)` 显式选择 NFC、NFD、NFKC 或 NFKD。`caseFold` 使用 Unicode 默认的完整折叠。`simpleUppercase`、`simpleLowercase` 逐标量映射。`unicodeCategory` 和 `isUnicodeWhitespace` 查询字符属性。
+
+`graphemes(text)` 按 UAX #29 惰性遍历扩展字素簇，返回片段和 Unicode 标量半开区间。UTF-8 字节位置仍可通过 `BytesOps` 单独计算。`unicodeVersion()` 报告 SDK 所用的 Unicode 数据版本。

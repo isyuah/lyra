@@ -53,6 +53,13 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/data':
             self.reply(200, b'xy\x00\xff', [('Set-Cookie', 'one=1'), ('set-cookie', 'two=2'), ('X-Raw', '\xff')])
+        elif self.path == '/trailers':
+            self.send_response_only(200)
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Trailer', 'X-Checksum')
+            self.end_headers()
+            self.wfile.write(b'3\r\nabc\r\n0\r\nX-Checksum: one\r\nx-checksum: two\r\nContent-Type: invalid\r\n\r\n')
         elif self.path == '/redirect':
             self.reply(302, headers=[('Location', '/data')])
         elif self.path == '/redirect-elsewhere':
@@ -205,6 +212,47 @@ async fn main(): Unit {
                 self.assertEqual(direct.stdout, b'true\none=1\ntwo=2\ntrue\n404: not found\ntrue\ntrue\n302\n200\ntrue\n'
                                  b'redirect rejected\nnetwork\nlimit\nlarge\nlarge\nlarge\ntimeout\ninvalid\ninvalid\ninvalid\nexplicit proxy\n')
                 self.assertTrue(fixture.arrived.is_set())
+
+    def test_response_trailers_are_available_only_after_eof(self):
+        for app in self.programs(r'''
+import std.http.{ClientStream, Header, HttpClientError, httpGet, withHttpResponse}
+import std.os.{args}
+
+fn check(trailers: FrozenList<Header>): Unit {
+    #assert(trailers.size == 2 && trailers[0].matches("X-Checksum") && trailers[1].matches("X-Checksum"))
+    #assert(trailers[0].value == b"one" && trailers[1].value == b"two")
+}
+
+async fn main(): Result<Unit, Error> {
+    val url = (args()?)[0] + "/trailers"
+    val completed = await httpGet(url)?
+    #assert(completed.body == b"abc" && completed.header("X-Checksum") == None)
+    #assert(completed.header("Content-Type") == Some(b"text/plain"))
+    check(completed.trailers)
+    await withHttpResponse<Unit>("GET", url, async (stream: ClientStream): Result<Unit, HttpClientError> => {
+        #assert(stream.trailers() == None)
+        var content = b""
+        while true {
+            match (await stream.read())? {
+                Some(chunk) => { content += chunk },
+                None => break,
+            }
+        }
+        #assert(content == b"abc" && stream.header("X-Checksum") == None)
+        check(stream.trailers().unwrap())
+        Ok({})
+    })?
+    await withHttpResponse<Unit>("GET", url, async (stream: ClientStream): Result<Unit, HttpClientError> => {
+        #assert((await stream.read())? == Some(b"abc"))
+        #assert(stream.trailers() == None)
+        Ok({})
+    })?
+    Ok({})
+}
+'''):
+            with self.subTest(mode=app.stem), server() as fixture:
+                result = subprocess.run([app, f'http://127.0.0.1:{fixture.server_port}'], capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
 
     @unittest.skipUnless(OPENSSL, 'local OpenSSL command is needed to generate an isolated test certificate')
     def test_https_validates_trust_and_hostname(self):

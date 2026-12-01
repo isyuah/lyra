@@ -6,6 +6,11 @@ extern fn lyraIoTextStatus(result: ManagedHandle): Int;
 extern fn lyraIoInvalidUtf8(status: Int): Bool;
 extern fn lyraIoTextValue(result: ManagedHandle): String;
 extern fn lyraOsEnv(name: String): ManagedHandle;
+extern fn lyraOsEnvironment(): ManagedHandle;
+extern fn lyraOsEnvironmentStatus(snapshot: ManagedHandle): Int;
+extern fn lyraOsEnvironmentCount(snapshot: ManagedHandle): Int;
+extern fn lyraOsEnvironmentItem(snapshot: ManagedHandle, index: Int, name: Bool): ManagedHandle;
+extern fn lyraOsEnvironmentClose(snapshot: ManagedHandle): Unit;
 extern fn lyraOsWindows(): Bool;
 extern fn lyraOsWaitSignal(kind: Int): Task<Int>;
 
@@ -71,4 +76,31 @@ pub fn env(name: String): Result<String?, IoError> {
         -1 => Ok(None),
         status => Err(osError("env", status)),
     }
+}
+
+/// A name/value pair from the process environment.
+pub struct EnvironmentVariable(
+    /// Environment variable name.
+    pub val name: String,
+    /// Environment variable text, which may be empty.
+    pub val value: String,
+) {}
+
+/// Read a snapshot of the current environment. Entry order is platform-defined.
+pub fn environment(): Result<List<EnvironmentVariable>, IoError> {
+    val snapshot = lyraOsEnvironment()
+    defer lyraOsEnvironmentClose(snapshot)
+    val status = lyraOsEnvironmentStatus(snapshot)
+    if status != 0 { return Err(osError("environment", status)) }
+    val entries: List<EnvironmentVariable> = []
+    for index in 0..<lyraOsEnvironmentCount(snapshot) {
+        val name = lyraOsEnvironmentItem(snapshot, index, true)
+        val value = lyraOsEnvironmentItem(snapshot, index, false)
+        val nameStatus = lyraIoTextStatus(name)
+        if nameStatus != 0 { return Err(osError("environment", nameStatus)) }
+        val valueStatus = lyraIoTextStatus(value)
+        if valueStatus != 0 { return Err(osError("environment", valueStatus)) }
+        entries.add(EnvironmentVariable(lyraIoTextValue(name), lyraIoTextValue(value)))
+    }
+    Ok(entries)
 }

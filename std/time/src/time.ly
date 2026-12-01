@@ -1,4 +1,6 @@
 extern fn lyraDateParse(value: String): Int;
+extern fn lyraDateAddDays(date: Int, count: Int): Int;
+extern fn lyraDateDaysSince(date: Int, earlier: Int): Int;
 extern fn lyraDateTimeParse(value: String): ManagedHandle;
 extern fn lyraTimeNow(): ManagedHandle;
 extern fn lyraTimeValid(value: ManagedHandle): Bool;
@@ -19,6 +21,19 @@ pub enum TimeError {
     InvalidTimeOfDay,
     /// An instant outside the supported civil date or nanosecond range.
     InvalidInstant,
+    /// Duration input is invalid or its result is out of range.
+    InvalidDuration;
+
+    /// Format the failure category as a human-readable message.
+    pub fn message(): String {
+        match this {
+            InvalidDate => "invalid Gregorian date",
+            InvalidDateTime => "invalid calendar date and time",
+            InvalidTimeOfDay => "invalid time of day",
+            InvalidInstant => "invalid instant",
+            InvalidDuration => "invalid or out-of-range duration",
+        }
+    }
 }
 
 /// 不含时间与时区的公历日期，年份范围为 `0001`–`9999`。
@@ -35,6 +50,15 @@ pub struct Date(val packed: Int) {
         val packed = lyraDateParse(value)
         if packed == 0 { Err(TimeError.InvalidDate) } else { Ok(unpackDate(packed)) }
     }
+
+    /// Advance by whole Gregorian days, checking the supported year range.
+    pub fn addDays(count: Int): Result<Date, TimeError> {
+        val result = lyraDateAddDays(packed, count)
+        if result == 0 { Err(TimeError.InvalidDate) } else { Ok(Date(result)) }
+    }
+
+    /// Signed calendar days from `earlier` to this date.
+    pub fn daysSince(earlier: Date): Int { lyraDateDaysSince(packed, earlier.packed) }
 
     /// 格式化为补零的 `YYYY-MM-DD`。
     pub fn toString(): String { "${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}" }
@@ -90,4 +114,7 @@ pub class Clock {
 
     /// 读取单调时钟毫秒数，适合计算耗时或期限，起点不是 Unix 纪元。
     pub static fn monotonicMs(): Int { lyraContextClock() }
+
+    /// Capture a point on the system monotonic clock.
+    pub static fn monotonic(): MonotonicInstant { MonotonicInstant(lyraTimeMonotonic()) }
 }

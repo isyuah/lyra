@@ -110,6 +110,10 @@ lyra run demo/app --release --locked --offline
 lyra test demo/app --locked --offline
 ```
 
+### 编译期文件和生成产物
+
+宏可读取 `macroInputs` 按宏调用名声明的文件快照，并把内容转换成程序常量。`scripts.prepare` 可声明项目准备命令和预期输出。调用方运行准备命令，构建检查声明的文件是否已生成。 [宏输入](../metaprogramming-ffi/#宏的边界) · [构建脚本](https://github.com/isyuah/lyra/blob/main/compiler/packages.md#构建脚本)
+
 ## 使用注册中心
 
 Lyra 的包管理器支持 Pumpkin 注册中心 v1 协议。把示例地址换成项目使用的注册中心，即可保存默认中心并搜索包。
@@ -146,6 +150,17 @@ lyra test demo/app --timeout-seconds 30
 ```
 
 `--list` 只列出测试，不构建也不写锁；`--filter` 按路径子串筛选；`--case` 精确选择；`--format=json` 输出每个测试的状态、退出码和标准输出。测试程序返回 `Int` 时，非零退出码算失败；超时也算失败，并在 JSON 结果里给出 `LYB0003`。
+
+把性能测试放进包的 `benchmarks/*.ly`，用 `lyra test demo/app --bench` 在 Release 下执行。`std.testing.benchmark` 用单调时钟计量回调，支持预热和每轮平均耗时。JSON 报告的 `runDurationNs` 是整个测试进程的耗时，回调的结果可以输出到 `stdout`。
+
+把随机生成测试放进包的 `fuzz/*.ly`，在 `main` 里调用 `std.testing.fuzz`，用传入的随机数生成器创建该轮输入。默认种子为 `0`，执行 1000 轮。失败会输出种子和从零开始的轮次，可以用同一个种子重放。
+
+```bash
+lyra test demo/app --fuzz --seed 42 --iterations 1000
+lyra test demo/app --fuzz --seed 42 --iteration 37
+```
+
+`lyra test demo/app --coverage coverage.info` 生成 LCOV 行覆盖率报告。报告包含工作区中参与测试构建的 Lyra 源码。每行的命中数是执行过该行的测试进程数，`0` 表示该行进入构建且未执行。测试入口、SDK 和工作区外的依赖不计入报告。覆盖率构建使用独立缓存，可搭配 `--case`、`--fuzz`、`--release` 和 `--format=json`。
 
 `lyra check` 不会生成可执行文件；`lyra build` 默认输出 Debug 产物，`--release` 输出优化版。类型错误或链接失败不会覆盖已有产物。
 

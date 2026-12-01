@@ -992,6 +992,77 @@ void nativeStep(LyraTask *self, void *storage) {
     if (!operation.submit(&operation, operation.data)) readyNative(operation, operation.rejected);
 }
 
+struct PermitWait;
+struct AsyncSemaphore {
+    int64_t available;
+    PermitWait *first{}, *last{};
+    bool draining{};
+};
+
+struct PermitRelease { AsyncSemaphore *semaphore; int64_t permits; };
+
+struct PermitWait {
+    AsyncSemaphore *semaphore;
+    LyraTask *scope;
+    int64_t permits;
+    LyraNativeAsync *operation{};
+    PermitWait *previous{}, *next{};
+    uint8_t *granted;
+    bool queued{};
+};
+
+void finishPermitWait(PermitWait& wait) {
+    auto& semaphore = *wait.semaphore;
+    gcWrite(&semaphore);
+    if (wait.previous) { gcWrite(wait.previous); wait.previous->next = wait.next; }
+    else semaphore.first = wait.next;
+    if (wait.next) { gcWrite(wait.next); wait.next->previous = wait.previous; }
+    else semaphore.last = wait.previous;
+    wait.previous = wait.next = nullptr;
+    wait.queued = false;
+    readyNative(*wait.operation, wait.granted);
+    wait.operation = nullptr;
+}
+
+bool containsScope(LyraTask *scope, LyraTask *owner) {
+    while (scope && scope != owner && !scope->cleanupTask) scope = scope->owner;
+    return scope == owner;
+}
+
+void drainPermits(AsyncSemaphore& semaphore);
+
+void releasePermits(LyraTask *self, void *storage) {
+    auto& release = *static_cast<PermitRelease *>(storage);
+    TaskLock lock;
+    release.semaphore->available += release.permits;
+    drainPermits(*release.semaphore);
+    finish(lock, self, LYRA_TASK_COMPLETED, nullptr);
+}
+
+// The task lock covers cancellation, the queue, and cleanup ownership at delivery.
+void drainPermits(AsyncSemaphore& semaphore) {
+    if (semaphore.draining) return;
+    semaphore.draining = true;
+    while (auto *wait = semaphore.first) {
+        if (cancelled(wait->operation->task)) continue;
+        if (cancelled(wait->scope)) {
+            if (wait->queued) finishPermitWait(*wait);
+            continue;
+        }
+        if (semaphore.available < wait->permits) break;
+        auto *release = ::new (lyraGcAllocTyped<PermitRelease, offsetof(PermitRelease, semaphore)>())
+            PermitRelease{&semaphore, wait->permits};
+        lyraRuntime::GcNativeRoots keepRelease(release);
+        auto *cleanup = lyraTaskCreate(releasePermits, release);
+        lyraRuntime::GcNativeRoots keepCleanup(cleanup);
+        require(attachCleanup(wait->scope, cleanup), "invalid semaphore cleanup");
+        semaphore.available -= wait->permits;
+        *wait->granted = 1;
+        finishPermitWait(*wait);
+    }
+    semaphore.draining = false;
+}
+
 struct LocalScope {
     const void *key;
     void *boxed;
@@ -1136,13 +1207,26 @@ bool lyraNativeTryComplete(LyraNativeAsync *operation, void *boxed, LyraTask *cl
     if (cleanup) {
         auto* scope = operation->task->owner;
         if (owner) {
-            while (scope && scope != owner && !scope->cleanupTask) scope = scope->owner;
-            if (scope != owner || cancelled(owner)) return false;
+            if (!containsScope(scope, owner) || cancelled(owner)) return false;
+            scope = owner;
         }
         require(scope && attachCleanup(scope, cleanup), "invalid native cleanup task");
     }
     readyNative(*operation, boxed);
     return true;
+}
+
+bool lyraNativeTryCompleteTransfer(LyraNativeAsync *operation, void *boxed, void (*prepare)(void *), void *data) {
+    TaskLock lock;
+    if (cancelled(operation->task)) return false;
+    prepare(data);
+    readyNative(*operation, boxed);
+    return true;
+}
+
+bool lyraNativeCancelled(LyraNativeAsync *operation) {
+    TaskLock lock;
+    return cancelled(operation->task);
 }
 
 uv_loop_t* lyraNativeLoop(LyraNativeAsync *operation) { return &operation->task->domain->executor->loop; }
@@ -1162,6 +1246,40 @@ extern "C" LyraTask* lyraResourceScopeCurrent() { return currentTask; }
 extern "C" uint8_t lyraResourceScopeCancelled(LyraTask* owner) {
     TaskLock lock;
     return cancelled(owner);
+}
+
+extern "C" AsyncSemaphore *lyraAsyncSemaphoreCreate(int64_t capacity) {
+    return ::new (lyraGcAllocTyped<AsyncSemaphore, offsetof(AsyncSemaphore, first), offsetof(AsyncSemaphore, last)>())
+        AsyncSemaphore{capacity};
+}
+
+extern "C" LyraTask *lyraAsyncSemaphoreAcquire(AsyncSemaphore *semaphore, LyraTask *scope, int64_t permits) {
+    auto *granted = static_cast<uint8_t *>(lyraGcAllocAtomic(sizeof(uint8_t)));
+    lyraRuntime::GcNativeRoots keepGrant(granted);
+    *granted = 0;
+    auto *wait = ::new (lyraGcAllocTyped<PermitWait, offsetof(PermitWait, semaphore), offsetof(PermitWait, scope),
+        offsetof(PermitWait, operation), offsetof(PermitWait, previous), offsetof(PermitWait, next), offsetof(PermitWait, granted)>())
+        PermitWait{.semaphore = semaphore, .scope = scope, .permits = permits, .granted = granted};
+    lyraRuntime::GcNativeRoots keepWait(wait);
+    return lyraTaskNative([](LyraNativeAsync *operation, void *storage) {
+        auto& wait = *static_cast<PermitWait *>(storage);
+        if (!containsScope(operation->task->owner, wait.scope)) return false;
+        auto& semaphore = *wait.semaphore;
+        gcWrite(&wait);
+        gcWrite(&semaphore);
+        wait.operation = operation;
+        wait.previous = semaphore.last;
+        if (semaphore.last) { gcWrite(semaphore.last); semaphore.last->next = &wait; }
+        else semaphore.first = &wait;
+        semaphore.last = &wait;
+        wait.queued = true;
+        drainPermits(semaphore);
+        return true;
+    }, [](void *storage) {
+        auto& wait = *static_cast<PermitWait *>(storage);
+        finishPermitWait(wait);
+        drainPermits(*wait.semaphore);
+    }, wait, granted);
 }
 
 extern "C" uint8_t lyraResourceScopeAdopt(LyraTask* owner, LyraTask* cleanup) {

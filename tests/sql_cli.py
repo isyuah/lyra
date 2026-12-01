@@ -32,7 +32,7 @@ CONTRACTS = r'''
 import lookup.{findUser}
 import std.decimal.{Decimal}
 import std.sql.{Acquisition, Column, CommitPermit, CommitResult, Connection, ConnectionDisposition, Database, Driver, DriverConnection}
-import std.sql.{DriverRows, DriverStatement, ExecResult, Executor, PoolOptions, Query, Row, Rows, SqlError, SqlErrorKind, Transaction, TransactionOutcome, TransactionReceipt, TypeId, Value, withDatabase, withRows}
+import std.sql.{DriverRows, DriverStatement, ExecResult, Executor, IsolationLevel, PoolOptions, Query, Row, Rows, SqlError, SqlErrorKind, Transaction, TransactionOptions, TransactionOutcome, TransactionReceipt, TypeId, Value, sqlInt, sqlNullable, sqlNumeric, sqlText, withDatabase, withRows}
 import std.sync.{AtomicInt}
 import std.task.{ResourceScope, withResources, withTimeout}
 import std.time.{Instant, LocalDateTime, TimeOfDay}
@@ -64,6 +64,25 @@ class FixtureRows(pub val metadata: FrozenList<Column>, val value: FrozenList<Va
     pub async fn close(): Unit { done = true }
 }
 
+class TwoResults {
+    var second: Bool = false
+    var done: Bool = false
+    init() {}
+    pub fn columns(): FrozenList<Column> { FrozenList([Column(if second { "other" } else { "first" })]) }
+    pub async fn next(): Result<Option<FrozenList<Value>>, SqlError> {
+        if done { return Ok(None) }
+        done = true
+        Ok(Some(FrozenList([Value.Integer(if second { 2 } else { 1 })])))
+    }
+    pub async fn nextResult(): Result<FrozenList<Column>?, SqlError> {
+        if second { return Ok(None) }
+        second = true
+        done = false
+        Ok(Some(columns()))
+    }
+    pub async fn close(): Unit {}
+}
+
 class FixtureStatement(val owner: FixtureConnection) {
     pub async fn execute(parameters: FrozenList<Value>): Result<ExecResult, SqlError> {
         await owner.execute(Query("prepared", parameters))
@@ -91,6 +110,10 @@ class FixtureConnection(pub val counters: Counters) {
         Ok(ExecResult(Some(1)))
     }
     pub async fn query(query: Query, acquired: Acquisition<dyn DriverRows>): Result<Unit, SqlError> {
+        if query.text == "two results" {
+            acquired.publish(TwoResults() as dyn DriverRows)
+            return Ok({})
+        }
         val rows = if query.text == "typed" {
             val decimal = Decimal.parse("123456789012345678901234567890.0100").unwrap()
             FixtureRows(FrozenList([Column("n", Some(TypeId("numeric")), Some(35), Some(4)), Column("n")]),
@@ -158,6 +181,29 @@ async fn fixture(counters: Counters, db: Database): Result<Unit, SqlError> {
     #assert(saved.columns[0].scale == Some(4))
     #assert(match saved.at(0) { Numeric(value) => value.toString() == "123456789012345678901234567890.0100", _ => false })
     #assert(match saved.at(1) { Null(Some(id)) => id.name == "uuid" && id.vendor == "test", _ => false })
+    #assert((saved.readAt(0, sqlNumeric())?).scale == 4)
+    #assert(saved.readAt(1, sqlNullable(sqlText()))? == None)
+    #assert(match saved.read("missing", sqlText()) { Err(error) => error.kind == SqlErrorKind.MissingColumn, _ => false })
+    val unsupported = TransactionReceipt()
+    #assert(match await db.transaction<Unit>(useTransaction, unsupported, TransactionOptions(IsolationLevel.Serializable, true)) {
+        Err(error) => error.kind == SqlErrorKind.Unsupported,
+        _ => false,
+    })
+    #assert(unsupported.outcome() == TransactionOutcome.NotStarted && counters.rollbacks.load() == 0)
+    await withRows<Unit>(db as dyn Executor, Query("two results", multipleResults: true), async (rows: Rows): Result<Unit, SqlError> => {
+        #assert(db.stats().reserved > db.stats().idle)
+        val first = ((await rows.next())?).unwrap()
+        #assert(first.read("first", sqlInt())? == 1)
+        #assert(match await rows.nextResult() { Err(error) => error.kind == SqlErrorKind.Busy, _ => false })
+        #assert(match await rows.next()? { None => true, _ => false })
+        #assert(((await rows.nextResult())?).unwrap()[0].name == "other")
+        #assert(rows.columns[0].name == "other" && first.columns[0].name == "first")
+        #assert(((await rows.next())?).unwrap().readAt(0, sqlInt())? == 2)
+        #assert(match await rows.next()? { None => true, _ => false })
+        #assert(match await rows.nextResult()? { None => true, _ => false })
+        #assert(db.stats().reserved == db.stats().idle)
+        Ok({})
+    })?
 
     await withResources<Result<Unit, SqlError>>(async (scope: ResourceScope): Result<Unit, SqlError> => {
         val prepared = db.prepare(scope, "cached")

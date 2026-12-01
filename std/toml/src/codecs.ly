@@ -1,4 +1,5 @@
 import std.collections.{HashMap, stringMap}
+import std.time.{Date, DateTime, LocalDateTime, TimeOfDay}
 
 /// 可组合的静态 TOML 映射，读写时保留嵌套位置的诊断路径。
 pub struct TomlCodec<T>(val writeValue: (T, String, Bool) -> String, val readValue: (TomlValue, String) -> Result<T,String>) {
@@ -37,6 +38,14 @@ pub fn tomlCodecUInt64(): TomlCodec<UInt64> { tomlCodec<UInt64>((value, path, in
 pub fn tomlCodecFloat32(): TomlCodec<Float32> { tomlCodec<Float32>((value, path, inline) => { float32Text(value) }, (node, path) => { node.readFloat32(path) }) }
 /// 映射双精度 TOML 浮点，包括 TOML 的无穷大、NaN 和有符号零。
 pub fn tomlCodecFloat64(): TomlCodec<Float64> { tomlCodec<Float64>((value, path, inline) => { float64Text(value) }, (node, path) => { node.readFloat64(path) }) }
+/// 用 TOML 日期字面量编解码公历日期。
+pub fn tomlCodecDate(): TomlCodec<Date> { tomlCodec<Date>((value, path, inline) => { value.toString() }, (node, path) => { node.readDate(path) }) }
+/// 用 TOML 当地时间字面量编解码时钟时间。
+pub fn tomlCodecTimeOfDay(): TomlCodec<TimeOfDay> { tomlCodec<TimeOfDay>((value, path, inline) => { value.toString() }, (node, path) => { node.readTimeOfDay(path) }) }
+/// 用 TOML 当地日期时间字面量编解码没有 UTC 偏移的日期时间。
+pub fn tomlCodecLocalDateTime(): TomlCodec<LocalDateTime> { tomlCodec<LocalDateTime>((value, path, inline) => { value.toString() }, (node, path) => { node.readLocalDateTime(path) }) }
+/// 用 TOML 日期时间字面量保留明确的 UTC 偏移。
+pub fn tomlCodecDateTime(): TomlCodec<DateTime> { tomlCodec<DateTime>((value, path, inline) => { value.toString() }, (node, path) => { node.readDateTime(path) }) }
 
 /// 把列表映射为数组；每个元素都用可内联的表示，诊断路径附加数组下标。
 pub fn tomlCodecList<T>(element: TomlCodec<T>): TomlCodec<List<T>> {

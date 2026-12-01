@@ -156,6 +156,15 @@ bool mediaType(std::string_view input) {
         parameters(input, [](std::string_view, std::string_view) { return true; });
 }
 
+void appendQuoted(std::string& output, std::string_view parameter) {
+    output.push_back('"');
+    for (auto byte : parameter) {
+        if (byte == '"' || byte == '\\') output.push_back('\\');
+        output.push_back(byte);
+    }
+    output.push_back('"');
+}
+
 struct Buffer {
     char* data{};
     std::size_t begin{}, end{}, capacity{};
@@ -425,3 +434,24 @@ extern "C" const void* lyraMultipartContentType(const Part* part) { return part-
 extern "C" int64_t lyraMultipartHeaderCount(const Part* part) { return static_cast<int64_t>(part->count); }
 extern "C" const void* lyraMultipartHeaderName(const Part* part, int64_t index) { return part->headers[index].name; }
 extern "C" const void* lyraMultipartHeaderValue(const Part* part, int64_t index) { return part->headers[index].value; }
+
+extern "C" const void* lyraMultipartPartPrefix(const void* marker, const void* name, const void* filename, uint8_t hasFilename,
+                                               const void* media, uint8_t hasMedia) {
+    auto boundary = text(marker), field = text(name), file = text(filename), type = text(media);
+    constexpr std::size_t headerLimit = 16384;
+    if (!validBoundary(boundary) || field.size() > headerLimit || file.size() > headerLimit || type.size() > headerLimit ||
+        !std::ranges::all_of(field, textByte) || (hasFilename && !std::ranges::all_of(file, textByte)) ||
+        (hasMedia && (!std::ranges::all_of(type, textByte) || !mediaType(type)))) return copy("");
+    std::string output("--");
+    output.append(boundary).append("\r\nContent-Disposition: form-data; name=");
+    const auto headersAt = boundary.size() + 4;
+    appendQuoted(output, field);
+    if (hasFilename) {
+        output.append("; filename=");
+        appendQuoted(output, file);
+    }
+    if (hasMedia) output.append("\r\nContent-Type: ").append(type);
+    output.append("\r\n\r\n");
+    if (output.size() - headersAt > headerLimit) return copy("");
+    return copy(output);
+}

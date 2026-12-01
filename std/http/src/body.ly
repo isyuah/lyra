@@ -1,4 +1,4 @@
-import std.io.{AsyncReader, ByteView, MemoryReader, MutableByteView, ReadResult}
+import std.io.{AsyncReader, ByteBuffer, ByteView, MemoryReader, MutableByteView, ReadResult}
 import std.sync.{AtomicInt}
 
 /// A payload can be buffered or supplied by an asynchronous byte stream.
@@ -7,6 +7,29 @@ pub enum Body {
     Buffered(Bytes),
     /// Sequential payload read on demand from an asynchronous source.
     Stream(dyn AsyncReader),
+}
+
+class ReaderChunks {
+    val source: dyn AsyncReader
+    val buffer: ByteBuffer
+    var terminal: Result<Unit, Error>? = None
+
+    init(source: dyn AsyncReader, buffer: ByteBuffer) { this.source = source; this.buffer = buffer }
+
+    async fn read(): Result<Bytes?, Error> {
+        if let Some(result) = terminal { result?; return Ok(None) }
+        val result = await source.readInto(buffer.writable())
+        val count = match result {
+            Data(size) => size,
+            End(size) => { terminal = Some(Ok({})); size },
+            Failed(size, error) => { terminal = Some(Err(error)); size },
+        }
+        if count == 0 {
+            if let Some(result) = terminal { result?; return Ok(None) }
+            throw Exception("HTTP byte stream made no progress")
+        }
+        Ok(Some(buffer.view(0, count).snapshot()?))
+    }
 }
 
 /// Makes a chunk source available through the common stream contract.
@@ -19,6 +42,13 @@ pub class BodyReader {
 
     /// Adapt a chunk callback. It returns `None` at EOF.
     pub init(next: () -> Task<Result<Bytes?, Error>>) { this.next = next }
+
+    /// Borrow an async reader and deliver each prefix before its terminal result.
+    pub static fn fromReader(source: dyn AsyncReader, buffer: ByteBuffer = ByteBuffer(8192)): BodyReader {
+        if buffer.capacity == 0 { throw BoundsError("body reader requires a nonempty buffer") }
+        val chunks = ReaderChunks(source, buffer)
+        BodyReader(() => { chunks.read() })
+    }
 
     fn busy(): Error { Error(HttpError(HttpErrorKind.Busy, "body.read")) }
 

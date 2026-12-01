@@ -26,6 +26,59 @@ class TextAndCollections(unittest.TestCase):
                     result = subprocess.run([app], capture_output=True, timeout=10)
                     self.assertEqual((result.returncode, result.stdout.decode(), result.stderr), (0, expected, b''))
 
+    def test_ordered_and_immutable_collections_have_independent_cursors(self):
+        self.run_program(r'''
+import std.collections.{Deque, OrderedMap, OrderedSet, ReadOnlyMap, ReadOnlySet, binarySearch, intMap, intSet, lowerBound, minHeap, sortedWith}
+struct Person(val key: Int, val name: String)
+
+fn main(): Unit {
+    val original = intMap<String?>()
+    val _ = original.put(7, None)
+    val frozen = original.freeze()
+    val view = frozen as dyn ReadOnlyMap<KeyType=Int, ValueType=String?>
+    #assert(view.contains(7) && view.get(7) == Some(None))
+    val _ = original.put(7, Some("new"))
+    #assert(view.get(7) == Some(None) && view.size() == 1)
+    #assert(frozen.iterator().next().unwrap().value == None)
+
+    val map = OrderedMap<Int, Int>()
+    for index in 0..<128 { val _ = map.put((index * 53) % 128, index) }
+    val orderedView = map as dyn ReadOnlyMap<KeyType=Int, ValueType=Int>
+    #assert(orderedView.size() == 128)
+    val snapshot = map.iterator()
+    for index in 0..<64 { #assert(map.remove(index * 2) != None) }
+    for index in 0..<128 { #assert(snapshot.next().unwrap().key == index) }
+    #assert(snapshot.next() == None)
+    #assert(map.lowerBound(6).unwrap().key == 7 && map.lowerBound(128) == None)
+    var expected = 1
+    for entry in map { #assert(entry.key == expected); expected += 2 }
+    #assert(expected == 129 && map.size() == 64)
+
+    val ordered = OrderedSet<Int>()
+    #assert(ordered.add(10) && ordered.add(3) && !ordered.add(10))
+    #assert(ordered.lowerBound(4) == Some(10))
+    val set = intSet()
+    val other = intSet()
+    #assert(set.add(1) && set.add(2) && other.add(2) && other.add(3))
+    #assert(set.union(other).size() == 3 && set.intersection(other).contains(2) && set.difference(other).contains(1))
+    val readonly = set.freeze() as dyn ReadOnlySet<Element=Int>
+    #assert(set.remove(1) && readonly.contains(1) && readonly.size() == 2)
+
+    val queue = Deque<Int?>()
+    queue.pushFront(None)
+    for n in 0..<9 { queue.pushBack(Some(n)) }
+    #assert(queue.popFront() == Some(None) && queue.popBack() == Some(Some(8)))
+    for n in 0..<8 { #assert(queue.popFront() == Some(Some(n))) }
+    val heap = minHeap<Int>()
+    for n in [5, 8, 1, 3, 3] { heap.push(n) }
+    for n in [1, 3, 3, 5, 8] { #assert(heap.pop() == Some(n)) }
+    #assert(heap.pop() == None)
+    val orderedPeople = sortedWith([Person(1, "a"), Person(0, "b"), Person(1, "c")], (a: Person, b: Person) => { a.key.compareTo(b.key) })
+    #assert(orderedPeople[1].name == "a" && orderedPeople[2].name == "c")
+    #assert(binarySearch([1, 4, 4, 7], 4) == Some(1) && lowerBound([1, 4, 4, 7], 6) == 3)
+}
+''', '')
+
     def test_unicode_slices_prefixes_whitespace_and_literal_split(self):
         self.run_program(r'''
 import std.text.{StringOps}

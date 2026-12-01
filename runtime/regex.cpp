@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <re2/re2.h>
 #include <string>
@@ -24,6 +25,7 @@ struct Matches {
     const void* input;
     Capture* storage;
     std::size_t matches, groups;
+    std::size_t nextByte, nextScalar;
 };
 
 std::size_t scalarCount(re2::StringPiece input, std::size_t from, std::size_t to) {
@@ -58,14 +60,14 @@ extern "C" uint8_t lyraRegexMatch(const Regex* regex, const void* input, uint8_t
     return regex->compiled->Match(value, 0, value.size(), full ? re2::RE2::ANCHOR_BOTH : re2::RE2::UNANCHORED, nullptr, 0);
 }
 
-extern "C" Matches* lyraRegexFind(const Regex* regex, const void* source, int64_t limit) {
+static Matches* find(const Regex* regex, const void* source, std::size_t startByte, std::size_t startScalar, std::size_t limit) {
     lyraRuntime::GcNativeRoots roots(regex, source);
     auto input = text(source);
     auto groups = regex->compiled->NumberOfCapturingGroups() + 1;
     std::vector<re2::StringPiece> found(groups);
     std::vector<Capture> captures;
-    std::size_t byte = 0, scalar = 0, matches = 0;
-    while ((limit < 0 || matches < static_cast<uint64_t>(limit)) && byte <= input.size() &&
+    std::size_t byte = startByte, scalar = startScalar, matches = 0;
+    while (matches < limit && byte <= input.size() &&
            regex->compiled->Match(input, byte, input.size(), re2::RE2::UNANCHORED, found.data(), groups)) {
         const auto first = static_cast<std::size_t>(found[0].data() - input.data());
         const auto last = first + found[0].size();
@@ -84,7 +86,7 @@ extern "C" Matches* lyraRegexFind(const Regex* regex, const void* source, int64_
         byte = last;
         scalar += whole;
         if (last == first) {
-            if (byte == input.size()) break;
+            if (byte == input.size()) { ++byte; break; }
             byte += lyra::utf8::sequenceWidth(static_cast<unsigned char>(input[byte]));
             ++scalar;
         }
@@ -93,7 +95,23 @@ extern "C" Matches* lyraRegexFind(const Regex* regex, const void* source, int64_
     lyraRuntime::GcNativeRoots keep(storage);
     if (!captures.empty()) std::memcpy(storage, captures.data(), captures.size() * sizeof(Capture));
     return ::new (lyraGcAllocTyped<Matches, offsetof(Matches, input), offsetof(Matches, storage)>())
-        Matches{source, storage, matches, static_cast<std::size_t>(groups)};
+        Matches{source, storage, matches, static_cast<std::size_t>(groups), byte, scalar};
+}
+
+extern "C" Matches* lyraRegexFind(const Regex* regex, const void* source, int64_t limit) {
+    return find(regex, source, 0, 0, limit < 0 ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(limit));
+}
+
+extern "C" Matches* lyraRegexFindFrom(const Regex* regex, const void* source, int64_t startByte, int64_t startScalar) {
+    return find(regex, source, static_cast<std::size_t>(startByte), static_cast<std::size_t>(startScalar), 1);
+}
+
+extern "C" int64_t lyraRegexNextByte(const Matches* matches) { return matches->nextByte; }
+extern "C" int64_t lyraRegexNextScalar(const Matches* matches) { return matches->nextScalar; }
+extern "C" int64_t lyraRegexByteStart(const Matches* matches) { return matches->storage[0].byte; }
+extern "C" int64_t lyraRegexByteEnd(const Matches* matches) {
+    const auto& whole = matches->storage[0];
+    return whole.byte + whole.size;
 }
 
 extern "C" int64_t lyraRegexCount(const Matches* matches) { return matches->matches; }
@@ -114,11 +132,17 @@ extern "C" uint8_t lyraRegexRewriteValid(const Regex* regex, const void* rewrite
     return regex->compiled->CheckRewriteString(text(rewrite), &error);
 }
 
-extern "C" const void* lyraRegexReplace(const Regex* regex, const void* input, const void* rewrite) {
+extern "C" const void* lyraRegexReplace(const Regex* regex, const void* input, const void* rewrite, uint8_t firstOnly) {
     auto piece = text(input);
     std::string output(piece.data(), piece.size());
-    re2::RE2::GlobalReplace(&output, *regex->compiled, text(rewrite));
+    if (firstOnly) re2::RE2::Replace(&output, *regex->compiled, text(rewrite));
+    else re2::RE2::GlobalReplace(&output, *regex->compiled, text(rewrite));
     return lyraStringFromBytes(output.data(), output.size());
+}
+
+extern "C" const void* lyraRegexQuote(const void* input) {
+    const auto escaped = re2::RE2::QuoteMeta(text(input));
+    return lyraStringFromBytes(escaped.data(), escaped.size());
 }
 
 extern "C" int64_t lyraRegexNamedGroup(const Regex* regex, const void* name) {

@@ -87,15 +87,15 @@ pub class Statement {
         result
     }
 
-    async fn open(scope: ResourceScope, parameters: FrozenList<Value>, giveBack: Bool): Result<Rows, SqlError> {
+    async fn open(scope: ResourceScope, parameters: FrozenList<Value>, giveBack: Bool, multipleResults: Bool = false): Result<Rows, SqlError> {
         await openRows(scope, session, giveBack, (acquired: Acquisition<dyn DriverRows>) => {
             binding.native.unwrap().query(parameters, acquired)
-        }, statement: Some(binding))
+        }, statement: Some(binding), multipleResults: multipleResults)
     }
 
     /// Open a cursor. Either scope exit or statement close ends the cursor.
-    pub async fn query(scope: ResourceScope, parameters: FrozenList<Value> = FrozenList<Value>([])): Result<Rows, SqlError> {
-        await open(scope, parameters, false)
+    pub async fn query(scope: ResourceScope, parameters: FrozenList<Value> = FrozenList<Value>([]), multipleResults: Bool = false): Result<Rows, SqlError> {
+        await open(scope, parameters, false, multipleResults)
     }
 
     /// Close any live cursor and release the physical statement.
@@ -158,19 +158,19 @@ pub class PoolStatement {
         result
     }
 
-    async fn queryOnce(scope: ResourceScope, parameters: FrozenList<Value>): Result<Rows, SqlError> {
+    async fn queryOnce(scope: ResourceScope, parameters: FrozenList<Value>, multipleResults: Bool): Result<Rows, SqlError> {
         val connection = await database.connection(scope)?
         match await resolve(connection) {
-            Ok(statement) => await statement.open(scope, parameters, true),
+            Ok(statement) => await statement.open(scope, parameters, true, multipleResults),
             Err(error) => { await connection.close(); Err(error) },
         }
     }
 
     /// Borrow a connection and hold it until the returned cursor closes.
-    pub async fn query(scope: ResourceScope, parameters: FrozenList<Value> = FrozenList<Value>([])): Result<Rows, SqlError> {
-        val result = await queryOnce(scope, parameters)
+    pub async fn query(scope: ResourceScope, parameters: FrozenList<Value> = FrozenList<Value>([]), multipleResults: Bool = false): Result<Rows, SqlError> {
+        val result = await queryOnce(scope, parameters, multipleResults)
         if let Err(error) = result {
-            if error.disposition == ConnectionDisposition.NotSent { return await queryOnce(scope, parameters) }
+            if error.disposition == ConnectionDisposition.NotSent { return await queryOnce(scope, parameters, multipleResults) }
         }
         result
     }

@@ -213,6 +213,78 @@ fn main(): Unit {
                 self.assertEqual(result.stdout.decode().splitlines(), [expected_port, '-1', f'{path}: server.title: invalid configuration value',
                                                                         '[]', 'true' if '--enabled' in cli else 'false', expected_mode])
 
+    def test_typed_cli_and_completion_share_command_spec(self):
+        for _, app in self.programs('''
+import std.cli.{CliChoice, Command, ValueArgument, ValueOption, choiceValue, intValue, parseArgs}
+
+fn main(): Unit {
+    val modeValue = choiceValue<Int>("mode", [CliChoice<Int>("read", 1), CliChoice<Int>("write", 2)])
+    val mode = ValueOption<Int>("--mode", modeValue, required: true, description: "Access mode")
+    val ids = ValueOption<Int>("--id", intValue(), repeatable: true)
+    val target = ValueArgument<Int>("target", modeValue)
+    val others = ValueArgument<Int>("others", intValue(), required: false, repeatable: true)
+    val leaf = Command("open").option(mode, short: "-m").option(ids, short: "-i").flag("--verbose", short: "-v")
+        .argument(target).argument(others)
+    val root = Command("tool").subcommand(leaf)
+    val run = parseArgs(root, ["open", "-vmwrite", "--id=1", "-i-2", "read", "17", "-3"]).unwrap()
+    val parsed = match run { Run(value) => value.subcommand.unwrap(), _ => throw Exception("expected parsed command") }
+    #assert(parsed.option(mode) == Some(2) && parsed.flag("--verbose"))
+    #assert(parsed.value("--mode") == Some("write") && parsed.values("--id")[1] == "-2")
+    #assert(parsed.optionValues(ids).size == 2 && parsed.optionValues(ids)[1] == -2)
+    #assert(parsed.argument(target) == Some(1) && parsed.argumentValues(others)[1] == -3)
+    #assert(parsed.option(ValueOption<Int>("--mode", modeValue)) == None)
+    #assert(parseArgs(root, ["open", "--mode=private-value", "read"]).isErr())
+    #assert(parseArgs(root, ["open", "--mode=read"]).isErr())
+    #assert(root.complete([], "op")[0] == "open")
+    #assert(root.complete(["open"], "--mode=w")[0] == "--mode=write")
+    #assert(root.complete(["open", "-m"], "r")[0] == "read")
+    #assert(root.complete(["open"], "-vmw")[0] == "-vmwrite")
+    #assert(root.complete(["open", "--mode=read"], "--mo").size == 0)
+    #assert(root.complete(["open", "--mode=read", "--"], "wr")[0] == "write")
+}
+'''):
+            self.run_app(app)
+
+    def test_config_sources_layers_and_provenance(self):
+        for _, app in self.programs('''
+import std.config.{Config, ConfigSource, EnvironmentSource, intKey, requiredKey}
+import std.fs.{FileSystem}
+import std.io.{IoError}
+import std.testing.{MemoryFileSystem}
+import std.toml.{tomlCodecString}
+
+class FakeEnvironment() {
+    pub fn lookup(name: String): Result<String?, IoError> {
+        Ok(if name == "PORT" { Some("9090") } else { None })
+    }
+}
+
+class RemoteValues() {
+    pub fn lookup(path: String): Result<String?, Error> {
+        match path { "server.port" => Ok(Some("8765")), "server.failure" => Err(Error("secret")), _ => Ok(None) }
+    }
+}
+
+fn main(): Unit {
+    val fs = MemoryFileSystem()
+    #assert(fs.put("config/base.toml", b"[server]\\nport = 8000\\nworkers = 2\\n").isOk())
+    val base = Config.loadFrom(fs as dyn FileSystem, "config/base.toml").unwrap()
+    val updated = base.withToml("[server]\\nworkers = 4\\n", "overlay.toml").unwrap().withSource("remote", RemoteValues() as dyn ConfigSource)
+        .withEnvironment(FakeEnvironment() as dyn EnvironmentSource)
+    val port = intKey("server.port", 0, envName: "PORT")
+    #assert(base.get(port).unwrap() == 8000)
+    #assert(updated.resolve(port).unwrap().source == "env PORT" && updated.get(port).unwrap() == 9090)
+    #assert(updated.resolve(intKey("server.port", 0)).unwrap().source == "remote: server.port")
+    #assert(updated.resolve(intKey("server.workers", 0)).unwrap().value == 4)
+    val failure = updated.get(intKey("server.failure", 1))
+    #assert(match failure { Err(problem) => problem.message() == "remote: server.failure: could not read configuration source", _ => false })
+    val required = requiredKey("server.token", tomlCodecString(), (text) => { Ok(text) })
+    #assert(match updated.get(required) { Err(problem) => problem.message() == "server.token: missing configuration value", _ => false })
+    #assert(Config.loadFrom(fs as dyn FileSystem, "config/base.toml", maxBytes: 4).isErr())
+}
+'''):
+            self.run_app(app, env={key: value for key, value in os.environ.items() if key != 'PORT'})
+
     def test_log_emits_timestamp_trace_and_structured_fields_on_stderr(self):
         for _, app in self.programs(r'''
 import std.io.{IoError}
@@ -247,6 +319,136 @@ async fn main(): Unit {
             text_time, message = text.split(' ', 1)
             self.assert_utc_timestamp(text_time)
             self.assertEqual(message, r'WARN "text" "first\nsecond"')
+
+    def test_log_sinks_receive_records_with_an_injected_clock(self):
+        for _, app in self.programs(r'''
+import std.io.{GrowingBuffer, Writer}
+import std.log.{LogFormat, LogSink, Logger, WriterSink}
+import std.task.{withTrace}
+import std.testing.{ManualClock, RecordingLogSink}
+import std.time.{ClockSource, Instant}
+
+async fn main(): Unit {
+    val start = Instant.parse("2000-01-01T00:00:00Z").unwrap()
+    val fake = ManualClock(start)
+    val sink = RecordingLogSink()
+    val logger = Logger.toSink("worker", sink as dyn LogSink, clock: fake as dyn ClockSource)
+    #assert(logger.debug("filtered").isOk())
+    await withTrace("task-1", async { #assert(logger.info("logged\nonce").isOk()) })
+    val entries = sink.snapshot()
+    #assert(entries.size == 1 && entries[0].time == start && entries[0].traceId == Some("task-1"))
+    val other = parallel { #assert(logger.info("another domain").isOk()) }
+    await other
+    #assert(sink.snapshot().size == 2 && entries.size == 1)
+    val output = GrowingBuffer(maxBytes: 4096)
+    val writer = WriterSink(output as dyn Writer, LogFormat.Json)
+    #assert(writer.emit(entries[0]).isOk())
+    print(output.snapshot().toString().unwrap())
+}
+'''):
+            result = self.run_app(app)
+            self.assertEqual(result.stderr, b'')
+            self.assertEqual(json.loads(result.stdout), {'time': '2000-01-01T00:00:00Z', 'level': 'INFO', 'logger': 'worker',
+                                                         'trace': 'task-1', 'message': 'logged\nonce'})
+
+    def test_temp_directories_are_removed_on_return_failure_and_cancellation(self):
+        for package, app in self.programs('''
+import std.fs.{Path, SymlinkKind, atomicWrite, mkdirAll, stat, symlink}
+import std.os.{Platform, args, platform}
+import std.testing.{withTempDir, withTempDirAsync}
+
+exception FailedTest
+
+fn populate(root: Path): Unit {
+    val nested = root.join(Path.fromText("nested").unwrap())
+    mkdirAll(nested.text().unwrap()).unwrap()
+    atomicWrite(nested.join(Path.fromText("data").unwrap()).text().unwrap(), b"data").unwrap()
+}
+
+async fn main(): Unit {
+    val parent = Path.fromText(args().unwrap()[0]).unwrap()
+    val external = parent.join(Path.fromText("outside").unwrap())
+    populate(external)
+    val directory = withTempDir<Path>(parent) { path =>
+        populate(path)
+        if platform() == Platform.Linux {
+            symlink(external, path.join(Path.fromText("link").unwrap()), SymlinkKind.Directory).unwrap()
+        }
+        path
+    }.unwrap()
+    #assert(stat(directory).unwrap() == None && stat(external).unwrap() != None)
+
+    var failed: Path? = None
+    try {
+        val _ = withTempDir<Unit>(parent) { path =>
+            failed = Some(path)
+            populate(path)
+            throw FailedTest("primary")
+        }
+        #assert(false)
+    } catch error: FailedTest { #assert(error.message == "primary") }
+    #assert(stat(failed.unwrap()).unwrap() == None)
+
+    val ready = Channel<Path>(0)
+    val job = spawn withTempDirAsync<Unit>(parent, async (path: Path): Unit => {
+        await blocking { populate(path) }
+        await ready.send(path)
+        await sleepMs(60000)
+    })
+    val cancelled = (await ready.receive()).unwrap()
+    #assert(stat(cancelled).unwrap() != None)
+    job.cancel()
+    #assert(match awaitOutcome(job) { Cancelled(errors) => errors.size == 0, _ => false })
+    #assert(stat(cancelled).unwrap() == None)
+}
+'''):
+            fixture = package / f'{app.name}-fixtures'
+            fixture.mkdir()
+            self.run_app(app, fixture)
+            self.assertEqual(list(fixture.iterdir()), [fixture / 'outside'])
+
+    def test_http_fixture_serves_and_closes_on_all_exit_paths(self):
+        for _, app in self.programs('''
+import std.http.{HttpClientOptions, Request, Response, httpRequest}
+import std.testing.{HttpTestServer, withHttpServer}
+
+exception FailedTest
+
+async fn echo(request: Request): Response { Response.text(200, request.target()) }
+
+async fn main(): Unit {
+    val address = (await withHttpServer<String>(echo, async (server: HttpTestServer): String => {
+        #assert(server.port > 0)
+        val response = (await httpRequest("GET", server.baseUrl + "/test?one=1")).unwrap()
+        #assert(response.status == 200 && response.text() == Some("/test?one=1"))
+        server.baseUrl
+    })).unwrap()
+    val options = HttpClientOptions(timeoutMs: 500)
+    #assert((await httpRequest("GET", address, options: options)).isErr())
+
+    var failed = ""
+    try {
+        val _ = await withHttpServer<Unit>(echo, async (server: HttpTestServer): Unit => {
+            failed = server.baseUrl
+            throw FailedTest("primary")
+        })
+        #assert(false)
+    } catch error: FailedTest { #assert(error.message == "primary") }
+    #assert((await httpRequest("GET", failed, options: options)).isErr())
+
+    val ready = Channel<String>(0)
+    val running = spawn withHttpServer<Unit>(echo, async (server: HttpTestServer): Unit => {
+        await ready.send(server.baseUrl)
+        await sleepMs(60000)
+    })
+    val cancelled = (await ready.receive()).unwrap()
+    #assert((await httpRequest("GET", cancelled)).isOk())
+    running.cancel()
+    #assert(match awaitOutcome(running) { Cancelled(errors) => errors.size == 0, _ => false })
+    #assert((await httpRequest("GET", cancelled, options: options)).isErr())
+}
+'''):
+            self.run_app(app)
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'POSIX SIGPIPE and FIFO')
     def test_closed_pipe_returns_io_errors_for_log_and_buffered_file_writes(self):

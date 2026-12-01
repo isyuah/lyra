@@ -270,7 +270,7 @@ extern "C" const void* lyraUrlEncode(const void* bytes, uint8_t form) {
     auto input = view(bytes);
     output.reserve(input.size());
     for (auto c : input) {
-        if (unreserved(c)) output.push_back(c);
+        if (form ? (unreserved(c) && c != '~') || c == '*' : unreserved(c)) output.push_back(c);
         else if (form && c == ' ') output.push_back('+');
         else {
             auto value = static_cast<unsigned char>(c);
@@ -279,5 +279,16 @@ extern "C" const void* lyraUrlEncode(const void* bytes, uint8_t form) {
             output.push_back(digits[value & 15]);
         }
     }
+    return copy(output);
+}
+
+extern "C" const void* lyraUrlReplace(const Url* value, const void* replacementPath, const void* replacementQuery, uint8_t hasQuery) {
+    const auto& p = value->parts;
+    std::string output;
+    if (present(p[scheme])) output.append(p[scheme]).push_back(':');
+    if (present(p[authority])) output.append("//").append(p[authority]);
+    output.append(view(replacementPath));
+    if (hasQuery) output.append("?").append(view(replacementQuery));
+    if (present(p[fragment])) output.append("#").append(p[fragment]);
     return copy(output);
 }

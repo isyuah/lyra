@@ -46,6 +46,9 @@ fn codecFor(typeNode: Syntax, factory: String, prefix: String, optionMode: Strin
         if !isType(syntaxChild(typeNode, 0), "String") { return macroFail("Map keys must be String; use a custom codec") }
         return api + "StringMap(" + codecFor(syntaxChild(typeNode, 1), "", prefix, "tagged", json) + ")"
     }
+    if !json && syntaxKind(typeNode) == "standard" && syntaxTypeModule(typeNode) == "std.time" {
+        if name == "Date" || name == "TimeOfDay" || name == "LocalDateTime" || name == "DateTime" { return api + name + "()" }
+    }
     if syntaxKind(typeNode) == "parameter" {
         var index = 0
         while index < typeParameterCount() {
@@ -55,7 +58,6 @@ fn codecFor(typeNode: Syntax, factory: String, prefix: String, optionMode: Strin
     }
     if syntaxKind(typeNode) == "builtin" {
         if name == "UInt" || name == "UInt64" {
-            if json { return macroFail("JSON integers are signed 64-bit; UInt/UInt64 requires an explicit mapping") }
             return api + "UInt64()"
         }
         if name == "Float" { return api + "Float64()" }
@@ -88,13 +90,14 @@ fn fieldKey(index: Int, attribute: String): String {
 fn jsonImports(prefix: String): String {
     dataImport("JsonValue", prefix, true) + dataImport("JsonCodec", prefix, true) + dataImport("jsonCodec", prefix, true) + dataImport("parseJson", prefix, true) + dataImport("quoteJson", prefix, true) + dataImport("keyPath", prefix, true) + dataImport("checkFields", prefix, true) + dataImport("readTag", prefix, true) + dataImport("readTaggedValue", prefix, true) +
     dataImport("jsonCodecString", prefix, true) + dataImport("jsonCodecChar", prefix, true) + dataImport("jsonCodecBool", prefix, true) + dataImport("jsonCodecUnit", prefix, true) + dataImport("jsonCodecFloat32", prefix, true) + dataImport("jsonCodecFloat64", prefix, true) +
-    dataImport("jsonCodecInt", prefix, true) + dataImport("jsonCodecInt8", prefix, true) + dataImport("jsonCodecInt16", prefix, true) + dataImport("jsonCodecInt32", prefix, true) + dataImport("jsonCodecInt64", prefix, true) + dataImport("jsonCodecUInt8", prefix, true) + dataImport("jsonCodecUInt16", prefix, true) + dataImport("jsonCodecUInt32", prefix, true) +
+    dataImport("jsonCodecInt", prefix, true) + dataImport("jsonCodecInt8", prefix, true) + dataImport("jsonCodecInt16", prefix, true) + dataImport("jsonCodecInt32", prefix, true) + dataImport("jsonCodecInt64", prefix, true) + dataImport("jsonCodecUInt8", prefix, true) + dataImport("jsonCodecUInt16", prefix, true) + dataImport("jsonCodecUInt32", prefix, true) + dataImport("jsonCodecUInt64", prefix, true) +
     dataImport("jsonCodecList", prefix, true) + dataImport("jsonCodecOptionalField", prefix, true) + dataImport("jsonCodecNullable", prefix, true) + dataImport("jsonCodecOption", prefix, true) + dataImport("jsonCodecResult", prefix, true) + dataImport("jsonCodecStringMap", prefix, true)
 }
 
 fn tomlImports(prefix: String): String {
     dataImport("TomlValue", prefix, false) + dataImport("TomlCodec", prefix, false) + dataImport("tomlCodec", prefix, false) + dataImport("parseToml", prefix, false) + dataImport("quoteToml", prefix, false) + dataImport("fieldPath", prefix, false) + dataImport("tableKey", prefix, false) + dataImport("tableText", prefix, false) + dataImport("checkFields", prefix, false) + dataImport("readTag", prefix, false) + dataImport("readTaggedValue", prefix, false) + dataImport("writeTagged", prefix, false) +
     dataImport("tomlCodecString", prefix, false) + dataImport("tomlCodecBool", prefix, false) + dataImport("tomlCodecFloat32", prefix, false) + dataImport("tomlCodecFloat64", prefix, false) +
+    dataImport("tomlCodecDate", prefix, false) + dataImport("tomlCodecTimeOfDay", prefix, false) + dataImport("tomlCodecLocalDateTime", prefix, false) + dataImport("tomlCodecDateTime", prefix, false) +
     dataImport("tomlCodecInt", prefix, false) + dataImport("tomlCodecInt8", prefix, false) + dataImport("tomlCodecInt16", prefix, false) + dataImport("tomlCodecInt32", prefix, false) + dataImport("tomlCodecUInt8", prefix, false) + dataImport("tomlCodecUInt16", prefix, false) + dataImport("tomlCodecUInt32", prefix, false) + dataImport("tomlCodecUInt64", prefix, false) +
     dataImport("tomlCodecList", prefix, false) + dataImport("tomlCodecOptionalField", prefix, false) + dataImport("tomlCodecOption", prefix, false) + dataImport("tomlCodecResult", prefix, false) + dataImport("tomlCodecStringMap", prefix, false)
 }

@@ -1,11 +1,16 @@
 import std.io.{ByteView, MutableByteView, ReadResult, TransferFailure}
 import std.task.{ResourceScope}
 
-extern fn lyraNetOpenAsync(kind: Int, host: String, port: Int, scope: Int, backlog: Int, scoped: Bool): Task<ManagedHandle>;
+extern fn lyraNetOpenOptions(dualStack: Bool, reuseAddress: Bool): ManagedHandle;
+extern fn lyraNetDialList(count: Int): ManagedHandle;
+extern fn lyraNetDialListSet(list: ManagedHandle, index: Int, host: String, port: Int, scope: Int): Bool;
+extern fn lyraNetDialOptions(candidates: ManagedHandle, fallbackDelay: Int): ManagedHandle;
+extern fn lyraNetOpenAsync(kind: Int, host: String, port: Int, scope: Int, backlog: Int, scoped: Bool, options: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraNetControlAsync(kind: Int, socket: ManagedHandle, scoped: Bool): Task<ManagedHandle>;
 extern fn lyraNetAcceptScoped(socket: ManagedHandle, owner: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraNetTransferAsync(kind: Int, socket: ManagedHandle, bytes: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraNetSendAsync(socket: ManagedHandle, bytes: ManagedHandle, host: String, port: Int, scope: Int): Task<ManagedHandle>;
+extern fn lyraNetOptionAsync(socket: ManagedHandle, option: Int, value: Int, group: String, source: String): Task<ManagedHandle>;
 extern fn lyraNetStatus(result: ManagedHandle): Int;
 extern fn lyraNetCount(result: ManagedHandle): Int;
 extern fn lyraNetEof(status: Int): Bool;
@@ -28,6 +33,17 @@ const writeOp: Int = 5
 const shutdownOp: Int = 6
 const closeOp: Int = 7
 const receiveOp: Int = 8
+
+fn multicastInterface(local: IpAddress?, scopeId: Int, version6: Bool, operation: String): Result<String, NetError> {
+    if let Some(address) = local {
+        if address.isV6() != version6 { return Err(invalidAddress(operation, "group and interface address families differ")) }
+    }
+    if scopeId < 0 || scopeId > 4294967295 || (!version6 && scopeId != 0) {
+        return Err(invalidAddress(operation, "invalid IPv6 interface scope"))
+    }
+    val source = if let Some(address) = local { address.toString() } else if scopeId != 0 { "::" } else { "" }
+    Ok(if scopeId == 0 { source } else { "${source}%${scopeId}" })
+}
 
 /// Common full-duplex byte transport used by protocol implementations.
 pub trait Transport {
@@ -61,12 +77,19 @@ fn socketResult(operation: String, result: ManagedHandle): Result<ManagedHandle,
     if status == 0 { Ok(lyraNetEndpoint(result)) } else { Err(netError(operation, status)) }
 }
 
-fn openSocket(kind: Int, address: SocketAddress, backlog: Int = 0, scoped: Bool = false): Task<ManagedHandle> {
-    lyraNetOpenAsync(kind, address.ip.toString(), address.port, address.scopeId, backlog, scoped)
+fn openSocket(kind: Int, address: SocketAddress, backlog: Int = 0, scoped: Bool = false, dualStack: Bool = false,
+    reuseAddress: Bool = false): Task<ManagedHandle> {
+    lyraNetOpenAsync(kind, address.ip.toString(), address.port, address.scopeId, backlog, scoped, lyraNetOpenOptions(dualStack, reuseAddress))
 }
 
 async fn closeSocket(socket: ManagedHandle): Unit {
     val _ = await lyraNetControlAsync(closeOp, socket, false)
+}
+
+async fn socketOption(socket: ManagedHandle, name: String, option: Int, value: Int = 0,
+    group: String = "", source: String = ""): Result<Unit, NetError> {
+    val status = lyraNetStatus(await lyraNetOptionAsync(socket, option, value, group, source))
+    if status == 0 { Ok({}) } else { Err(netError(name, status)) }
 }
 
 /// A TCP connection. One read and one write may be in flight simultaneously.
@@ -82,6 +105,19 @@ pub class TcpConnection {
     pub fn peerAddress(): SocketAddress { socketAddress(socket, true) }
     /// A plain TCP socket has no negotiated application protocol.
     pub fn negotiatedProtocol(): Bytes? { None }
+
+    /// Toggle TCP_NODELAY for small writes.
+    pub async fn setNoDelay(enabled: Bool): Result<Unit, NetError> {
+        await socketOption(socket, "TCP no-delay", 0, if enabled { 1 } else { 0 })
+    }
+
+    /// Schedule keepalive probes after `idleSeconds`; zero disables keepalive.
+    pub async fn setKeepAlive(idleSeconds: Int): Result<Unit, NetError> {
+        if idleSeconds < 0 || idleSeconds > 2147483647 {
+            return Err(invalidAddress("TCP keepalive", "expected an idle time in 0..2147483647 seconds"))
+        }
+        await socketOption(socket, "TCP keepalive", 1, idleSeconds)
+    }
 
     /// Wait for TCP bytes or a peer FIN. One read may be in flight.
     pub async fn readInto(destination: MutableByteView): ReadResult {
@@ -144,44 +180,84 @@ pub class TcpListener {
     pub async fn close(): Unit { await closeSocket(socket) }
 }
 
-/// Listen on an IPv4 or IPv6 address. Port zero allocates a port.
-pub async fn listenTcp(address: SocketAddress, backlog: Int = 128): Result<TcpListener, NetError> {
-    val opened = await openSocket(listenOp, address, backlog)
+/// Listen on an IPv4 or IPv6 address. Use `dualStack` on an IPv6 wildcard endpoint for IPv4 too.
+pub async fn listenTcp(address: SocketAddress, backlog: Int = 128, dualStack: Bool = false): Result<TcpListener, NetError> {
+    if dualStack && address.ip.toString() != "::" {
+        return Err(invalidAddress("TCP listen", "dual-stack mode requires the IPv6 wildcard address"))
+    }
+    val opened = await openSocket(listenOp, address, backlog, dualStack: dualStack)
     Ok(TcpListener(socketResult("TCP listen", opened)?))
 }
 
 /// Bind a listener for the duration of a callback and its child tasks.
-pub async fn withTcpListener<T>(address: SocketAddress, body: (TcpListener) -> Task<T>, backlog: Int = 128): Result<T, NetError> {
-    val opened = await openSocket(listenOp, address, backlog, scoped: true)
+pub async fn withTcpListener<T>(address: SocketAddress, body: (TcpListener) -> Task<T>, backlog: Int = 128,
+    dualStack: Bool = false): Result<T, NetError> {
+    if dualStack && address.ip.toString() != "::" {
+        return Err(invalidAddress("TCP listen", "dual-stack mode requires the IPv6 wildcard address"))
+    }
+    val opened = await openSocket(listenOp, address, backlog, scoped: true, dualStack: dualStack)
     val listener = TcpListener(socketResult("TCP listen", opened)?)
     Ok(await body(listener))
 }
 
-async fn connect<T>(target: Endpoint, resolver: dyn Resolver, body: (TcpConnection) -> Task<T>, scoped: Bool): Result<T, NetError> {
+/// Timing for overlapping TCP attempts when a resolver returns multiple addresses.
+pub struct TcpDialOptions(
+    /// Milliseconds between attempts while earlier addresses are still pending, in `10..2000`.
+    pub val fallbackDelayMs: Int = 250,
+)
+
+fn dialCandidates(addresses: List<SocketAddress>, delay: Int): Result<ManagedHandle, NetError> {
+    val preferred: List<SocketAddress> = []
+    val alternate: List<SocketAddress> = []
+    val version6 = addresses[0].ip.isV6()
+    for address in addresses {
+        if address.ip.isV6() == version6 { preferred.add(address) } else { alternate.add(address) }
+    }
+    val list = lyraNetDialList(addresses.size)
+    var index = 0
+    val rounds = if preferred.size > alternate.size { preferred.size } else { alternate.size }
+    for slot in 0..<rounds {
+        for family in [preferred, alternate] {
+            if slot < family.size {
+                val address = family[slot]
+                if !lyraNetDialListSet(list, index, address.ip.toString(), address.port, address.scopeId) {
+                    return Err(invalidAddress("TCP dial", "resolver returned an invalid socket address"))
+                }
+                index += 1
+            }
+        }
+    }
+    Ok(lyraNetDialOptions(list, delay))
+}
+
+async fn connect<T>(target: Endpoint, resolver: dyn Resolver, body: (TcpConnection) -> Task<T>, scoped: Bool,
+    options: TcpDialOptions): Result<T, NetError> {
+    if options.fallbackDelayMs < 10 || options.fallbackDelayMs > 2000 {
+        return Err(invalidAddress("TCP dial", "fallback delay must be in 10..2000 milliseconds"))
+    }
     val name: String? = match target { Host(host, _) => Some(host), Address(_) => None }
     val candidates: List<SocketAddress> = match target {
         Host(host, port) => await resolver.resolve(host, port)?,
         Address(address) => [address],
     }
-    var last = NetError("TCP dial", "resolver returned no addresses")
-    for candidate in candidates {
-        val opened = await openSocket(dialOp, candidate, scoped: scoped)
-        match socketResult("TCP dial", opened) {
-            Ok(socket) => { return Ok(await body(TcpConnection(socket, name))) },
-            Err(error) => { last = error },
-        }
-    }
-    Err(last)
+    if candidates.size == 0 { return Err(NetError("TCP dial", "resolver returned no addresses")) }
+    val opened = if candidates.size == 1 { await openSocket(dialOp, candidates[0], scoped: scoped) }
+        else { await lyraNetOpenAsync(dialOp, "", 0, 0, 0, scoped, dialCandidates(candidates, options.fallbackDelayMs)?) }
+    val socket = socketResult("TCP dial", opened)?
+    Ok(await body(TcpConnection(socket, name)))
 }
 
-/// Create a cold dial task. The caller owns the connected socket after delivery.
-pub fn dialTcp(target: Endpoint, resolver: dyn Resolver = SystemResolver() as dyn Resolver): Task<Result<TcpConnection, NetError>> {
-    connect<TcpConnection>(target, resolver, async (connection: TcpConnection): TcpConnection => { connection }, false)
+/// Create a cold dial task. Address families alternate, with pending attempts allowed to overlap.
+/// The caller owns the first successful socket after all other attempts have closed.
+pub fn dialTcp(target: Endpoint, resolver: dyn Resolver = SystemResolver() as dyn Resolver,
+    options: TcpDialOptions = TcpDialOptions()): Task<Result<TcpConnection, NetError>> {
+    connect<TcpConnection>(target, resolver, async (connection: TcpConnection): TcpConnection => { connection }, false, options)
 }
 
 /// Connect for the duration of a callback and its child tasks.
-pub fn withTcp<T>(target: Endpoint, body: (TcpConnection) -> Task<T>, resolver: dyn Resolver = SystemResolver() as dyn Resolver): Task<Result<T, NetError>> {
-    connect<T>(target, resolver, body, true)
+pub fn withTcp<T>(target: Endpoint, body: (TcpConnection) -> Task<T>, resolver: dyn Resolver = SystemResolver() as dyn Resolver,
+    options: TcpDialOptions = TcpDialOptions()): Task<Result<T, NetError>> {
+    connect<T>(target, resolver, body, true, options)
 }
 
 /// Metadata for one UDP datagram delivered into a caller-provided range.
@@ -201,6 +277,45 @@ pub class UdpSocket {
 
     /// Bound socket address and actual port.
     pub fn localAddress(): SocketAddress { socketAddress(socket, false) }
+
+    /// Permit or forbid sending IPv4 broadcast packets.
+    pub async fn setBroadcast(enabled: Bool): Result<Unit, NetError> {
+        await socketOption(socket, "UDP broadcast", 2, if enabled { 1 } else { 0 })
+    }
+
+    /// Enable or disable local delivery of outgoing multicast packets.
+    pub async fn setMulticastLoop(enabled: Bool): Result<Unit, NetError> {
+        await socketOption(socket, "UDP multicast loop", 3, if enabled { 1 } else { 0 })
+    }
+
+    /// Set the multicast time-to-live or IPv6 hop limit.
+    pub async fn setMulticastTtl(hops: Int): Result<Unit, NetError> {
+        if hops < 0 || hops > 255 { return Err(invalidAddress("UDP multicast TTL", "expected a value in 0..255")) }
+        await socketOption(socket, "UDP multicast TTL", 4, hops)
+    }
+
+    /// Choose an interface for outgoing multicast packets. Omit both arguments to reset the default.
+    pub async fn setMulticastInterface(local: IpAddress? = None, scopeId: Int = 0): Result<Unit, NetError> {
+        val version6 = if let Some(address) = local { address.isV6() } else { localAddress().ip.isV6() }
+        val interface = multicastInterface(local, scopeId, version6, "UDP multicast interface")?
+        await socketOption(socket, "UDP multicast interface", 7, source: interface)
+    }
+
+    /// Join a multicast group on the default interface or on `local` with an optional IPv6 scope.
+    pub async fn joinMulticast(group: IpAddress, local: IpAddress? = None, scopeId: Int = 0): Result<Unit, NetError> {
+        await membership(5, "UDP join group", group, local, scopeId)
+    }
+
+    /// Leave a group on the same interface used when joining it.
+    pub async fn leaveMulticast(group: IpAddress, local: IpAddress? = None, scopeId: Int = 0): Result<Unit, NetError> {
+        await membership(6, "UDP leave group", group, local, scopeId)
+    }
+
+    async fn membership(option: Int, name: String, group: IpAddress, local: IpAddress?, scopeId: Int): Result<Unit, NetError> {
+        if !group.isMulticast() { return Err(invalidAddress(name, "expected a multicast group address")) }
+        val interface = multicastInterface(local, scopeId, group.isV6(), name)?
+        await socketOption(socket, name, option, group: group.toString(), source: interface)
+    }
 
     /// Receive exactly one packet, including a packet with an empty payload.
     pub async fn receive(destination: MutableByteView): Result<Datagram, NetError> {
@@ -222,15 +337,16 @@ pub class UdpSocket {
     pub async fn close(): Unit { await closeSocket(socket) }
 }
 
-/// Bind a caller-owned UDP socket.
-pub async fn bindUdp(address: SocketAddress): Result<UdpSocket, NetError> {
-    val opened = await openSocket(bindUdpOp, address)
+/// Bind a caller-owned UDP socket. Address reuse follows host multicast binding rules.
+pub async fn bindUdp(address: SocketAddress, dualStack: Bool = false, reuseAddress: Bool = false): Result<UdpSocket, NetError> {
+    val opened = await openSocket(bindUdpOp, address, dualStack: dualStack, reuseAddress: reuseAddress)
     Ok(UdpSocket(socketResult("UDP bind", opened)?))
 }
 
 /// Bind a UDP socket for the duration of a callback and its child tasks.
-pub async fn withUdpSocket<T>(address: SocketAddress, body: (UdpSocket) -> Task<T>): Result<T, NetError> {
-    val opened = await openSocket(bindUdpOp, address, scoped: true)
+pub async fn withUdpSocket<T>(address: SocketAddress, body: (UdpSocket) -> Task<T>, dualStack: Bool = false,
+    reuseAddress: Bool = false): Result<T, NetError> {
+    val opened = await openSocket(bindUdpOp, address, scoped: true, dualStack: dualStack, reuseAddress: reuseAddress)
     val socket = UdpSocket(socketResult("UDP bind", opened)?)
     Ok(await body(socket))
 }

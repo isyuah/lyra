@@ -1,5 +1,29 @@
 import std.task.{ResourceScope, withResources}
 
+/// SQL transaction isolation. `Default` uses the selected database's configuration.
+pub enum IsolationLevel {
+    /// Use the database's configured transaction isolation.
+    Default,
+    /// Request read-uncommitted isolation, which may expose uncommitted writes.
+    ReadUncommitted,
+    /// Request reads of committed data. Successive statements can observe newly committed changes.
+    ReadCommitted,
+    /// Request stable re-reads of data already observed by this transaction.
+    RepeatableRead,
+    /// Require the effect of transactions executing in some serial order.
+    Serializable,
+    /// Request a consistent database snapshot for reads throughout the transaction.
+    Snapshot,
+}
+
+/// Settings a database must apply before handing off a transaction.
+pub struct TransactionOptions(
+    /// Required isolation. The driver reports `Unsupported` when it cannot apply the requested level.
+    pub val isolation: IsolationLevel = IsolationLevel.Default,
+    /// Require a transaction in which the database prohibits writes.
+    pub val readOnly: Bool = false,
+)
+
 /// Operations within one transaction use the same physical database session.
 pub class Transaction {
     val session: Session
@@ -21,6 +45,7 @@ class TransactionWork {
     val permit: Permit
     var commit: Bool = false
     var reusable: Bool = false
+    var rollbackNeeded: Bool = false
     var failure: SqlError? = None
 
     init(parent: Session, receipt: TransactionReceipt) {
@@ -30,8 +55,9 @@ class TransactionWork {
     }
 
     async fn finish(permission: CommitPermit): Unit {
-        if !permit.held { return }
+        if !permit.held { receipt.finish(TransactionOutcome.NotStarted); return }
         defer permit.finish()
+        if !rollbackNeeded { receipt.finish(TransactionOutcome.NotStarted); permit.reusable = reusable; return }
         if commit && !reusable {
             failure = Some(SqlError(SqlErrorKind.Driver, "commit", "transaction connection became unusable", ConnectionDisposition.Discard))
         }
@@ -54,15 +80,19 @@ class TransactionWork {
 }
 
 async fn runTransaction<T>(parent: Session, body: (Transaction) -> Task<Result<T, SqlError>>,
-    receipt: TransactionReceipt): Result<T, SqlError> {
+    receipt: TransactionReceipt, options: TransactionOptions): Result<T, SqlError> {
     receipt.start()
     val work = TransactionWork(parent, receipt)
     val completed = await withResources<Result<T, SqlError>>(async (scope: ResourceScope): Result<T, SqlError> => {
         val permission = CommitPermit(scope)
         val _ = scope.adopt(work, (item: TransactionWork) => { item.finish(permission) })
         parent.gate.enter(work.permit, "begin")?
-        val begun = await parent.entry.run(() => { parent.native.begin() })
+        work.rollbackNeeded = true
+        val begun = await parent.entry.run(() => { parent.native.beginTransaction(options) })
         work.reusable = isReusable(begun)
+        if let Err(error) = begun {
+            if error.kind == SqlErrorKind.Unsupported { work.rollbackNeeded = false }
+        }
         begun?
         val session = Session(parent.entry, async (reusable: Bool): Unit => { work.reusable = work.reusable && reusable })
         val _ = scope.adopt(session, (value: Session) => { value.close() })

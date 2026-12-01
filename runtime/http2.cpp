@@ -1,4 +1,5 @@
 #include "http2.h"
+#include "http_fields.h"
 #include "http_protocol.h"
 #include "http_transport.h"
 #include "managed.h"
@@ -77,7 +78,7 @@ struct Stream {
     }
 
     ~Stream() {
-        if (outgoingRoot) lyraGcRootDrop(outgoingRoot);
+        unpin();
         lyraGcRootDrop(root);
     }
 
@@ -200,6 +201,7 @@ struct Session::Impl {
             rejected(stream, EPROTO);
             return;
         }
+        stream.request->trailersComplete.store(true);
         if (!stream.request->streamingBody) announce(stream);
     }
 
@@ -330,12 +332,16 @@ struct Session::Impl {
             stream->contentLength = count;
             if (count > static_cast<std::size_t>(self.options.maxBodyBytes)) { self.rejected(*stream, EMSGSIZE); return 0; }
         }
-        if (stream->trailers) return 0;
         auto& request = *stream->request;
-        gcWrite(request.headers);
-        request.headers[request.headerCount++] = {
-            lyraStringFromBytes(key.data(), key.size()), lyraStringFromBytes(content.data(), content.size()),
-        };
+        if (stream->trailers) {
+            if (trailerAllowed(key)) {
+                if (!request.trailers) {
+                    gcWrite(&request);
+                    request.trailers = fieldArray(maxHeaderFields);
+                }
+                storeHeader(request.trailers, request.trailerCount++, key, content);
+            }
+        } else storeHeader(request.headers, request.headerCount++, key, content);
         return 0;
     }
 
@@ -395,9 +401,7 @@ struct Session::Impl {
                 self.rejected(*stream, EPROTO);
                 return 0;
             }
-            if (!host) request.headers[request.headerCount++] = {
-                lyraStringFromBytes("host", 4), lyraStringFromBytes(stream->authority.data(), stream->authority.size()),
-            };
+            if (!host) storeHeader(request.headers, request.headerCount++, "host", stream->authority);
             auto status = populateRequest(request, stream->method, stream->path, {request.headers, request.headerCount});
             if (status) { self.rejected(*stream, status); return 0; }
             if (request.streamingBody) self.announce(*stream);
@@ -414,7 +418,7 @@ struct Session::Impl {
         if (!stream) return 0;
         if (stream->writePending && !stream->writeAfter) {
             const bool headers = frame->hd.type == NGHTTP2_HEADERS && (stream->startOnly || stream->finishWhenHeaders);
-            const bool payload = frame->hd.type == NGHTTP2_DATA && !stream->startOnly &&
+            const bool payload = frame->hd.type == NGHTTP2_DATA && !stream->startOnly && !stream->finishWhenHeaders &&
                 (!stream->outgoing || stream->outgoingOffset == lyraStringLength(stream->outgoing));
             if (headers || payload) stream->writeAfter = self.serial;
         }
@@ -450,7 +454,7 @@ struct Session::Impl {
     static nghttp2_ssize provide(nghttp2_session*, int32_t, uint8_t* bytes, std::size_t size,
         uint32_t* flags, nghttp2_data_source* source, void*) {
         auto& stream = *static_cast<Stream*>(source->ptr);
-        if (!stream.writePending || stream.startOnly || stream.writeAfter) return NGHTTP2_ERR_DEFERRED;
+        if (!stream.writePending || stream.startOnly || stream.finishWhenHeaders || stream.writeAfter) return NGHTTP2_ERR_DEFERRED;
         const auto body = stream.outgoing ? text(stream.outgoing) : std::string_view{};
         auto count = std::min({size, writeChunk, body.size() - stream.outgoingOffset});
         if (count) std::memcpy(bytes, body.data() + stream.outgoingOffset, count);
@@ -558,6 +562,7 @@ int Session::respond(Request& request, int64_t code, const void* mediaType, cons
     const auto statusText = std::to_string(code), lengthText = std::to_string(lyraStringLength(body));
     std::vector<nghttp2_nv> fields{field(":status", statusText), field("content-type", text(mediaType))};
     if (!streaming && code != 204 && code != 304) fields.push_back(field("content-length", lengthText));
+    if (headers.trailerNames) fields.push_back(field("trailer", text(headers.trailerNames)));
     for (std::size_t index = 0; index < headers.count; ++index) fields.push_back(field(text(headers.fields[index].name), text(headers.fields[index].value)));
     stream->responding = true;
     stream->streaming = streaming;
@@ -575,18 +580,34 @@ int Session::respond(Request& request, int64_t code, const void* mediaType, cons
         stream->unpin();
         return nativeStatus(result);
     }
+    gcWrite(&request);
+    request.responseTrailerNames = headers.trailerNames;
     return 0;
 }
 
-int Session::write(Request& request, const void* bytes, bool final) {
+int Session::write(Request& request, const void* bytes, bool final, const ResponseFields* trailers) {
     auto& state = *impl;
     auto* stream = state.find(request);
     if (!stream || stream->error || stream->wireClosed || !stream->streaming || stream->responseEnd) return EBADF;
     if (stream->writePending || stream->completion) return EBUSY;
+    if (auto status = validateResponseTrailers(request, trailers)) return status;
     stream->writePending = true;
     stream->finalWrite = final;
     stream->startOnly = false;
-    stream->finishWhenHeaders = false;
+    stream->finishWhenHeaders = trailers && trailers->count != 0;
+    if (stream->finishWhenHeaders) {
+        // The preceding writes have been acknowledged. Trailer HEADERS can now
+        // end the stream independently of its remaining DATA window.
+        std::vector<nghttp2_nv> fields;
+        fields.reserve(trailers->count);
+        for (std::size_t index = 0; index < trailers->count; ++index) {
+            const auto& [name, value] = trailers->fields[index];
+            fields.push_back(field(text(name), text(value)));
+        }
+        auto result = nghttp2_submit_trailer(state.session, request.streamId, fields.data(), fields.size());
+        if (result) stream->writePending = stream->finishWhenHeaders = false;
+        return nativeStatus(result);
+    }
     if (text(request.method) != "HEAD") stream->pin(bytes);
     if (!final && (!stream->outgoing || text(stream->outgoing).empty())) {
         state.completion(*stream, 0);

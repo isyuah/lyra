@@ -666,7 +666,7 @@ void Connection::writeHttp2(Operation& operation) {
     auto& stream = streams.at(message.streamId);
     if (message.delivery.load() >= Delivery::Closing) { finish(operation, EBADF); return; }
     if (stream.writer) { finish(operation, EBUSY); return; }
-    auto status = http2->write(message, operation.body, operation.argument != 0);
+    auto status = http2->write(message, operation.body, operation.argument != 0, operation.headers);
     if (status) { finish(operation, status); return; }
     stream.writer = &operation;
     stream.writeDue = deadline(session.endpoint->options.writeTimeoutMs);
@@ -795,6 +795,7 @@ void Connection::startResponse(Operation& operation) {
     if ((phase != Phase::Ready && !unread) || request->delivery.load() >= Delivery::Closing) { finish(operation, EBADF); return; }
     const bool stream = operation.kind == OperationKind::StartStream;
     const bool chunked = stream && !request->http10;
+    if (operation.headers->trailerNames && !chunked) { finish(operation, EINVAL); return; }
     const bool persistent = !unread && request->keepAlive && (!stream || chunked) && session.endpoint->options.keepAliveTimeoutMs != 0 &&
         (!session.endpoint->options.maxRequestsPerConnection || completedRequests + 1 < static_cast<std::size_t>(session.endpoint->options.maxRequestsPerConnection)) &&
         session.endpoint->requested.load() == Stop::Open && !tcpEof;
@@ -803,6 +804,8 @@ void Connection::startResponse(Operation& operation) {
         return;
     }
     if (auto status = claim(*request)) { finish(operation, status); return; }
+    gcWrite(request);
+    request->responseTrailerNames = operation.headers->trailerNames;
     if (unread) {
         discardBody = true;
         parser.reset();
@@ -830,11 +833,16 @@ void Connection::writeStream(Operation& operation) {
     const auto content = text(operation.body);
     const auto final = operation.argument != 0;
     if (!final && content.empty()) { finish(operation); return; }
+    if (auto status = validateResponseTrailers(*request, operation.headers)) { finish(operation, status); return; }
     response = &operation;
     responseHead.clear();
     if (text(request->method) != "HEAD") {
         if (request->http10) outgoingBody = content;
-        else if (final) responseHead = "0\r\n\r\n";
+        else if (final) {
+            responseHead = "0\r\n";
+            if (operation.headers) appendResponseFields(responseHead, *operation.headers);
+            responseHead.append("\r\n");
+        }
         else {
             char count[2 * sizeof(std::size_t)];
             auto [end, error] = std::to_chars(count, count + sizeof(count), content.size(), 16);
@@ -1937,6 +1945,11 @@ extern "C" LyraTask* lyraHttpWriteStreamAsync(Request* request, const void* body
         nullptr, body});
 }
 
+extern "C" LyraTask* lyraHttpFinishStreamAsync(Request* request, const ResponseFields* trailers) {
+    lyraRuntime::GcNativeRoots roots(request, trailers);
+    return nativeTask({OperationKind::WriteStream, request->session->reactor, request->session->endpoint, request, 1,
+        nullptr, lyraStringFromBytes(nullptr, 0), trailers});
+}
 extern "C" LyraTask* lyraHttpWaitDisconnectAsync(Request* request, int64_t timeoutMs) {
     return nativeTask({OperationKind::Observe, request->session->reactor, request->session->endpoint, request, timeoutMs});
 }

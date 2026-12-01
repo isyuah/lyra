@@ -73,6 +73,47 @@ fn main(): Unit {
                          '$.records[0]["team.name"]: expected String', '$.records[0].num: out of range for Int8',
                          '$.records: expected array', 'duplicate rejected', 'null rejected', 'NUL rejected'])
 
+    def test_temporal_derives_keep_type_precision_and_offset(self):
+        source = r'''import std.time.{Date as CivilDate, DateTime, LocalDateTime, TimeOfDay}
+import std.toml.{parseToml}
+#derive(Toml)
+struct Date(pub val label: String)
+#derive(Toml)
+struct Schedule(pub val date: CivilDate, pub val times: List<TimeOfDay>,
+                pub val local: LocalDateTime, pub val offset: DateTime, pub val label: Date)
+
+fn check(text: String): Result<Unit,String> {
+    val original = decodeScheduleToml(text)?
+    val encoded = encodeScheduleToml(original)
+    print(encoded)
+    val again = decodeScheduleToml(encoded)?
+    print(original.date == again.date && original.times[0] == again.times[0] &&
+          original.local == again.local && original.offset == again.offset && original.label == again.label)
+    print(again.offset.offsetMinutes)
+    val node = (parseToml(text)?).field("local")
+    print(node.isTemporal())
+    print(match node.readDateTime("$.local") { Ok(_) => "accepted", Err(error) => error })
+    val unknown = (parseToml("t = 2026-11-01T02:03:04-00:00")?).field("t")
+    print(match unknown.readDateTime("$.t") { Ok(_) => "accepted", Err(error) => error })
+    print(match parseToml("t = 2026-11-01T02:03:04+01:60") { Ok(_) => "accepted", Err(_) => "offset minute rejected" })
+    print(match parseToml("t = 01:02:03.") { Ok(_) => "accepted", Err(_) => "empty fraction rejected" })
+    Ok({})
+}
+
+fn main(): Unit {
+    val text = "date = 2024-02-29\ntimes = [01:02:03.1234567899912345678901, 23:59:59]\nlocal = 2026-11-01 02:03:04.000000001\noffset = 2026-11-01t02:03:04.000001007-05:30\nlabel = {label = 'weekend'}"
+    match check(text) { Ok(_) => {}, Err(error) => throw Exception(error) }
+}'''
+        expected = ['date = 2024-02-29', 'times = [01:02:03.123456789, 23:59:59]',
+                    'local = 2026-11-01T02:03:04.000000001', 'offset = 2026-11-01T02:03:04.000001007-05:30',
+                    'label = {label = "weekend"}', 'true', '-330', 'true', '$.local: expected DateTime',
+                    '$.t: invalid DateTime', 'offset minute rejected', 'empty fraction rejected']
+        for flags in ([], ['--release']):
+            with self.subTest(flags=flags):
+                result = self.command(source, 'run', *flags)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual(result.stdout.decode().splitlines(), expected)
+
     def test_scalar_roundtrip_and_ambiguous_none(self):
         source = r'''#derive(Toml)
 struct Values(pub val text: String, pub val amount: Float, pub val port: UInt, pub val tag: String? = "fallback")

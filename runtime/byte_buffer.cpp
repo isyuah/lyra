@@ -2,6 +2,7 @@
 #include "locks.h"
 #include "managed.h"
 #include "strings.h"
+#include <lyra/string.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -118,3 +119,22 @@ extern "C" LyraByteSlice* lyraByteBorrowStart(const LyraByteSlice* slice, uint8_
 }
 
 extern "C" void lyraByteBorrowEnd(LyraByteBorrow* borrow) { borrow->lease.release(); }
+
+extern "C" const LyraByteSlice* lyraByteNativeRange(const LyraByteSlice* view) { return view; }
+
+extern "C" unsigned char lyraByteWithRead(const LyraByteSlice* slice, LyraReadByteRange use, void* context) {
+    lyraRuntime::GcNativeRoots roots(slice);
+    lyraRuntime::BufferLease lease(*slice, false);
+    if (!lease) return 0;
+    use(reinterpret_cast<const unsigned char*>(lease.data()), slice->size, context);
+    return 1;
+}
+
+extern "C" unsigned char lyraByteWithWrite(const LyraByteSlice* slice, LyraWriteByteRange use, void* context) {
+    if (!slice->buffer) return 0;
+    lyraRuntime::GcNativeRoots roots(slice);
+    lyraRuntime::BufferLease lease(*slice, true);
+    if (!lease) return 0;
+    use(reinterpret_cast<unsigned char*>(lease.writableData()), slice->size, context);
+    return 1;
+}

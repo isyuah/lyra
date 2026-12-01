@@ -8,7 +8,7 @@ import subprocess
 OPENSSL = os.environ.get('LYRA_TEST_OPENSSL') or shutil.which('openssl')
 
 
-def tls_fixture(root):
+def tls_fixture(root, identities=False):
     root.mkdir(parents=True, exist_ok=True)
     config = root / 'ca.cnf'
     config.write_text('''[ca]
@@ -30,6 +30,15 @@ basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:localhost
+[alternate]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:alternate.test
+[client]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = clientAuth
 ''', encoding='ascii')
     (root / 'index.txt').write_text('', encoding='ascii')
     (root / 'serial').write_text('01\n', encoding='ascii')
@@ -48,7 +57,14 @@ subjectAltName = DNS:localhost
     openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', 'server.key', '-out', 'server.csr')
     openssl('ca', '-batch', '-notext', '-config', config.name, '-cert', 'ca.pem', '-keyfile', 'ca.key', '-extensions', 'server',
             '-startdate', start, '-in', 'server.csr', '-out', 'server.pem')
-    return root / 'ca.pem', root / 'server.pem', root / 'server.key'
+    files = (root / 'ca.pem', root / 'server.pem', root / 'server.key')
+    if identities:
+        for identity in ('client', 'alternate'):
+            openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', f'/CN={identity}', '-keyout', f'{identity}.key', '-out', f'{identity}.csr')
+            openssl('ca', '-batch', '-notext', '-config', config.name, '-cert', 'ca.pem', '-keyfile', 'ca.key', '-extensions', identity,
+                    '-startdate', start, '-in', f'{identity}.csr', '-out', f'{identity}.pem')
+            files += (root / f'{identity}.pem', root / f'{identity}.key')
+    return files
 
 
 def trust_local(ca):

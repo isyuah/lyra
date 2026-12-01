@@ -2,9 +2,12 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -47,6 +50,8 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra new <目录> [--name <包名>] [--lib]\n"
                        "lyra check|build|run|test <包目录> [--locked] [--offline] [--diagnostics=json]\n"
                        "lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timeout-seconds <秒>]\n"
+                       "lyra test <包目录> [--bench | --fuzz [--seed <UInt64>] [--iterations <轮数> | --iteration <从零开始的轮次>]]\n"
+                       "lyra test <包目录> [--coverage <LCOV 报告路径>]\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
                        "lyra build|run|test <包目录> [--rebuild]\n"
                        "lyra lock|fetch <目录> [--locked] [--offline] | lock <目录> --update\n"
@@ -70,7 +75,19 @@ struct Options {
     std::optional<std::string_view> testFilter{};
     std::vector<std::string_view> testCases{};
     unsigned testTimeout{};
+    TestSuite testSuite{TestSuite::Tests};
+    std::optional<std::uint64_t> fuzzSeed{};
+    std::optional<std::int64_t> fuzzIterations{}, fuzzIteration{};
+    std::optional<fs::path> coverageOutput{};
 };
+
+std::uint64_t decimalArgument(std::string_view value, std::string_view option) {
+    std::uint64_t number{};
+    auto last = value.data() + value.size();
+    auto [end, error] = std::from_chars(value.data(), last, number);
+    if (error != std::errc{} || end != last) throw Diagnostic{"LYC0001", std::string(option) + " 需要非负的十进制整数"};
+    return number;
+}
 
 Options options(const std::vector<std::string_view>& args, const std::vector<std::string_view>& arguments, bool separator) {
     auto command = args.front();
@@ -85,6 +102,19 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
         else if (arg == "--format=json" && command == "test" && !result.testJson) result.testJson = true;
         else if (arg == "--filter" && command == "test" && !result.testFilter && index + 1 < args.size()) result.testFilter = args[++index];
         else if (arg == "--case" && command == "test" && index + 1 < args.size()) result.testCases.push_back(args[++index]);
+        else if (arg == "--bench" && command == "test" && result.testSuite == TestSuite::Tests) result.testSuite = TestSuite::Benchmarks;
+        else if (arg == "--fuzz" && command == "test" && result.testSuite == TestSuite::Tests) result.testSuite = TestSuite::Fuzz;
+        else if (arg == "--coverage" && command == "test" && !result.coverageOutput && index + 1 < args.size() && !args[index + 1].starts_with('-'))
+            result.coverageOutput = fromUtf8(args[++index]);
+        else if (arg == "--seed" && command == "test" && !result.fuzzSeed && index + 1 < args.size())
+            result.fuzzSeed = decimalArgument(args[++index], arg);
+        else if ((arg == "--iterations" || arg == "--iteration") && command == "test" &&
+                 !result.fuzzIterations && !result.fuzzIteration && index + 1 < args.size()) {
+            auto number = decimalArgument(args[++index], arg);
+            if (number > std::numeric_limits<std::int64_t>::max() || (number == 0 && arg == "--iterations"))
+                throw Diagnostic{"LYC0001", std::string(arg) + " 超出允许范围"};
+            (arg == "--iterations" ? result.fuzzIterations : result.fuzzIteration) = static_cast<std::int64_t>(number);
+        }
         else if (arg == "--timeout-seconds" && command == "test" && !result.testTimeout && index + 1 < args.size()) {
             auto value = args[++index];
             auto last = value.data() + value.size();
@@ -114,6 +144,11 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
         else throw Diagnostic{"LYC0001", usage};
     }
     if (result.directory.empty()) throw Diagnostic{"LYC0001", usage};
+    if (result.testSuite != TestSuite::Fuzz && (result.fuzzSeed || result.fuzzIterations || result.fuzzIteration))
+        throw Diagnostic{"LYC0001", "--seed、--iterations 和 --iteration 用于 --fuzz"};
+    if (result.coverageOutput && result.listTests) throw Diagnostic{"LYC0001", "--coverage 需要执行测试"};
+    result.native.coverage = result.coverageOutput.has_value();
+    if (result.testSuite == TestSuite::Benchmarks) result.native.release = true;
     return result;
 }
 
@@ -142,11 +177,58 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
 
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
 
+using CoverageFiles = std::map<std::string, std::map<std::uint64_t, std::uint64_t>>;
+
+void mergeCoverage(const fs::path& report, const fs::path& workspace, CoverageFiles& files) {
+    std::ifstream input(report, std::ios::binary);
+    const auto error = [&] { return Diagnostic{"LYC0003", "覆盖率数据无效：" + pathText(report)}; };
+    auto read = [&](auto& value) {
+        if (!input.read(reinterpret_cast<char*>(&value), sizeof(value))) throw error();
+    };
+    CoverageFiles current;
+    std::uint64_t count{};
+    read(count);
+    for (std::uint64_t row = 0; row < count; ++row) {
+        std::uint64_t size{}, line{};
+        std::uint8_t hit{};
+        read(size);
+        if (!size || size > 1024 * 1024) throw error();
+        std::string file(static_cast<std::size_t>(size), '\0');
+        if (!input.read(file.data(), file.size())) throw error();
+        read(line);
+        read(hit);
+        if (!line || hit > 1 || file.find_first_of("\r\n\0", 0, 3) != file.npos) throw error();
+        auto relative = fromUtf8(file).lexically_relative(workspace);
+        if (!relative.empty() && *relative.begin() != "..") current[std::move(file)][line] = hit;
+    }
+    if (input.peek() != std::char_traits<char>::eof() || input.bad()) throw error();
+    for (const auto& [file, lines] : current) for (const auto& [line, hit] : lines) files[file][line] += hit;
+}
+
+void publishCoverage(const CoverageFiles& files, const fs::path& destination) {
+    auto output = fs::absolute(destination).lexically_normal();
+    StagingDirectory staging(output.parent_path());
+    auto staged = staging.path / "coverage.info";
+    std::ofstream stream(staged, std::ios::binary);
+    for (const auto& [file, lines] : files) {
+        stream << "TN:\nSF:" << file << '\n';
+        std::size_t hitCount{};
+        for (const auto& [line, hits] : lines) {
+            hitCount += hits != 0;
+            stream << "DA:" << line << ',' << hits << '\n';
+        }
+        stream << "LF:" << lines.size() << "\nLH:" << hitCount << "\nend_of_record\n";
+    }
+    stream.close();
+    if (!stream) throw Diagnostic{"LYI0001", "无法写入覆盖率报告：" + pathText(output)};
+    publishExecutable(staged, output);
+}
+
 int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& diagnostics) {
     if (!fs::is_regular_file(opts.directory / manifestFile)) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json"};
     std::vector<TestEntry> entries;
     auto append = [&](const fs::path& workspace, const fs::path& root, const std::string& name, const std::string& packageId) {
-        for (const auto& path : testEntries(root)) {
+        for (const auto& path : testEntries(root, opts.testSuite)) {
             auto id = pathText(path.lexically_relative(workspace));
             auto label = name + '/' + pathText(path.filename());
             entries.push_back({std::move(id), std::move(label), packageId, root, path});
@@ -184,16 +266,33 @@ int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& dia
         text.resize(std::min(count, limit));
         return llvm::json::fixUTF8(text);
     };
+    auto fuzzSeed = std::to_string(opts.fuzzSeed.value_or(0));
+    auto fuzzCount = opts.fuzzIterations.value_or(opts.fuzzIteration ? 1 : 1000);
+    auto fuzzFirst = opts.fuzzIteration.value_or(0);
+    auto fuzzCountText = std::to_string(fuzzCount);
+    auto fuzzFirstText = std::to_string(fuzzFirst);
+    std::vector<std::string_view> testArguments;
+    if (opts.testSuite == TestSuite::Fuzz) testArguments = {fuzzSeed, fuzzCountText, fuzzFirstText};
+    CoverageFiles coverage;
     json::Array results;
     for (const auto& entry : entries) {
         json::Object item{{"id", entry.id}, {"name", entry.name}, {"file", pathText(entry.path)}, {"status", "listed"}};
+        if (opts.testSuite != TestSuite::Tests) item["suite"] = opts.testSuite == TestSuite::Benchmarks ? "benchmark" : "fuzz";
         if (opts.listTests) {
             if (!opts.testJson) std::cout << entry.id << '\n';
         } else {
             auto start = std::chrono::steady_clock::now();
             auto name = entry.path.stem();
             if constexpr (windows) name += ".exe";
-            auto binary = entry.root / "build" / "test" / (opts.native.release ? "release" : "debug") / name;
+            const char* directory = opts.testSuite == TestSuite::Tests ? "test" : testDirectory(opts.testSuite);
+            auto target = entry.root / "build" / directory;
+            if (opts.native.coverage) target /= "coverage";
+            auto binary = target / (opts.native.release ? "release" : "debug") / name;
+            if (opts.testSuite == TestSuite::Fuzz) {
+                item["seed"] = fuzzSeed;
+                item["iterations"] = fuzzCount;
+                item["firstIteration"] = fuzzFirst;
+            }
             const char* phase = "build";
             auto failure = [&](Diagnostic error) {
                 json::Object detail{{"code", error.code}, {"message", error.message}, {"phase", phase}};
@@ -210,21 +309,38 @@ int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& dia
                 compileCached(opts, entry.root, &graph, entry.packageId, binary, false, diagnostics.warnings,
                     [&] { return loadProgram(graph, entry.packageId, entry.path); }, entry.path);
                 phase = "run";
-                int status;
-                if (opts.testJson) {
+                auto run = [&](const NativeOutput* streams, const fs::path& report = {}) {
+                    auto arguments = testArguments;
+                    auto reportPath = pathText(report);
+                    if (!report.empty()) arguments.insert(arguments.end(), {"--lyra-test-coverage-output", reportPath});
+                    auto runStart = std::chrono::steady_clock::now();
+                    int status = execute(binary, arguments, streams, opts.testTimeout);
+                    if (opts.testSuite == TestSuite::Benchmarks)
+                        item["runDurationNs"] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - runStart).count();
+                    if (!report.empty() && (!status || fs::exists(report))) mergeCoverage(report, graph.workspace, coverage);
+                    return status;
+                };
+                int status{};
+                if (opts.testJson || opts.native.coverage) {
                     StagingDirectory staging(binary.parent_path());
                     NativeOutput streams{staging.path / "stdout", staging.path / "stderr"};
                     std::optional<Diagnostic> problem;
-                    try { status = execute(binary, {}, &streams, opts.testTimeout); }
+                    try { status = run(opts.testJson ? &streams : nullptr, opts.native.coverage ? staging.path / "coverage" : fs::path{}); }
                     catch (const Diagnostic& error) { problem = error; }
-                    bool truncated = false;
-                    item["stdout"] = readOutput(streams.standard, truncated);
-                    item["stderr"] = readOutput(streams.error, truncated);
-                    if (truncated) item["outputTruncated"] = true;
+                    if (opts.testJson) {
+                        bool truncated = false;
+                        item["stdout"] = readOutput(streams.standard, truncated);
+                        item["stderr"] = readOutput(streams.error, truncated);
+                        if (truncated) item["outputTruncated"] = true;
+                    }
                     if (problem) throw *problem;
-                } else status = execute(binary, {}, nullptr, opts.testTimeout);
+                } else status = run(nullptr);
                 item["exitCode"] = status;
-                if (status) throw Diagnostic{"LYC0003", pathText(entry.path) + " 测试退出码：" + std::to_string(status)};
+                if (status) {
+                    auto message = pathText(entry.path) + " 测试退出码：" + std::to_string(status);
+                    if (opts.testSuite == TestSuite::Fuzz) message += "（seed " + fuzzSeed + ", first iteration " + fuzzFirstText + "）";
+                    throw Diagnostic{"LYC0003", std::move(message)};
+                }
                 item["status"] = "passed";
                 if (!opts.testJson) std::cout << "ok " << entry.name << '\n';
             } catch (const Diagnostic& error) { failure(error); }
@@ -234,7 +350,8 @@ int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& dia
         if (opts.testJson) results.emplace_back(std::move(item));
     }
     if (opts.testJson) std::cout << llvm::formatv("{0}\n", json::Value(json::Object{{"tests", std::move(results)}})).str();
-    if (!opts.listTests && entries.empty()) throw Diagnostic{"LYC0003", "没有匹配的 tests/*.ly 测试入口"};
+    if (!opts.listTests && entries.empty()) throw Diagnostic{"LYC0003", "没有匹配的 " + std::string(testDirectory(opts.testSuite)) + "/*.ly 测试入口"};
+    if (opts.coverageOutput) publishCoverage(coverage, *opts.coverageOutput);
     return !diagnostics.errors.empty();
 }
 

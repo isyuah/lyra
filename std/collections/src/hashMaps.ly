@@ -7,9 +7,11 @@ pub struct MapEntry<Key,Value>(
 )
 
 /// 遍历 Map 或 Set 的浅快照，原集合的增删不会改变已取的快照。
-pub class SnapshotIterator<Item>(val snapshot: List<Item>, var position: Int = 0) {
+pub class SnapshotIterator<T>(val snapshot: List<T>, var position: Int = 0) {
+    /// Type of each element yielded from the snapshot.
+    pub type Item = T
     /// 取下一个元素；耗尽返回 `None`，可选的空元素仍包装成 `Some(None)`。
-    pub fn next(): Option<Item> {
+    pub fn next(): Option<T> {
         if position == snapshot.size { return None }
         val item = snapshot[position]
         position += 1
@@ -32,6 +34,10 @@ fn bucketFor(hashCode: Int, capacity: Int): Int {
 
 /// 可变哈希映射，不保证遍历顺序；跨执行域共享写入需要调用方同步。
 pub class HashMap<Key,Value>(val keyHash: (Key) -> Int, val keysEqual: (Key, Key) -> Bool, var buckets: List<HashNode<Key,Value>?>, var count: Int) {
+    /// Type used by the map's hash and key equality functions.
+    pub type KeyType = Key
+    /// Type stored for each key.
+    pub type ValueType = Value
     /// 当前键值对的数量。
     pub fn size(): Int { count }
 
@@ -134,6 +140,28 @@ pub class HashMap<Key,Value>(val keyHash: (Key) -> Int, val keysEqual: (Key, Key
     pub fn keys(): List<Key> { snapshot((key, _) => { key }) }
     /// 每次调用都为当前键值对创建新的快照迭代器。
     pub fn iterator(): SnapshotIterator<MapEntry<Key,Value>> { SnapshotIterator(entries()) }
+
+    /// Take an independent immutable snapshot of the mapping, preserving the key comparison rules.
+    pub fn freeze(): FrozenMap<Key,Value> {
+        val result = hashMap<Key,Value>(keyHash, keysEqual)
+        for entry in entries() { val _ = result.put(entry.key, entry.value) }
+        FrozenMap(result)
+    }
+
+    fn immutableIterator(): IteratorValue<MapEntry<Key,Value>> {
+        var bucket = 0
+        var current: HashNode<Key,Value>? = None
+        IteratorValue<MapEntry<Key,Value>>(() => {
+            while current == None && bucket < buckets.size {
+                current = buckets[bucket]
+                bucket += 1
+            }
+            if let Some(node) = current {
+                current = node.next
+                Some(MapEntry(node.key, node.value))
+            } else { None }
+        })
+    }
 }
 
 /// 使用指定哈希和相等规则创建空映射。相等的键哈希值必须一致，入表后不要改变键的比较结果。
@@ -164,6 +192,8 @@ pub fn intMap<Value>(): HashMap<Int,Value> {
 
 /// 按哈希与相等性维护唯一元素的可变集合，不保证遍历顺序。
 pub class HashSet<Item>(val items: HashMap<Item,Unit>) {
+    /// Type used by the set's hash and equality functions.
+    pub type Element = Item
     /// 当前不同元素的数量。
     pub fn size(): Int { items.size() }
     /// 判断集合中是否有与 `item` 相等的元素。
@@ -176,6 +206,33 @@ pub class HashSet<Item>(val items: HashMap<Item,Unit>) {
     pub fn values(): List<Item> { items.keys() }
     /// 为调用时的集合内容创建快照迭代器。
     pub fn iterator(): SnapshotIterator<Item> { SnapshotIterator(values()) }
+
+    /// Take an independent immutable snapshot of the set, preserving its equality rules.
+    pub fn freeze(): FrozenSet<Item> { FrozenSet(items.freeze()) }
+
+    fn emptyLike(): HashSet<Item> { hashSet<Item>(items.keyHash, items.keysEqual) }
+
+    /// Combine two sets using this set's equality.
+    pub fn union(other: HashSet<Item>): HashSet<Item> {
+        val result = emptyLike()
+        for item in this { val _ = result.add(item) }
+        for item in other { val _ = result.add(item) }
+        result
+    }
+
+    /// Keep elements that also appear in `other`, using this set's equality.
+    pub fn intersection(other: HashSet<Item>): HashSet<Item> { selectAgainst(other, true) }
+
+    /// Keep elements that are absent from `other`, using this set's equality.
+    pub fn difference(other: HashSet<Item>): HashSet<Item> { selectAgainst(other, false) }
+
+    fn selectAgainst(other: HashSet<Item>, include: Bool): HashSet<Item> {
+        val compared = emptyLike()
+        for item in other { val _ = compared.add(item) }
+        val result = emptyLike()
+        for item in this { if compared.contains(item) == include { val _ = result.add(item) } }
+        result
+    }
 }
 
 /// 用指定哈希与相等规则创建空集合；相等元素必须有相同哈希，入集合后规则所依赖的状态不得变化。

@@ -73,6 +73,109 @@ class Modules(unittest.TestCase):
         result, = json.loads(timed.stdout)['tests']
         self.assertEqual((result['status'], result['error']['code'], result['error']['phase']), ('failed', 'LYB0003', 'run'))
 
+    def test_benchmark_and_fuzz_suites_and_seeded_replay(self):
+        (self.root / 'lyra.json').write_text('{"workspace":{"members":["app","lib"]}}')
+        benchmarks = self.app / 'benchmarks'
+        benchmarks.mkdir()
+        (benchmarks / 'work.ly').write_text('''import std.testing.{benchmark, benchmarkAsync}
+
+async fn main(): Unit {
+    var count = 0
+    val measured = benchmark(5, warmup: 2) { count += 1 }
+    val asynchronous = await benchmarkAsync(2, async (): Unit => { await sleepMs(0); count += 1 }, warmup: 1)
+    #assert(count == 10 && measured.iterations == 5 && asynchronous.iterations == 2)
+    #assert(measured.perIteration().seconds >= 0 && asynchronous.elapsed.seconds >= 0)
+    print(count)
+}
+''', encoding='utf-8')
+        fuzz = self.app / 'fuzz'
+        fuzz.mkdir()
+        (fuzz / 'random.ly').write_text('''import std.testing.{fuzz}
+
+fn main(): Unit {
+    fuzz { random, index =>
+        print("${index} ${random.nextUInt()}")
+        #assert(index != 3, "generated case failed")
+    }
+}
+''', encoding='utf-8')
+
+        self.assertEqual(self.command('test', self.app, '--list').stdout, '')
+        self.assertEqual(self.command('test', self.app, '--bench', '--list').stdout, 'app/benchmarks/work.ly\n')
+        self.assertEqual(self.command('test', self.app, '--fuzz', '--list').stdout, 'app/fuzz/random.ly\n')
+        benchmark, = json.loads(self.command('test', self.app, '--bench', '--format=json').stdout)['tests']
+        self.assertEqual((benchmark['status'], benchmark['suite'], benchmark['stdout']), ('passed', 'benchmark', '10\n'))
+        self.assertGreater(benchmark['runDurationNs'], 0)
+        self.assertTrue((self.app / 'build/benchmarks/release').is_dir())
+
+        options = ('test', self.app, '--fuzz', '--case', 'app/fuzz/random.ly', '--seed', '18446744073709551615', '--format=json')
+        generated, = json.loads(self.command(*options, '--iterations', '5', ok=False).stdout)['tests']
+        replay, = json.loads(self.command(*options, '--iteration', '3', ok=False).stdout)['tests']
+        self.assertEqual((generated['status'], generated['suite'], generated['seed'], generated['iterations'], generated['firstIteration']),
+                         ('failed', 'fuzz', '18446744073709551615', 5, 0))
+        self.assertEqual((replay['status'], replay['iterations'], replay['firstIteration']), ('failed', 1, 3))
+        self.assertEqual(len(generated['stdout'].splitlines()), 4)
+        self.assertEqual(replay['stdout'].splitlines(), generated['stdout'].splitlines()[-1:])
+        self.assertIn('fuzz replay: --fuzz --seed 18446744073709551615 --iteration 3', replay['stderr'])
+        self.assertIn('generated case failed', replay['stderr'])
+        self.assertEqual(self.command(*options, '--iterations', '0', '--diagnostics=json', ok=False).stdout, '')
+        self.command('test', self.app, '--seed', '17', ok=False)
+
+    def test_lcov_marks_unexecuted_lines_and_merges_test_processes(self):
+        (self.app / 'src/coverage.ly').write_text('''pub fn branch(left: Bool): Int {
+    if left {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn unused(): Int {
+    3
+}
+''', encoding='utf-8')
+        (self.app / 'src/workers.ly').write_text('''pub async fn workers(): Int {
+    val action: () -> Int = () => {
+        41
+    }
+    val number = await blocking {
+        1
+    }
+    action() + number
+}
+''', encoding='utf-8')
+        cases = self.app / 'tests'
+        cases.mkdir()
+        for name, condition, answer in [('left', 'true', 1), ('right', 'false', 2)]:
+            (cases / f'{name}.ly').write_text('''import self.{branch, workers}
+import std.os.{args}
+
+async fn main(): Unit {
+    #assert(args().unwrap().size == 0)
+    await sleepMs(0)
+    #assert(branch(CONDITION) == ANSWER)
+    #assert(await workers() == 42)
+}
+'''.replace('CONDITION', condition).replace('ANSWER', str(answer)), encoding='utf-8')
+
+        report = self.root / '覆盖率.info'
+
+        def lines(name='coverage.ly'):
+            records = report.read_text(encoding='utf-8').split('end_of_record\n')
+            source, = [record for record in records if f'/src/{name}\n' in record]
+            self.assertNotIn('/tests/', ''.join(records))
+            return dict(tuple(map(int, line[3:].split(','))) for line in source.splitlines() if line.startswith('DA:'))
+
+        self.command('test', self.app, '--coverage', report, '--case', 'tests/left.ly')
+        self.assertEqual(lines(), {2: 1, 3: 1, 5: 0, 10: 0})
+        self.command('test', self.app, '--coverage', report, '--release')
+        self.assertEqual(lines(), {2: 2, 3: 1, 5: 1, 10: 0})
+        workers = lines('workers.ly')
+        self.assertEqual({line: workers[line] for line in (3, 6)}, {3: 2, 6: 2})
+        self.command('test', self.app, '--case', 'tests/left.ly')
+        self.assertTrue((self.app / 'build/test/debug').is_dir())
+        self.assertTrue((self.app / 'build/test/coverage/debug').is_dir())
+
     def test_private_import_alias_and_cycles(self):
         cases = [('import cfg.net.{hidden}', 'LYN0003'), ('import cfg.net.{missing}', 'LYN0003'),
                  ('import other.net.{port}', 'LYN0003'), ('import cfg.net.{port as main}', 'LYN0002')]

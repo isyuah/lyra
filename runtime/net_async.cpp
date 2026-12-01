@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,6 +37,10 @@ struct Address {
                           : reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
     }
     unsigned scope() const { return v6() ? reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_scope_id : 0; }
+    std::span<uint8_t> octets() {
+        if (v6()) return {reinterpret_cast<uint8_t*>(&reinterpret_cast<sockaddr_in6*>(&storage)->sin6_addr), 16};
+        return {reinterpret_cast<uint8_t*>(&reinterpret_cast<sockaddr_in*>(&storage)->sin_addr), 4};
+    }
 
     static Address copy(const sockaddr* address) {
         Address result;
@@ -70,6 +76,15 @@ const void* hostText(const Address& address) {
 }
 
 struct Resolution { Address* addresses; std::size_t count; int status; };
+struct InterfaceAddress {
+    const void* name;
+    Address ip;
+    uint8_t prefix;
+    bool internal;
+};
+struct Interfaces { InterfaceAddress* entries; std::size_t count; int status; };
+struct DialCandidates { Address* entries; std::size_t count; };
+struct SocketOpenOptions { bool dualStack, reuseAddress; DialCandidates* candidates; int64_t fallbackDelay; };
 struct ResolveOperation {
     const void* host;
     int64_t port;
@@ -82,6 +97,7 @@ struct ResolveOperation {
 struct Socket;
 struct Reactor;
 struct Operation;
+struct DialRace;
 struct Endpoint { Socket* socket; Address local, peer; };
 
 struct Result {
@@ -92,7 +108,8 @@ struct Result {
     bool truncated{}, uncertain{};
 };
 
-enum class Kind : int64_t { Dial, Listen, BindUdp, Accept, Read, Write, Shutdown, Close, Receive, Send };
+enum class Kind : int64_t { Dial, Listen, BindUdp, Accept, Read, Write, Shutdown, Close, Receive, Send, Option };
+enum class Option : int64_t { NoDelay, KeepAlive, Broadcast, MulticastLoop, MulticastTtl, Join, Leave, MulticastInterface };
 
 struct Operation {
     Endpoint* endpoint{};
@@ -101,10 +118,16 @@ struct Operation {
     Result** boxed{};
     Socket* socket{};
     LyraTask* cleanupOwner{};
+    DialCandidates* candidates{};
+    DialRace* race{};
     Address address{};
     Kind kind;
     int status{}, backlog{};
-    bool scoped{};
+    bool scoped{}, dualStack{}, reuseAddress{};
+    Option option{};
+    int64_t optionValue{};
+    int64_t fallbackDelay{};
+    std::array<char, INET6_ADDRSTRLEN + 12> optionGroup{}, optionInterface{};
     BufferLease* lease{};
     char scratch{};
     uv_connect_t connect{};
@@ -130,6 +153,8 @@ struct Socket {
     std::deque<Operation*> accepts;
     Operation* shutting{};
     std::vector<Operation*> closingOperations;
+    void (*onClosed)(void*){};
+    void* closeData{};
 
     uv_handle_t* handle() {
         return kind == Kind::BindUdp ? reinterpret_cast<uv_handle_t*>(&udp) : reinterpret_cast<uv_handle_t*>(&tcp);
@@ -149,6 +174,7 @@ struct Reactor {
     std::mutex mutex;
     std::deque<Command> commands;
     std::set<Socket*> handles;
+    std::set<DialRace*> races;
     bool stopping{};
 
     Reactor() {
@@ -223,6 +249,7 @@ void Socket::close(Operation* waiter) {
         socket->reactor.handles.erase(socket);
         for (auto* waiter : socket->closingOperations) waiter->finish(waiter->status);
         socket->closingOperations.clear();
+        if (socket->onClosed) socket->onClosed(socket->closeData);
         socket->release();
     });
 }
@@ -242,7 +269,9 @@ void failOpen(Socket& socket, Operation& operation, int status) {
 }
 
 LyraTask* task(Kind kind, Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope, int64_t backlog,
-    bool scoped = false, LyraTask* cleanupOwner = nullptr);
+    bool scoped = false, LyraTask* cleanupOwner = nullptr, bool dualStack = false, bool reuseAddress = false,
+    Option option = {}, int64_t optionValue = 0, const void* group = nullptr, const void* interface = nullptr,
+    DialCandidates* candidates = nullptr, int64_t fallbackDelay = 250);
 
 void publishSocket(Socket& socket, Operation& operation) {
     Address local, peer;
@@ -271,6 +300,117 @@ void publishSocket(Socket& socket, Operation& operation) {
         failOpen(socket, operation, UV_ECANCELED);
     }
 }
+
+struct DialAttempt { Socket* socket{}; DialRace* race{}; uv_connect_t request{}; };
+
+struct DialRace {
+    Reactor& reactor;
+    Operation& operation;
+    std::vector<DialAttempt> attempts;
+    LyraGcRoot* root;
+    uv_timer_t timer{};
+    Socket* winner{};
+    std::size_t next{}, pending{};
+    int status{UV_ECONNREFUSED};
+    bool stopping{}, timerClosed{};
+
+    DialRace(Reactor& reactor, Operation& operation)
+        : reactor(reactor), operation(operation), attempts(operation.candidates->count), root(lyraGcRootCreate(&operation)) {}
+
+    ~DialRace() { lyraGcRootDrop(root); }
+
+    void start() {
+        if (auto error = uv_timer_init(&reactor.loop, &timer)) { operation.finish(error); delete this; return; }
+        reactor.races.insert(this);
+        operation.race = this;
+        timer.data = this;
+        startNext();
+    }
+
+    void startNext() {
+        uv_timer_stop(&timer);
+        while (next < attempts.size()) {
+            const auto index = next++;
+            auto& attempt = attempts[index];
+            int error;
+            attempt.socket = openSocket(reactor, Kind::Dial, error);
+            if (!attempt.socket) { status = error; continue; }
+            ++pending;
+            attempt.race = this;
+            attempt.request.data = &attempt;
+            attempt.socket->closeData = &attempt;
+            attempt.socket->onClosed = [](void* arg) {
+                auto& attempt = *static_cast<DialAttempt*>(arg);
+                auto& race = *attempt.race;
+                attempt.socket = nullptr;
+                --race.pending;
+                if (!race.stopping && race.next == race.attempts.size() && !race.pending) race.stop();
+                else race.complete();
+            };
+            error = uv_tcp_connect(&attempt.request, &attempt.socket->tcp, operation.candidates->entries[index].raw(),
+                [](uv_connect_t* request, int status) {
+                    GcCallbackScope gc;
+                    auto& attempt = *static_cast<DialAttempt*>(request->data);
+                    auto& race = *attempt.race;
+                    if (race.stopping) return;
+                    if (status) {
+                        race.status = status;
+                        attempt.socket->close();
+                        race.startNext();
+                        return;
+                    }
+                    race.winner = std::exchange(attempt.socket, nullptr);
+                    race.winner->onClosed = nullptr;
+                    --race.pending;
+                    race.stop();
+                });
+            if (error) { status = error; attempt.socket->close(); continue; }
+            if (next < attempts.size() && uv_timer_start(&timer, [](uv_timer_t* handle) {
+                    GcCallbackScope gc;
+                    static_cast<DialRace*>(handle->data)->startNext();
+                }, static_cast<uint64_t>(operation.fallbackDelay), 0)) std::abort();
+            return;
+        }
+        if (!pending) stop();
+    }
+
+    void cancel() {
+        status = UV_ECANCELED;
+        // A winner retained while other candidates close is still owned by the race.
+        if (auto* socket = std::exchange(winner, nullptr)) {
+            ++pending;
+            socket->closeData = this;
+            socket->onClosed = [](void* data) {
+                auto& race = *static_cast<DialRace*>(data);
+                --race.pending;
+                race.complete();
+            };
+            socket->close();
+        }
+        stop();
+    }
+
+    void stop() {
+        if (stopping) return;
+        stopping = true;
+        for (auto& attempt : attempts) if (attempt.socket) attempt.socket->close();
+        uv_close(reinterpret_cast<uv_handle_t*>(&timer), [](uv_handle_t* handle) {
+            GcCallbackScope gc;
+            auto& race = *static_cast<DialRace*>(handle->data);
+            race.timerClosed = true;
+            race.complete();
+        });
+    }
+
+    void complete() {
+        if (!timerClosed || pending) return;
+        operation.race = nullptr;
+        reactor.races.erase(this);
+        if (winner) { operation.socket = winner; publishSocket(*winner, operation); }
+        else operation.finish(status);
+        delete this;
+    }
+};
 
 void Socket::deliverAccept() {
     if (accepts.empty() || (!acceptError && !acceptReady)) return;
@@ -334,6 +474,7 @@ void onDatagram(uv_udp_t* handle, ssize_t count, const uv_buf_t*, const sockaddr
 }
 
 void startOpen(Reactor& reactor, Operation& operation) {
+    if (operation.candidates) { (new DialRace(reactor, operation))->start(); return; }
     int status;
     auto* socket = openSocket(reactor, operation.kind, status);
     if (!socket) { operation.finish(status); return; }
@@ -351,8 +492,9 @@ void startOpen(Reactor& reactor, Operation& operation) {
         if (status) failOpen(*socket, operation, status);
         return;
     }
+    const auto ipv6Only = address.v6() && !operation.dualStack;
     if (operation.kind == Kind::Listen) {
-        status = uv_tcp_bind(&socket->tcp, address.raw(), address.v6() ? UV_TCP_IPV6ONLY : 0);
+        status = uv_tcp_bind(&socket->tcp, address.raw(), ipv6Only ? UV_TCP_IPV6ONLY : 0);
         if (!status) status = uv_listen(socket->stream(), operation.backlog, [](uv_stream_t* handle, int status) {
             GcCallbackScope gc;
             auto& socket = *static_cast<Socket*>(handle->data);
@@ -360,7 +502,10 @@ void startOpen(Reactor& reactor, Operation& operation) {
             else socket.acceptReady = true;
             socket.deliverAccept();
         });
-    } else status = uv_udp_bind(&socket->udp, address.raw(), address.v6() ? UV_UDP_IPV6ONLY : 0);
+    } else {
+        unsigned flags = (ipv6Only ? UV_UDP_IPV6ONLY : 0) | (operation.reuseAddress ? UV_UDP_REUSEADDR : 0);
+        status = uv_udp_bind(&socket->udp, address.raw(), flags);
+    }
     if (status) failOpen(*socket, operation, status);
     else publishSocket(*socket, operation);
 }
@@ -419,6 +564,42 @@ void startWrite(Socket& socket, Operation& operation) {
     if (status) { socket.write = nullptr; operation.finish(status); }
 }
 
+int setOption(Socket& socket, const Operation& operation) {
+    const auto value = operation.optionValue;
+    switch (operation.option) {
+        case Option::NoDelay: return uv_tcp_nodelay(&socket.tcp, value != 0);
+        case Option::KeepAlive: return uv_tcp_keepalive(&socket.tcp, value != 0, static_cast<unsigned int>(value));
+        case Option::Broadcast: return uv_udp_set_broadcast(&socket.udp, value != 0);
+        case Option::MulticastLoop: return uv_udp_set_multicast_loop(&socket.udp, value != 0);
+        case Option::MulticastTtl: return uv_udp_set_multicast_ttl(&socket.udp, static_cast<int>(value));
+        case Option::Join: case Option::Leave: case Option::MulticastInterface: {
+            const auto group = operation.optionGroup.data();
+            const auto local = operation.optionInterface.front() ? operation.optionInterface.data() : nullptr;
+            auto* selected = local;
+#ifndef _WIN32
+            std::string qualified;
+            if (local) {
+                const std::string_view address(local);
+                if (auto scope = address.find('%'); scope != address.npos) {
+                    unsigned int index;
+                    auto [end, error] = std::from_chars(address.data() + scope + 1, address.data() + address.size(), index);
+                    if (error != std::errc{} || end != address.data() + address.size()) return UV_EINVAL;
+                    char name[UV_IF_NAMESIZE];
+                    std::size_t capacity = sizeof(name);
+                    if (auto status = uv_if_indextoname(index, name, &capacity)) return status;
+                    qualified.assign(address.substr(0, scope + 1));
+                    qualified.append(name, capacity);
+                    selected = qualified.c_str();
+                }
+            }
+#endif
+            if (operation.option == Option::MulticastInterface) return uv_udp_set_multicast_interface(&socket.udp, selected);
+            return uv_udp_set_membership(&socket.udp, group, selected, operation.option == Option::Join ? UV_JOIN_GROUP : UV_LEAVE_GROUP);
+        }
+    }
+    std::abort();
+}
+
 void Reactor::start(Operation& operation) {
     if (operation.status) { operation.finish(operation.status); return; }
     if (!operation.endpoint) { startOpen(*this, operation); return; }
@@ -426,7 +607,9 @@ void Reactor::start(Operation& operation) {
     operation.socket = &socket;
     if (operation.kind == Kind::Close) { socket.close(&operation); return; }
     if (socket.closing) { operation.finish(UV_EBADF); return; }
-    if (operation.kind == Kind::Accept) {
+    if (operation.kind == Kind::Option) {
+        operation.finish(setOption(socket, operation));
+    } else if (operation.kind == Kind::Accept) {
         socket.accepts.push_back(&operation);
         socket.deliverAccept();
     } else if (operation.kind == Kind::Read || operation.kind == Kind::Receive) {
@@ -454,6 +637,7 @@ void Reactor::start(Operation& operation) {
 
 void Reactor::cancel(Operation& operation) {
     if (!operation.task || operation.kind == Kind::Close) return;
+    if (operation.race) { operation.race->cancel(); return; }
     auto& socket = *operation.socket;
     if (socket.read == &operation) {
         socket.read = nullptr;
@@ -497,6 +681,7 @@ void Reactor::dispatch() {
         lyraGcRootDrop(command.operation);
     }
     if (done) {
+        for (auto* race : races) race->cancel();
         for (auto* socket : handles) socket->close();
         uv_close(reinterpret_cast<uv_handle_t*>(&inbox), nullptr);
     }
@@ -538,21 +723,32 @@ void ResolveOperation::finish(int status, addrinfo* entries) {
 }
 
 LyraTask* task(Kind kind, Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope, int64_t backlog,
-    bool scoped, LyraTask* cleanupOwner) {
-    GcNativeRoots roots(endpoint, bytes, host, cleanupOwner);
+    bool scoped, LyraTask* cleanupOwner, bool dualStack, bool reuseAddress, Option option, int64_t optionValue,
+    const void* group, const void* interface, DialCandidates* candidates, int64_t fallbackDelay) {
+    GcNativeRoots roots(endpoint, bytes, host, cleanupOwner, group, interface, candidates);
     auto* result = ::new (lyraGcAllocTyped<Result, offsetof(Result, endpoint)>()) Result{};
     GcNativeRoots keepResult(result);
     auto** boxed = lyraGcAllocRefs<Result*>();
     *boxed = result;
     GcNativeRoots keepBox(boxed);
     auto* storage = lyraGcAllocTyped<Operation, offsetof(Operation, endpoint), offsetof(Operation, bytes),
-        offsetof(Operation, task), offsetof(Operation, boxed), offsetof(Operation, cleanupOwner)>();
+        offsetof(Operation, task), offsetof(Operation, boxed), offsetof(Operation, cleanupOwner), offsetof(Operation, candidates)>();
     auto* operation = ::new (storage) Operation{.endpoint = endpoint, .bytes = bytes, .boxed = boxed,
-        .cleanupOwner = cleanupOwner, .kind = kind, .scoped = scoped};
+        .cleanupOwner = cleanupOwner, .candidates = candidates, .kind = kind, .scoped = scoped, .dualStack = dualStack, .reuseAddress = reuseAddress,
+        .option = option, .optionValue = optionValue, .fallbackDelay = fallbackDelay};
     GcNativeRoots keepOperation(operation);
-    if (host && !parse(host, port, scope, operation->address)) operation->status = UV_EINVAL;
+    if (!candidates && host && !parse(host, port, scope, operation->address)) operation->status = UV_EINVAL;
     if (kind == Kind::Listen && (backlog <= 0 || backlog > INT32_MAX)) operation->status = UV_EINVAL;
+    if (dualStack && !operation->address.v6()) operation->status = UV_EINVAL;
     if (kind == Kind::Send && bytes->size > UINT16_MAX) operation->status = UV_EMSGSIZE;
+    auto copyOption = [&](auto& target, const void* value) {
+        if (!value) return;
+        const auto source = text(value);
+        if (source.size() >= target.size() || source.find('\0') != source.npos) operation->status = UV_EINVAL;
+        else std::ranges::copy(source, target.begin());
+    };
+    copyOption(operation->optionGroup, group);
+    copyOption(operation->optionInterface, interface);
     operation->backlog = static_cast<int>(backlog);
     return lyraTaskNative([](LyraNativeAsync* native, void* data) {
         auto* operation = static_cast<Operation*>(data);
@@ -571,6 +767,81 @@ extern "C" const void* lyraNetCanonicalIp(const void* spelling) {
     Address address;
     return parse(spelling, 0, 0, address) ? hostText(address) : lyraStringFromBytes(nullptr, 0);
 }
+
+extern "C" const void* lyraNetIpFromBytes(const void* source) {
+    auto bytes = text(source);
+    if (bytes.size() != 4 && bytes.size() != 16) return lyraStringFromBytes(nullptr, 0);
+    Address address;
+    address.storage.ss_family = bytes.size() == 16 ? AF_INET6 : AF_INET;
+    std::memcpy(address.octets().data(), bytes.data(), bytes.size());
+    return hostText(address);
+}
+
+extern "C" const void* lyraNetIpBytes(const void* spelling) {
+    Address address;
+    if (!parse(spelling, 0, 0, address)) std::abort();
+    auto bytes = address.octets();
+    return lyraStringFromBytes(reinterpret_cast<char*>(bytes.data()), bytes.size());
+}
+
+extern "C" const void* lyraNetMaskedIp(const void* spelling, int64_t bits) {
+    Address address;
+    if (!parse(spelling, 0, 0, address) || bits < 0 || bits > (address.v6() ? 128 : 32)) {
+        return lyraStringFromBytes(nullptr, 0);
+    }
+    for (auto& byte : address.octets()) {
+        if (bits < 8) byte &= 0xffu << (8 - bits);
+        bits = std::max<int64_t>(0, bits - 8);
+    }
+    return hostText(address);
+}
+
+extern "C" const Interfaces* lyraNetInterfaces() {
+    uv_interface_address_t* raw{};
+    int count{};
+    auto status = uv_interface_addresses(&raw, &count);
+    auto* result = ::new (lyraGcAllocTyped<Interfaces, offsetof(Interfaces, entries)>()) Interfaces{nullptr, 0, status};
+    GcNativeRoots keepResult(result);
+    if (status) return result;
+    auto* entries = lyraGcAllocTyped<InterfaceAddress, offsetof(InterfaceAddress, name)>(count);
+    GcNativeRoots keepEntries(entries);
+    for (int i = 0; i < count; ++i) {
+        const auto& item = raw[i];
+        const auto* ip = reinterpret_cast<const sockaddr*>(&item.address);
+        if (ip->sa_family != AF_INET && ip->sa_family != AF_INET6) continue;
+        auto mask = Address::copy(reinterpret_cast<const sockaddr*>(&item.netmask));
+        if (mask.storage.ss_family != ip->sa_family || !lyraUtf8Valid(item.name, std::strlen(item.name))) {
+            result->status = UV_EILSEQ;
+            break;
+        }
+        uint8_t prefix = 0;
+        bool hostBits = false;
+        for (auto byte : mask.octets()) {
+            for (int bit = 7; bit >= 0; --bit) {
+                if (!(byte & (1 << bit))) hostBits = true;
+                else if (hostBits) { result->status = UV_EINVAL; break; }
+                else ++prefix;
+            }
+            if (result->status) break;
+        }
+        if (result->status) break;
+        const auto name = lyraStringFromBytes(item.name, std::strlen(item.name));
+        lyraRuntime::gcWrite(entries);
+        entries[result->count++] = {name, Address::copy(ip), prefix, item.is_internal != 0};
+    }
+    uv_free_interface_addresses(raw, count);
+    lyraRuntime::gcWrite(result);
+    result->entries = entries;
+    return result;
+}
+
+extern "C" int64_t lyraNetInterfacesStatus(const Interfaces* result) { return result->status; }
+extern "C" int64_t lyraNetInterfacesCount(const Interfaces* result) { return result->count; }
+extern "C" const void* lyraNetInterfaceName(const Interfaces* result, int64_t index) { return result->entries[index].name; }
+extern "C" const void* lyraNetInterfaceHost(const Interfaces* result, int64_t index) { return hostText(result->entries[index].ip); }
+extern "C" int64_t lyraNetInterfaceScope(const Interfaces* result, int64_t index) { return result->entries[index].ip.scope(); }
+extern "C" int64_t lyraNetInterfacePrefix(const Interfaces* result, int64_t index) { return result->entries[index].prefix; }
+extern "C" uint8_t lyraNetInterfaceInternal(const Interfaces* result, int64_t index) { return result->entries[index].internal; }
 
 extern "C" LyraTask* lyraNetResolveAsync(const void* host, int64_t port) {
     GcNativeRoots roots(host);
@@ -593,8 +864,28 @@ extern "C" int64_t lyraNetResolveCount(const Resolution* result) { return result
 extern "C" const void* lyraNetResolveHost(const Resolution* result, int64_t index) { return hostText(result->addresses[index]); }
 extern "C" int64_t lyraNetResolveScope(const Resolution* result, int64_t index) { return result->addresses[index].scope(); }
 
-extern "C" LyraTask* lyraNetOpenAsync(int64_t kind, const void* host, int64_t port, int64_t scope, int64_t backlog, uint8_t scoped) {
-    return task(static_cast<Kind>(kind), nullptr, nullptr, host, port, scope, backlog, scoped);
+extern "C" LyraTask* lyraNetOpenAsync(int64_t kind, const void* host, int64_t port, int64_t scope, int64_t backlog, uint8_t scoped,
+                                      const SocketOpenOptions* options) {
+    return task(static_cast<Kind>(kind), nullptr, nullptr, host, port, scope, backlog, scoped, nullptr,
+        options->dualStack, options->reuseAddress, {}, 0, nullptr, nullptr, options->candidates, options->fallbackDelay);
+}
+extern "C" const SocketOpenOptions* lyraNetOpenOptions(uint8_t dualStack, uint8_t reuseAddress) {
+    return ::new (lyraGcAllocAtomic(sizeof(SocketOpenOptions))) SocketOpenOptions{dualStack != 0, reuseAddress != 0, nullptr, 250};
+}
+extern "C" DialCandidates* lyraNetDialList(int64_t count) {
+    auto* entries = static_cast<Address*>(lyraGcAllocAtomic(static_cast<std::size_t>(count) * sizeof(Address)));
+    GcNativeRoots keep(entries);
+    return ::new (lyraGcAllocTyped<DialCandidates, offsetof(DialCandidates, entries)>()) DialCandidates{entries, static_cast<std::size_t>(count)};
+}
+extern "C" uint8_t lyraNetDialListSet(DialCandidates* list, int64_t index, const void* host, int64_t port, int64_t scope) {
+    Address address;
+    if (!parse(host, port, scope, address)) return false;
+    ::new (list->entries + index) Address(address);
+    return true;
+}
+extern "C" const SocketOpenOptions* lyraNetDialOptions(DialCandidates* candidates, int64_t fallbackDelay) {
+    GcNativeRoots keep(candidates);
+    return ::new (lyraGcAllocTyped<SocketOpenOptions, offsetof(SocketOpenOptions, candidates)>()) SocketOpenOptions{false, false, candidates, fallbackDelay};
 }
 extern "C" LyraTask* lyraNetControlAsync(int64_t kind, Endpoint* endpoint, uint8_t scoped) {
     return task(static_cast<Kind>(kind), endpoint, nullptr, nullptr, 0, 0, 0, scoped);
@@ -607,6 +898,9 @@ extern "C" LyraTask* lyraNetTransferAsync(int64_t kind, Endpoint* endpoint, cons
 }
 extern "C" LyraTask* lyraNetSendAsync(Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope) {
     return task(Kind::Send, endpoint, bytes, host, port, scope, 0);
+}
+extern "C" LyraTask* lyraNetOptionAsync(Endpoint* endpoint, int64_t option, int64_t value, const void* group, const void* interface) {
+    return task(Kind::Option, endpoint, nullptr, nullptr, 0, 0, 0, false, nullptr, false, false, static_cast<Option>(option), value, group, interface);
 }
 
 extern "C" int64_t lyraNetStatus(const Result* result) { return result->status; }

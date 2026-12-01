@@ -805,6 +805,35 @@ struct DebugInfo {
     }
 };
 
+struct LineCoverage {
+    llvm::Module& module;
+    std::map<std::string, std::map<std::size_t, llvm::GlobalVariable*>> files{};
+
+    void mark(Builder& builder, const Site& site) {
+        auto& flag = files[site.file][site.start.line];
+        if (!flag) flag = new llvm::GlobalVariable(module, builder.getInt8Ty(), false, llvm::GlobalValue::PrivateLinkage,
+            builder.getInt8(0), "lyra.coverage.hit");
+        auto* store = builder.CreateStore(builder.getInt8(1), flag);
+        store->setAtomic(llvm::AtomicOrdering::Monotonic);
+        store->setAlignment(llvm::Align(1));
+    }
+
+    llvm::GlobalVariable* locations(Builder& builder, std::size_t& count) const {
+        // Matches the layout of CoverageLine in the runtime.
+        auto* record = llvm::StructType::get(builder.getPtrTy(), builder.getInt64Ty(), builder.getInt64Ty(), builder.getPtrTy());
+        std::vector<llvm::Constant*> entries;
+        for (const auto& [path, lines] : files) {
+            auto* name = builder.CreateGlobalString(path, "lyra.coverage.file", 0, &module);
+            for (const auto& [line, flag] : lines)
+                entries.push_back(llvm::ConstantStruct::get(record, name, builder.getInt64(path.size()), builder.getInt64(line), flag));
+        }
+        count = entries.size();
+        auto* array = llvm::ArrayType::get(record, count);
+        return new llvm::GlobalVariable(module, array, true, llvm::GlobalValue::PrivateLinkage,
+            llvm::ConstantArray::get(array, entries), "lyra.coverage.locations");
+    }
+};
+
 struct Emitter {
     const CheckedFunction& fn;
     const Source& source;
@@ -813,6 +842,7 @@ struct Emitter {
     const std::vector<llvm::Function*>& functions;
     const Layouts& layouts;
     DebugInfo* debug;
+    LineCoverage* coverage;
     Builder builder{module.getContext()};
     llvm::DISubprogram* debugScope{};
     std::vector<Value> locals{};
@@ -1258,7 +1288,10 @@ struct Emitter {
     }
 
     Value emit(ExprId id, Value destination = nullptr) {
-        if (debug) debugLocation(source.userSite(fn.syntax.expressions[id].span));
+        const auto& expression = fn.syntax.expressions[id];
+        if (debug) debugLocation(source.userSite(expression.span));
+        if (coverage && live() && !std::holds_alternative<Block>(expression.node))
+            coverage->mark(builder, source.userSite(expression.span));
         const auto& info = fn.expressions[id];
         if (destination && directlyAddressable(id)) {
             auto place = address(id);
@@ -1458,7 +1491,7 @@ struct Emitter {
         if (literal.isAsync) {
             auto* factory = closures.function(llvm::FunctionType::get(call->getReturnType(), call->params().drop_back(2), false), code->getName() + ".factory");
             auto* body = lyra::asyncBody(*factory, layouts.native(builder, layouts.program.taskResults[shape.result.id]));
-            Emitter child{fn, source, module, body, functions, layouts, debug};
+            Emitter child{fn, source, module, body, functions, layouts, debug, coverage};
             child.run(id, factory);
             child.finishAsync(*factory);
             Builder invoke(llvm::BasicBlock::Create(builder.getContext(), "entry", code));
@@ -1467,7 +1500,7 @@ struct Emitter {
             auto* task = invoke.CreateCall(factory, arguments);
             closures.noteTask(invoke, task, code->getArg(arguments.size()));
             invoke.CreateRet(task);
-        } else Emitter{fn, source, module, code, functions, layouts, debug}.run(id);
+        } else Emitter{fn, source, module, code, functions, layouts, debug, coverage}.run(id);
         std::vector<Value> cells;
         for (auto slot : fn.expressions[id].captures) cells.push_back(cell(slot));
         return closures.close(code, cells);
@@ -1569,7 +1602,7 @@ struct Emitter {
     std::pair<BlockingCode, std::vector<Value>> closure(ExprId id, Type result, llvm::StringRef suffix) {
         const auto& captures = fn.expressions[id].captures;
         auto code = blockingCode(*native, layouts.native(builder, result), captures.size(), suffix);
-        Emitter{fn, source, module, code.body, functions, layouts, debug}.run(id);
+        Emitter{fn, source, module, code.body, functions, layouts, debug, coverage}.run(id);
         std::vector<Value> cells;
         for (auto slot : captures) cells.push_back(cell(slot));
         return {code, std::move(cells)};
@@ -1592,7 +1625,7 @@ struct Emitter {
         auto signature = llvm::FunctionType::get(pointer, std::vector<llvm::Type*>(captures.size(), pointer), false);
         auto* factory = llvm::Function::Create(signature, llvm::Function::InternalLinkage, native->getName() + (parallel ? ".parallel" : group ? ".group" : ".async"), module);
         auto* body = lyra::asyncBody(*factory, layouts.native(builder, type));
-        Emitter child{fn, source, module, body, functions, layouts, debug};
+        Emitter child{fn, source, module, body, functions, layouts, debug, coverage};
         child.run(id, factory);
         child.finishAsync(*factory);
         std::vector<Value> cells;
@@ -2867,7 +2900,7 @@ void gcInstrumentWrites(llvm::Module& module) {
 }
 
 std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vector<Source>& sources,
-        llvm::LLVMContext& context, const llvm::DataLayout& layout, bool optimized, bool symbols) {
+        llvm::LLVMContext& context, const llvm::DataLayout& layout, bool optimized, bool symbols, bool cover) {
     auto module = std::make_unique<llvm::Module>("lyra", context);
     module->setTargetTriple(nativeTriple);
     module->setDataLayout(layout);
@@ -2879,6 +2912,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
     Layouts layouts(program, layout, builder);
     std::optional<DebugInfo> debug;
     if (symbols) debug.emplace(*module, layouts, sources, builder, optimized);
+    LineCoverage coverage{*module};
     std::vector<llvm::Function*> functions;
     for (const auto& fn : program.functions) {
         if (fn.syntax.constant == ConstKind::Value) { functions.push_back(nullptr); continue; }
@@ -2895,11 +2929,13 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
             continue;
         }
         auto* body = fn.syntax.isAsync ? asyncBody(*factory, layouts.native(builder, fn.result)) : factory;
-        Emitter emitter{fn, sources[fn.syntax.file], *module, body, functions, layouts, debug ? &*debug : nullptr};
+        const auto& source = sources[fn.syntax.file];
+        const bool instrument = cover && !source.moduleId.starts_with("$std/") && !source.moduleId.ends_with("#test");
+        Emitter emitter{fn, source, *module, body, functions, layouts, debug ? &*debug : nullptr, instrument ? &coverage : nullptr};
         emitter.run({}, fn.syntax.isAsync ? factory : nullptr);
         if (fn.syntax.isAsync) emitter.finishAsync(*factory);
     }
-    bool commandLine = windows || module->getFunction("lyraIoArgCount") || module->getFunction("lyraIoArgument");
+    bool commandLine = cover || windows || module->getFunction("lyraIoArgCount") || module->getFunction("lyraIoArgument");
     auto signature = commandLine ? llvm::FunctionType::get(builder.getInt32Ty(), {builder.getInt32Ty(), builder.getPtrTy()}, false)
                                  : llvm::FunctionType::get(builder.getInt32Ty(), false);
     auto main = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, nativeEntry, *module);
@@ -2907,7 +2943,20 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
     NativeGcValues entryRoots;
     Value registration = nullptr;
     if constexpr (preciseCollectorEnabled) registration = builder.CreateCall(module->getOrInsertFunction("lyraGcEnterWorker", builder.getInt32Ty()));
+    Value coverageOutput = nullptr;
+    llvm::GlobalVariable* coverageLocations = nullptr;
+    std::size_t coverageCount = 0;
+    if (cover) {
+        coverageLocations = coverage.locations(builder, coverageCount);
+        coverageOutput = builder.CreateCall(module->getOrInsertFunction("lyraCoverageOutput", builder.getPtrTy(), builder.getInt32Ty(), builder.getPtrTy()),
+            {main->getArg(0), main->getArg(1)});
+    }
     auto exit = [&](Value code) {
+        if (cover) {
+            auto* status = builder.CreateCall(module->getOrInsertFunction("lyraCoverageWrite", builder.getInt32Ty(),
+                builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()), {coverageOutput, coverageLocations, builder.getInt64(coverageCount)});
+            code = builder.CreateSelect(builder.CreateICmpEQ(code, builder.getInt32(0)), status, code);
+        }
         if constexpr (preciseCollectorEnabled)
             builder.CreateCall(module->getOrInsertFunction("lyraGcLeaveWorker", builder.getVoidTy(), builder.getInt32Ty()), {registration});
         builder.CreateRet(code);
@@ -2920,7 +2969,11 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         auto* scope = debug->function(*main, site, type, llvm::DINode::FlagArtificial);
         builder.SetCurrentDebugLocation(llvm::DILocation::get(context, site.start.line, site.start.column, scope));
     }
-    if (commandLine) builder.CreateCall(module->getOrInsertFunction("lyraIoSetArgs", builder.getVoidTy(), builder.getInt32Ty(), builder.getPtrTy()), {main->getArg(0), main->getArg(1)});
+    if (commandLine) {
+        Value count = main->getArg(0);
+        if (cover) count = builder.CreateSelect(builder.CreateIsNotNull(coverageOutput), builder.CreateSub(count, builder.getInt32(2)), count);
+        builder.CreateCall(module->getOrInsertFunction("lyraIoSetArgs", builder.getVoidTy(), builder.getInt32Ty(), builder.getPtrTy()), {count, main->getArg(1)});
+    }
     if (root.syntax.isAsync) {
         auto* task = builder.CreateCall(functions[entry]);
         entryRoots.rememberReference(task);

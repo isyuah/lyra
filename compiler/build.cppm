@@ -9,7 +9,7 @@ export module lyra.build;
 import lyra.check;
 
 export namespace lyra {
-struct NativeBuildOptions { bool release{}, debugInfo{}; };
+struct NativeBuildOptions { bool release{}, debugInfo{}, coverage{}; };
 struct NativeArtifact { std::filesystem::path path; std::optional<std::string> digest; };
 std::optional<std::string> fileContentKey(const std::filesystem::path& file);
 std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vector<Source>& sources, const std::filesystem::path& output,

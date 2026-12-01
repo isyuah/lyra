@@ -154,8 +154,85 @@ fn main(): Unit {
 }
 '''
 
+SHARED_STREAMS = r'''
+import std.compression.{AsyncCompressionReader, CompressionErrorKind, CompressionFailure, CompressionFormat, CompressionReader, CompressionTransform}
+import std.io.{BlockingReader, BlockingWriter, ByteBuffer, ByteView, GrowingBuffer, MemoryReader, copy, copyAsync, readBytes, writeBytes}
+
+fn roundTrip(format: CompressionFormat, name: String, content: Bytes): Result<Unit, Error> {
+    val source = MemoryReader(content)
+    val encoder = CompressionReader(source, CompressionTransform.encoder(format)?, ByteBuffer(3))
+    defer encoder.close()
+    val compressed = GrowingBuffer(1000)
+    val _ = copy(encoder, compressed, ByteBuffer(1))?
+    val wire = compressed.snapshot()
+    writeBytes(name + ".out", wire)?
+
+    val decoder = CompressionReader(MemoryReader(wire), CompressionTransform.decoder(format, maxOutputBytes: content.size)?, ByteBuffer(1))
+    defer decoder.close()
+    val expanded = GrowingBuffer(content.size)
+    #assert(copy(decoder, expanded, ByteBuffer(2))? == content.size)
+    #assert(expanded.snapshot() == content)
+    val short = CompressionReader(MemoryReader(wire), CompressionTransform.decoder(format, maxOutputBytes: 3)?, ByteBuffer(2))
+    val smaller = GrowingBuffer(100)
+    #assert(match copy(short, smaller, ByteBuffer(7)) {
+        Err(error) => error.count == 3 && (error.cause.original as? CompressionFailure).unwrap().kind == CompressionErrorKind.OutputLimit,
+        Ok(_) => false,
+    })
+    #assert(smaller.snapshot() == content.slice(0..<3))
+    val truncated = CompressionReader(MemoryReader(wire.slice(0..<wire.size - 1)), CompressionTransform.decoder(format)?, ByteBuffer(1))
+    #assert(match copy(truncated, GrowingBuffer(100), ByteBuffer(2)) {
+        Err(error) => (error.cause.original as? CompressionFailure).unwrap().kind == CompressionErrorKind.Truncated,
+        Ok(_) => false,
+    })
+    Ok({})
+}
+
+async fn main(): Result<Unit, Error> {
+    val content = b"one\0two\xffend"
+    roundTrip(CompressionFormat.Gzip, "gzip", content)?
+    roundTrip(CompressionFormat.Zlib, "zlib", content)?
+    roundTrip(CompressionFormat.Deflate, "raw", content)?
+    roundTrip(CompressionFormat.Zstd, "zstd", content)?
+    val members = readBytes("members.gz")?
+    val source = BlockingReader(MemoryReader(members))
+    val decoder = AsyncCompressionReader(source, CompressionTransform.decoder(CompressionFormat.Gzip, maxOutputBytes: content.size)?, ByteBuffer(2))
+    val sink = GrowingBuffer(content.size)
+    #assert((await copyAsync(decoder, BlockingWriter(sink), ByteBuffer(3)))? == content.size)
+    #assert(sink.snapshot() == content)
+    decoder.close()?
+    val empty = CompressionReader(MemoryReader(b"\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00"), CompressionTransform.decoder(CompressionFormat.Zstd, maxOutputBytes: 0)?)
+    #assert(copy(empty, GrowingBuffer(0), ByteBuffer(1))? == 0)
+    Ok({})
+}
+'''
+
 
 class Compression(unittest.TestCase):
+    def test_caller_buffers_and_shared_streams(self):
+        content = b'one\0two\xffend'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'src').mkdir()
+            (root / 'src/main.ly').write_text(SHARED_STREAMS, encoding='utf-8')
+            (root / 'lyra.json').write_text('{"name":"test/compression-streams","version":"0.1.0"}', encoding='utf-8')
+            (root / 'members.gz').write_bytes(gzip.compress(content[:3], mtime=0) + gzip.compress(content[3:], mtime=0))
+            for flags in ([], ['--release']):
+                with self.subTest(flags=flags):
+                    app = executable(root / ('release' if flags else 'debug'))
+                    built = subprocess.run([COMPILER, 'build', root, '-o', app, *flags], capture_output=True, timeout=60)
+                    self.assertEqual(built.returncode, 0, built.stderr.decode())
+                    assert_linkage(self, app)
+                    run = subprocess.run([app], capture_output=True, cwd=root, env=isolated_environment(os.environ), timeout=15)
+                    self.assertEqual(run.returncode, 0, run.stderr.decode())
+                    for name, window in [('gzip', 31), ('zlib', 15), ('raw', -15)]:
+                        self.assertEqual(zlib.decompress((root / (name + '.out')).read_bytes(), wbits=window), content)
+                    try:
+                        from compression import zstd
+                    except ImportError:
+                        pass
+                    else:
+                        self.assertEqual(zstd.decompress((root / 'zstd.out').read_bytes()), content)
+
     def test_interoperable_bounded_streams(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

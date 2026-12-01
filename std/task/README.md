@@ -15,6 +15,8 @@ async fn main(): Unit {
 
 `withTrace(label, task)` 和 `withTimeout(milliseconds, task)` 返回冷 Task。第一次 `await` 或 `spawn` 才创建局部上下文，并在该作用域内激活传入的任务；离开后调用方的上下文保持原样。`trace()` 返回当前追踪标识（根为 `""`）。阻塞池中的同步代码也能读取属于本次任务的快照，线程复用不混用标识。
 
+`sleep(duration)`、`withTimeout(duration, task)`、`withDeadline(deadline, task)` 接受 `std.time` 的类型。`remaining()` 返回 `Duration?`，无期限时为 `None`。任务定时器按毫秒调度，正的亚毫秒时长向上取整。绝对期限取自系统单调钟，嵌套期限取父子中较早的一项。
+
 `remainingMs()` 返回当前有效截止时间的剩余毫秒；没有时为 `-1`，已到期为 `0`。时间用单调时钟计算，子作用域只可缩短期限，非正超时立即请求取消。到期取消面对的是当前任务树；如果传入的是**已经由另一个作用域启动**的任务，只终止这里的等待。取消不强停同步 C 调用，已启动的工作必须安全收尾。
 
 编译器在 Lyra 循环回边和递归调用处自动检查取消，包括同步调用及 `blocking` 中的 Lyra 计算。`Task.cancelled()` 可只查询当前请求，`Task.checkCancellation()` 可显式添加检查点。取消跳过普通 `catch`，仍执行已登记的 `defer`。

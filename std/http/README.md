@@ -42,6 +42,10 @@ val handled = await server.withAccepted<Unit>(5000, async (request: Request) => 
 - `Router.get/post/put/delete/patch/options/head(pattern, handler)` 都调用 `route(method, pattern, handler)`；方法区分大小写。同方法的路径同时匹配时，从左往右比较，在首个有区别的段优先选字面量。显式 `HEAD` 优先于回退到 `GET`，两者都只发送响应头。存在路径但方法不符返回 `405` 和 `Allow`，不存在路径返回 `404`。
 - `Router.mount` 原子安装一批路由。相同方法和路径形状构成冲突，诊断列出两条路由；已启动的 `serve` 持有启动时的快照。外部包可以提供生成 `RouteRegistration` 的工厂，由应用挂载。 [HTTP 服务示例](../../examples/http-service/README.md)
 
+`Request.mediaType()`、`ClientResponse.mediaType()` 和 `ClientStream.mediaType()` 解析单个 `Content-Type` 字段。`MediaType` 按原顺序保留参数，支持带引号的值和原始字节，并通过 `toHeader()` 生成字段。`SetCookie` 解析或创建单个 `Set-Cookie` 字段。`CookieJar` 逐个保存响应字段，依照域、路径、过期时间、`Secure` 和 `SameSite` 生成下一次请求的 `Cookie`。调用方逐跳传入响应与对应 URL，可用 `allowDomain` 接入公共后缀策略来启用跨子域 cookie。
+
+`request.preconditions(exists, validators)` 按 HTTP 的顺序计算 `If-Match`、`If-Unmodified-Since`、`If-None-Match` 和 `If-Modified-Since`。传入选中表示的 `EntityTag` 和修改时间，根据返回值发 `304`、`412` 或继续处理。确认可以继续后，`request.byteRanges(length, validators)` 结合 `Range` 和 `If-Range` 返回完整、部分或不可满足的结果。部分范围以半开区间表示，可直接从 `ByteView` 选出字节。`ByteRange.contentRange(length)` 可写入单区间 `206`，多个区间由调用方组成 `multipart/byteranges`。不可满足结果附带 `416` 所需的 `Content-Range` 字段。
+
 HTTP/1.1 默认支持 keep-alive，HTTP/1.0 通过 `Connection: keep-alive` 开启。`request.respond(response)` 返回 `Result<Unit, HttpError>`，成功写完后释放当前请求并复用连接，客户端要求关闭、服务停机或达到单连接请求上限时关闭连接。每条请求独立保留自己的正文、首部与路由，完成后的旧 Request 无法关闭或响应下一条请求。
 
 HTTPS 默认通过 ALPN 优先协商 HTTP/2，客户端也可使用 HTTP/1.1。`HttpServerOptions(enableHttp2: false)` 只协商 HTTP/1.1。HTTP/2 同一连接可并发处理多个请求，继续复用 Router、Request 和响应 API。每条连接最多有 `capacity` 个活跃流，整个 listener 最多有 `2 × capacity` 个活跃 HTTP/2 请求，实际运行的 handler 仍受 `capacity` 限制。超过流容量时返回 `REFUSED_STREAM`，客户端可另行重试。
@@ -60,6 +64,7 @@ HTTP/2 的大小与截止时间限制分别计入每个流，`maxRequestBytes` �
 - `maxBodyBytes` 和 `maxRequestBytes` 依然累计限制整条请求。总请求预算包含应用暂停读取的时间，空闲预算只在等待网络时计时。解码协议错误或超限时库会发错误响应并终止本次传输。
 - 读完后可以复用连接。未读完就响应时，本次响应后关闭连接，并在写端关闭后限时排空剩余输入；正在读时尝试发送响应返回 `Busy`。
 - `bodyStreaming()` 可查询监听器使用的模式。`body()`、`text()`、`json(codec)` 与宏 `[body]` 使用默认缓冲模式；开启流式上传时由 handler 按需读取和解码。
+- `Request.trailers()` 提供 HTTP/1.1 和 HTTP/2 请求尾部字段。缓冲模式在请求交付时可读，流式模式在正文成功读至 EOF 后可读。尾部字段独立于初始首部。
 
 HTTP/2 中，取消读取或 handler 只重置所属流。未读完就响应时先完整写出响应，再用 `RST_STREAM(NO_ERROR)` 停止剩余上传；同一连接的其他请求继续运行。
 
@@ -77,6 +82,8 @@ router.get("/events", async (request: Request) => {
 从 `std.http` 导入 `ResponseWriter`。库验证并写完响应头后才调用生产函数。顺序 `await writer.write(bytes)`，每次只借用一个 `Bytes` 分块，等网络传输接收这次写入再继续。也可通过 `AsyncWriter` 将 `std.io.copyAsync` 的输出导向正文。空块不写到线上，并发写入返回 `Busy`。HTTP/1.1 用分块编码，可以在末尾复用连接；HTTP/1.0 用关连接标记正文结束。`HEAD` 不执行生产函数。生产函数中途失败或被取消会停止传输并关闭连接，不再补成功结束标记。生产函数退出后，旧 writer 不能再写入。`Response.body` 以 `ResponseBody.Buffered` 或 `ResponseBody.Streaming` 区分两种正文。
 
 HTTP/2 用 DATA 帧发送正文并受每流和连接窗口约束。窗口不足时只暂停相应写入，应用的 `write()` 等对应密文的原生写回调完成后返回。生产失败、断线或取消重置所属流；正常结束发送 END_STREAM。
+
+`Response.streamWithTrailers` 在 HTTP/1.1 和 HTTP/2 响应头声明尾部字段，生产函数写完正文后返回实际字段。尾部可以保留重复项。字段必须在响应开始前声明，控制消息格式、身份认证或路由的字段不能放入尾部。HTTP/1.1 在最后一个分块之后发送尾部，HTTP/2 通过结束流的 HEADERS 发送。请求取消或正文生产失败时，连接或所属流随传输结束，不发送成功结尾。
 
 ## 关闭与断线
 
@@ -124,3 +131,4 @@ async fn downloadSize(url: String): Result<Int, HttpClientError> {
 - 客户端默认关闭跳转。设置 `maxRedirects` 可允许 `GET` 或 `HEAD` 跟随同源跳转。
 - HTTPS 校验主机名和证书，默认使用系统信任根。指定 `caPem` 可以选用专用 PEM 信任根。
 - 每条响应允许一个挂起的读取，竞争者得到 `Busy`。读完正文后连接可复用，响应作用域结束后的读取返回 `Closed`。
+- `ClientResponse.trailers` 保存响应的尾部字段。对流式响应，`ClientStream.trailers()` 在正文成功读至 EOF 后提供快照。尾部字段与初始首部共同计入响应大小限制。

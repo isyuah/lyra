@@ -48,6 +48,38 @@ pub trait AsyncWriter {
     async fn writeSome(source: ByteView): Result<Int, TransferFailure>
 }
 
+/// Random access to a byte source without changing its sequential position.
+pub trait ReaderAt {
+    /// Fill a prefix from a nonnegative byte offset, retaining EOF and partial failure.
+    fn readAt(offset: Int, destination: MutableByteView): ReadResult
+}
+
+/// Random access to a byte sink without changing its sequential position.
+pub trait WriterAt {
+    /// Write a prefix at a nonnegative byte offset and retain the accepted byte count.
+    fn writeAt(offset: Int, source: ByteView): Result<Int, TransferFailure>
+}
+
+/// A stream with a seekable sequential cursor.
+pub trait Seeker {
+    /// Move the cursor relative to `origin` and return the new absolute offset.
+    fn seek(offset: Int, origin: SeekOrigin): Result<Int, IoError>
+}
+
+/// A writable stream that can flush its buffered bytes.
+pub trait Flusher {
+    /// Error type reported by the downstream operation.
+    type FlushError
+    /// Flush buffered bytes to the downstream writer.
+    fn flush(): Result<Unit, FlushError>
+}
+
+/// Persist previously written file data using the host filesystem's sync operation.
+pub trait Syncer {
+    /// Request host persistence and return any I/O failure.
+    fn sync(): Result<Unit, IoError>
+}
+
 /// Adapts a synchronous reader to the blocking worker pool and borrows it for each read.
 pub class BlockingReader<T: Reader> {
     val source: T
@@ -93,15 +125,22 @@ pub class MemoryReader {
     pub fn readInto(destination: MutableByteView): ReadResult {
         if destination.size == 0 { return ReadResult.Data(0) }
         withLock(mutex) {
-            val remaining = source.size - offset
-            val count = if remaining < destination.size { remaining } else { destination.size }
-            match destination.copyFrom(source.slice(offset, offset + count)) {
-                Err(error) => ReadResult.Failed(0, Error(error)),
-                Ok(_) => {
-                    offset += count
-                    if offset == source.size { ReadResult.End(count) } else { ReadResult.Data(count) }
-                },
-            }
+            val result = readAt(offset, destination)
+            offset += checkedRead(result, destination.size)
+            result
+        }
+    }
+
+    /// Copy from an absolute byte offset without affecting subsequent sequential reads.
+    pub fn readAt(offset: Int, destination: MutableByteView): ReadResult {
+        if offset < 0 { return ReadResult.Failed(0, Error(IoError(IoErrorKind.Invalid, "readAt"))) }
+        if destination.size == 0 { return ReadResult.Data(0) }
+        if offset >= source.size { return ReadResult.End(0) }
+        val remaining = source.size - offset
+        val count = if remaining < destination.size { remaining } else { destination.size }
+        match destination.copyFrom(source.slice(offset, offset + count)) {
+            Err(error) => ReadResult.Failed(0, Error(error)),
+            Ok(_) => if count == remaining { ReadResult.End(count) } else { ReadResult.Data(count) },
         }
     }
 }

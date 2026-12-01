@@ -49,7 +49,7 @@ public:
 
     BodyRead read(Request&);
     int respond(Request&, int64_t status, const void* mediaType, const void* body, const ResponseFields&, bool streaming);
-    int write(Request&, const void* bytes, bool final);
+    int write(Request&, const void* bytes, bool final, const ResponseFields* trailers);
     std::optional<int> takeWriteCompletion(Request&);
     void reset(Request&, int status, bool peer = false);
 

@@ -1,6 +1,9 @@
 extern fn lyraMutexCreate(): ManagedHandle;
 extern fn lyraMutexLock(mutex: ManagedHandle): Unit;
 extern fn lyraMutexUnlock(mutex: ManagedHandle): Unit;
+extern fn lyraRwLockCreate(): ManagedHandle;
+extern fn lyraRwLockAcquire(lock: ManagedHandle, writing: Bool): Unit;
+extern fn lyraRwLockRelease(lock: ManagedHandle, writing: Bool): Unit;
 extern fn lyraAtomicIntCreate(value: Int): ManagedHandle;
 extern fn lyraAtomicIntLoad(number: ManagedHandle): Int;
 extern fn lyraAtomicIntStore(number: ManagedHandle, value: Int): Unit;
@@ -24,6 +27,51 @@ pub fn withLock<T>(mutex: Mutex, body: () -> T): T {
     }
     Task.checkCancellation()
     result
+}
+
+/// Synchronous read/write lock for short CPU-bound callbacks. Acquisition is non-reentrant.
+pub class RwLock {
+    val handle: ManagedHandle = lyraRwLockCreate()
+
+    /// Create a synchronous lock with no active readers or writer.
+    pub init() {}
+
+    fn locked<T>(writing: Bool, body: () -> T): T {
+        val result = {
+            lyraRwLockAcquire(handle, writing)
+            defer lyraRwLockRelease(handle, writing)
+            body()
+        }
+        Task.checkCancellation()
+        result
+    }
+
+    /// Run a synchronous callback with shared access, releasing the lock on return or exception.
+    pub fn withReadLock<T>(body: () -> T): T { locked<T>(false, body) }
+    /// Run a synchronous callback with exclusive access, releasing the lock on return or exception.
+    pub fn withWriteLock<T>(body: () -> T): T { locked<T>(true, body) }
+}
+
+/// Run one successful synchronous initialization across all execution domains.
+pub class Once {
+    val mutex: Mutex = Mutex()
+    var started: Bool = false
+    var complete: Bool = false
+
+    /// Create a guard whose initialization is still pending.
+    pub init() {}
+
+    /// Concurrent callers wait for publication. An exception leaves initialization available for retry.
+    pub fn run(action: () -> Unit): Unit {
+        withLock(mutex) {
+            if complete { return }
+            if started { throw Exception("recursive once initialization") }
+            started = true
+            defer { started = false }
+            action()
+            complete = true
+        }
+    }
 }
 
 /// A shared value whose read/compute/replace operation is serialized.

@@ -12,6 +12,20 @@ pub struct PoolOptions(
     pub val lifetimeMs: Int = 0,
 )
 
+/// A consistent snapshot of connections and pending requests in a SQL pool.
+pub struct PoolStats(
+    /// Configured maximum physical connection count.
+    pub val capacity: Int,
+    /// Connections and reserved slots, including opening or closing handles.
+    pub val reserved: Int,
+    /// Physical connections currently available for another checkout.
+    pub val idle: Int,
+    /// Checkout requests currently in the queue.
+    pub val waiting: Int,
+    /// Whether pool shutdown has begun and new checkouts are rejected.
+    pub val closing: Bool,
+)
+
 class Entry {
     val native: dyn DriverConnection
     val openedAt: Int = Clock.monotonicMs()
@@ -84,6 +98,11 @@ pub class Database {
     var closing: Bool = false
 
     init(driver: dyn Driver, options: PoolOptions) { this.driver = driver; this.options = options }
+
+    /// Read pool usage under the same lock used for checkout and cleanup.
+    pub fn stats(): PoolStats {
+        withLock(mutex) { PoolStats(options.capacity, active, idle.size, waiting.size, closing) }
+    }
 
     fn removeWaiter(ticket: Checkout): Unit {
         withLock(mutex) {
@@ -258,10 +277,10 @@ pub class Database {
 
     /// Borrow a single connection for the full transaction and release it after cleanup.
     pub async fn transaction<T>(body: (Transaction) -> Task<Result<T, SqlError>>,
-        receipt: TransactionReceipt = TransactionReceipt()): Result<T, SqlError> {
+        receipt: TransactionReceipt = TransactionReceipt(), options: TransactionOptions = TransactionOptions()): Result<T, SqlError> {
         await withResources<Result<T, SqlError>>(async (scope: ResourceScope): Result<T, SqlError> => {
             val connection = await this.connection(scope)?
-            await connection.transaction(body, receipt)
+            await connection.transaction(body, receipt, options)
         })
     }
 

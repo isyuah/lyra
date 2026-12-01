@@ -70,6 +70,24 @@ pub struct Instant(val seconds: Int, val nanos: Int) {
 
     /// Parse an RFC 3339 timestamp and apply its UTC offset.
     pub static fn parse(value: String): Result<Instant, TimeError> { Ok((DateTime.parse(value)?).instant()) }
+
+    /// Advance along the UTC timeline and report a result outside the supported range.
+    pub fn add(duration: Duration): Result<Instant, TimeError> {
+        val shifted = match Duration(seconds, nanos).add(duration) {
+            Ok(value) => value,
+            Err(_) => { return Err(TimeError.InvalidInstant) },
+        }
+        Instant.fromUnix(shifted.seconds, shifted.nanosecond)
+    }
+
+    /// Signed elapsed time from `earlier` to this instant.
+    pub fn durationSince(earlier: Instant): Duration {
+        Duration.fromParts(seconds - earlier.seconds, nanos - earlier.nanos).unwrap()
+    }
+
+    /// Compare points on the UTC timeline.
+    pub fn compareTo(other: Self): Int { Duration(seconds, nanos).compareTo(Duration(other.seconds, other.nanos)) }
+
     /// Format the instant as an RFC 3339 timestamp in UTC.
     pub fn toString(): String { lyraTimeFormat(seconds, nanos, 0) }
 }

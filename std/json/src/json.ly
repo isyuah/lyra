@@ -3,6 +3,7 @@ extern fn lyraJsonEncode(value: ManagedHandle, pretty: Bool): ManagedHandle;
 extern fn lyraJsonKind(value: ManagedHandle): Int;
 extern fn lyraJsonSize(value: ManagedHandle): Int;
 extern fn lyraJsonNumber(value: ManagedHandle): Int;
+extern fn lyraJsonUnsigned(value: ManagedHandle): UInt64;
 extern fn lyraJsonReal(value: ManagedHandle): Float64;
 extern fn lyraJsonIsFinite(value: Float64): Bool;
 extern fn lyraJsonFloat32Text(value: Float32): String;
@@ -61,7 +62,20 @@ pub struct JsonValue(val handle: ManagedHandle,
         Err(path + ": expected Char (a string containing one Unicode scalar)")
     }
     fn integer(path: String, name: String): Result<Int,String> {
-        if lyraJsonKind(handle) == 5 { Ok(lyraJsonNumber(handle)) } else { Err(path + ": expected " + name) }
+        match lyraJsonKind(handle) {
+            5 => Ok(lyraJsonNumber(handle)),
+            9 => Err(path + ": out of range for " + name),
+            _ => Err(path + ": expected " + name),
+        }
+    }
+    fn unsignedInteger(path: String, name: String): Result<UInt64,String> {
+        match lyraJsonKind(handle) {
+            5 => match lyraJsonNumber(handle).toUInt64Checked() {
+                Some(value) => Ok(value), None => Err(path + ": out of range for " + name),
+            },
+            9 => Ok(lyraJsonUnsigned(handle)),
+            _ => Err(path + ": expected " + name),
+        }
     }
     /// 读取 JSON 整数，不接受浮点表示或数字字符串。
     pub fn readInt(path: String): Result<Int,String> { integer(path, "Int") }
@@ -81,20 +95,25 @@ pub struct JsonValue(val handle: ManagedHandle,
     }
     /// 读取 `0` 到 `255` 的 JSON 整数，拒绝负数和溢出。
     pub fn readUInt8(path: String): Result<UInt8,String> {
-        match (integer(path, "UInt8")?).toUInt8Checked() { Some(value) => Ok(value), None => Err(path + ": out of range for UInt8") }
+        match (unsignedInteger(path, "UInt8")?).toUInt8Checked() { Some(value) => Ok(value), None => Err(path + ": out of range for UInt8") }
     }
     /// 读取整数并检查 `UInt16` 的非负范围。
     pub fn readUInt16(path: String): Result<UInt16,String> {
-        match (integer(path, "UInt16")?).toUInt16Checked() { Some(value) => Ok(value), None => Err(path + ": out of range for UInt16") }
+        match (unsignedInteger(path, "UInt16")?).toUInt16Checked() { Some(value) => Ok(value), None => Err(path + ": out of range for UInt16") }
     }
     /// 读取整数并检查 `UInt32` 的非负范围。
     pub fn readUInt32(path: String): Result<UInt32,String> {
-        match (integer(path, "UInt32")?).toUInt32Checked() { Some(value) => Ok(value), None => Err(path + ": out of range for UInt32") }
+        match (unsignedInteger(path, "UInt32")?).toUInt32Checked() { Some(value) => Ok(value), None => Err(path + ": out of range for UInt32") }
     }
+    /// 读取完整范围的无符号 64 位 JSON 整数。
+    pub fn readUInt64(path: String): Result<UInt64,String> { unsignedInteger(path, "UInt64") }
+    /// 按 `UInt64` 的范围读取 JSON 整数，在类型错误中使用 `UInt` 名称。
+    pub fn readUInt(path: String): Result<UInt,String> { unsignedInteger(path, "UInt") }
     /// 将 JSON 整数或小数转成 `Float32`；舍入为正常浮点转换，溢出到无穷大时报错。
     pub fn readFloat32(path: String): Result<Float32,String> {
         val kind = lyraJsonKind(handle)
         if kind == 5 { return Ok(lyraJsonNumber(handle).toFloat32()) }
+        if kind == 9 { return Ok(lyraJsonUnsigned(handle).toFloat32()) }
         if kind != 7 { return Err(path + ": expected Float32") }
         val narrowed = lyraJsonReal(handle).toFloat32()
         if lyraJsonIsFinite(narrowed) { Ok(narrowed) } else { Err(path + ": out of range for Float32") }
@@ -103,6 +122,7 @@ pub struct JsonValue(val handle: ManagedHandle,
     pub fn readFloat64(path: String): Result<Float64,String> {
         val kind = lyraJsonKind(handle)
         if kind == 5 { return Ok(lyraJsonNumber(handle).toFloat64()) }
+        if kind == 9 { return Ok(lyraJsonUnsigned(handle).toFloat64()) }
         if kind == 7 { Ok(lyraJsonReal(handle)) } else { Err(path + ": expected Float64") }
     }
     /// 按 `Float64` 规则读取 JSON 数值，使用默认浮点类型 `Float`。

@@ -32,10 +32,13 @@ const LyraContext *lyraContextWithTrace(const LyraContext *context, const void *
 }
 
 const LyraContext *lyraContextWithTimeout(const LyraContext *context, int64_t milliseconds) {
-    auto *scope = derived(context);
     auto now = lyraContextClock();
     auto delay = std::clamp<int64_t>(milliseconds, 0, INT64_MAX - now);
-    auto requested = now + delay;
+    return lyraContextWithDeadline(context, now + delay);
+}
+
+const LyraContext *lyraContextWithDeadline(const LyraContext *context, int64_t requested) {
+    auto *scope = derived(context);
     if (scope->deadline < 0 || requested < scope->deadline) scope->deadline = requested;
     return scope;
 }

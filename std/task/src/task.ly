@@ -1,6 +1,9 @@
+import std.time.{Duration, MonotonicInstant}
+
 extern fn lyraContextCurrent(): ManagedHandle;
 extern fn lyraContextWithTrace(context: ManagedHandle, trace: String): ManagedHandle;
 extern fn lyraContextWithTimeout(context: ManagedHandle, milliseconds: Int): ManagedHandle;
+extern fn lyraContextWithDeadline(context: ManagedHandle, milliseconds: Int): ManagedHandle;
 extern fn lyraContextTrace(context: ManagedHandle): String;
 extern fn lyraContextRemaining(context: ManagedHandle): Int;
 extern fn lyraContextEnter(context: ManagedHandle): Bool;
@@ -22,5 +25,23 @@ pub async fn withTrace<T>(label: String, body: Task<T>): T {
 /// 在不晚于父作用域截止时间的期限内等待 `body`。非正超时立即请求取消；已在别处启动的任务只会停止本次等待。
 pub async fn withTimeout<T>(milliseconds: Int, body: Task<T>): T {
     lyraContextEnter(lyraContextWithTimeout(lyraContextCurrent(), milliseconds))
+    await body
+}
+
+/// Return the remaining effective task deadline, or `None` for an unbounded scope.
+pub fn remaining(): Duration? {
+    val milliseconds = remainingMs()
+    if milliseconds < 0 { None } else { Some(Duration.fromMilliseconds(milliseconds)) }
+}
+
+/// A cold, cancellable sleep using the scheduler's monotonic clock.
+pub fn sleep(duration: Duration): Task<Unit> { sleepMs(duration.timerMilliseconds()) }
+
+/// Limit waiting by a typed duration. An enclosing deadline still takes precedence.
+pub fn withTimeout<T>(duration: Duration, body: Task<T>): Task<T> { withTimeout(duration.timerMilliseconds(), body) }
+
+/// Set an absolute deadline using a point from the system monotonic clock.
+pub async fn withDeadline<T>(deadline: MonotonicInstant, body: Task<T>): T {
+    lyraContextEnter(lyraContextWithDeadline(lyraContextCurrent(), deadline.deadlineMilliseconds()))
     await body
 }

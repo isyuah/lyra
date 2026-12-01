@@ -3,13 +3,14 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <tomlc17.h>
 
 namespace {
-enum class Kind : std::int64_t { Missing, Table, Array, Text, Integer, Boolean, Float, Temporal, Error };
+enum class Kind : std::int64_t { Missing, Table, Array, Text, Integer, Boolean, Float, Date, Time, LocalDateTime, DateTime, Error };
 struct Node;
 struct Entry { const void* key; const Node* value; };
 struct Node {
@@ -19,18 +20,46 @@ struct Node {
 };
 
 Node* node(Kind kind) {
-    auto* value = kind == Kind::Table || kind == Kind::Array || kind == Kind::Text || kind == Kind::Error
-        ? lyraGcAllocTyped<Node, offsetof(Node, data)>() : lyraGcAllocTyped<Node>();
+    auto* value = kind == Kind::Integer || kind == Kind::Boolean || kind == Kind::Float
+        ? lyraGcAllocTyped<Node>() : lyraGcAllocTyped<Node, offsetof(Node, data)>();
     *value = {kind, {}, 0};
     return value;
 }
 
 const void* text(const char* bytes) { return lyraStringFromBytes(bytes, std::strlen(bytes)); }
 
-const Node* error(const char* message) {
-    auto* value = node(Kind::Error);
-    value->data.text = text(message);
+const Node* textNode(Kind kind, const void* content) {
+    lyraRuntime::GcNativeRoots roots(content);
+    auto* value = node(kind);
+    value->data.text = content;
     return value;
+}
+
+const Node* error(const char* message) { return textNode(Kind::Error, text(message)); }
+
+const Node* temporal(const toml_datum_t& datum, Kind kind) {
+    const auto& parts = datum.u.ts;
+    char buffer[64];
+    auto* end = buffer;
+    if (kind != Kind::Time) {
+        end += std::snprintf(end, sizeof(buffer), "%04d-%02d-%02d", parts.year, parts.month, parts.day);
+    }
+    if (kind != Kind::Date) {
+        if (kind != Kind::Time) *end++ = 'T';
+        end += std::snprintf(end, buffer + sizeof(buffer) - end, "%02d:%02d:%02d", parts.hour, parts.minute, parts.second);
+        if (parts.nsec) {
+            end += std::snprintf(end, buffer + sizeof(buffer) - end, ".%09d", parts.nsec);
+            while (end[-1] == '0') --end;
+        }
+    }
+    if (kind == Kind::DateTime) {
+        if (parts.tz == 0) *end++ = 'Z';
+        else {
+            const auto offset = parts.tz == TOML_UNKNOWN_OFFSET ? 0 : std::abs(parts.tz);
+            end += std::snprintf(end, buffer + sizeof(buffer) - end, "%c%02d:%02d", parts.tz < 0 ? '-' : '+', offset / 60, offset % 60);
+        }
+    }
+    return textNode(kind, lyraStringFromBytes(buffer, end - buffer));
 }
 
 const Node* copy(const toml_datum_t& item, unsigned depth) {
@@ -39,21 +68,24 @@ const Node* copy(const toml_datum_t& item, unsigned depth) {
         case TOML_TABLE: case TOML_ARRAY: {
             bool table = item.type == TOML_TABLE;
             auto* value = node(table ? Kind::Table : Kind::Array);
+            const Node* child = nullptr;
+            lyraRuntime::GcNativeRoots roots(value, child);
             value->size = table ? item.u.tab.size : item.u.arr.size;
-            if (value->size) value->data.entries = lyraGcAllocTyped<Entry, offsetof(Entry, key), offsetof(Entry, value)>(value->size);
+            if (value->size) {
+                auto* entries = lyraGcAllocTyped<Entry, offsetof(Entry, key), offsetof(Entry, value)>(value->size);
+                lyraRuntime::gcWrite(value);
+                value->data.entries = entries;
+            }
             for (std::size_t index = 0; index < value->size; ++index) {
-                const auto* child = copy(table ? item.u.tab.value[index] : item.u.arr.elem[index], depth + 1);
+                child = copy(table ? item.u.tab.value[index] : item.u.arr.elem[index], depth + 1);
                 if (child->kind == Kind::Error) return child;
                 auto key = table ? lyraStringFromBytes(item.u.tab.key[index], item.u.tab.len[index]) : nullptr;
+                lyraRuntime::gcWrite(value->data.entries);
                 value->data.entries[index] = {key, child};
             }
             return value;
         }
-        case TOML_STRING: {
-            auto* value = node(Kind::Text);
-            value->data.text = lyraStringFromBytes(item.u.str.ptr, item.u.str.len);
-            return value;
-        }
+        case TOML_STRING: return textNode(Kind::Text, lyraStringFromBytes(item.u.str.ptr, item.u.str.len));
         case TOML_INT64: case TOML_BOOLEAN: {
             auto* value = node(item.type == TOML_BOOLEAN ? Kind::Boolean : Kind::Integer);
             value->data.integer = item.type == TOML_BOOLEAN ? item.u.boolean : item.u.int64;
@@ -64,7 +96,10 @@ const Node* copy(const toml_datum_t& item, unsigned depth) {
             value->data.real = item.u.fp64;
             return value;
         }
-        case TOML_DATE: case TOML_TIME: case TOML_DATETIME: case TOML_DATETIMETZ: return node(Kind::Temporal);
+        case TOML_DATE: return temporal(item, Kind::Date);
+        case TOML_TIME: return temporal(item, Kind::Time);
+        case TOML_DATETIME: return temporal(item, Kind::LocalDateTime);
+        case TOML_DATETIMETZ: return temporal(item, Kind::DateTime);
         default: std::abort();
     }
 }
@@ -75,17 +110,23 @@ const void* floatText(double value, const void* digits) {
     const char* bytes = lyraStringBytes(digits);
     auto size = lyraStringLength(digits);
     if (std::memchr(bytes, '.', size) || std::memchr(bytes, 'e', size)) return digits;
-    return lyraStringConcat(digits, text(".0"));
+    const void* suffix = nullptr;
+    lyraRuntime::GcNativeRoots roots(digits, suffix);
+    suffix = text(".0");
+    return lyraStringConcat(digits, suffix);
 }
 }
 
 extern "C" {
 const Node* lyraTomlParse(const void* source) {
+    lyraRuntime::GcNativeRoots sourceRoot(source);
     auto size = lyraStringLength(source);
     auto bytes = lyraStringBytes(source);
     if (size > 16 * 1024 * 1024) return error("TOML input exceeds 16 MiB");
     if (std::memchr(bytes, '\0', size)) return error("TOML input contains an unescaped NUL");
+    if (!lyraUtf8Valid(bytes, size)) return error("TOML input is not UTF-8");
     auto* buffer = static_cast<char*>(lyraGcAllocAtomic(size + 1));
+    lyraRuntime::GcNativeRoots bufferRoot(buffer);
     std::memcpy(buffer, bytes, size);
     buffer[size] = '\0';
     auto document = toml_parse(buffer, static_cast<int>(size));
@@ -115,6 +156,7 @@ const Node* lyraTomlField(const Node* node, const void* key) {
 }
 
 const void* lyraTomlQuote(const void* input) {
+    lyraRuntime::GcNativeRoots inputRoot(input);
     auto size = lyraStringLength(input);
     if (size > (std::numeric_limits<std::size_t>::max() - 2) / 6) std::abort();
     auto bytes = reinterpret_cast<const unsigned char*>(lyraStringBytes(input));
@@ -124,6 +166,7 @@ const void* lyraTomlQuote(const void* input) {
         length += byte < 32 || byte == 127 ? 6 : (byte == '"' || byte == '\\' ? 2 : 1);
     }
     auto* buffer = static_cast<char*>(lyraGcAllocAtomic(length));
+    lyraRuntime::GcNativeRoots bufferRoot(buffer);
     auto* out = buffer;
     *out++ = '"';
     constexpr char hex[] = "0123456789ABCDEF";

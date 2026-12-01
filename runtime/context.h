@@ -11,6 +11,7 @@ typedef struct LyraContext LyraContext;
 const LyraContext *lyraContextCurrent(void);
 const LyraContext *lyraContextWithTrace(const LyraContext *context, const void *trace);
 const LyraContext *lyraContextWithTimeout(const LyraContext *context, int64_t milliseconds);
+const LyraContext *lyraContextWithDeadline(const LyraContext *context, int64_t milliseconds);
 const LyraContext *lyraContextWithLocal(const LyraContext *context, const void *key, void *value);
 void *lyraContextLocal(const LyraContext *context, const void *key);
 const void *lyraContextTrace(const LyraContext *context);
