@@ -97,6 +97,10 @@ jobs:
     needs: prepare
     runs-on: windows-2025
     timeout-minutes: 90
+    env:
+      # Match the vcpkg-tool release selected by the pinned manifest baseline.
+      VCPKG_TOOL_TAG: '2026-09-26'
+      VCPKG_TOOL_SHA256: '2a4ae1467b9e797964c60c919d057b9e5dc1ec03f4b9632c1150026db25201f2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -119,9 +123,36 @@ jobs:
           key: vcpkg-v1-${{ runner.os }}-x64-mingw-static-${{ hashFiles('vcpkg.json', 'tests/verify-windows.ps1') }}-${{ steps.vcpkg-cache.outputs.image-version }}
           restore-keys: |
             vcpkg-v1-${{ runner.os }}-x64-mingw-static-
+      - name: Cache the pinned Windows vcpkg tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/lyra-vcpkg-tool/vcpkg.exe
+          key: vcpkg-tool-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.VCPKG_TOOL_SHA256 }}
+      - name: Fetch and verify the pinned Windows vcpkg tool
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $directory = Join-Path $env:RUNNER_TEMP 'lyra-vcpkg-tool'
+          $executable = Join-Path $directory 'vcpkg.exe'
+          if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            try {
+              gh release download $env:VCPKG_TOOL_TAG --repo microsoft/vcpkg-tool --pattern vcpkg.exe --dir $directory
+            } catch [System.Management.Automation.NativeCommandExitException] {
+              $url = "https://github.com/microsoft/vcpkg-tool/releases/download/$env:VCPKG_TOOL_TAG/vcpkg.exe?download=1"
+              Invoke-WebRequest -Uri $url -OutFile $executable
+            }
+          }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $executable).Hash -ne $env:VCPKG_TOOL_SHA256) {
+            throw 'Unexpected SHA-256 for the Windows vcpkg tool.'
+          }
       - name: Verify native builds and relocated SDK
         shell: pwsh
-        run: ./tests/verify-windows.ps1 -Tools (Join-Path $env:RUNNER_TEMP 'lyra-tools')
+        run: |
+          ./tests/verify-windows.ps1 -Tools (Join-Path $env:RUNNER_TEMP 'lyra-tools') `
+            -VcpkgExecutable (Join-Path $env:RUNNER_TEMP 'lyra-vcpkg-tool/vcpkg.exe')
       - name: Package Windows SDK
         if: needs.prepare.outputs.tag != ''
         env:

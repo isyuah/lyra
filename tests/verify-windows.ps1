@@ -1,6 +1,7 @@
 param(
     [string] $Tools = (Join-Path $PSScriptRoot '../build/windows-deps'),
-    [string] $HostClang
+    [string] $HostClang,
+    [string] $VcpkgExecutable
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,7 +63,10 @@ if (-not (Test-Path -LiteralPath (Join-Path $vcpkg '.git'))) {
     git clone --filter=blob:none https://github.com/microsoft/vcpkg.git $vcpkg
     git -C $vcpkg checkout --detach $baseline
 }
-if (-not (Test-Path -LiteralPath (Join-Path $vcpkg 'vcpkg.exe'))) {
+$vcpkgTool = Join-Path $vcpkg 'vcpkg.exe'
+if ($VcpkgExecutable) {
+    Copy-Item -LiteralPath $VcpkgExecutable -Destination $vcpkgTool -Force
+} elseif (-not (Test-Path -LiteralPath $vcpkgTool)) {
     & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
 }
 
@@ -72,7 +76,7 @@ try {
     $prefix = Join-Path $Tools 'installed'
     $env:VCPKG_DISABLE_METRICS = '1'
     $env:Path = "$mingw/bin;$originalPath"
-    & (Join-Path $vcpkg 'vcpkg.exe') install --triplet x64-mingw-static --host-triplet x64-windows "--x-install-root=$prefix"
+    & $vcpkgTool install --triplet x64-mingw-static --host-triplet x64-windows "--x-install-root=$prefix"
     $env:Path = "$hostBin;$originalPath"
     $env:PYTHONUTF8 = '1'
     foreach ($preset in 'windows-dev', 'windows-release') {
