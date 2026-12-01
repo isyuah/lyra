@@ -101,7 +101,11 @@ struct CheckedAggregate { Aggregate syntax; std::vector<Type> fields; std::size_
 struct CheckedEnum { Enumeration syntax; std::vector<std::vector<Type>> payloads; std::size_t declaration; std::vector<Type> arguments; bool abstract; };
 struct SumTypes { Type success, failure; bool operator==(const SumTypes&) const = default; };
 struct FunctionShape { std::vector<Type> parameters; Type result; bool operator==(const FunctionShape&) const = default; };
-using ConstScalar = std::variant<std::monostate, bool, std::uint64_t, double, std::string>;
+using ConstScalar = std::variant<std::monostate, bool, std::uint64_t, double, std::string, std::shared_ptr<const std::string>>;
+inline const std::string& constantText(const ConstScalar& value) {
+    if (auto text = std::get_if<std::string>(&value)) return *text;
+    return *std::get<std::shared_ptr<const std::string>>(value);
+}
 using MacroValue = std::variant<std::monostate, bool, std::int64_t, std::string, SyntaxRef>;
 using MacroHost = std::function<MacroValue(std::string_view, std::span<const MacroValue>)>;
 struct MacroExecution { std::size_t declaration, prelude; std::string target, argument; MacroHost host; SyntaxRef output{}; };

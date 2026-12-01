@@ -3,6 +3,7 @@ module;
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -59,6 +60,15 @@ struct Index { ExprId receiver, offset; Span site; };
 struct SavedOperand {};
 struct StringLiteral { std::string bytes; };
 struct BytesLiteral { std::string bytes; };
+struct EmbedData {
+    std::shared_ptr<const std::string> bytes;
+    std::shared_ptr<const std::string> directory{};
+};
+struct EmbedExpression {
+    Identifier path;
+    std::optional<std::vector<Identifier>> include{}, exclude{};
+    std::shared_ptr<const EmbedData> data{};
+};
 struct CharLiteral { std::uint32_t point; };
 struct DisplayValue { ExprId value; };
 struct TextTemplate { std::vector<ExprId> parts; };
@@ -140,7 +150,7 @@ enum class Jump { Break, Continue };
 
 struct Expr {
     Span span;
-    std::variant<IntegerLiteral, RealLiteral, bool, StringLiteral, BytesLiteral, CharLiteral, DisplayValue, TextTemplate, Identifier, This, Call, Member, QualifiedMember, Unary, Binary, RangeValue, TypeOperation, Block, Binding, PatternBinding, Conditional, While, For, Return, Raise, Attempt, Jump, TaskOp, Blocking, UnsafeBlock, AsyncBlock, Deferred, EmptyOption, Propagate, Match, Select, ListLiteral, Index, Lambda, SavedOperand> node;
+    std::variant<IntegerLiteral, RealLiteral, bool, StringLiteral, BytesLiteral, CharLiteral, DisplayValue, TextTemplate, Identifier, This, Call, Member, QualifiedMember, Unary, Binary, RangeValue, TypeOperation, Block, Binding, PatternBinding, Conditional, While, For, Return, Raise, Attempt, Jump, TaskOp, Blocking, UnsafeBlock, AsyncBlock, Deferred, EmptyOption, Propagate, Match, Select, ListLiteral, Index, Lambda, SavedOperand, EmbedExpression> node;
 };
 
 struct Parameter { Identifier name, type; bool variadic{}; std::optional<ExprId> defaultValue{}; std::vector<Attribute> attributes{}; Passing passing{}; };

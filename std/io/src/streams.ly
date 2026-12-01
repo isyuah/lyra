@@ -118,8 +118,10 @@ pub class MemoryReader {
     val mutex: Mutex = Mutex()
     var offset: Int = 0
 
-    /// Start an independent cursor at the beginning of `bytes`.
-    pub init(bytes: Bytes) { source = ByteView.of(bytes) }
+    /// Start an independent cursor over the half-open range of `bytes`, defaulting to the whole sequence.
+    pub init(bytes: Bytes, start: Int = 0, end: Int? = None) {
+        source = ByteView.of(bytes).slice(start, end ?? bytes.size)
+    }
 
     /// Copy the next prefix and report EOF when the cursor reaches the end.
     pub fn readInto(destination: MutableByteView): ReadResult {

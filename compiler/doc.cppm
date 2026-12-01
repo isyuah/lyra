@@ -491,7 +491,7 @@ int documentReference(std::span<const std::string_view> args, std::string_view v
     auto collect = [&](const Compilation& program, const ReferenceCatalog& catalog) {
         for (const auto& source : program.sources) if (!source.origin) protectOutput(output, source.path);
         for (const auto& source : catalog.macroSources) protectOutput(output, source.path);
-        for (const auto& input : program.macroInputs) protectOutput(output, input);
+        for (const auto& input : program.readOnlyInputs) protectOutput(output, input);
         ReferenceOverloads overloads;
         auto checked = checkReference(program.syntax, program.sources, overloads);
         for (auto& warning : checked.warnings) diagnostics.warnings.push_back(std::move(warning));

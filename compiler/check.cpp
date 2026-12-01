@@ -6,6 +6,7 @@ module;
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <lyra/utf8.hpp>
 #include <map>
 #include <memory>
 #include <optional>
@@ -2592,6 +2593,21 @@ struct Checker {
     Type infer(ExprId, bool, auto, bool) { return Type::Bool; }
     Type infer(ExprId, const StringLiteral&, auto, bool) { return Type::String; }
     Type infer(ExprId, const BytesLiteral&, auto, bool) { return Type::Bytes; }
+    Type infer(ExprId id, const EmbedExpression& embed, std::optional<Type> expected, bool) {
+        auto site = fn.syntax.expressions[id].span;
+        if (!embed.data) throw at(source, site, "LYEM0001", "#embed 需要包清单 lyra.json");
+        if (embed.data->directory) {
+            if (expected && expected->kind == Type::Record &&
+                module.aggregates[expected->id].syntax.name.text == "$std/fs::EmbeddedFileSystem") return *expected;
+            throw at(source, site, "LYEM0003", "嵌入目录的常量类型必须是 std.fs.EmbeddedFileSystem");
+        }
+        if (expected == Type::Bytes) return Type::Bytes;
+        if (expected != Type::String) throw at(source, site, "LYEM0003", "嵌入文件的常量类型必须是 Bytes 或 String");
+        const auto& text = *embed.data->bytes;
+        if (!utf8::valid(text.data(), text.size()))
+            throw at(source, embed.path.span, "LYEM0003", "嵌入为 String 的资源必须是有效的 UTF-8：" + embed.path.text);
+        return Type::String;
+    }
     Type infer(ExprId, CharLiteral, auto, bool) { return Type::Char; }
 
     Type infer(ExprId id, const DisplayValue& display, auto, bool) {

@@ -22,10 +22,11 @@ import lyra.packages;
 import lyra.macros;
 import lyra.numbers;
 import lyra.platform;
+import lyra.resources;
 import lyra.syntax;
 
 export namespace lyra {
-struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> macroInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; };
+struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; };
 
 enum class TestSuite { Tests, Benchmarks, Fuzz };
 const char* testDirectory(TestSuite suite);
@@ -956,6 +957,12 @@ struct MacroDependencies {
         SymbolDependencies dependencies;
         Linker{code, scopes, names, "$macroImplementation", references, false, true}.rewrite(syntax, &dependencies);
         keepMacroDependencies(syntax, dependencies);
+        for (const auto& function : syntax.functions) for (const auto& expr : function.expressions) {
+            if (auto embed = std::get_if<EmbedExpression>(&expr.node); embed && embed->data) {
+                text(*embed->data->bytes);
+                if (embed->data->directory) text(*embed->data->directory);
+            }
+        }
         auto digest = hash.final();
         return {reinterpret_cast<const char*>(digest.data()), digest.size()};
     }
@@ -1545,6 +1552,31 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
     Module authored;
     std::vector<Module> fileSyntax;
     std::vector<bool> expressionMacros;
+    std::map<std::pair<fs::path, Span>, std::shared_ptr<const EmbedData>> embedded;
+    auto bindEmbeds = [&](Module& syntax, const Source& source) {
+        const auto& package = *spaces.at(source.moduleId).package;
+        for (auto& fn : syntax.functions) for (auto& expr : fn.expressions) {
+            auto* embed = std::get_if<EmbedExpression>(&expr.node);
+            if (!embed) continue;
+            try {
+                auto written = source.authoredSpan(expr.span);
+                if (!written) throw at(source, expr.span, "LYEM0001", "#embed 必须直接声明在 Lyra 源文件中");
+                auto key = std::pair{source.path, *written};
+                if (auto found = embedded.find(key); found != embedded.end()) embed->data = found->second;
+                else {
+                    auto tree = selectResources(package.root, package.resources.get(), source, *embed);
+                    program.embeddedInputs.push_back({package.id, *embed, resourceDigest(tree)});
+                    if (!package.resources) for (const auto& [path, bytes] : tree)
+                        if (bytes) program.readOnlyInputs.push_back(package.root / fromUtf8(path));
+                    embed->data = embedded.emplace(std::move(key), embeddedData(tree, source, *embed)).first->second;
+                }
+            } catch (const Diagnostic& error) {
+                if (!diagnostics) throw;
+                diagnostics->add(error);
+                program.incompleteDeclaration = true;
+            }
+        }
+    };
     auto parseRecovering = [&](const Source& source, std::vector<ExpressionExpansion>* calls) {
         auto parsed = parseCache && !source.previous && source.text.find_first_of("#@") == std::string::npos
             ? cachedFileSyntax(source, *parseCache) : recoverFileSyntax(source, calls);
@@ -1564,6 +1596,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         } else if (editorProbe) syntax = indexFileSyntax(source, &calls);
         else if (diagnostics) syntax = parseRecovering(source, &calls);
         else parseFile(syntax, source, file, &calls);
+        bindEmbeds(syntax, source);
         appendCachedSyntax(authored, syntax, file);
         fileSyntax.push_back(std::move(syntax));
         expressionMacros.push_back(!calls.empty());
@@ -1589,8 +1622,12 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             program.sources.push_back(std::move(source));
             auto file = program.sources.size() - 1;
             if (handwritten) parseAuthored(file);
-            else if (diagnostics) appendCachedSyntax(program.syntax, parseRecovering(program.sources.back(), nullptr), file);
-            else parseFile(program.syntax, program.sources.back(), file);
+            else {
+                auto syntax = diagnostics ? parseRecovering(program.sources.back(), nullptr) : Module{};
+                if (!diagnostics) parseFile(syntax, program.sources.back(), file);
+                bindEmbeds(syntax, program.sources.back());
+                appendCachedSyntax(program.syntax, syntax, file);
+            }
         }
     };
     auto loadBundled = [&](Module& syntax, bool handwritten) {
@@ -1729,13 +1766,16 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
     for (std::size_t file = 0; file < program.sources.size(); ++file) {
         auto& source = program.sources[file];
         if (expressionMacros[file]) {
-            expandExpressions(source, file, macroPackages.at(source.moduleId), program.macroInputs, environment, diagnostics && !diagnostics->errors.empty());
-            if (editorProbe) appendCachedSyntax(program.syntax, indexFileSyntax(source), file);
+            expandExpressions(source, file, macroPackages.at(source.moduleId), program.readOnlyInputs, environment, diagnostics && !diagnostics->errors.empty());
+            Module syntax;
+            if (editorProbe) syntax = indexFileSyntax(source);
             else if (diagnostics && !diagnostics->errors.empty()) {
                 std::vector<ExpressionExpansion> remaining;
-                appendCachedSyntax(program.syntax, parseRecovering(source, &remaining), file);
+                syntax = parseRecovering(source, &remaining);
             }
-            else parseFile(program.syntax, source, file);
+            else parseFile(syntax, source, file);
+            bindEmbeds(syntax, source);
+            appendCachedSyntax(program.syntax, syntax, file);
         } else appendCachedSyntax(program.syntax, fileSyntax[file], file);
     }
     std::vector<TypedMacroUse> typed;
@@ -1744,7 +1784,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         Linker linker{program.sources, declarations, prefixes, root, program.references, false};
         linker.collect(program.syntax, false);
         DeclarationTypes types(linker, program.syntax);
-        expandMacros(program.syntax, program.sources, macroPackages, program.macroInputs,
+        expandMacros(program.syntax, program.sources, macroPackages, program.readOnlyInputs,
             [&](auto file, const auto& annotation, auto parameters) { return types.resolve(file, annotation, parameters); }, types.fingerprint(), environment, typed);
         loadBundled(program.syntax, false);
     }
@@ -1775,7 +1815,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         Linker linker{program.sources, declarations, prefixes, root, program.references, false};
         linker.collect(program.syntax, false);
         DeclarationTypes types(linker, program.syntax);
-        expandMacros(program.syntax, program.sources, macroPackages, program.macroInputs,
+        expandMacros(program.syntax, program.sources, macroPackages, program.readOnlyInputs,
             [&](auto file, const auto& annotation, auto parameters) { return types.resolve(file, annotation, parameters); }, types.fingerprint(), environment, typed, &queries);
         loadBundled(program.syntax, false);
     }

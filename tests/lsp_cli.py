@@ -123,6 +123,25 @@ def interactive_server(root):
 
 
 class LanguageServer(unittest.TestCase):
+    def test_embedded_resource_paths_link_to_their_file_and_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            (package / 'src').mkdir()
+            assets = package / 'asset files'
+            assets.mkdir()
+            image = assets / 'logo.bin'
+            image.write_bytes(b'\x00\xff')
+            (package / 'lyra.json').write_text('{"name":"test/embedded-links","version":"1.0.0"}', encoding='utf-8')
+            source = package / 'src/main.ly'
+            text = 'import std.fs.{EmbeddedFileSystem}\nconst a: Bytes = #embed("asset files/logo.bin")\nconst b: EmbeddedFileSystem = #embed("asset files")\nfn main(): Unit {}\n'
+            source.write_text(text, encoding='utf-8')
+            requests = [document_request(2, source, 'definition', position=position_at(text, text.index('logo.bin'))),
+                        document_request(3, source, 'documentLink')]
+            output = run_server([(source, text)], requests)
+            results = {item['id']: item['result'] for item in output if 'result' in item}
+            self.assertEqual([item['uri'] for item in results[2]], [uri(image)])
+            self.assertEqual([item['target'] for item in results[3]], [uri(image), uri(assets)])
+
     def test_locked_fetch_invalidates_missing_registry_dependency(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

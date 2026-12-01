@@ -406,7 +406,7 @@ private:
                     auto annotation = type();
                     require("=");
                     auto failures = bodyFailures;
-                    auto initializer = expression();
+                    auto initializer = constInitializer();
                     if (is(";")) consume();
                     else if (token.kind != Kind::End && !token.newlineBefore) throw at(source, token.span, "LYP0001", "常量声明后需要换行或分号");
                     Function constant{file, std::move(name), {}, std::move(annotation), std::exchange(nodes, {}), initializer, {}, pub};
@@ -1377,7 +1377,7 @@ private:
             require(":");
             auto annotation = type();
             require("=");
-            auto value = expression();
+            auto value = constInitializer();
             return add({start, nodes[value].span.end}, Binding{std::move(name), false, std::move(annotation), value, true});
         }
         if (is("defer")) {
@@ -1817,10 +1817,43 @@ private:
         return add({start, end}, QualifiedMember{std::move(owner), std::move(member)});
     }
 
+    ExprId constInitializer() {
+        if (!is("#") || (text(next) != "embed" && text(next) != "`embed`")) return expression();
+        auto start = consume().span.begin;
+        auto name = identifier();
+        require("(");
+        auto literal = [&] {
+            if (token.kind != Kind::String) throw at(source, token.span, "LYEM0001", "#embed 需要字符串字面量");
+            return stringLiteral();
+        };
+        EmbedExpression embed{literal()};
+        while (is(",")) {
+            consume();
+            if (is(")")) break;
+            auto label = identifier();
+            auto* filter = label.text == "include" ? &embed.include : label.text == "exclude" ? &embed.exclude : nullptr;
+            if (!filter || *filter) throw at(source, label.span, "LYEM0001", "#embed 只接受各一次 include 和 exclude");
+            require(":");
+            require("[");
+            auto& patterns = filter->emplace();
+            while (!is("]")) {
+                patterns.push_back(literal());
+                if (!is(",")) break;
+                consume();
+            }
+            require("]");
+        }
+        auto span = Span{start, require(")").span.end};
+        if (macroImplementation || !source.authoredSpan(span))
+            throw at(source, name.span, "LYEM0001", "#embed 必须直接声明在 Lyra 源文件中");
+        return add(span, std::move(embed));
+    }
+
     ExprId macroExpression() {
         auto begin = require("#").span.begin;
         completeAt(CompletionPlace::ExpressionMacro);
         auto name = identifier();
+        if (name.text == "embed") throw at(source, name.span, "LYEM0001", "#embed 只能直接初始化带类型的 const");
         if (!macros) throw at(source, name.span, "LYM0001", "此处不能调用表达式宏 #" + name.text);
         auto open = require("(").span;
         ExpressionExpansion expansion{std::move(name), {begin, begin}, {open.end, open.end}, {}};

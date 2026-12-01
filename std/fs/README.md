@@ -30,3 +30,20 @@
 相对 UTF-8 路径使用 `/`。`readDir` 和 `stat` 用单独的 `.` 表示根，拒绝绝对路径、空组件、`.` 或 `..` 子路径组件、反斜杠、冒号与 NUL。目录列表返回原始子项名称字节，顺序由实现决定。`FileMetadata` 为宿主、内存和归档共用的快照，来源缺失的字段为 `None`。
 
 `DirectoryFileSystem` 从打开的根目录句柄访问后代。`stat` 可以查看最终链接自身，文件读取、目录枚举和中间路径都拒绝穿过链接。`createInRoot` 使用相同的路径规则独占创建普通文件。Linux 上这组操作使用 `openat2`，要求内核 5.6 或更新版本。Windows 使用相对根句柄打开，目录 junction 也受该规则约束。需要打开 Linux 非 UTF-8 路径时使用宿主 `Path` 接口。`MemoryFileSystem.put` 自动补齐父目录，`putDirectory` 可以注册空目录。文件系统操作是同步的，异步调用方可以把操作放进 `blocking`。
+
+## 资源嵌入
+
+```lyra
+import std.fs.{EmbeddedFileSystem, FileSystem, readFrom}
+import std.io.{TransferFailure}
+
+const logo: Bytes = #embed("assets/logo.png")
+const title: String = #embed("assets/title.txt")
+const site: EmbeddedFileSystem = #embed("frontend/dist", exclude: ["**/*.map"])
+
+fn index(): Result<Bytes, TransferFailure> {
+    readFrom(site as dyn FileSystem, "index.html", 1048576)
+}
+```
+
+`#embed` 使用声明所在包的根目录和 `/` 分隔的字面量。`Bytes` 保留原始文件内容，`String` 校验 UTF-8。目录常量以所选目录为根，保留路径大小写及空目录。`include` 和 `exclude` 在目录内匹配，`*`、`?` 匹配单段，`**` 可跨层。选中的资源随源码包分发，其内容和目录成员参与构建缓存校验。

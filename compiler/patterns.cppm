@@ -55,7 +55,7 @@ std::optional<CheckedPattern> constantPattern(const CheckedModule& module, const
     if (const auto* scalar = std::get_if<ConstScalar>(&value)) {
         if (const auto* flag = std::get_if<bool>(scalar)) return CheckedPattern{PatternConstructor(*flag)};
         if (const auto* integer = std::get_if<std::uint64_t>(scalar)) return CheckedPattern{*integer};
-        if (const auto* text = std::get_if<std::string>(scalar)) return CheckedPattern{StringLiteral{*text}};
+        if (type == Type::String || type == Type::Bytes) return CheckedPattern{StringLiteral{constantText(*scalar)}};
         return {};
     }
     const auto& composite = module.constantComposites[std::get<ConstRef>(value).index];

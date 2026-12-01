@@ -28,6 +28,7 @@ module;
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/FormatVariadic.h>
@@ -38,12 +39,14 @@ module;
 #endif
 
 module lyra.lsp;
+
 import lyra.check;
 import lyra.format;
 import lyra.macros;
 import lyra.modules;
 import lyra.packages;
 import lyra.platform;
+import lyra.resources;
 import lyra.syntax;
 
 namespace lyra {
@@ -1977,7 +1980,7 @@ private:
             {"signatureHelpProvider", json::Object{{"triggerCharacters", json::Array{"(", ",", ":"}}, {"retriggerCharacters", json::Array{")"}}}},
             {"hoverProvider", true}, {"definitionProvider", true}, {"referencesProvider", true},
             {"typeDefinitionProvider", true}, {"documentHighlightProvider", true}, {"documentSymbolProvider", true},
-            {"foldingRangeProvider", true}, {"workspaceSymbolProvider", true},
+            {"foldingRangeProvider", true}, {"workspaceSymbolProvider", true}, {"documentLinkProvider", json::Object{}},
             {"workspace", json::Object{{"workspaceFolders", json::Object{{"supported", true}, {"changeNotifications", true}}}}},
             {"semanticTokensProvider", json::Object{{"legend", semanticLegend()}, {"full", true}}},
             {"renameProvider", true}, {"documentFormattingProvider", true}, {"inlayHintProvider", true}}}};
@@ -2122,7 +2125,8 @@ private:
         if (method == "textDocument/completion") return json::Object{{"isIncomplete", false}, {"items", json::Array{}}};
         if (method == "textDocument/semanticTokens/full") return json::Object{{"data", json::Array{}}};
         if (method == "textDocument/references" || method == "textDocument/inlayHint" || method == "textDocument/formatting" || method == "textDocument/codeAction" ||
-            method == "textDocument/documentSymbol" || method == "textDocument/foldingRange" || method == "textDocument/documentHighlight") return json::Array{};
+            method == "textDocument/documentSymbol" || method == "textDocument/foldingRange" || method == "textDocument/documentHighlight" ||
+            method == "textDocument/documentLink") return json::Array{};
         return nullptr;
     }
 
@@ -2186,6 +2190,32 @@ private:
             const auto& syntax = editorFileSyntax(source, editorParseCache);
             if (method == "textDocument/documentSymbol") return documentSymbols(source, editorOutline(source, syntax));
             return foldingRanges(source, syntax);
+        }
+        if (method == "textDocument/documentLink" || method == "textDocument/definition") {
+            auto source = sourceText(document.path, document.text(), {});
+            json::Array links;
+            bool definition = method == "textDocument/definition";
+            if (source.text.contains("embed") && source.text.contains('#')) {
+                auto root = packageRoot(source.path);
+                if (fs::is_regular_file(root / manifestFile)) {
+                    auto offset = definition ? requestOffset(source, params.getObject("position")) : 0;
+                    const auto& syntax = editorFileSyntax(source, editorParseCache);
+                    for (const auto& fn : syntax.functions) for (const auto& expr : fn.expressions) {
+                        const auto* embed = std::get_if<EmbedExpression>(&expr.node);
+                        if (!embed || (definition && (offset < embed->path.span.begin || offset >= embed->path.span.end))) continue;
+                        try {
+                            auto target = encodeUri(resourceLocation(root, source, *embed));
+                            if (definition) {
+                                auto zero = [] { return json::Object{{"line", 0}, {"character", 0}}; };
+                                return json::Array{json::Object{{"uri", std::move(target)}, {"range", json::Object{{"start", zero()}, {"end", zero()}}}}};
+                            }
+                            links.emplace_back(json::Object{{"target", std::move(target)}, {"range", jsonRange(source, embed->path.span)}});
+                        } catch (const Diagnostic&) {}
+                        catch (const fs::filesystem_error&) {}
+                    }
+                }
+            }
+            if (!definition) return links;
         }
         if (method == "textDocument/completion" || method == "textDocument/signatureHelp") {
             auto source = sourceText(fromUtf8(key), document.text(), {});

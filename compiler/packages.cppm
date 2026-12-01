@@ -10,7 +10,9 @@ module;
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -31,7 +33,9 @@ module;
 export module lyra.packages;
 import lyra.platform;
 import lyra.registry;
+import lyra.resources;
 import lyra.source;
+import lyra.syntax;
 
 export namespace lyra {
 
@@ -54,6 +58,7 @@ struct ResolvedPackage {
     bool library{};
     std::map<std::string, std::map<std::string, std::filesystem::path>> macroInputs{};
     NativePackage native{};
+    std::shared_ptr<const ResourceTree> resources{};
 };
 struct PackageGraph {
     std::filesystem::path workspace;
@@ -513,9 +518,84 @@ Files collect(const fs::path& root) {
 }
 
 constexpr string_view archiveMagic = "LYRA-PACK-1\n";
+constexpr char embeddedEntry[] = ".lyra/resources-v1";
+
 void length(string& output, std::size_t value) {
     for (int shift = 24; shift >= 0; shift -= 8) output.push_back(static_cast<char>((value >> shift) & 255));
 }
+
+struct ArchiveReader {
+    string_view bytes, where;
+    string_view take(std::size_t size) {
+        if (size > bytes.size()) invalid(string(where) + "：源码包条目截断");
+        auto part = bytes.substr(0, size);
+        bytes.remove_prefix(size);
+        return part;
+    }
+    std::uint32_t size() {
+        std::uint32_t result = 0;
+        for (unsigned char ch : take(4)) result = (result << 8) | ch;
+        return result;
+    }
+};
+
+ResourceTree collectResources(const fs::path& root, const Files& files) {
+    ResourceTree resources;
+    for (const auto& [name, body] : files) {
+        if (!name.starts_with("src/") || !name.ends_with(".ly") || body.find('#') == body.npos || body.find("embed") == body.npos) continue;
+        auto parents = fromUtf8(name).parent_path();
+        if (std::ranges::any_of(parents, [](const auto& part) { return pathText(part).starts_with('.'); })) continue;
+        auto source = sourceText(root / fromUtf8(name), body, {});
+        Module syntax;
+        std::vector<ExpressionExpansion> macros;
+        parseFile(syntax, source, 0, &macros);
+        for (const auto& fn : syntax.functions) for (const auto& expr : fn.expressions) {
+            const auto* embed = std::get_if<EmbedExpression>(&expr.node);
+            if (!embed) continue;
+            auto selected = selectResources(root, nullptr, source, *embed);
+            for (auto& [path, bytes] : selected) {
+                auto found = files.find(path);
+                if (found != files.end() && (!bytes || found->second != *bytes)) io("打包期间嵌入资源发生变化：" + path);
+                auto [item, inserted] = resources.try_emplace(path, bytes);
+                if (!inserted && (bool(bytes) != bool(item->second) || (bytes && *bytes != *item->second)))
+                    io("打包期间嵌入资源发生变化：" + path);
+            }
+        }
+    }
+    return resources;
+}
+
+string archiveResources(const ResourceTree& resources) {
+    if (resources.size() > maxFiles) invalid("源码包包含过多嵌入资源");
+    string result;
+    for (const auto& [name, bytes] : resources) {
+        if (result.size() + name.size() + (bytes ? bytes->size() : 0) + 8 > maxBytes) invalid("源码包超过 64 MiB");
+        length(result, name.size());
+        length(result, bytes ? bytes->size() : std::numeric_limits<std::uint32_t>::max());
+        result += name;
+        if (bytes) result += *bytes;
+    }
+    return result;
+}
+
+std::shared_ptr<ResourceTree> unpackResources(string_view bytes, const string& where) {
+    auto tree = std::make_shared<ResourceTree>();
+    ArchiveReader reader{bytes, where};
+    while (!reader.bytes.empty()) {
+        const auto pathSize = reader.size(), dataSize = reader.size();
+        string path(reader.take(pathSize));
+        if (!resourcePath(path) || tree->size() >= maxFiles || (!tree->empty() && path <= tree->rbegin()->first))
+            invalid(where + "：无效、重复或未排序的嵌入资源路径：" + path);
+        for (auto slash = path.find('/'); slash != path.npos; slash = path.find('/', slash + 1)) {
+            auto parent = tree->find(string_view(path).substr(0, slash));
+            if (parent != tree->end() && parent->second) invalid(where + "：嵌入资源文件与目录重名：" + parent->first);
+        }
+        tree->emplace(std::move(path), dataSize == std::numeric_limits<std::uint32_t>::max() ? nullptr
+            : std::make_shared<const string>(reader.take(dataSize)));
+    }
+    return tree;
+}
+
 string archiveOf(const Files& files) {
     string archive(archiveMagic);
     for (const auto& [path, bytes] : files) {
@@ -528,15 +608,14 @@ string archiveOf(const Files& files) {
 Files unpack(string_view bytes, const string& where) {
     if (!bytes.starts_with(archiveMagic)) invalid(where + "：无效源码包格式");
     bytes.remove_prefix(archiveMagic.size());
-    auto take = [&](std::size_t size) { if (size > bytes.size()) invalid(where + "：源码包条目截断"); auto part = bytes.substr(0, size); bytes.remove_prefix(size); return part; };
-    auto size = [&] { std::uint32_t result = 0; for (unsigned char ch : take(4)) result = (result << 8) | ch; return result; };
+    ArchiveReader reader{bytes, where};
     Files files;
-    while (!bytes.empty()) {
-        auto pathSize = size(); auto dataSize = size();
-        string path(take(pathSize));
-        if (!safeRelative(path) || (path != manifestFile && !path.starts_with("src/") && !path.starts_with("inputs/") && !path.starts_with("native/"))) invalid(where + "：无效归档路径 " + path);
+    while (!reader.bytes.empty()) {
+        auto pathSize = reader.size(); auto dataSize = reader.size();
+        string path(reader.take(pathSize));
+        if (!safeRelative(path) || (path != manifestFile && path != embeddedEntry && !path.starts_with("src/") && !path.starts_with("inputs/") && !path.starts_with("native/"))) invalid(where + "：无效归档路径 " + path);
         if (files.size() >= maxFiles || (!files.empty() && path <= files.rbegin()->first)) invalid(where + "：过多、重复或未排序的源码条目");
-        files.emplace(std::move(path), string(take(dataSize)));
+        files.emplace(std::move(path), string(reader.take(dataSize)));
     }
     if (!files.contains(manifestFile)) invalid(where + "：缺少包清单");
     auto manifest = manifestFrom(files.at(manifestFile), where);
@@ -769,7 +848,7 @@ Release releaseFrom(const json::Object& object, const string& name, const Record
 }
 
 struct Request { string source, name, range; fs::path path; };
-struct LocalInput { Manifest manifest; fs::path root; };
+struct LocalInput { Manifest manifest; fs::path root; std::shared_ptr<const ResourceTree> resources{}; };
 struct Node { string name, version, source, hash; std::variant<LocalInput, Release> input; };
 struct Locked { string version, hash; };
 using LockedNodes = std::map<string, Locked>;
@@ -829,6 +908,8 @@ struct Store {
         auto artifact = registry.artifact(node.source, node.name, node.version, node.hash);
         if (hashOf(artifact.bytes) != node.hash) fail("digest_mismatch", label + " 的源码包 SHA-256 不匹配：" + node.hash);
         auto files = unpack(artifact.bytes, label);
+        auto entry = files.extract(embeddedEntry);
+        auto resources = unpackResources(entry.empty() ? string_view{} : string_view(entry.mapped()), label);
         auto manifest = manifestFrom(files.at(manifestFile), label);
         if (manifest.name != node.name || manifest.version != node.version || manifest.library != release.library)
             metadataMismatch(label, "归档清单的包名、版本或 kind 与版本文档不一致");
@@ -856,7 +937,7 @@ struct Store {
         }
         if (fs::is_symlink(root) || collect(root) != files) fail("digest_mismatch", label + " 的展开源码缓存被修改：" + pathText(root));
         registry.verified(artifact);
-        return {std::move(manifest), std::move(root)};
+        return {std::move(manifest), std::move(root), std::move(resources)};
     }
 
     Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency) {
@@ -1116,9 +1197,9 @@ struct Resolution {
     PackageGraph materialize(bool readmes) {
         PackageGraph graph{ws.root, entry, {}, warnings, {}, members};
         for (const auto& [id, node] : chosen) {
-            auto [manifest, root] = store.materialize(*node, readmes);
+            auto [manifest, root, resources] = store.materialize(*node, readmes);
             ResolvedPackage package{id, node->name, node->version, root, {}, manifest.library,
-                std::move(manifest.macroInputs), std::move(manifest.native)};
+                std::move(manifest.macroInputs), std::move(manifest.native), std::move(resources)};
             for (const auto& [alias, dep] : manifest.dependencies) {
                 auto req = store.dependency(node->source, root, dep);
                 package.dependencies.emplace(alias, identity(req.source, req.name));
@@ -1171,9 +1252,9 @@ PackageGraph indexPackages(const fs::path& directory) {
     auto add = [&](auto&& visit, const Node& node) -> void {
         auto id = identity(node.source, node.name);
         if (packages.contains(id)) return;
-        auto [manifest, root] = store.materialize(node, false);
+        auto [manifest, root, resources] = store.materialize(node, false);
         auto entry = packages.emplace(id, ResolvedPackage{id, node.name, node.version, root, {}, manifest.library,
-            std::move(manifest.macroInputs), std::move(manifest.native)}).first;
+            std::move(manifest.macroInputs), std::move(manifest.native), std::move(resources)}).first;
         for (const auto& [alias, dependency] : manifest.dependencies) {
             auto& target = entry->second.dependencies[alias];
             try {
@@ -1294,6 +1375,15 @@ Publication preparePublication(const fs::path& directory) {
     auto files = collect(root);
     auto manifest = manifestFrom(files.at(manifestFile), pathText(root / manifestFile));
     auto dependencies = publishedDependencies(manifest);
+    auto resources = collectResources(root, files);
+    if (!resources.empty()) {
+        auto materialized = nativeFilePaths(manifest.native);
+        for (const auto& [macro, inputs] : manifest.macroInputs)
+            for (const auto& [name, path] : inputs) materialized.insert(path);
+        for (const auto& [path, bytes] : resources)
+            if (bytes && path.starts_with("src/") && !path.ends_with(".ly") && !materialized.contains(fromUtf8(path))) files.erase(path);
+        files.emplace(embeddedEntry, archiveResources(resources));
+    }
     auto archive = archiveOf(files);
     auto hash = hashOf(archive);
     return {std::move(root), std::move(manifest.name), std::move(manifest.version), manifest.library ? "lib" : "app",

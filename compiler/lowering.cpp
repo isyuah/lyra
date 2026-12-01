@@ -59,6 +59,7 @@ struct Layouts {
     mutable std::map<std::tuple<Type, Type, std::map<std::size_t, DynamicEntry>>, llvm::Constant*> interfaceTables{};
     mutable std::map<std::pair<Type, ValueOperation>, llvm::Function*> valueHelpers{};
     mutable std::map<Type, llvm::Function*> channelPackers{};
+    mutable std::map<const std::string*, llvm::GlobalVariable*> embeddedConstants{};
     mutable std::vector<llvm::CallInst*> recursionPolls{};
     bool cooperative;
     bool workers{};
@@ -1364,16 +1365,22 @@ struct Emitter {
     }
     Value emitNode(ExprId, bool value) { return builder.getInt1(value); }
     Value emitNode(ExprId, CharLiteral value) { return builder.getInt32(value.point); }
-    Value stringConstant(llvm::StringRef bytes) {
-        auto data = llvm::ConstantDataArray::getString(module.getContext(), bytes, false);
-        auto constant = llvm::ConstantStruct::getAnon({builder.getInt64(bytes.size()), data});
-        auto global = new llvm::GlobalVariable(module, constant->getType(), true, llvm::GlobalValue::PrivateLinkage, constant, "str");
-        global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    Value stringConstant(llvm::StringRef bytes, const std::string* shared = nullptr) {
+        llvm::GlobalVariable* global = nullptr;
+        if (shared) if (auto found = layouts.embeddedConstants.find(shared); found != layouts.embeddedConstants.end()) global = found->second;
+        if (!global) {
+            auto data = llvm::ConstantDataArray::getString(module.getContext(), bytes, false);
+            auto constant = llvm::ConstantStruct::getAnon({builder.getInt64(bytes.size()), data});
+            global = new llvm::GlobalVariable(module, constant->getType(), true, llvm::GlobalValue::PrivateLinkage, constant, "str");
+            global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            if (shared) layouts.embeddedConstants.emplace(shared, global);
+        }
         if constexpr (preciseRootsEnabled) gcDescribeStatic(builder, global, "static text");
         return global;
     }
     Value emitNode(ExprId, const StringLiteral& string) { return stringConstant(string.bytes); }
     Value emitNode(ExprId, const BytesLiteral& literal) { return stringConstant(literal.bytes); }
+    Value emitNode(ExprId, const EmbedExpression&) { llvm_unreachable("embed outside a constant initializer"); }
 
     Value displayScalar(Value value, Type type) {
         const char* symbol;
@@ -1427,7 +1434,8 @@ struct Emitter {
             if (auto value = std::get_if<std::uint64_t>(scalar)) return llvm::ConstantInt::get(representation, *value);
             if (auto value = std::get_if<double>(scalar)) return llvm::ConstantFP::get(representation, *value);
             if (auto value = std::get_if<bool>(scalar)) return builder.getInt1(*value);
-            if (auto value = std::get_if<std::string>(scalar)) return stringConstant(*value);
+            if (auto shared = std::get_if<std::shared_ptr<const std::string>>(scalar)) return stringConstant(**shared, shared->get());
+            if (auto text = std::get_if<std::string>(scalar)) return stringConstant(*text);
             return unit();
         }
         auto index = std::get<ConstRef>(constant).index;

@@ -34,6 +34,7 @@ import lyra.modules;
 import lyra.native_packages;
 import lyra.packages;
 import lyra.platform;
+import lyra.resources;
 import lyra.self_update;
 
 namespace fs = std::filesystem;
@@ -157,8 +158,8 @@ std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bo
     auto module = check(std::move(program.syntax), program.sources, !library);
     warnings.insert(warnings.end(), module.warnings.begin(), module.warnings.end());
     if (library) throw Diagnostic{"LYC0002", "库没有可执行入口；使用 lyra check 或 lyra test 检查库"};
-    if (fs::exists(output)) for (const auto& input : program.macroInputs) {
-        if (fs::equivalent(input, output)) throw Diagnostic{"LYI0001", "输出路径不能覆盖宏或其只读输入：" + pathText(output)};
+    if (fs::exists(output)) for (const auto& input : program.readOnlyInputs) {
+        if (fs::equivalent(input, output)) throw Diagnostic{"LYI0001", "输出路径不能覆盖编译期只读输入：" + pathText(output)};
     }
     auto native = graph ? buildNativePackages(*graph, entry, output, opts.native) : NativeLibraries{};
     auto libraries = opts.libraries;
@@ -171,8 +172,10 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
     BuildCache cache(directory, graph, entry, output, opts.native, opts.libraries, test, opts.rebuild);
     if (!opts.rebuild && cache.reuse(warnings)) return;
     auto firstWarning = warnings.size();
-    auto artifacts = compile(opts, load(), library, output, warnings, graph, entry);
-    cache.store(artifacts, std::span(warnings).subspan(firstWarning));
+    auto program = load();
+    auto inputs = std::move(program.embeddedInputs);
+    auto artifacts = compile(opts, std::move(program), library, output, warnings, graph, entry);
+    cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs);
 }
 
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };

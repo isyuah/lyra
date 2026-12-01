@@ -27,6 +27,8 @@ export module lyra.build_cache;
 import lyra.build;
 import lyra.packages;
 import lyra.platform;
+import lyra.resources;
+import lyra.syntax;
 import lyra.source;
 
 namespace lyra {
@@ -183,6 +185,8 @@ public:
         std::error_code error;
         const auto* object = prior->getAsObject();
         if (object->getString("inputs") != *key) return false;
+        auto* embedded = object->getArray("embedded");
+        if (!embedded || !std::ranges::all_of(*embedded, [&](const auto& input) { return unchangedEmbed(input); })) return false;
         auto* artifacts = object->getArray("artifacts");
         const auto expected = windows && (!options.release || options.debugInfo) ? 2u : 1u;
         if (!artifacts || artifacts->size() != expected) return false;
@@ -210,16 +214,28 @@ public:
         return true;
     }
 
-    void store(const std::vector<NativeArtifact>& files, std::span<const Diagnostic> warnings) {
+    void store(const std::vector<NativeArtifact>& files, std::span<const Diagnostic> warnings, std::span<const EmbedInput> embeds) {
         if (!key) return;
-        json::Array artifacts, messages;
+        json::Array artifacts, messages, embedded;
         for (const auto& [file, hash] : files) {
             if (!hash) return;
             artifacts.push_back(json::Object{{"file", pathText(file)}, {"hash", *hash}});
         }
         if (fingerprint() != key) return;
+        for (const auto& embed : embeds) {
+            json::Object input{{"package", embed.package}, {"path", embed.request.path.text}, {"hash", embed.digest}};
+            auto record = [&](auto name, const auto& filter) {
+                if (!filter) return;
+                json::Array patterns;
+                for (const auto& pattern : *filter) patterns.push_back(pattern.text);
+                input[name] = std::move(patterns);
+            };
+            record("include", embed.request.include);
+            record("exclude", embed.request.exclude);
+            embedded.emplace_back(std::move(input));
+        }
         for (const auto& warning : warnings) messages.push_back(warningRecord(warning));
-        writeRecord(record, json::Object{{"format", 1}, {"inputs", *key}, {"artifacts", std::move(artifacts)}, {"warnings", std::move(messages)}});
+        writeRecord(record, json::Object{{"format", 1}, {"inputs", *key}, {"artifacts", std::move(artifacts)}, {"warnings", std::move(messages)}, {"embedded", std::move(embedded)}});
         if (sdkChanged) writeRecord(sdkRecord, json::Object{{"format", 1}, {"files", std::move(sdkDigests)}});
     }
 
@@ -235,6 +251,39 @@ private:
     json::Object sdkDigests;
     bool sdkChanged{};
     std::optional<std::string> key;
+
+    bool unchangedEmbed(const json::Value& value) const {
+        const auto* input = value.getAsObject();
+        if (!input || !graph) return false;
+        const auto package = input->getString("package"), path = input->getString("path"), hash = input->getString("hash");
+        if (!package || !path || !hash) return false;
+        EmbedExpression request{{path->str(), {}}};
+        auto read = [&](const char* name, auto& filter) {
+            if (!input->get(name)) return true;
+            auto* patterns = input->getArray(name);
+            if (!patterns) return false;
+            auto& entries = filter.emplace();
+            for (const auto& value : *patterns) {
+                auto pattern = value.getAsString();
+                if (!pattern) return false;
+                entries.push_back({pattern->str(), {}});
+            }
+            return true;
+        };
+        if (!read("include", request.include) || !read("exclude", request.exclude)) return false;
+        fs::path root;
+        const ResourceTree* archive = nullptr;
+        if (auto owner = std::ranges::find(graph->packages, package->str(), &ResolvedPackage::id); owner != graph->packages.end()) {
+            root = owner->root;
+            archive = owner->resources.get();
+        } else if (package->starts_with("$std/")) {
+            auto name = package->drop_front(5);
+            if (!resourcePath(name) || name.contains('/')) return false;
+            root = sdkRoot() / "share/lyra/std" / fromUtf8(name);
+        } else return false;
+        try { return resourceDigest(selectResources(root, archive, sourceText(root / manifestFile, {}, {}), request)) == *hash; }
+        catch (const Diagnostic&) { return false; }
+    }
 
     static void writeRecord(const fs::path& path, json::Object value) {
         try {

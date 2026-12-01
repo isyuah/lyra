@@ -279,7 +279,7 @@ struct Validator {
             else if constexpr (!(std::is_same_v<Node, Identifier> || std::is_same_v<Node, This> || std::is_same_v<Node, QualifiedMember> || std::is_same_v<Node, SavedOperand> ||
                 std::is_same_v<Node, EmptyOption> || std::is_same_v<Node, Jump> || std::is_same_v<Node, bool> ||
                 std::is_same_v<Node, IntegerLiteral> || std::is_same_v<Node, RealLiteral> || std::is_same_v<Node, CharLiteral> ||
-                std::is_same_v<Node, StringLiteral> || std::is_same_v<Node, BytesLiteral>)) reject(expr.span, "编译期计算不支持此表达式");
+                std::is_same_v<Node, StringLiteral> || std::is_same_v<Node, BytesLiteral> || std::is_same_v<Node, EmbedExpression>)) reject(expr.span, "编译期计算不支持此表达式");
         };
         if (auto operation = fn.operatorCalls.find(id); operation != fn.operatorCalls.end()) validate(operation->second);
         else std::visit(validate, expr.node);
@@ -415,6 +415,8 @@ struct Evaluation {
             auto field = successTag(tag) ? shape.success : shape.failure;
             return equal(first.fields.front(), second.fields.front(), field, caller, site, level + 1);
         }
+        if (type == Type::String || type == Type::Bytes)
+            return constantText(scalarValue(left, caller, site)) == constantText(scalarValue(right, caller, site));
         return left == right;
     }
 
@@ -435,7 +437,7 @@ struct Evaluation {
             }
             case Type::Bool: return order(std::get<bool>(scalarValue(left, fn, site)), std::get<bool>(scalarValue(right, fn, site)));
             case Type::String: case Type::Bytes:
-                return order(std::get<std::string>(scalarValue(left, fn, site)), std::get<std::string>(scalarValue(right, fn, site)));
+                return order(constantText(scalarValue(left, fn, site)), constantText(scalarValue(right, fn, site)));
             default: break;
         }
         const auto& first = composite(left);
@@ -473,7 +475,7 @@ struct Evaluation {
         }
         auto combine = [](std::uint64_t state, std::uint64_t part) { return mixValueHash(state, part); };
         if (type == Type::String || type == Type::Bytes)
-            return hashValueBytes(std::get<std::string>(scalarValue(value, caller, site)));
+            return hashValueBytes(constantText(scalarValue(value, caller, site)));
         if (type.kind == Type::Int || type.kind == Type::UInt)
             return combine(valueHashSeed, integer(type, scalarValue(value, caller, site)).getZExtValue());
         if (type.kind == Type::Real) {
@@ -594,7 +596,7 @@ struct Evaluation {
             if (type == Type::Char) return std::get<std::uint64_t>(value) == *literal;
             return integer(type, value) == llvm::APInt(numberWidth(type), *literal);
         }
-        if (const auto* text = std::get_if<StringLiteral>(&pattern.node)) return std::get<std::string>(scalarValue(subject, fn, site)) == text->bytes;
+        if (const auto* text = std::get_if<StringLiteral>(&pattern.node)) return constantText(scalarValue(subject, fn, site)) == text->bytes;
         if (const auto* range = std::get_if<CheckedIntegerRange>(&pattern.node)) {
             const auto value = integer(type, scalarValue(subject, fn, site));
             const llvm::APInt lower(numberWidth(type), range->lower), upper(numberWidth(type), range->upper);
@@ -676,7 +678,7 @@ struct Evaluation {
                     const auto& value = scalarValue(args[slot], caller, call);
                     if (type == Type::Int) values.emplace_back(std::bit_cast<std::int64_t>(std::get<std::uint64_t>(value)));
                     else if (type == Type::Bool) values.emplace_back(std::get<bool>(value));
-                    else values.emplace_back(std::get<std::string>(value));
+                    else values.emplace_back(constantText(value));
                 }
             }
             auto result = macro->host(name, values);
@@ -753,7 +755,9 @@ struct Evaluation {
 
     static std::string display(ConstScalar value, Type type) {
         switch (type.kind) {
-            case Type::String: return std::get<std::string>(std::move(value));
+            case Type::String:
+                if (auto text = std::get_if<std::string>(&value)) return std::move(*text);
+                return constantText(value);
             case Type::Bool: return std::get<bool>(value) ? "true" : "false";
             case Type::Int: return std::to_string(integer(type, value).getSExtValue());
             case Type::UInt: return std::to_string(std::get<std::uint64_t>(value));
@@ -778,7 +782,7 @@ struct Evaluation {
         }
         const auto& left = scalarValue(leftValue, fn, site);
         const auto& right = scalarValue(rightValue, fn, site);
-        if ((type == Type::String || type == Type::Bytes) && op == Op::Add) return std::string(std::get<std::string>(left) + std::get<std::string>(right));
+        if ((type == Type::String || type == Type::Bytes) && op == Op::Add) return constantText(left) + constantText(right);
         if (!numericType(type)) error(sources, fn, site, "LYCT0001", "此编译期运算不支持此类型");
         if (type.kind == Type::Real) {
             auto first = real(type, std::get<double>(left)), second = real(type, std::get<double>(right));
@@ -972,6 +976,11 @@ struct Evaluation {
             else if constexpr (std::is_same_v<Node, bool>) return item;
             else if constexpr (std::is_same_v<Node, CharLiteral>) return static_cast<std::uint64_t>(item.point);
             else if constexpr (std::is_same_v<Node, StringLiteral> || std::is_same_v<Node, BytesLiteral>) return item.bytes;
+            else if constexpr (std::is_same_v<Node, EmbedExpression>) {
+                if (!item.data->directory) return ConstScalar{item.data->bytes};
+                return makeComposite(fn, site, rawType(fn, id), std::monostate{},
+                    {ConstScalar{item.data->directory}, ConstScalar{item.data->bytes}});
+            }
             else if constexpr (std::is_same_v<Node, Identifier>) {
                 if (info.constantRef) return value(*info.constantRef, fn, site);
                 if (info.functionRef) return makeClosure(fn, site, rawType(fn, id), Closure{module.functions[*info.functionRef]});
@@ -1003,7 +1012,7 @@ struct Evaluation {
             else if constexpr (std::is_same_v<Node, TextTemplate>) {
                 std::string combined;
                 for (auto part : item.parts) {
-                    combined += std::get<std::string>(scalarValue(sub(part), fn, site));
+                    combined += constantText(scalarValue(sub(part), fn, site));
                     if (combined.size() > 1024 * 1024) chargeText(fn, site, combined.size());
                 }
                 return combined;
@@ -1018,7 +1027,7 @@ struct Evaluation {
                 if (owner.kind == Type::Record || owner == Type::IntRange) return composite(receiver).fields[info.target];
                 if (owner.kind == Type::List || owner.kind == Type::FrozenList) return static_cast<std::uint64_t>(composite(receiver).fields.size());
                 if (item.name.text == "codePoint") return receiver;
-                auto& text = std::get<std::string>(scalarValue(receiver, fn, site));
+                const auto& text = constantText(scalarValue(receiver, fn, site));
                 if (item.name.text == "byteSize" || fn.expressions[item.receiver].type == Type::Bytes) return static_cast<std::uint64_t>(text.size());
                 std::uint64_t count = 0;
                 for (std::size_t offset = 0; offset < text.size(); ++count) offset += utf8::sequenceWidth(static_cast<unsigned char>(text[offset]));
@@ -1042,7 +1051,7 @@ struct Evaluation {
                 auto owner = fn.expressions[item.receiver].type;
                 if (owner.kind == Type::List || owner.kind == Type::FrozenList) return composite(receiver).fields[listIndex(receiver, indexValue, fn, item.site)];
                 auto offset = integer(Type::Int, scalarValue(indexValue, fn, site)).getSExtValue();
-                const auto& text = std::get<std::string>(scalarValue(receiver, fn, site));
+                const auto& text = constantText(scalarValue(receiver, fn, site));
                 if (offset < 0) error(sources, fn, site, "LYCT0003", "编译期索引越界");
                 if (owner == Type::Bytes) {
                     if (static_cast<std::uint64_t>(offset) >= text.size()) error(sources, fn, site, "LYCT0003", "编译期索引越界");
@@ -1131,7 +1140,7 @@ struct Evaluation {
                         if (!iterate(composite(input).fields[current])) break;
                     }
                 } else {
-                    const auto& text = std::get<std::string>(scalarValue(input, fn, site));
+                    const auto& text = constantText(scalarValue(input, fn, site));
                     auto decode = fn.expressions[item.input].type == Type::String;
                     for (std::size_t offset = 0; offset < text.size();) {
                         auto first = static_cast<unsigned char>(text[offset]);
@@ -1215,7 +1224,7 @@ struct Evaluation {
                         if (info.callee == Callee::SumPresent) return present;
                         if (info.callee == Callee::SumAbsent) return !present;
                         auto message = item.arguments.empty() ? std::string(from.kind == Type::Option ? "unwrap on None" : "unwrap on Err")
-                            : std::get<std::string>(scalarValue(sub(item.arguments.front().value), fn, site));
+                            : constantText(scalarValue(sub(item.arguments.front().value), fn, site));
                         if (!present) error(sources, fn, item.name.span, "LYCT0003", std::move(message));
                         return composite(receiver).fields.front();
                     }
@@ -1225,7 +1234,7 @@ struct Evaluation {
                         if (info.callee == Callee::ValueCompare)
                             return static_cast<std::uint64_t>(compare(receiver, sub(item.arguments.front().value), from, fn, item.name.span));
                         if (from.kind == Type::List || from.kind == Type::FrozenList) return static_cast<std::uint64_t>(composite(receiver).fields.size());
-                        const auto& text = std::get<std::string>(scalarValue(receiver, fn, site));
+                        const auto& text = constantText(scalarValue(receiver, fn, site));
                         if (from == Type::Bytes) return static_cast<std::uint64_t>(text.size());
                         std::uint64_t count = 0;
                         for (std::size_t offset = 0; offset < text.size(); ++count) offset += utf8::sequenceWidth(static_cast<unsigned char>(text[offset]));
@@ -1263,7 +1272,7 @@ struct Evaluation {
                     }
                     if (info.callee == Callee::BytesSlice) {
                         auto [start, end, inclusive] = rangeParts(sub(item.arguments.front().value), fn, item.name.span);
-                        const auto& bytes = std::get<std::string>(scalarValue(receiver, fn, site));
+                        const auto& bytes = constantText(scalarValue(receiver, fn, site));
                         auto bounds = listSliceBounds(bytes.size(), start, end, inclusive);
                         if (!bounds) error(sources, fn, item.name.span, "LYCT0003", "编译期字节切片越界");
                         return bytes.substr(bounds->start, bounds->count);
