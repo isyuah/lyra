@@ -103,6 +103,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
+      - name: Prepare the vcpkg binary cache
+        id: vcpkg-cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP 'lyra-vcpkg-cache'
+          New-Item -ItemType Directory -Path $cache -Force | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$cache" >> $env:GITHUB_ENV
+          "image-version=$env:ImageVersion" >> $env:GITHUB_OUTPUT
+      - name: Cache Windows vcpkg packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-v1-${{ runner.os }}-x64-mingw-static-${{ hashFiles('vcpkg.json', 'tests/verify-windows.ps1') }}-${{ steps.vcpkg-cache.outputs.image-version }}
+          restore-keys: |
+            vcpkg-v1-${{ runner.os }}-x64-mingw-static-
       - name: Verify native builds and relocated SDK
         shell: pwsh
         run: ./tests/verify-windows.ps1 -Tools (Join-Path $env:RUNNER_TEMP 'lyra-tools')

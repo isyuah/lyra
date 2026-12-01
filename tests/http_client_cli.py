@@ -3,6 +3,7 @@ import http.server
 import os
 from pathlib import Path
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -144,9 +145,14 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
             self.server.upload_ended[self.path].set()
 
 
+class FixtureServer(http.server.ThreadingHTTPServer):
+    # Keep the fixture's accept queue from limiting the concurrent requests under test.
+    request_queue_size = socket.SOMAXCONN
+
+
 @contextlib.contextmanager
 def server(tls=None):
-    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixtureHandler) as fixture:
+    with FixtureServer(('127.0.0.1', 0), FixtureHandler) as fixture:
         if tls:
             fixture.socket = tls.wrap_socket(fixture.socket, server_side=True)
         fixture.arrived = threading.Event()

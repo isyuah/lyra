@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
+import http.client
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 
@@ -71,3 +73,14 @@ def trust_local(ca):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=str(ca))
     return context
+
+
+def loopback_https_connection(port, *, context, timeout):
+    connection = http.client.HTTPSConnection('localhost', port, context=context, timeout=timeout)
+
+    def connect_ipv4(address, timeout, source_address):
+        return socket.create_connection(('127.0.0.1', address[1]), timeout, source_address)
+
+    # Keep localhost for SNI and certificate verification while dialing the IPv4 listener.
+    connection._create_connection = connect_ipv4
+    return connection

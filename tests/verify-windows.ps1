@@ -79,7 +79,7 @@ try {
         cmake --preset $preset "-DCMAKE_CXX_COMPILER=$hostCxx" "-DCMAKE_C_COMPILER=$hostC" "-DLLVM_DIR=$llvm/lib/cmake/llvm" `
             "-DLYRA_WINDOWS_SYSROOT=$mingw" "-DLYRA_WINDOWS_TARGET_PORTS=$prefix/x64-mingw-static"
         cmake --build --preset $preset --parallel 4
-        ctest --preset $preset --no-tests=error
+        ctest --preset $preset --parallel 4 --no-tests=error
     }
 } finally {
     $env:Path = $originalPath
