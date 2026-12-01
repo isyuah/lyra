@@ -7,7 +7,7 @@ description: 用 lyra new 建立项目，跑通 check、run 和 test。
 
 ## 安装 SDK
 
-从 [GitHub Releases](https://github.com/isyuah/lyra/releases) 下载对应平台的 SDK。Windows 解压后直接使用 `bin/lyra.exe`，不需要安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable；Ubuntu 22.04 解压后把 `bin` 加入 `PATH` 即可。
+从 [GitHub Releases](https://github.com/isyuah/lyra/releases) 下载对应平台的 SDK。Windows 解压后直接使用 `bin/lyra.exe`，不需要安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable；Ubuntu 22.04 解压后把 `bin` 加入 `PATH` 即可。Linux AArch64 使用 `lyra-0.1.0-alpha.2-ubuntu22.04-aarch64.tar.gz`，步骤与 x86-64 相同。也可以用仓库提供的 `install.ps1` / `install.sh` 安装脚本，它会校验 `SHA256SUMS` 并处理升级。
 
 ```bash
 # Linux x86-64
@@ -27,14 +27,14 @@ $lyra = Resolve-Path 'lyra-0.1.0-alpha.2-windows-x64/bin/lyra.exe'
 
 ## 更新已安装的 SDK
 
-从 `0.1.0-alpha.1` 升级时，先用安装脚本更新一次。新版可用 `lyra self-update` 查看并安装后续更新。[Windows 和 Linux 安装脚本](https://github.com/isyuah/lyra#安装或更新-sdk)
+已有 SDK 时，可以用 `lyra self-update` 查看并安装更新：
 
 ```bash
 lyra self-update --check
 lyra self-update
 ```
 
-预发布 SDK 默认接收后续预发布版。稳定 SDK 可加 `--prerelease` 查看或安装预发布版。Windows 会在当前 CLI 退出后应用更新，进度和结果写入命令给出的日志。升级前先关闭仍在使用该 SDK 的语言服务。
+`--check` 只检查，预发布 SDK 默认接收后续预发布版，稳定版可加 `--prerelease` 查看预发布版。如果你已经安装旧版 SDK，先运行一次安装脚本完成升级，之后可以用 `self-update` 保持更新；脚本用法见 [仓库 README](https://github.com/isyuah/lyra#安装或更新-sdk)。Windows 会在当前 CLI 退出后应用更新，进度和结果写入命令给出的日志。升级前先关闭仍在使用该 SDK 的语言服务。
 
 ## 创建项目
 
@@ -78,7 +78,7 @@ fn main(): Unit { print(answer()) }
 42
 ```
 
-一个目录是一个模块。`src/main.ly` 是包的根模块；`src/tools/math.ly` 会变成 `self.tools.math`。`pub` 决定声明是否跨模块可见。模块和包的完整规则在[模块、包与测试](/guide/modules-packages-testing/)一章展开。
+一个目录是一个模块。`src/main.ly` 是包的根模块；`src/tools/math.ly` 会变成 `self.tools.math`。`pub` 决定声明是否跨模块可见。模块和包的完整规则在[模块、包与测试](../modules-packages-testing/)一章展开。
 
 测试放在 `tests/` 下，每个 `.ly` 文件就是一个独立测试程序：
 
@@ -101,8 +101,8 @@ lyra test hello
 ```
 
 ```text
-ok hello/answer.ly
 42
+ok local/hello/answer.ly
 ```
 
 `check` 只做类型检查和诊断，不生成原生产物；`run` 编译并运行；`test` 编译并运行 `tests/*.ly`。三个命令都接受 `--diagnostics=json`，诊断写到标准错误，成功时输出 `[]`。
@@ -117,15 +117,16 @@ lyra build hello --release
 
 ## 依赖与离线构建
 
-如果项目有依赖，先解析并写锁文件：
+如果项目有依赖，先解析并写锁文件，再下载已锁定的制品：
 
 ```bash
 lyra lock hello
+lyra fetch hello --locked
 lyra test hello --locked --offline
 lyra run hello --release --locked --offline
 ```
 
-`--locked` 要求现有 `lyra.lock` 与清单一致，不会悄悄改依赖；`--offline` 禁止访问网络，只使用已缓存的包。新项目没有依赖时，这两个选项也可以直接用于验证可离线构建。
+`--locked` 要求现有 `lyra.lock` 与清单一致，不会悄悄改依赖；`lyra fetch --locked` 下载并校验锁定的依赖；`--offline` 禁止访问网络，只使用本地路径、静态中心和已校验缓存。没有依赖的项目可以跳过 fetch。
 
 ## 诊断与格式化
 

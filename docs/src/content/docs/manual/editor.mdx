@@ -1,0 +1,79 @@
+---
+title: 编辑器与 LSP
+description: 安装 VS Code 扩展，配置 Lyra 语言服务，并在编辑器里补全、导航、运行测试和调试。
+---
+
+这一页把 VS Code 和 Lyra SDK 接起来。读完后你能安装扩展、让语言服务找到 `lyra`、在包或 workspace 里使用补全和导航，以及从编辑器运行测试和原生调试。
+
+## 安装扩展
+
+扩展名为 **Lyra Language**，支持 `.ly` 和 `lyra.json`，要求 VS Code 1.100 或更新版本。它不会自动下载 SDK 或包依赖，也不会在后台编译、运行项目或执行准备脚本；语言服务由 SDK 的 `lyra lsp --stdio` 提供。
+
+安装 VSIX 时，可以在扩展视图选择 **Extensions: Install from VSIX...**，也可以使用命令行：
+
+```bash
+code --install-extension lyra-language.vsix --force
+```
+
+从源码打包需要 Node.js 22 或更新版本。在 `editors/vscode` 目录执行：
+
+```bash
+npm ci
+npm run check
+npm exec --yes --package=@vscode/vsce@4.1.1 -- vsce package --allow-missing-repository --skip-license -o lyra-language.vsix
+```
+
+更新扩展或 SDK 后执行 **Developer: Reload Window**。如果手动复制 SDK，保留 `bin`、`lib`、`share` 的相对位置，语言服务会从 SDK 目录读取标准库和链接资源。
+
+## 配置语言服务
+
+默认从扩展宿主的 `PATH` 查找 `lyra`。VS Code 从桌面启动时可能没有继承终端里的 `PATH`，这时在设置里写 SDK 的绝对路径：
+
+```json
+{
+  "lyra.serverPath": "E:/SDKs/Lyra/bin/lyra.exe"
+}
+```
+
+Linux 上对应 `/home/me/lyra-sdk/bin/lyra`。设置值只填可执行文件路径，不要加引号或命令行参数；`lyra.serverPath` 是机器级设置，改完后重新加载窗口。使用 WSL 或 SSH 时，把扩展安装在远程扩展宿主，并配置远程的路径或 `PATH`；扩展在远程工作区运行，不读取本机 SDK。
+
+在受信任的工作区中打开包含 `lyra.json` 的包目录，或打开 workspace 根目录。多根工作区共用一个语言进程，服务端按当前文件所属的包分析。依赖已有锁文件时，先在终端为对应的包或 workspace 执行：
+
+```bash
+lyra fetch <包目录> --locked
+```
+
+编辑器不会自行下载依赖。语言服务启动失败时，在 **Output → Lyra Language Server** 查看日志。
+
+## 编辑与导航
+
+- **诊断**：类型、导入和宏错误显示在 Problems 中；一次分析可以报告多个独立函数的错误。宏生成的代码报错时，关联位置会指向宏定义。
+- **补全**：按位置区分顶层声明、函数体、类型、成员和导入。输入 `router.` 或 `value?.` 会列出实际类型上可访问的成员；`import std.http.{` 会列出公开声明；`#` 在顶层提示 `derive`、`post`，在表达式中提示 `assert`，`@` 提示 `trace` 和可见装饰器。自动弹出遵循 `editor.quickSuggestions`，也可以按 `Ctrl+Space` 手动触发。
+- **语义高亮**：解析出的参数、变量、字段、方法和模块按当前主题着色；还没绑定的名字沿用 TextMate 高亮。
+- **跳转**：`F12` 跳到定义，**Go to Type Definition** 跳到检查器确认的类型，**Outline** 和面包屑列出声明，**Go to Symbol in Workspace** 搜索未打开的本地包（不搜索 SDK 和包缓存）。宏、装饰器和导入也能跳到实现。
+- **生成代码**：从 `import generated("任务")` 或生成声明的使用处按 `F12` 跳到实际生成的 Lyra 声明；**Lyra: Show Generation Origin** 显示任务名、工具摘要和原始输入，有源码映射时可以打开对应的输入行。
+- **重命名**：**Rename Symbol** 会先在未保存缓冲区上试改并检查引用；公开声明需要明确的 Lyra workspace。如果重命名会冲突、只能改到部分引用，或引用来自宏，就不返回编辑，不会留下半改状态。
+- **Quick Fix**：普通名称报未解析时按 `Ctrl+.`，可以复用现有模块别名，或添加导入并把用处改成限定名；同名声明分来源列出，默认别名冲突时建议一个未占用的别名。块尾分号让返回值变成 `Unit` 时可以直接删除；**Fix All** 只批量修复确定多余的分号，不替用户选择导入来源。
+- **Inlay Hints**：省略类型的 `val`、`var`、函数或方法返回值会显示淡色类型提示，例如 `val router: Router = ...` 中的 `: Router`。提示不写入源码，由 `editor.inlayHints.enabled` 控制。
+- **格式化**：**Format Document** 使用和 `lyra fmt` 一样的词法规则，遵循编辑器缩进设置，不要求类型检查通过；它不重排语句，也不改动字面量或注释内容。
+
+`///` 文档注释会显示在补全、悬停和签名提示里。编辑 `lyra.json` 时，补全按包、workspace、依赖和脚本字段区分，`kind` 提示 `app` 或 `lib`，并按严格 JSON 报告语法或字段错误；未保存的清单只用于编辑器提示，依赖解析仍以磁盘文件为准。
+
+## 测试与调试
+
+**Test Explorer** 从 workspace 的 `tests/*.ly` 发现测试，可以运行单个测试或整组测试。列表使用本地清单，不解析依赖；运行复用 `lyra test --format=json`，失败时显示编译诊断或退出码，并附带标准输出和错误输出。需要重新扫描时运行 **Lyra: Refresh Tests**。
+
+调试前先用带调试信息的构建生成原生程序：
+
+```bash
+lyra build <包目录> --debug-info
+```
+
+在 Run and Debug 里选择 **Lyra: Launch Debug Build**，默认启动 `build/debug/app`（Windows 自动找 `app.exe`）。启动配置支持 `program`、`args`、`cwd` 和 `stopOnEntry`。调试器使用 LLVM 的 `lldb-dap`；如果它不在 `PATH`，把 `lyra.debugAdapterPath` 设为绝对路径。异步断点和局部变量由编译器生成的原生符号提供。
+
+## 相关
+
+- [第一个项目](../../guide/first-project/)：创建包，跑通 check 和 test。
+- [模块、包与测试](../../guide/modules-packages-testing/)：workspace、依赖和测试目录。
+- [元编程与外部边界](../../guide/metaprogramming-ffi/)：宏、生成代码和 `#embed`。
+- [语言与 API 参考](../../reference/)：语法和标准库签名。

@@ -3,7 +3,7 @@ title: Lyra 文档
 description: Lyra 教程、语言语法与标准库 API 参考。
 template: splash
 hero:
-  tagline: 一门使用 LLVM AOT 的编译型语言。用 GC 换掉生命周期标注，用冷 Task 组织并发，把业务失败写进类型。
+  tagline: 一门使用 LLVM AOT 的编译型语言。用运行时 GC 管理内存，用冷 Task 组织并发，把业务失败写进类型。
   actions:
     - text: 开始教程
       link: guide/what-is-lyra/
@@ -18,7 +18,7 @@ import { CardGrid, LinkCard } from "@astrojs/starlight/components";
 
 ## 这套教程怎么用
 
-教程按一条真实的工程路径推进：先写出可运行的小程序，再建立类型与错误模型，最后把同一套写法用到 JSONL CLI 和 HTTP 服务上。每一章都有可复制的 Lyra 代码和预期输出；示例以当前仓库（0.1 Alpha）的实现为准。
+教程按一条真实的工程路径推进：先写出可运行的小程序，再建立类型与错误模型，最后把同一套写法用到 JSONL CLI 和 HTTP 服务上。教程配有可复制的 Lyra 代码和预期输出；完整示例以当前版本为准。
 
 <CardGrid>
   <LinkCard
@@ -41,8 +41,28 @@ import { CardGrid, LinkCard } from "@astrojs/starlight/components";
     href="guide/async-concurrency/"
     description="冷 Task、执行域、任务组、Channel 和取消。"
   />
+  <LinkCard
+    title="使用手册"
+    href="manual/install/"
+    description="安装升级、命令行、lyra.json 清单、编辑器和部署。"
+  />
+  <LinkCard
+    title="标准库指南"
+    href="stdlib/"
+    description="SQL、网络、HTTP 进阶、数据格式与安全。"
+  />
+  <LinkCard
+    title="JSONL 实战"
+    href="guide/jsonlines-cli/"
+    description="公开库、命令行、配置、错误和离线构建。"
+  />
+  <LinkCard
+    title="HTTP 实战"
+    href="guide/http-service/"
+    description="路由、JSON、HTTPS、出站请求和优雅停机。"
+  />
 </CardGrid>
 
 ## 版本边界
 
-当前文档对应 Lyra `0.1.0-alpha.2` 的仓库工作树。语言和包格式仍在开发期；教程只讲解编译器已经实现、仓库测试或示例能够验证的行为。RFC 中“已接受但未实现”的设计不会写成可用 API。
+当前文档对应 Lyra `0.1.0-alpha.2`。语言和包格式仍在演进；教程只讲当前版本可以运行的行为，遇到不一致时以编译器输出和仓库示例为准。

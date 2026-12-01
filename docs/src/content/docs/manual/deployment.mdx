@@ -1,0 +1,131 @@
+---
+title: 部署与发布
+description: 构建可分发的 Lyra 应用，配置 HTTPS、mTLS 与优雅停机，并发布源码库。
+---
+
+读完后你能构建可分发的 release 产物，知道产物里包含什么，配置 HTTPS、mTLS 和优雅停机，按服务方式运行应用，并把源码库发布到注册中心。
+
+## 构建可分发产物
+
+```bash
+lyra build hello --release
+```
+
+有锁文件时再加 `--locked --offline`，让构建只使用锁定的依赖和已校验缓存。Release 产物在 `hello/build/release/app.exe`（Windows）或 `hello/build/release/app`（Linux）；用 `-o` 可以指定完整输出路径。产物是当前 SDK 目标平台的原生程序，为哪个平台部署就用哪个平台的 SDK 构建。类型错误或链接失败不会覆盖已有产物。Debug 构建默认带源码级调试信息，`--release` 使用 `-O2`，需要符号时再加 `--debug-info`。
+
+部署只需要分发这个可执行文件，不需要 Lyra SDK、LLVM、Clang 或包缓存。运行时库按需静态编入产物：
+
+- Windows x64 生成 PE，只依赖系统 DLL；不需要安装 Visual C++ Redistributable。
+- Linux x86-64 和 AArch64 生成 ELF，运行时只依赖系统的 glibc（`libc.so.6`）；部分 AArch64 产物还会记录加载器符号。发布基线是 Ubuntu 22.04。
+- GC 和 libuv 随产物静态链接。使用 HTTP 服务端时，HTTP 解析器静态链接；启用 HTTPS 时，TLS 与 HTTP/2 库也静态链接，只使用明文 API 的程序不会带入 OpenSSL。使用 HTTP 客户端时，链接 SDK 自带的静态 libcurl。
+- 标准库的 `std.sql` 提供驱动接口、连接池和事务 API，但标准库不带 SQLite 驱动。需要数据库时，依赖一个实现驱动接口的外部包，让它一起参与构建。
+
+如果显式用 `--link` 链接了共享库（Linux 的 `.so`，或 Windows 的导入库），运行时仍然需要对应的动态库；随包分发的原生库应提供静态归档。
+
+## HTTPS、mTLS 与优雅停机
+
+`std.httpTls.listenTls(port, certificateChain, privateKey, host: "127.0.0.1", options: HttpServerOptions())` 接收 PEM 证书链和未加密私钥的 `Bytes`，证书按叶证书到中间证书排列；只接受 TLS 1.2/1.3，默认 ALPN 优先 `h2`，其次 `http/1.1`。私钥不要提交到仓库，部署时用只读挂载或密钥管理服务提供。
+
+`host` 默认只监听回环地址；对外服务要显式写 `0.0.0.0` 或 `::`。端口 `0` 让系统分配，启动后可以用 `listener.port()` 读取实际值；生产环境通常固定端口。
+
+```lyra no-check
+import std.httpTls.{listenTls}
+import std.http.{HttpServerOptions}
+
+val listener = match listenTls(8443, certificateChainPem, privateKeyPem, host: "0.0.0.0",
+        options: HttpServerOptions(handshakeTimeoutMs: 10000)) {
+    Ok(value) => value,
+    Err(error) => throw Exception(error.message()),
+}
+```
+
+需要客户端证书（mTLS）时，`listenTls` 本身不带这个开关；用 `std.tls` 的 `ServerConfig(clientAuthentication: ...)` 包一层 `TlsListener`，再交给 `std.http.serveTransport`。`ClientAuthentication` 持有一组信任根，`required: true` 时拒绝没有客户端证书的连接。HTTP 层继续复用同一套 Router 和 Request API。
+
+```lyra no-check
+import std.crypto.{Certificate, TrustStore}
+import std.http.{serveTransport}
+import std.net.{Listener}
+import std.tls.{ClientAuthentication, ServerConfig, TlsListener}
+
+val trust = TrustStore.empty()?
+trust.addRoot(Certificate.fromPem(caPem)?)?
+val config = ServerConfig(certificateChainPem, privateKeyPem,
+    clientAuthentication: Some(ClientAuthentication(trust, required: true)))
+val secured = TlsListener(tcpListener as dyn Listener, config)
+await serveTransport(secured as dyn Listener, router.handler(), shutdown: shutdown)
+```
+
+优雅停机用 `Shutdown`。把它传给 `router.serve` 或 `serveTransport`，调用 `shutdown.request()` 后停止接入新请求，已开始的请求在 `HttpServerOptions.graceMs`（默认 5000 毫秒）内完成；宽限期结束会取消剩余任务并等待资源回收。流式响应可以用 `request.waitShutdown()` 收到停机通知。`Shutdown` 只是应用内的信号对象，不订阅操作系统信号；信号要单独等待：
+
+```lyra no-check
+import std.http.{Shutdown}
+import std.os.{Signal, waitSignal}
+
+val shutdown = Shutdown()
+val serving = spawn router.serve(listener, shutdown: Some(shutdown))
+match await waitSignal(Signal.Terminate) {
+    Ok(_) => shutdown.request(),
+    Err(_) => {},
+}
+await serving
+```
+
+Linux 上 `Signal.Terminate` 对应 SIGTERM，`Signal.Interrupt` 对应 SIGINT；Windows 控制台只支持 `Interrupt`（Ctrl+C）和 `Break`（Ctrl+Break），`Terminate` 返回 `Unsupported`。Windows 强制结束进程不会发送可捕获的信号，停机逻辑要在收到可捕获事件时完成。
+
+## 作为服务运行
+
+生产环境直接运行 release 产物，避免在目标机上依赖 SDK 和重新编译。通常让一个进程负责一个监听地址；需要对外提供服务时显式设置 `host`，不要不加判断地监听所有网卡。放在反向代理后面时，`request.peerAddress()` 返回的是代理地址，不要直接当成客户端 IP；只有信任代理时，才使用它转发的首部。
+
+配置用环境变量传入，用 `std.os.env(name)` 读取。它区分“未设置”和“设置为空字符串”，启动时把缺失或非法的配置直接报错，不要让服务带病运行。证书、令牌和私钥不要写进镜像层、命令行参数或日志。
+
+日志用 `std.log`：默认一条记录一行写入标准错误，输出格式可选 Text 或 JSON。把标准输出留给程序数据和协议响应，日志交给 stderr，便于容器和进程管理器统一收集。结构化字段只放需要采集的信息，不要记录凭据、完整请求体或其他敏感值。
+
+进程管理交给 systemd、Windows 服务管理器或容器编排工具，由它们负责重启和日志收集。优雅停机依赖可捕获的信号：Linux 上发送 SIGTERM，Windows 控制台程序发送 Ctrl+C，并留出 `graceMs` 让在途请求完成。对外服务建议提供独立的健康检查路径，并在监听成功后再报告就绪。
+
+## 发布源码库
+
+`lyra pack` 生成可分发的源码包，`lyra publish` 上传到注册中心。先确认库能独立检查：
+
+```bash
+lyra check demo/config --locked --offline
+lyra pack demo/config -o config.lypkg
+lyra pack demo/config --registry ./center
+```
+
+`-o` 形式输出可按 SHA-256 校验的确定性归档，包含清单、`src/` 下的普通文件、声明的宏输入和原生源码/静态库，拒绝符号链接。相同内容重复打包会沿用同一版本，修改制品内容后要更新版本号。`--registry` 形式把包写进本地静态注册中心，之后可以直接用静态 HTTP 服务托管这个目录。
+
+发布前把本地 `path` 依赖换成注册中心来源；`pack` 和 `publish` 都会拒绝仍含本地路径依赖的包。依赖指向同一个中心时写 `"registry": "self"`，跨中心时写明确的 HTTP(S) 基地址，然后重新锁定：
+
+```bash
+lyra lock .
+lyra fetch . --locked
+```
+
+登录并发布：
+
+```bash
+lyra config set registry https://registry.example
+lyra login
+lyra publish demo/config --readme demo/config/README.md
+```
+
+`login` 从终端或标准输入读取令牌；CI 可以设置 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。`publish` 可以用 `--registry` 临时覆盖默认中心，用 `--metadata <JSON>` 提供描述、许可证、关键词、链接和发布者签名。
+
+版本发布后可以用 `lyra registry yank acme/config@0.1.0` 撤回，包所有者可以再用 `lyra registry unyank acme/config@0.1.0` 恢复。撤回不是删除：新解析会跳过它，已有锁仍可按原摘要使用；被封禁的版本不能构建。要验证离线重建，先移走源码并重新预热缓存，再执行：
+
+```bash
+lyra fetch demo/config --locked
+lyra check demo/config --locked --offline
+lyra build demo/app --release --locked --offline
+```
+
+`--locked` 要求清单与锁一致，`--offline` 禁止网络，只使用本地路径、静态中心和已校验缓存。把 `path` 换成注册中心来源后，还要用 `--locked --offline` 构建一次消费这个库的应用，才能确认依赖已经真正换了来源。
+
+## 相关
+
+- [HTTP 用户服务](../../guide/http-service/)：HTTPS、出站请求和停机的完整示例。
+- [JSONL 统计 CLI](../../guide/jsonlines-cli/)：库发布和离线重建的流程。
+- [模块、包与测试](../../guide/modules-packages-testing/)：workspace、依赖和发布命令。
+- [HTTP API 参考](../../reference/std/http/)：路由、请求、响应和停机接口。
+- [TLS API 参考](../../reference/std/httptls/)：HTTPS 服务端入口。
+- [SQL API 参考](../../reference/std/sql/)：驱动和连接池接口。

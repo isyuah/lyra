@@ -1,0 +1,214 @@
+---
+title: lyra.json 清单参考
+description: 包清单字段、严格 JSON 规则、原生库与代码生成，以及 lyra.lock。
+---
+
+读完这一页，你能写出合法的 `lyra.json`，声明包信息、workspace、依赖、宏输入、原生库和代码生成任务，并知道 `lyra.lock` 记录了什么、哪些文件应该提交。
+
+## 清单与严格 JSON
+
+包清单文件名固定为 `lyra.json`，每个包目录一个。解析器要求严格 UTF-8 JSON：
+
+- 文件必须是有效 UTF-8，不能带 BOM。
+- 顶层必须是对象；字段名和字符串都用双引号。单引号、注释和尾逗号都会被拒绝。
+- 同一个对象里不能出现重复键。
+- 数字按 JSON 语法解析；`01`、`+1`、`.1`、`1.` 这类写法会被拒绝。
+
+`lyra new` 生成的清单可以直接作为起点：
+
+```json
+{
+  "dependencies": {},
+  "kind": "app",
+  "name": "local/hello",
+  "version": "0.1.0"
+}
+```
+
+## 包信息、workspace 与依赖
+
+一个包清单至少要有 `name` 和 `version`。`kind` 省略时按 `app` 处理。只用来组织 workspace 的根清单可以只写 `workspace`；一旦写 `name` 和 `version`，根目录本身也是一个包。
+
+| 字段 | 规则 |
+| --- | --- |
+| `name` | 必填。小写 ASCII 的 `scope/name`；每段以小写字母开头、以小写字母或数字结尾，中间只用小写字母、数字和连字符。`scope` 最长 39 字节，`name` 最长 64 字节。 |
+| `version` | 必填。SemVer 字符串；不支持 `+` 构建元数据；预发布版要显式写。 |
+| `kind` | `"app"`（默认）或 `"lib"`。`lib` 不需要 `main`。 |
+| `workspace` | `{ "members": [...] }`，成员是根目录内的子目录，每个目录都要有自己的 `lyra.json`。 |
+| `dependencies` | 按简称组织的依赖对象。 |
+
+workspace 根清单：
+
+```json
+{ "workspace": { "members": ["app", "config"] } }
+```
+
+成员路径必须是根目录内部的相对路径，不能指向外部。workspace 根可以同时是包，只要它也有 `name` 和 `version`。
+
+依赖写成“简称到声明”的对象：
+
+```json
+{
+  "name": "cli/stats",
+  "version": "1.0.0",
+  "kind": "app",
+  "dependencies": {
+    "metrics": { "name": "tools/metrics", "version": "^1.0.0", "path": "../metrics" }
+  }
+}
+```
+
+键 `metrics` 是依赖简称，只在当前包源码里使用；`name` 才是真实包名。每个依赖有这些字段：
+
+| 字段 | 规则 |
+| --- | --- |
+| `name` | 必填，依赖的真实包名。 |
+| `version` | 必填，精确版本或 `^` 范围。 |
+| `path` | 本地包目录；和 `registry` 二选一，目录里必须有 `lyra.json`。 |
+| `registry` | 本地静态中心目录、HTTP(S) 基地址或 `self`；和 `path` 二选一。 |
+
+`path` 和 `registry` 必须正好写一个。发布到同一个注册中心时，依赖可以写 `"registry": "self"`。
+
+`version` 接受精确版本或 `^` 范围：`^1.2.3` 允许同一主版本，`^0.2.3` 允许同一 0.x 次版本，`^0.0.3` 只允许同一补丁版本。预发布版不会被范围自动选中，要显式写出来。
+
+简称必须是标识符，`self` 和 `std` 是保留名。`lyra add` 默认取包名末段并把连字符换成下划线；发生冲突时用 `--as` 指定。
+
+## 宏输入、原生库与代码生成
+
+### macroInputs
+
+宏读取外部文件前，调用包要在 `macroInputs` 里按宏名和输入名授权。值必须是包内相对文件路径：
+
+```json
+{
+  "macroInputs": {
+    "declare": { "title": "inputs/title.txt" }
+  }
+}
+```
+
+只有列出的文件会进入源码包；宏展开只读这些快照，不联网、不读取其他宿主文件。外层键是宏名，内层键是宏读取时使用的输入名；示例中的宏实现用 `macroInput("title")` 读取 `inputs/title.txt`。完整用法见[元编程与外部边界](../../guide/metaprogramming-ffi/)。
+
+### native
+
+`native` 让包随带 C/C++ 源码或按目标选择的静态库：
+
+```json
+{
+  "name": "acme/image", "version": "0.1.0", "kind": "lib",
+  "native": {
+    "sources": ["native/resize.c", "native/codec_adapter.cpp"],
+    "headers": ["native/include/resize.h", "native/include/codec_adapter.hpp"],
+    "includeDirs": ["native/include"],
+    "archives": {
+      "linux-x64": ["native/linux/libcodec.a"],
+      "linux-arm64": ["native/linux-arm64/libcodec.a"],
+      "windows-x64": ["native/windows/codec.lib"]
+    }
+  }
+}
+```
+
+四项都可以省略。`sources`、`headers`、`includeDirs` 和 `archives` 的路径必须在 `native/` 下，`includeDirs` 可以正好写 `native`。`sources` 接受 `.c`、`.cpp`、`.cc` 和 `.cxx`；`.c` 按 C17 编译，C++ 按 C++23 编译。`archives` 按目标键选择静态库：Linux 用 `.a`，Windows x64 额外接受 `.lib`；目标键是 `windows-x64`、`linux-x64` 和 `linux-arm64`。
+
+构建使用 SDK 自带的 Clang、目标头文件和归档器，不运行包提供的脚本；下游构建会自动链接传递依赖的原生库。Windows x64 使用 LLVM-MinGW UCRT 和 libc++，Linux x64、ARM64 使用 libstdc++，预编译 C++ 库要匹配对应的 ABI 和标准库。
+
+### generate
+
+`generate` 把可复现的代码生成步骤写进清单：
+
+```json
+{
+  "generate": {
+    "openapi": {
+      "tool": "my-openapi-generator",
+      "args": ["api/openapi.yml", "src/generated/api"],
+      "inputs": ["api/openapi.yml"],
+      "outputs": ["src/generated/api/"],
+      "publishInputs": ["api/openapi.yml"]
+    }
+  }
+}
+```
+
+`tool` 必填，是 `PATH` 中的可执行文件名或包内路径；`args` 原样传给工具。`inputs`、`outputs` 和 `publishInputs` 是路径列表；目录以 `/` 结尾，`outputs` 至少有一个，且不同任务的输出不能重叠。`publishInputs` 必须引用已声明的 `inputs`。`toolDigests` 按 `windows-x64`、`linux-x64` 或 `linux-arm64` 固定工具的 SHA-256；`sourceMap` 指向任务声明的 JSON 产物；`network: true` 表示任务需要网络。
+
+首次运行先查看计划，再用授权摘要执行：
+
+```bash
+lyra generate openapi --plan
+lyra generate openapi --allow <摘要>
+```
+
+任务在独立暂存目录运行，只拿到声明的输入。成功后，输出和 `lyra.generated.json` 一起发布；把生成源码和来源记录提交，没装生成工具的环境也能构建。`--offline` 关闭网络，并使用任务对应的授权摘要。
+
+## scripts 与锁文件
+
+### scripts
+
+`scripts` 声明本地命令和产物：
+
+```json
+{ "scripts": { "prepare": { "command": "generate-inputs", "outputs": ["src/generated.ly"] } } }
+```
+
+它只是声明，Lyra 不会自动执行。解析依赖时会警告“已声明但不会执行脚本”；`outputs` 里的文件缺失时，检查、构建或测试会以 `LYK0007` 失败。需要可复现的生成流程时用 `generate`，或在构建前自己运行命令并提交产物。
+
+### lyra.lock
+
+`lyra lock` 在 workspace 根生成 `lyra.lock`，当前格式是 3。下面是 `examples/jsonlines` 的真实锁文件：
+
+```json
+{
+  "format": 3,
+  "members": [
+    {
+      "id": "path:metrics|tools/metrics",
+      "path": "metrics"
+    },
+    {
+      "id": "path:stats|cli/stats",
+      "path": "stats"
+    }
+  ],
+  "packages": [
+    {
+      "dependencies": [],
+      "id": "path:metrics|tools/metrics",
+      "manifestSha256": "b423befe93bc605b710fcb13363d2054c6986dbae8daadcaea7e7412d47e20ae",
+      "name": "tools/metrics",
+      "source": "path:metrics",
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "path:metrics|tools/metrics"
+      ],
+      "id": "path:stats|cli/stats",
+      "manifestSha256": "19243d906dfb5cd7256fc4468cb5a0428a85bfad7d71b72353895190ccf4d055",
+      "name": "cli/stats",
+      "source": "path:stats",
+      "version": "1.0.0"
+    }
+  ]
+}
+```
+
+字段含义：
+
+- `format`：固定为 3。旧格式会报 `LYK0012`，提示移开旧锁后重新运行 `lyra lock`。
+- `members`：workspace 成员。`path` 是相对根目录的路径，根成员写 `.`；`id` 是 `source|name`。
+- `packages`：整张依赖图。每项有 `id`、`source`、`name`、`version`、`dependencies` 和摘要字段。
+- `manifestSha256`：本地包清单完整字节的 SHA-256。改 `lyra.json`（包括简称或空白）要重新锁；改本地 `.ly` 源码不需要。
+- `sha256`：注册中心源码包制品的摘要，`fetch` 和缓存校验使用它。
+- `source`：本地包是 `path:<相对路径>`；注册中心包是 `registry:<本地目录>` 或归一化的 HTTP(S) 基地址。
+
+锁文件要提交到版本控制；`build/`、`.lyra/`、`.lyra-cache/` 和用户缓存目录不要提交。锁文件按稳定顺序写出，不要手改；需要更新时运行 `lyra lock`。`--locked` 会校验完整依赖图和清单摘要，不会静默改锁；缺失制品可以补下载，配合 `--offline` 时只用已缓存内容。
+
+## 相关
+
+- [安装与升级 SDK](../install/)
+- [命令行参考](../cli/)
+- [模块、包与测试](../../guide/modules-packages-testing/)
+- [元编程与外部边界](../../guide/metaprogramming-ffi/)
+- [JSONL 统计 CLI](../../guide/jsonlines-cli/)

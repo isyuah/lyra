@@ -4,7 +4,7 @@
 
 ## 本地开发
 
-需要 Node.js 22.23.4 或更新版本，以及当前工作区构建的 Lyra 编译器（参见[仓库构建说明](../README.md)）。
+需要 Node.js 22.23.4 或更新版本（CI 使用 Node 24），以及当前工作区构建的 Lyra 编译器（参见[仓库构建说明](../README.md)）。
 
 ```bash
 cd docs
@@ -29,14 +29,18 @@ npm run preview
 src/content/docs/
 ├── index.mdx                 # 首页
 ├── 404.mdx                   # 自定义 404
-├── guide/                    # 教程
+├── guide/                    # 教程与语言速查
 │   ├── index.mdx             # 教程总览
+│   ├── language-reference.mdx # 手写语言结构速查
 │   └── *.mdx                 # 章节
+├── manual/                   # 安装、CLI、清单、编辑器、诊断、部署
+├── stdlib/                   # 标准库场景指南
+├── about/                    # 术语、限制、示例索引、设计入口
 ├── reference/                # 自动生成的语言与 API 参考
 └── en/                       # 英文 locale（当前只有说明页）
 ```
 
-侧边栏、站点标题和语言配置在 `docs/astro.config.mjs`。新增手写教程章节时同时更新侧边栏；参考索引和侧边栏条目会自动更新。中文是 root locale，英文翻译放在 `src/content/docs/en/` 下对应路径。
+侧边栏、站点标题和语言配置在 `docs/astro.config.mjs`。新增手写页面时，除了侧边栏，还要同步检查教程总览表格、首页卡片、上一章/下一章引导和相关页面链接。参考索引和侧边栏条目会自动更新。中文是 root locale，英文翻译放在 `src/content/docs/en/` 下对应路径。
 
 ## 代码块约定
 
@@ -46,7 +50,7 @@ src/content/docs/
 - ` ```lyra check `：只编译，不运行。适合服务、需要外部文件的程序或会阻塞的入口。
 - ` ```lyra no-check `：跳过。只用于多文件示例、宏实现或无法独立成文件的片段。
 - ` ```output `：紧跟在可运行 Lyra 块后的预期标准输出。
-- ` ```bash ` / ` ```text ` / ` ```json ` / ` ```toml `：命令、终端输出和配置文件，不参与 Lyra 编译。
+- ` ```bash ` / ` ```sh ` / ` ```powershell ` / ` ```text ` / ` ```json ` / ` ```toml `：命令、终端输出和配置文件，不参与 Lyra 编译。
 
 从仓库根目录运行校验（需要先构建编译器）：
 
@@ -60,7 +64,7 @@ Linux 上把 `--lyra` 换成 `build/dev/bin/lyra` 或 SDK 里的 `bin/lyra`。�
 
 `.github/workflows/docs.yml` 在文档、编译器或标准库等相关源码变更时，从同一提交构建 Lyra、验证教程示例，再运行 `npm run check` 和 `npm run build`。PR 只验证；官方仓库 `main` 的匹配变更会自动部署，也可在 Actions 中选择 `main` 手动运行 `Docs`。这与 tag 触发的 SDK 发布相互独立。
 
-仓库的 Pages 来源为 **GitHub Actions**，`github-pages` 环境只允许 `main`。站点地址是 [isyuah.github.io/lyra](https://isyuah.github.io/lyra/)。如果以后换自定义域名，同步修改 `astro.config.mjs` 的 `site` 和 `site.mjs` 的 `siteBase`。
+仓库的 Pages 来源为 **GitHub Actions**，`github-pages` 环境只允许 `main`。站点地址是 [isyuah.github.io/lyra](https://isyuah.github.io/lyra/)。如果以后换自定义域名或 `siteBase`，同步修改 `astro.config.mjs` 的 `site`、`site.mjs` 的 `siteBase`，以及 `404.mdx` 中硬编码的 `/lyra/guide/`。手写页面中的版本号应与仓库根目录的 `VERSION` 一致，发版时一并检查。
 
 ## 写作边界
 

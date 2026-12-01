@@ -1,0 +1,97 @@
+---
+title: 术语表
+description: Lyra 文档里反复出现的术语，用一两句话说明它们指什么。
+---
+
+读教程和标准库文档时，同一组词会反复出现。这一页把它们放在一起，读完后你应该能把文档里的这些说法对到具体 API，不再被同一组词绕住。每个词只解释「它是什么、和谁配合使用」，具体用法请跟着链接回到对应章节。
+
+## 语言与运行时
+
+**标准包**  
+随 Lyra SDK 交付、用 `std.*` 导入的包。编译器从工具链内置的源码解析它们，发布应用时不需要另外复制这些 `.ly` 文件。
+
+**GC**  
+运行时垃圾收集器，自动回收不再可达的对象。`struct` 是值类型，`class` 是引用类型；对象内存不用手动释放，但文件、连接等外部资源仍要用 `defer` 或作用域 API 关闭。
+
+**执行域**  
+任务串行执行的单位。同一执行域同一时刻只有一个任务执行用户代码；普通 `spawn` 留在当前域，`parallel` 才把工作放到另一个域。
+
+**冷 Task**  
+调用 `async fn` 时返回的、尚未启动的 `Task<T>`。第一次 `await` 或 `spawn` 才启动函数体，重复 `await` 复用同一个完成结果，不会重新执行。
+
+**TaskGroup**  
+结构化并发的边界。`taskGroup { ... }` 在当前执行域建立子组，等组内所有孩子完成清理后才把块尾值交给外层；孩子的失败不会被静默丢弃。
+
+**parallel / parallelFor**  
+显式并行的两个入口。`parallel { ... }` 在另一个执行域立即启动异步块并返回已启动的 Task；`parallelFor(list, 并发上限)` 用有界 Worker 并行遍历列表，回调返回 `Task<Unit>`。
+
+**Channel**  
+跨任务传值的有界队列。容量为零时发送和接收直接交接，正容量提供缓冲和背压；`send`、`receive` 返回需要 `await` 的冷 Task，也可以用 `trySend`、`tryReceive` 同步尝试。
+
+**FrozenList**  
+列表槽位的只读浅快照，可索引和遍历。创建后原列表的增删和替换不会改变它；元素本身是 `class` 时，共享的仍是对同一个对象的引用。
+
+## 网络与 HTTP
+
+**Transport**  
+双向字节流接口。TCP、TLS 和本机 IPC 的连接都实现它，网络代码可以针对 `Transport` 编写，而不绑定具体的传输方式。
+
+**Listener**  
+服务端监听接口，负责等待并交出已接受的连接或请求。TCP 和本机 IPC 的监听器共用这套契约，`std.http` 的 `listen` 也返回一个 `Listener` 供 Router 接入。
+
+**Route**  
+HTTP 方法加路径模板到处理函数的映射，例如 `GET /users/{id}`。Router 保存一组 Route，请求到达时按方法和路径选择处理函数，路径模板里的绑定用 `request.path` 或 `request.pathInt` 读取。
+
+**TrustStore**  
+一组 TLS 信任根。客户端默认使用系统信任根，也可以传入 PEM 根证书或共享的 `std.crypto.TrustStore` 来校验服务端证书。
+
+## 数据与 SQL
+
+**Driver**  
+SQL 驱动的入口接口。应用把具体驱动交给 `withDatabase`，之后通过统一的 `Database`、会话和事务接口查询，不直接依赖某个数据库的私有 API。
+
+**DriverConnection**  
+驱动实现的一条数据库会话。连接池在物理连接上通过它执行语句，事务也会独占一条这样的会话。
+
+**物理连接**  
+驱动与数据库之间的单条连接，也是事务独占的单位。一个 `Database` 可以持有或借用多条物理连接。
+
+**池级语句**  
+在 `Database` 上准备、可复用的 SQL 语句。它代表同一份 SQL 和参数契约，具体物理连接按需各自准备；`Connection.prepare` 和 `Transaction.prepare` 则把语句限定在对应会话内。
+
+**SqlCodec**  
+应用类型与 SQL 列之间的编解码器。它负责绑定参数和读取列值，可以组合整数、文本、精确小数和可空值等基础 codec，配合 `Row.read`（按名）或 `Row.readAt`（按位置）使用。
+
+## 编译期与类型
+
+**Trait**  
+一组方法签名的名字。泛型形参用 `T: Trait` 要求实参类型具备这些方法；编译器按可见方法的结构签名检查，类型不需要声明「实现了哪个 trait」。
+
+**Dyn**  
+运行时的接口值，写成 `dyn Trait`。转换必须显式写 `as dyn`，调用时按具体对象执行对应方法，并保留对象身份。
+
+**Implicit**  
+一条从源类型到目标类型的直接转换。转换写在源类型或目标类型的定义模块里，调用处会自动使用；只查一条直接转换，不串接，出现两条可见转换时报告歧义。
+
+**Extension**  
+给已有类型增加方法或只读计算属性的具名组。它不改变类型定义和布局；跨模块使用时要显式导入扩展组的名字。
+
+**Macro**  
+用 Lyra 编写的编译期程序，入口返回 `Syntax`；声明宏和类型宏用 `#name` 调用，表达式宏用 `#name(...)` 调用，生成物仍要经过普通的名称解析和类型检查。
+
+**Decorator**  
+用 `@name` 写在函数、方法或类型前的编译期扩展点。函数装饰器可以包住进入、成功返回和失败路径；异步函数的包装仍保留冷 Task，构造任务时不运行钩子，首次激活才执行。
+
+**Embed**  
+`#embed` 写在带类型的 `const` 初始化器里，把包内的文件或目录编进产物。单文件读成 `Bytes` 或 `String`，目录读成 `EmbeddedFileSystem`，可用 `include` / `exclude` 过滤。
+
+**Generate**  
+在 `lyra.json` 的 `generate` 下声明、由外部工具完成的代码生成任务。`lyra generate` 显式运行并记录工具、输入和输出摘要；普通构建只核对生成结果和来源记录，不会自动运行生成器。
+
+## 相关
+
+- [语言结构速查](../../guide/language-reference/)
+- [数据建模](../../guide/data-modeling/)
+- [异步与并发](../../guide/async-concurrency/)
+- [模块、包与测试](../../guide/modules-packages-testing/)
+- [标准库索引](https://github.com/isyuah/lyra/blob/main/std/README.md)

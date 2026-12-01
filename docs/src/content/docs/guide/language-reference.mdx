@@ -1,0 +1,290 @@
+---
+title: 语言结构速查
+description: 一页查清 Lyra 的声明、模块、表达式与模式、运算符重载和编译期能力。
+---
+
+这一页把 Lyra 的语言结构压缩成一张可查阅的地图，不替代教程。读完你应该能：看到一段 Lyra 代码时认出声明形式、导入方式和控制流；知道哪些运算符可以自己定义、索引写回按什么规则发生；知道 `#derive`、`#embed`、`lyra generate` 和 `const` 分别在编译期做什么。需要完整解释时，跟着每节的链接回到对应章节。
+
+## 声明与可见性
+
+声明都以名字开头，`pub` 决定它能否跨模块使用。`struct` 的字段要逐个写 `pub` 才会出现在公开构造和访问里。
+
+| 写法 | 说明 |
+|---|---|
+| `fn name(value: Int = 1): Int { ... }` | 函数；公开函数和递归函数必须写返回类型 |
+| `struct Name(val field: T, var other: T = ...)` | 值类型；复制时值字段独立，引用字段仍指向同一对象 |
+| `class Name(var field: T)` | 引用类型；赋值和传参共享对象身份 |
+| `enum Name { A, B(T), C(x: T) }` | 封闭标签联合；分支可无载荷、位置载荷或命名载荷 |
+| `trait Name { fn run(): T }` | 方法签名集合，用作泛型的结构约束 |
+| `extension Group for Type { ... }` | 给已有类型增加方法和只读计算属性 |
+| `implicit (value: From): To { ... }` | 声明一条从 `From` 到 `To` 的直接转换 |
+| `type Alias = Type` | 透明类型别名，不产生新类型 |
+| `const name: T = expr` / `const fn` | 编译期常量与编译期函数 |
+| `exception Name` | 自定义异常类型 |
+| `init(params) { ... }` | 替代主构造的初始化函数，可在其中计算或检查字段 |
+
+```lyra
+pub struct Point(pub val x: Int, pub val y: Int = 0)
+
+pub class Badge(var title: String) {
+    var count: Int = 0
+
+    fn label(): String { "${title} x${count}" }
+    val doubled: Int get() { count * 2 }
+    static fn guest(): Badge { Badge("guest") }
+}
+
+pub enum Load { Idle, Ready(Int), Failed(reason: String) }
+
+pub trait Render {
+    type Output
+    fn render(): Output
+    fn label(): String { "renderable" }
+}
+
+pub extension PointView for Point {
+    fn manhattan(): Int { x.abs() + y.abs() }
+}
+
+implicit (point: Point): String { "(${point.x}, ${point.y})" }
+
+pub type PointId = Int
+pub const origin: Point = Point(0, 0)
+pub exception Missing
+
+fn describe(text: String): String { text }
+
+fn main(): Unit {
+    print(Badge.guest().label())
+    print(origin.manhattan())
+    print(describe(origin))
+}
+```
+
+几个容易查错的地方：
+
+- 实例方法不写接收者，方法体里直接读字段；参数与字段同名时用 `this.name`。`static fn` 属于类型，没有 `this`。
+- `val doubled: Int get() { ... }` 是只读计算属性，不是字段，不参与构造、布局和解构。
+- trait 的方法按签名结构匹配，不需要在类型上写「实现了哪个 trait」。多个约束写 `T: Render & Eq`，关联类型用 `T.Output` 引用。
+- 每个 `val` 字段必须在每条正常返回路径上初始化一次；需要依赖其他字段时用 `init`，不要硬塞进字段默认值。
+- `pub` 只作用在具名声明上；`pub struct` 里的私有字段不能从其他模块显式传入或读取，有默认值的字段可以省略。
+
+### 模块与导入
+
+一个目录就是一个模块，模块路径来自相对 `src/` 的目录结构，不包含文件名：`src/net/defaults.ly` 属于 `self.net`。导入是文件局部的，不会自动传给同包其他文件；导入父模块也不会自动带入子模块。
+
+```lyra no-check
+import self as app
+import self.net
+import self.net.{Endpoint as NetEndpoint, connect as open}
+import cfg.net as remote
+import cfg.{Endpoint as ConfigEndpoint, localhost as local}
+pub import cfg.{Endpoint as PublicEndpoint}
+import macro kit.emit as generate
+import decorator kit.trace
+import generated("openapi") self.generated.api.{Client}
+```
+
+- `import cfg` 绑定模块名，写 `cfg.Endpoint`；`import cfg.{Endpoint}` 只把列出的名字引入当前文件。依赖简称 `cfg` 来自当前包的 `lyra.json`，不是包名。
+- `pub import cfg.{Endpoint as PublicEndpoint}` 重导出显式列出的名字；不能用一个 `pub import` 重导出整个模块。
+- 宏和装饰器使用独立的编译期命名空间，`import macro`、`import decorator` 与普通导入分开。
+- `import generated("openapi") self.generated.api.{Client}` 读的是生成任务产出的源码，并保留它和生成任务、原始输入的对应关系。
+- 未写 `pub` 的声明只在本模块可见，兄弟包也不能绕过这条边界。公开签名里不能出现私有类型。
+
+## 表达式、模式与闭包
+
+块、`if`、`match` 和 `try/catch` 都能产生值。块正常结束时取末尾表达式的值；末尾加分号会把块值变成 `Unit`。值位置的 `if` 必须有 `else`，两个分支要能合流到同一个类型。`while` 和 `for` 的结果是 `Unit`。
+
+```lyra
+import std.collections.{ListOps}
+
+enum Shape { Circle(Float), Rect(width: Float, height: Float) }
+
+fn area(shape: Shape): Float {
+    match shape {
+        Circle(radius) if radius > 0.0 => 3.14159 * radius * radius,
+        Circle(_) => 0.0,
+        Rect(width: width, height: height) => width * height,
+    }
+}
+
+fn findUser(users: List<String>, name: String): String? {
+    for user in users {
+        if user == name { return Some(user) }
+    }
+    None
+}
+
+fn classify(value: Int): String {
+    if value < 0 { "negative" } else if value == 0 { "zero" } else { "positive" }
+}
+
+fn main(): Unit {
+    val users = ["Ada", "Lin"]
+    if let Some(name) = findUser(users, "Lin") {
+        print(name)
+    }
+
+    var index = 0
+    while let Some(user) = users.getOrNone(index) {
+        print(user)
+        index += 1
+    }
+
+    val labels = users.map { it + "!" }
+    print(labels.size)
+    print(classify(-1))
+    print(area(Shape.Rect(width: 2.0, height: 3.0)))
+}
+```
+
+- `match` 必须穷尽。模式可以解构位置载荷 `Err(message)`、命名载荷 `Ok(status: 200, body: text)`、Struct 字段 `Point(x: x, y: y)` 和列表 `[]`、`[first, second]`、`[first, ..rest]`；`_` 忽略位置，`A(value) | B(value)` 合并同类分支，整数可以写 `-10..<0`、`0..2`，分支后可以加 `if` 守卫。
+- `if let pattern = value { ... } else { ... }` 只对成功分支绑定；`while let Some(item) = cursor.next() { ... }` 每轮重新求值，遇到第一个不匹配就结束。能静态证明必匹配的模式可以用 `val Point(x: x, y: y) = point` 一次声明多个只读绑定。
+- `Option<T>` 可写成 `T?`，`Some` / `None` 与 `Result` 的 `Ok` / `Err` 都不需要导入。`?` 在 `Err` 或 `None` 时提前返回，只退出最近的函数或 lambda；它不会在 `Option` 和 `Result` 之间自动转换。`await f()?` 等价于 `(await f())?`，先等待再传播。
+- 闭包捕获绑定本身，不复制创建时的快照；循环变量每轮是新绑定，循环外的 `var` 则是共享的。`it` 只表示最内层单参 lambda 的参数。
+- 接收者函数类型写作 `A.(B) -> R`，与 `(A, B) -> R` 是同一个类型，可以互相赋值。尾部 lambda 只绑定最后一个固定函数形参，例如 `visit(items) { print(it) }`。
+
+接收者 lambda 会把调用时的接收者绑定为 `this`，可以给外层接收者起标签：
+
+```lyra
+fn numbers(configure: List<Int>.() -> Unit): List<Int> {
+    val items: List<Int> = []
+    configure(items)
+    items
+}
+
+fn main(): Unit {
+    val result = numbers outer@ {
+        add(1)
+        val children = numbers {
+            add(2)
+            this@outer.add(3)
+        }
+        add(children[0])
+    }
+    for value in result { print(value) }
+}
+```
+
+`for`、`while` 和 `while let` 可以在前面写 `name@` 标签，用 `break@name` 或 `continue@name` 跳到指定循环。跳转会先执行离开的块里登记的 `defer`，标签只在当前函数、lambda 或其他独立执行体内有效。
+
+```lyra no-check
+rows@ for row in matrix {
+    for value in row {
+        if value < 0 { continue@rows }
+        if value == 0 { break@rows }
+        print(value)
+    }
+}
+```
+
+## 运算符重载
+
+Struct、Class 和 Enum 可以声明实例运算符，类型定义模块也可以在顶层声明。实例声明的接收者是左操作数，函数体里用 `this`；顶层声明至少要有一个操作数的类型定义在当前模块，索引和调用的顶层声明必须写在接收者类型的定义模块。`pub` 决定其他模块能否使用。
+
+| 类别 | 可声明的符号 |
+|---|---|
+| 前缀 | `-`、`!`、`~` |
+| 二元 | `+`、`-`、`*`、`/`、`%`、`&`、`^`、`\|`、`<<`、`>>` |
+| 区间 | `..`、`..<` |
+| 索引 | `[]`、`[]=` |
+| 调用 | `()` |
+
+```lyra
+pub struct Vec(val x: Int, val y: Int) {
+    fn operator +(rhs: Self): Self { Vec(x + rhs.x, y + rhs.y) }
+    fn operator -(): Self { Vec(-x, -y) }
+    fn operator [](index: Int): Int { if index == 0 { x } else { y } }
+    fn operator []=(index: Int, value: Int): Self { Vec(value, y) }
+}
+
+pub operator *(factor: Int, value: Vec): Vec { Vec(factor * value.x, factor * value.y) }
+
+fn main(): Unit {
+    var value = Vec(2, 3)
+    print((4 * value).x)
+    print(value[0])
+    value[0] = 7
+    print(value.x)
+    print((value + Vec(1, 1)).y)
+}
+```
+
+索引和调用有几条单独规则：
+
+- `value[index]` 用 `operator []` 读取普通值，这个读取结果不提供 `in` / `ref` 需要的可写位置。
+- `value[index] = item` 调用 `operator []=`。Class 的 setter 原地更新并返回 `Unit`；Struct 和 Enum 的 setter 返回 `Self`，编译器把新值写回接收者所在的可写位置。
+- 自定义索引的复合赋值先调用 getter、再求右值，最后把同一个索引和更新结果交给 setter；getter 和 setter 必须使用同一种索引类型和元素类型。
+- `value(...)` 调用 `operator ()`。实例写 `fn operator ()(...)`，顶层写 `operator ()(receiver: T, ...)`；参数走普通同步调用的绑定规则，包括命名参数、默认值、变长参数和尾部 lambda，顶层声明的第一个形参由接收者占用。
+- `&&`、`||`、`??`、`?.`、成员访问 `.`、类型测试与转换、基础赋值 `=` 和错误传播 `?` 不可重载；复合赋值也不单独声明，而是复用对应的二元运算符。
+- `==` / `!=` 通过 `equals` 定制，`<` / `<=` / `>` / `>=` 通过 `compareTo` 定制，都不需要写 `operator ==` 或 `operator <`。
+
+全序不是手写比较链，而是可派生的能力：
+
+- `compareTo(other: Self): Int` 返回负数、零或正数，零必须当且仅当两个值相等。`T: Ord` 同时要求 `Eq`；手写 `equals` 的值类型也要提供 `compareTo` 才能满足 `Ord`。
+- 整数按数值，`Bool` 按 `false < true`，`Char` 按 Unicode 码点，`String` 按 UTF-8 字节字典序，`Bytes` 按无符号字节字典序。
+- 字段都能全序比较的 Struct 按字段声明顺序比较；Enum 按分支声明顺序，再比较活动分支的载荷；`Option` 是 `None < Some`，`Result` 是 `Ok < Err`，同分支比较载荷；`FrozenList` 按元素字典序，前缀相同时较短者在前。
+- 浮点遵循 IEEE 关系比较，含 `NaN` 的比较为假，因此浮点不满足 `Ord`。
+- Class 的 `==` / `!=` 始终是对象身份比较。给 Class 写 `compareTo` 可以做排序，但必须遵守「返回零当且仅当身份相等」的契约。
+
+## 编译期：宏、派生、嵌入、生成与常量
+
+宏用 Lyra 编写，入口返回 `Syntax`，在编译期展开；运行程序时不加载宏实现。普通声明宏放在 `src/.macros/`，类型宏放在 `src/.typedMacros/`，表达式宏放在 `src/.expressions/`，装饰器放在 `src/.decorators/`。声明处写 `#name` 或 `@name`，表达式位置写 `#name(...)`。生成物仍要经过名称解析、可见性和类型检查，不能绕过语言规则。
+
+```lyra no-check
+pub fn increment(target: String, argument: String): Syntax {
+    val input = syntaxArgument(0)
+    quote { splice(input) + 1 }
+}
+```
+
+`#derive(Json)` 和 `#derive(Toml)` 是标准库提供的声明宏，按当前模块的类型生成编解码入口。字段和形参上的 `[jsonName("display-name")]` 之类标记会被派生器读取。解码默认严格拒绝未知键，需要宽松解码时使用生成的 `decode类型名IgnoringUnknownFields` 入口。
+
+```lyra
+#derive(Json)
+struct User(pub val id: Int, [jsonName("display-name")] pub val name: String)
+
+const fn double(value: Int): Int { value * 2 }
+const answer: Int = double(21)
+const Names: FrozenList<String> = FrozenList(["Ada", "Lin"])
+
+fn main(): Unit {
+    print(encodeUser(User(7, "Ada")))
+    print(answer)
+    print(Names.size)
+    match decodeUser(r#"{"id":7,"display-name":"Ada"}"#) {
+        Ok(user) => print(user.name),
+        Err(reason) => print(reason),
+    }
+}
+```
+
+`#embed` 只能写在带类型的 `const` 初始化器里，把包内的文件或目录编进产物。单文件可以按 `Bytes` 或严格 UTF-8 的 `String` 读取，目录读成 `std.fs.EmbeddedFileSystem`。`include` 和 `exclude` 使用相对所选目录的 glob：`*` 和 `?` 匹配单段，`**` 可以跨目录，`exclude` 优先。
+
+```lyra no-check
+import std.fs.{EmbeddedFileSystem}
+
+const logo: Bytes = #embed("assets/logo.png")
+const ui: EmbeddedFileSystem = #embed("frontend/dist", include: ["**/*.html"], exclude: ["**/*.map"])
+```
+
+外部生成器不在普通构建里运行。先在 `lyra.json` 的 `generate` 下按任务声明 `tool`、`args`、`inputs` 和 `outputs`，再用两条命令显式执行：
+
+```bash
+lyra generate openapi --plan
+lyra generate openapi --allow <摘要>
+```
+
+生成结果写入 `.ly`，来源记录写入 `lyra.generated.json`；两者可以一起提交。`check`、`build` 和 `pack` 只核对它们，不会替你重跑生成器。源码里用 `import generated("openapi") self.generated.api.{Client}` 声明来源。
+
+`const` 和 `const fn` 在编译期求值。纯同步函数、Struct、Enum、`Option`、`Result` 和 `FrozenList` 都可以参与；`print`、文件与网络 I/O、随机数和未授权的外部输入不行。`FrozenList` 是只读浅快照，适合把编译期算出的列表发布成常量。求值失败或超出预算都是编译诊断，不会拖到运行时。
+
+## 相关
+
+- [语法速查（自动生成）](../../reference/syntax/)
+- [编译器内置类型与 API](../../reference/builtins/)
+- [表达式、值与控制流](../values-and-control-flow/)
+- [数据建模](../data-modeling/)
+- [泛型、接口与转换](../generics-interfaces/)
+- [元编程与外部边界](../metaprogramming-ffi/)
+- [运算符声明与全序规则](https://github.com/isyuah/lyra/blob/main/rfc/operator-overloading.md)

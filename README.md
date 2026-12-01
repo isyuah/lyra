@@ -8,7 +8,7 @@ Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检�
 
 ## 安装或更新 SDK
 
-Windows x64 和 Linux x86-64 都可以用安装脚本获取最新发布版。脚本先校验 `SHA256SUMS`，再校验 SDK 内部文件清单；升级前先暂存旧版本，安装失败时恢复。若旧目录含有用户文件或修改过的 SDK 文件，会保留旧目录备份。无需管理员权限。
+Windows x64、Linux x86-64 和 Linux AArch64 都可以用安装脚本获取最新发布版。脚本先校验 `SHA256SUMS`，再校验 SDK 内部文件清单；升级前先暂存旧版本，安装失败时恢复。若旧目录含有用户文件或修改过的 SDK 文件，会保留旧目录备份。无需管理员权限。
 
 已安装带自更新功能的 SDK 后，可运行 `lyra self-update --check` 查看可用更新，或运行 `lyra self-update` 更新当前 SDK。稳定版默认接收稳定更新，可用 `--prerelease` 选入预发布版。预发布 SDK 默认也接收预发布更新。Windows 会等当前 CLI 退出后应用更新，结果写入命令打印的日志。更新时请先关闭仍在使用该 SDK 的语言服务。
 
@@ -22,7 +22,7 @@ Invoke-WebRequest 'https://raw.githubusercontent.com/isyuah/lyra/main/install.ps
 
 脚本会复用 `PATH` 中的已有 SDK；未检测到时安装到 `%LOCALAPPDATA%\Programs\Lyra` 并添加到当前用户的 `PATH`。已有 SDK 不在 `PATH` 时，传入它的目录，例如 `& $installer -InstallDir 'E:\Softw\lyra'`。更新前应关闭正在运行的 Lyra 语言服务和 CLI。
 
-**Ubuntu 22.04+ x86-64：** 在 Shell 中运行：
+**Ubuntu 22.04+ x86-64 / AArch64：** 在对应架构的 Shell 中运行：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/isyuah/lyra/main/install.sh | sh
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/isyuah/lyra/main/install.sh -o /tmp
 sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 ```
 
-安装脚本需要 `curl`、`tar` 和 `sha256sum`。
+安装脚本需要 `curl`、`tar` 和 `sha256sum`；Linux 脚本还使用 `flock` 避免并发安装。
 
 两端脚本也可通过 GitHub Actions 的 **package_sdk** 手动构建任务下载；Release 同时提供脚本和原始压缩包。需要离线安装时，可下载对应 SDK 归档并手动校验发布页中的 `SHA256SUMS`。
 
@@ -139,11 +139,13 @@ lyra doc <包目录> [--locked] [--offline] [-o <文件>]
 lyra doc --stdlib [-o <文件>]
 lyra build <包目录> [-o <产物>] [--release] [--debug-info]
 lyra run <包目录> [--release] [-- <程序参数>...]
-lyra lock|fetch [目录] [--locked] [--offline]
-lyra add <包名>|--path <目录> [--version <范围>|--exact] [--as <简称>]
-lyra remove <简称或包名> | lyra update [简称或包名]
-lyra tree | lyra why <包名> | lyra outdated [--all]
-lyra cache path|verify|prune
+lyra lock [目录] [--update] [--locked] [--offline]
+lyra fetch [目录] [--locked] [--offline]
+lyra add <包名>|--path <目录> [--version <范围>|--exact] [--registry <URL>] [--as <简称>] [--no-fetch] [--package <成员>]
+lyra remove <简称或包名> [--offline] [--package <成员>] | update [简称或包名] [--no-fetch] [--package <成员>]
+lyra tree | why <简称或包名> [--package <成员>] [--json] | outdated [--all] [--exit-code] [--offline] [--package <成员>] [--json]
+lyra cache path|verify|prune [--older-than <时长>] [--max-size <大小>]
+lyra generate [任务] [--package <目录>] [--offline] [--plan | --allow <摘要>...]
 lyra pack <目录> [-o <源码包>|--registry <本地目录>]
 lyra config set registry <URL> | config get|unset registry
 lyra login|logout [<注册中心 URL>]

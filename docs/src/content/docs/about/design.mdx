@@ -1,0 +1,30 @@
+---
+title: 设计与实现入口
+description: 想了解 Lyra 为什么这样设计、运行时怎么工作，从这里找到对应文档。
+---
+
+Lyra 的设计资料分散在几个目录里：有的记录决策，有的保留早期讨论，有的描述运行时和文档生成。这一页只做入口，告诉你遇到哪类问题该翻哪里；具体内容不在这里重复。下面的链接都指向 GitHub 上的仓库文件。
+
+## 文档地图
+
+| 位置 | 用途 |
+|---|---|
+| [docs/adr](https://github.com/isyuah/lyra/tree/main/docs/adr) | 架构决策记录：每个文件记录一个有约束力的选择及后果，例如标准库如何随 SDK 交付、HTTP 核心和 SQL 驱动接口的边界。 |
+| [design/](https://github.com/isyuah/lyra/tree/main/design) | 设计问卷和评审记录：保留早期问题、候选方案和取舍过程，适合理解「为什么最后选了这个方向」，不是当前 API 的契约。 |
+| [rfc/README.md](https://github.com/isyuah/lyra/blob/main/rfc/README.md) | 专题规范索引：按语言核心、类型、异步、错误、模块、标准库、原生工具链等主题列出当前行为边界和仍待明确的细节，各专题文件是更具体的语法与语义依据。 |
+| [runtime/managed-tasks.md](https://github.com/isyuah/lyra/blob/main/runtime/managed-tasks.md) | 运行时实现说明：面向编译器后端和原生库作者，描述 GC 与托管分配、Task 状态机、阻塞池、显式并行和取消的 C ABI 与调度规则。 |
+| [compiler/reference.md](https://github.com/isyuah/lyra/blob/main/compiler/reference.md) | 参考数据生成说明：解释 `lyra doc` 如何从 `///` 注释生成 JSON、字段有哪些，以及文档站如何消费这份数据。 |
+
+## 查找建议
+
+- 想知道「这个语言行为到底怎么定义」，先看 [rfc/README.md](https://github.com/isyuah/lyra/blob/main/rfc/README.md) 的索引，再打开对应专题。教程负责讲怎么用，RFC 负责写清边界。
+- 想知道「为什么这样取舍」，看 [docs/adr](https://github.com/isyuah/lyra/tree/main/docs/adr)；时间更早、范围更大的讨论和候选方案在 [design/](https://github.com/isyuah/lyra/tree/main/design)。
+- 写原生库、调试 GC 或任务调度，直接读 [runtime/managed-tasks.md](https://github.com/isyuah/lyra/blob/main/runtime/managed-tasks.md)。它描述的是运行时和 ABI，不是普通应用开发者的入门材料。
+- 要把 Lyra 的 API 接进自己的文档站或工具，读 [compiler/reference.md](https://github.com/isyuah/lyra/blob/main/compiler/reference.md)，了解参考 JSON 的结构和注释约定。
+
+## 相关
+
+- [语言结构速查](../../guide/language-reference/)
+- [术语表](../glossary/)
+- [版本与平台限制](../limitations/)
+- [仓库 README](https://github.com/isyuah/lyra/blob/main/README.md)

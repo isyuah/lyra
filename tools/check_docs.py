@@ -123,7 +123,14 @@ def main() -> int:
     if not files:
         raise SystemExit("no documentation files matched")
 
+    version = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
     failures: list[str] = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"0\.1\.0-alpha\.\d+", text):
+            if match.group() != version:
+                line = text[: match.start()].count("\n") + 1
+                failures.append(f"{path}:{line}: 文档版本 {match.group()} 与 VERSION {version} 不一致")
     checked = 0
     skipped = 0
     for path in files:

@@ -1,0 +1,84 @@
+---
+title: 标准库地图
+description: 按场景查找 std 模块、API 参考和配套教程。
+---
+
+打开这页时，你可能已经知道要做什么，只是不确定该导入哪个模块。下面按任务把 `std` 分组：每一行给出模块、它能解决什么问题，以及可以直接跟读的教程。读完你能按场景找到对应 API 的参考页，也能判断某个需求是否需要引入外置包。
+
+## 值与集合
+
+| 场景 | 模块 | 用途 | 教程 |
+|---|---|---|---|
+| 可空/错误 | [`std.core`](../reference/std/core/) | `Option` 与 `Result` 的 `map`、`orElse`、`expect`、`toResult`、`transpose` 等组合方法，无需导入。 | [错误与资源](../guide/errors-resources/) |
+| 文本/集合 | [`std.text`](../reference/std/text/) | 字符串构建、Unicode 归一化、字素迭代和文本解析。 | [函数、闭包与集合](../guide/functions-closures-collections/) |
+| 文本/集合 | [`std.collections`](../reference/std/collections/) | 惰性迭代、稳定排序、哈希、有序 Map/Set、Deque 和 Heap。 | [函数、闭包与集合](../guide/functions-closures-collections/) |
+
+## 数据、文件与系统
+
+| 场景 | 模块 | 用途 | 教程 |
+|---|---|---|---|
+| IO/文件 | [`std.io`](../reference/std/io/) | `Reader`/`Writer`、标准流、文件句柄、字节缓冲和管道。 | [JSONL 统计 CLI](../guide/jsonlines-cli/) |
+| IO/文件 | [`std.fs`](../reference/std/fs/) | 原生 `Path`、文件元数据、链接、只读文件系统、目录监听和内存映射。 | [模块、包与测试](../guide/modules-packages-testing/) |
+| OS/进程 | [`std.os`](../reference/std/os/) | 程序参数、环境快照、宿主路径、子进程、终端/PTY 和账户查询。 | — |
+| 选项/配置 | [`std.cli`](../reference/std/cli/) | `Command`、`parseArgs` 和帮助文本。 | [JSONL 统计 CLI](../guide/jsonlines-cli/) |
+| 选项/配置 | [`std.config`](../reference/std/config/) | 类型化配置键，按命令行、环境变量、TOML 和默认值取值。 | [JSONL 统计 CLI](../guide/jsonlines-cli/) |
+| 时间/日志 | [`std.time`](../reference/std/time/) | `Duration`、UTC 与本地时间、注入时钟和 IANA 时区。 | — |
+| 时间/日志 | [`std.log`](../reference/std/log/) | 结构化日志记录和可替换的 sink。 | — |
+| 结构化数据 | [`std.json`](../reference/std/json/) | 有界流式 JSON、精确整数和 `#derive(Json)` 编解码。 | [JSONL 统计 CLI](../guide/jsonlines-cli/) |
+| 结构化数据 | [`std.jsonl`](../reference/std/jsonl/) | 按行编解码 JSON，适合日志和流式管道。 | [JSONL 统计 CLI](../guide/jsonlines-cli/) |
+| 结构化数据 | [`std.toml`](../reference/std/toml/) | TOML 配置解析和 `#derive(Toml)` 映射。 | — |
+| 结构化数据 | [`std.csv`](../reference/std/csv/) | 从字节流逐条读写 CSV。 | — |
+| 结构化数据 | [`std.xml`](../reference/std/xml/) | 流式 XML 事件与写入，带输入规模上限。 | — |
+| 结构化数据 | [`std.cbor`](../reference/std/cbor/) | RFC 8949 CBOR 解析与确定性编码。 | — |
+| SQL | [`std.sql`](../reference/std/sql/) | 连接池、事务、预编译语句和驱动接口。 | — |
+
+SQL 驱动的接入方式见 [SQL 与外部驱动](sql/)。
+
+## 并发、网络与协议
+
+| 场景 | 模块 | 用途 | 教程 |
+|---|---|---|---|
+| 并发/同步 | [`std.task`](../reference/std/task/) | `TaskLocal`、`withTimeout` 和 `withDeadline` 等任务上下文工具；`Channel`、`select`、`for await` 由语言内置。 | [异步与并发](../guide/async-concurrency/) |
+| 并发/同步 | [`std.sync`](../reference/std/sync/) | `Mutex`/`withLock`、`Locked<T>` 和原子操作。 | [异步与并发](../guide/async-concurrency/) |
+| 网络/HTTP/TLS | [`std.net`](../reference/std/net/) | TCP、UDP、地址与 CIDR、DNS 和本机 IPC。 | — |
+| 网络/HTTP/TLS | [`std.url`](../reference/std/url/) | RFC 3986 URL、相对引用、查询字段和 IDNA。 | — |
+| 网络/HTTP/TLS | [`std.tls`](../reference/std/tls/) | 任意双向传输上的 TLS 1.2/1.3、mTLS、SNI 和 ALPN。 | — |
+| 网络/HTTP/TLS | [`std.httpTls`](../reference/std/httptls/) | 用 PEM 证书快速启动 HTTPS 服务端。 | [HTTP 用户服务](../guide/http-service/) |
+| 网络/HTTP/TLS | [`std.http`](../reference/std/http/) | 请求、响应、路由、正文流和协议升级。 | [HTTP 用户服务](../guide/http-service/) |
+| 网络/HTTP/TLS | [`std.httpCompression`](../reference/std/httpcompression/) | gzip 请求/响应正文适配器。 | — |
+| 网络/HTTP/TLS | [`std.httpMultipart`](../reference/std/httpmultipart/) | 流式 multipart 上传读取。 | — |
+| 网络/HTTP/TLS | [`std.websocket`](../reference/std/websocket/) | HTTP/1.1 握手和帧接口。 | — |
+
+套接字、TLS 和 HTTP 的分工见 [TCP、UDP、DNS 与本机 IPC](networking/) 与 [HTTP 用户服务](../guide/http-service/)。
+
+## 字节、算法与测试工具
+
+| 场景 | 模块 | 用途 | 教程 |
+|---|---|---|---|
+| 编码/摘要/安全 | [`std.encoding`](../reference/std/encoding/) | Hex、Base32/Base64、ASCII85 和 PEM 的整块与增量编解码。 | — |
+| 编码/摘要/安全 | [`std.hash`](../reference/std/hash/) | SHA-2、SHA-3、BLAKE2 摘要和校验和，可增量更新。 | — |
+| 编码/摘要/安全 | [`std.crypto`](../reference/std/crypto/) | HMAC、HKDF、PBKDF2、scrypt、密钥、证书和认证加密。 | — |
+| 标识符/匹配/数值 | [`std.rand`](../reference/std/rand/) | 可复现的伪随机和系统随机源。 | — |
+| 标识符/匹配/数值 | [`std.uuid`](../reference/std/uuid/) | UUID v4/v5/v7 的生成、解析和 JSON 映射。 | — |
+| 标识符/匹配/数值 | [`std.regex`](../reference/std/regex/) | RE2 语法的线性时间正则和捕获。 | — |
+| 标识符/匹配/数值 | [`std.math`](../reference/std/math/) | 浮点数学、位运算、gcd/lcm 和 BigInt。 | — |
+| 标识符/匹配/数值 | [`std.decimal`](../reference/std/decimal/) | 保留标度的十进制精确运算与舍入。 | — |
+| 压缩/归档 | [`std.compression`](../reference/std/compression/) | gzip、zlib、DEFLATE 和 Zstandard 的增量编解码。 | — |
+| 压缩/归档 | [`std.archive`](../reference/std/archive/) | TAR/PAX、ZIP/ZIP64 的读取与写入。 | — |
+| 测试 | [`std.testing`](../reference/std/testing/) | 手动时钟、内存文件系统、日志记录夹具和临时目录。 | [模块、包与测试](../guide/modules-packages-testing/) |
+
+标准库停在协议和接口层：不提供 Web 框架，也不捆绑 SQLite、PostgreSQL 等具体 SQL 驱动。Web 框架和数据库驱动按普通版本化包引入，实现或使用上面这些共同接口。
+
+## 语言工具与元编程
+
+| 场景 | 模块 | 用途 | 教程 |
+|---|---|---|---|
+| 宏与装饰器 | [`std.meta`](../reference/std/meta/) | `#derive`、`@trace` 等内置宏和装饰器的实现包。 | [元编程与外部边界](../guide/metaprogramming-ffi/) |
+| 运行时反射 | [`std.reflect`](../reference/std/reflect/) | 显式读取 `Any` 的类型名和公开字段。 | [元编程与外部边界](../guide/metaprogramming-ffi/) |
+
+## 相关
+
+- [标准库参考索引](../reference/std/)
+- [教程总览](../guide/)
+- [SQL 与外部驱动](sql/)
+- [TCP、UDP、DNS 与本机 IPC](networking/)

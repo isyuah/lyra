@@ -1,0 +1,79 @@
+---
+title: 示例索引
+description: 仓库里可以直接运行的示例、编译诊断样例和一份历史设计草案。
+---
+
+仓库的 `examples/` 下有四个目录，用途和可运行程度各不相同。这一页帮你判断该从哪个示例开始、每个示例怎么跑、源码和自动化测试在哪里。命令都从仓库根目录执行，并假设 `lyra` 已在 `PATH` 中；如果用构建目录里的编译器，换成实际路径即可。
+
+## 示例一览
+
+| 示例 | 类型 | 用途 |
+|---|---|---|
+| `examples/jsonlines` | 可运行，库 + CLI | 解析 JSON Lines、汇总数值、处理坏行，并演示库与命令行的拆分 |
+| `examples/http-service` | 可运行 | 内存用户服务，演示 HTTP 路由、JSON 编解码、HTTPS 和出站请求 |
+| `examples/compiler-smoke` | 通过/失败编译样例 | 一对最小程序，分别用来验证错误诊断和正常的 AOT 产物 |
+| `examples/user-service` | 历史设计草案，不可运行 | 早期 SQLite 小服务的 API 写法记录，用来阅读设计取舍 |
+
+## 可运行的完整项目
+
+### JSONL 统计 CLI
+
+`examples/jsonlines` 是一个双包 workspace：`metrics` 是公开库，负责解码单行 JSON 和编码报告；`stats` 是 CLI，从标准输入或 `--input` 指定的文件逐行读取，把合法记录的 `delta` 求和。坏行连同行号写到标准错误，标准输出只写一份 JSON 报告。空输入也会产生报告，配置错误退出码为 2，I/O 错误为 1。
+
+```bash
+lyra test examples/jsonlines/metrics --locked --offline
+printf '%s\n' '{"station":"东区","delta":7}' '{"station":"西区","delta":-2}' |
+  lyra run examples/jsonlines/stats --release --locked --offline
+```
+
+- 源码：[examples/jsonlines](https://github.com/isyuah/lyra/tree/main/examples/jsonlines)
+- 说明：[README](https://github.com/isyuah/lyra/blob/main/examples/jsonlines/README.md)
+- 教程：[JSONL 统计 CLI](../../guide/jsonlines-cli/)
+- 自动化测试：[tests/jsonlines_cli.py](https://github.com/isyuah/lyra/blob/main/tests/jsonlines_cli.py)（CTest 名称 `jsonlines`）。它把两个包复制到仓库外，发布库到临时中心，再移走库源码和中心，用 `--locked --offline` 从缓存重建 Debug 和 Release CLI，并核对报告与坏行行号。可以在构建目录运行 `ctest --preset dev -R '^jsonlines$' --output-on-failure`。
+
+### HTTP 用户服务
+
+`examples/http-service` 只使用标准库，在内存里保存用户。默认监听 `127.0.0.1`，启动后打印系统分配的端口；加 `-- --port 8080` 可以固定端口。`GET /users/{id}` 返回记录或 404，`POST /users` 解码 `{"name":"Grace"}` 后返回 201。`--cert` / `--key` 启用 HTTPS，`--upstream URL` 注册 `GET /upstream`，`--ca` 指定出站请求的信任根。
+
+```bash
+lyra run examples/http-service --locked --offline -- --port 8080
+curl -i http://127.0.0.1:8080/users/7
+curl -i -X POST http://127.0.0.1:8080/users \
+  -H 'Content-Type: application/json' -d '{"name":"Grace"}'
+```
+
+- 源码：[examples/http-service](https://github.com/isyuah/lyra/tree/main/examples/http-service)
+- 说明：[README](https://github.com/isyuah/lyra/blob/main/examples/http-service/README.md)
+- 教程：[HTTP 用户服务](../../guide/http-service/)
+- 自动化测试：HTTP 栈的端到端验收在 [tests/http_cli.py](https://github.com/isyuah/lyra/blob/main/tests/http_cli.py)（CTest 名称 `http`）；[tests/installed_cli.py](https://github.com/isyuah/lyra/blob/main/tests/installed_cli.py) 会把本示例复制到临时目录，用搬迁后的 SDK 构建并请求命中、缺失、新增和出站 HTTPS 路径。
+
+## 编译诊断样例
+
+`examples/compiler-smoke` 没有 README，只有两个很小的单模块程序，用来检查编译器最基本的两条路径。`fail` 里的 `fn total(): Int { 1 + 2; }` 在 `;` 处报告“期望 `Int`，实际是 `Unit`”的 `LYT0001`；`pass` 是正常程序，构建后打印 `3`。下面的运行命令是 Linux 路径，Windows 产物是 `app.exe`。
+
+```bash
+lyra check examples/compiler-smoke/fail --diagnostics=json
+lyra build examples/compiler-smoke/pass --release
+./examples/compiler-smoke/pass/build/release/app
+```
+
+- 失败样例：[fail/src/main.ly](https://github.com/isyuah/lyra/blob/main/examples/compiler-smoke/fail/src/main.ly)
+- 通过样例：[pass/src/main.ly](https://github.com/isyuah/lyra/blob/main/examples/compiler-smoke/pass/src/main.ly)
+- 自动化测试：[tests/compiler_cli.py](https://github.com/isyuah/lyra/blob/main/tests/compiler_cli.py) 的前端和原生测试（CTest 名称 `frontend`、`native`）直接使用这两个样例，检查诊断码、源码范围和不依赖 SDK 的独立产物。对应的验收条目写在 [compiler-acceptance.md](https://github.com/isyuah/lyra/blob/main/rfc/compiler-acceptance.md)。
+
+## 历史设计草案
+
+`examples/user-service` 是一份早期的小服务写法记录：按 ID 查询 SQLite、区分命中、缺失、查询失败和请求取消，并展示 `server.get`、`findUser` 和 `User → Response` 转换等候选 API。它**不能编译或运行**；其中的 SQLite API 是历史设计草案，不是当前标准库接口。要运行真实服务，请使用上面的 `examples/http-service`。
+
+- 源码：[src/main.ly](https://github.com/isyuah/lyra/blob/main/examples/user-service/src/main.ly)
+- 说明：[README](https://github.com/isyuah/lyra/blob/main/examples/user-service/README.md)
+- 建库脚本：[fixture.sql](https://github.com/isyuah/lyra/blob/main/examples/user-service/fixture.sql)
+- 运行命令与自动化测试：无。这个目录只用于阅读设计讨论；当前 HTTP 服务的构建和运行验收针对 `examples/http-service`。
+
+## 相关
+
+- [教程总览](../../guide/)
+- [第一个项目](../../guide/first-project/)
+- [JSONL 统计 CLI 教程](../../guide/jsonlines-cli/)
+- [HTTP 用户服务教程](../../guide/http-service/)
+- [语言结构速查](../../guide/language-reference/)

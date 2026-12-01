@@ -1,0 +1,166 @@
+---
+title: 数据格式与压缩
+description: 用 CSV、CBOR、XML 处理结构化数据，用 gzip、zlib、Zstd 压缩，用 TAR/PAX 和 ZIP64 打包。
+---
+
+读完这一页，你可以根据数据是给人编辑、给程序交换还是给网络传输，在 JSON、TOML、CSV、CBOR 和 XML 之间做出选择；能用流式 API 读写 CSV、编解码 CBOR、解析和构建 XML，并把文件压缩成 gzip 或 Zstd、打进 TAR/PAX 或 ZIP64。
+
+| 用途 | 建议 |
+|---|---|
+| 配置文件、接口数据 | `std.json`、`std.toml` |
+| 跨语言二进制交换 | `std.cbor` |
+| 文本表格、导入导出 | `std.csv` |
+| 文档、标记、命名空间 | `std.xml` |
+| 传输压缩、目录打包 | `std.compression`、`std.archive` |
+
+这些模块都建立在 `std.io` 的 `Reader`/`Writer` 之上，所以同一份数据可以从文件、内存、管道或网络流进出。JSON 和 TOML 适合人读、改、审阅；CBOR 能区分无符号与负整数、字节串、标签和映射，不必先把所有东西变成字符串或浮点数；CSV 只描述表格；XML 适合需要元素、属性、命名空间和混合文本的文档。压缩不改变数据格式，归档只负责把多个条目装进一个容器，两者经常一起用。
+
+## CSV
+
+`CsvReader` 和 `AsyncCsvReader` 包装任意同步或异步字节流，逐条返回 `CsvRecord`。记录编号从 1 开始，`fields` 是按原顺序解码的 UTF-8 字段。读取接受 LF 和 CRLF，字段里的换行由双引号保护，`""` 表示一个引号字符；最后一条记录可以没有行尾，空行算一个空字段，空输入没有记录。CSV 没有内建表头语义：第一条记录也是普通记录，需要表头就按约定把它取出来自己解释。
+
+`CsvOptions` 指定 ASCII 分隔符、字段字节数、记录字节数和列数上限，`expectedColumns` 可以要求固定列数。记录字节数包含分隔符、引号和行尾。语法或上限错误通过共同 `Error` 取回 `CsvError`，它带逻辑记录号和零基字节位置；源流在给出部分数据后报错时，之前完整的记录仍然可以读。写入侧用 `encodeRecord` 按 RFC 4180 加引号并补 CRLF，或用 `writeRecord`、`writeRecordAsync` 直接写向一个 `Writer`/`AsyncWriter`。写入前会先验证字段和大小，格式错误时不会向流里写半个记录。
+
+```lyra
+import std.csv.{CsvOptions, CsvReader, writeRecord}
+import std.io.{MemoryReader, stdout}
+
+async fn main(): Result<Unit, Error> {
+    val text = "name,note\nAda,\"likes, commas\"\nGrace,plain\n"
+    val reader = CsvReader(MemoryReader(text.toBytes()), CsvOptions(expectedColumns: Some(2)))
+    val header = (reader.next()?).unwrap()
+    while let Some(record) = reader.next()? {
+        print("${header.fields[0]} ${record.fields[0]}: ${record.fields[1]}")
+    }
+    writeRecord(stdout(), FrozenList(["name", "note"]))?
+    Ok({})
+}
+```
+
+## CBOR
+
+`parseCbor(bytes)` 解析一个 RFC 8949 数据项，返回不可变的 `CborValue`；`encodeCbor(value)` 把它写回字节。类型映射覆盖无符号整数、负整数、字节串、UTF-8 文本、数组、映射、标签、浮点数和简单值。非负整数用 `UInt64` 保存，负整数通过 `negativeArgument()` 返回参数 `n`，数学值是 `-1 - n`，所以 `-2^64` 也能保留；普通范围用 `integer()` 转成 `Int`。解析接受定长和不定长数据，校验文本 UTF-8 和映射键唯一性，映射按源顺序遍历。`CborLimits` 默认限制单个数据项 16 MiB、1048576 个节点和 128 层嵌套。
+
+编码默认采用定长表示、最短的整数与浮点宽度和确定性键排序；传 `deterministic: false` 可以保留映射的键值排列顺序。`readCbor`、`writeCbor` 及异步版本从 `std.io` 流增量读写，`CborCodec<T>` 负责业务类型与 `CborValue` 的映射，内置整数、文本、字节、浮点、布尔、列表、字符串键映射和选项 codec 可以组合。
+
+```lyra
+import std.cbor.{CborEntry, cborCodecInt, cborCodecList, cborMap, cborText, encodeCbor, parseCbor}
+
+async fn main(): Result<Unit, Error> {
+    val document = cborMap([
+        CborEntry(cborText("name"), cborText("Ada")),
+        CborEntry(cborText("scores"), cborCodecList(cborCodecInt()).write([97, 93, 88])?),
+    ])?
+    val bytes = encodeCbor(document)?
+    val decoded = parseCbor(bytes)?
+    print(decoded.entry(0).unwrap().value.text() ?? "")
+    Ok({})
+}
+```
+
+## XML
+
+`XmlReader` 和 `AsyncXmlReader` 从字节流产生 XML 1.0 事件：`Start`、`End`、`Text`、`Comment` 和 `Instruction`。解析器接受 UTF-8 与 UTF-16（含字节序标记），保留前缀、解析后的命名空间 URI、属性、命名空间声明、注释和处理指令；一段文本可能分成多个 `Text` 事件。每个事件和错误都带原始字节偏移、行号和列号。预定义实体和数字字符引用会解码，CDATA 作为文本内容，DOCTYPE 和外部实体会被拒绝。`XmlLimits` 限制输入字节数、嵌套深度、属性和事件数量；`parseXml` 适合一次性收集有界文档。
+
+`XmlWriter` 和 `AsyncXmlWriter` 以 UTF-8 序列化事件，写入时校验 XML 字符、起止名称匹配、作用域内命名空间绑定和单一文档根，`finish()` 检查文档是否完整。`XmlCodec<T>` 可以在事件序列和业务类型之间做显式映射。
+
+```lyra
+import std.io.{GrowingBuffer}
+import std.xml.{XmlAttribute, XmlName, XmlNamespace, XmlNode, XmlWriter, parseXml}
+
+async fn main(): Result<Unit, Error> {
+    val output = GrowingBuffer(4096)
+    val writer = XmlWriter(output)
+    writer.write(XmlNode.Start(XmlName("feed"),
+        FrozenList<XmlAttribute>([XmlAttribute(XmlName("lang"), "zh")]),
+        FrozenList<XmlNamespace>([])))?
+    writer.write(XmlNode.Text("hello & <world>"))?
+    writer.write(XmlNode.End(XmlName("feed")))?
+    writer.finish()?
+    for event in parseXml(output.snapshot())? {
+        if let XmlNode.Text(text) = event.node { print(text) }
+    }
+    Ok({})
+}
+```
+
+## 压缩与归档
+
+`CompressionTransform` 提供增量 gzip、zlib、裸 DEFLATE 和 Zstandard 处理。`update(input, output)` 使用调用方提供的输入输出视图，按返回的 `consumed`、`produced` 和 `CompressionFlow` 推进：`NeedInput` 表示当前输入已消费完，`NeedOutput` 表示要保留未消费的输入后缀并换更大的输出空间，`Finished` 表示编码器写完尾部或解码器验证完最后一帧。解码器限制解压后的总字节数和 Zstandard 窗口，接受拼接的多个 gzip 成员和 Zstandard 帧。
+
+`CompressionReader` 和 `AsyncCompressionReader` 把变换适配成普通 `Reader`/`AsyncReader`，用 `copy` 或 `copyAsync` 驱动即可；如果解码器在已经交付字节之后才发现尾部校验失败，这些字节已经写出，需要先暂存再发布的应用应自己加中间层。`GzipEncoder`/`GzipDecoder` 提供 HTTP 也在用的有界分块接口：编码端 `push(content, flush: true)` 让当前输入对下游可见但不结束成员，`finish()` 返回包含 gzip 尾部的剩余字节；解码端每次 `push` 后要反复 `read()` 直到 `Ok(None)`，源流 EOF 后再 `finish()` 要求成员完整。输入、输出块大小和总输出预算都可配置。
+
+```lyra
+import std.compression.{GzipDecoder, GzipEncoder}
+import std.io.{ByteView, GrowingBuffer}
+
+async fn main(): Result<Unit, Error> {
+    val text = "你好，Lyra\n"
+    val encoder = GzipEncoder.open()?
+    val compressed = encoder.push(text.toBytes())? + encoder.finish()?
+    val decoder = GzipDecoder.open(maxOutputBytes: 1024 * 1024)?
+    decoder.push(compressed)?
+    val restored = GrowingBuffer(1024 * 1024)
+    while true {
+        match decoder.read()? {
+            None => break,
+            Some(chunk) => { restored.writeSome(ByteView.of(chunk))?; },
+        }
+    }
+    decoder.finish()?
+    print(restored.snapshot().toString() ?? "<invalid UTF-8>")
+    Ok({})
+}
+```
+
+`std.archive` 支持 TAR/PAX 和 ZIP/ZIP64。`ArchiveReader.open(source, length)` 接受任意 `ReaderAt`，`next()` 返回条目后用 `readInto` 或 `std.io.copy` 读取内容；`mountArchive` 会索引头部并把归档暴露成 `std.fs.FileSystem`、`ReadDirFileSystem` 和 `StatFileSystem`，目录索引包含空目录和由条目路径推断出的父目录，硬链接别名指向普通目标，符号链接保留在元数据里。`ArchiveWriter.open(sink, format, zip64: ...)` 用 `add` 写普通文件、`addEntry` 写目录和链接，PAX 保留硬链接和纳秒时间，ZIP 使用 UTF-8 文件名并在需要时自动 ZIP64，`finish()` 写完尾部但保持 sink 打开。
+
+`extractArchive` 把内容恢复到全新目录并在成功后发布；它拒绝逃逸路径、重复条目和链接父目录，并限制总逻辑字节数。恢复时间、权限、所有者和特殊权限位是显式选项，默认只恢复时间和权限。
+
+```lyra
+import std.archive.{ArchiveEntry, ArchiveFormat, ArchiveKind, ArchiveWriter}
+import std.io.{GrowingBuffer, MemoryReader}
+
+async fn main(): Result<Unit, Error> {
+    val output = GrowingBuffer(1024 * 1024)
+    val writer = ArchiveWriter.open(output, ArchiveFormat.Zip)?
+    val text = "hello\0archive"
+    writer.add(ArchiveEntry("docs/readme.bin", ArchiveKind.Regular, text.toBytes().size),
+        MemoryReader(text.toBytes()))?
+    writer.finish()?
+    print("archive bytes: ${output.snapshot().size}")
+    Ok({})
+}
+```
+
+归档通常来自磁盘，索引后可以像只读文件系统一样浏览：
+
+```lyra no-check
+import std.archive.{mountArchive}
+import std.fs.{FileSystem, readFrom, stat}
+import std.io.{File}
+
+async fn main(): Result<Unit, Error> {
+    val file = File.openRead("bundle.tar")?
+    defer file.close()
+    val mounted = mountArchive(file, (stat(file)?).size)?
+    for entry in mounted.readDir(".")? {
+        print(entry.text() ?? "?")
+    }
+    val content = readFrom(mounted as dyn FileSystem, "docs/readme.bin", 1024 * 1024)?
+    print("read ${content.size} bytes")
+    Ok({})
+}
+```
+
+## 相关
+
+- [std.csv 参考](../../reference/std/csv/)
+- [std.cbor 参考](../../reference/std/cbor/)
+- [std.xml 参考](../../reference/std/xml/)
+- [std.compression 参考](../../reference/std/compression/)
+- [std.archive 参考](../../reference/std/archive/)
+- [std.json 参考](../../reference/std/json/)
+- [std.toml 参考](../../reference/std/toml/)
+- [JSONL 统计 CLI 教程](../../guide/jsonlines-cli/)
+- [时间与 IO 流](../time-io/)

@@ -52,7 +52,7 @@ fn main(): Unit {
 
 ## 函数值与闭包
 
-函数类型写成 `(参数类型, ...) -> 返回类型`。lambda 可以显式写参数，也可以用 `it` 表示唯一参数。
+函数类型写成 `(参数类型, ...) -> 返回类型`。lambda 可以显式写参数，也可以用 `it` 表示唯一参数。示例里的 `apply<T,R>` 还用到类型参数；泛型在[泛型、接口与转换](../generics-interfaces/)一章展开。
 
 ```lyra
 fn makeCounter(start: Int): () -> Int {

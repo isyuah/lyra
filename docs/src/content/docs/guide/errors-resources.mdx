@@ -219,7 +219,7 @@ fn copyFile(source: String, destination: String): Result<Unit, IoError> {
 }
 ```
 
-异步服务调用同步文件接口或同步数据库驱动时，把整段同步工作放进 `await blocking { ... }`。使用 `std.io` 的异步流接口时，可以直接 `await` 对应操作。
+异步服务调用同步文件接口或同步数据库驱动时，把整段同步工作放进 `await blocking { ... }`（`blocking` 在[异步与并发](../async-concurrency/)一章展开）。使用 `std.io` 的异步流接口时，可以直接 `await` 对应操作。
 
 ## 常见坑
 

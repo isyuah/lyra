@@ -1,15 +1,15 @@
 ---
 title: Lyra 是什么
-description: 先建立 Lyra 的执行模型与设计取舍，再决定怎么用它写代码。
+description: 了解 Lyra 的执行模型和主要特点，再决定怎么用它写代码。
 ---
 
-Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检查的源码编译成 Windows x64 的 PE 或 Linux x86-64 的 ELF 可执行文件；部署应用时不需要 Lyra、LLVM 或额外的运行时。当前版本是 `0.1.0-alpha.2`，使用范围集中在单机 CLI、可发布的源码库和小型 HTTP/HTTPS 服务。
+Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检查的源码编译成 Windows x64 的 PE 或 Linux x86-64、AArch64 的 ELF 可执行文件；部署应用时不需要 Lyra、LLVM 或额外的运行时。当前版本是 `0.1.0-alpha.2`，适合单机 CLI、可发布的源码库和小型 HTTP/HTTPS 服务。
 
-这门语言的设计优先级很明确：业务代码好写、错误好定位，其次才是资源占用和执行速度。理解下面几个取舍，后面的语法就不会显得零散。
+Lyra 的取舍是优先让业务代码好写、错误好定位，其次才是资源占用和执行速度。理解下面几个取舍，后面的语法就不会显得零散。
 
-## GC 换掉生命周期标注
+## 内存由 GC 管理
 
-Lyra 用 GC 管理对象内存。代码里没有所有权类型、借用检查或生命周期参数；`struct` 是值类型，复制时复制字段，`class` 是引用类型，赋值复制引用并保留对象身份。
+Lyra 用运行时 GC 回收不再可达的对象，所以不需要手动释放内存；`struct` 是值类型，复制时复制字段，`class` 是引用类型，赋值复制引用并保留对象身份。
 
 ```lyra
 struct Point(var x: Int, var y: Int)
@@ -37,20 +37,11 @@ fn main(): Unit {
 1
 ```
 
-`origin` 和 `copy` 是两个独立的 `Point`；`counter` 和 `alias` 指向同一个 `Counter`。GC 负责回收不再可达的对象，所以不需要在类型上表达“谁拥有这段内存”。代价是内存回收由运行时决定，而不是由编译器在栈上精确安排。
+`origin` 和 `copy` 是两个独立的 `Point`；`counter` 和 `alias` 指向同一个 `Counter`。GC 负责回收不再可达的对象，所以你不需要在类型上说明谁负责释放。代价是回收时机由运行时决定，而不是由编译器在栈上精确安排。
 
-文件、连接和数据库会话等外部资源，用 `defer` 或作用域 API 表达关闭责任。这部分在[错误与资源](/guide/errors-resources/)一章展开。
+文件、连接和数据库会话等外部资源，用 `defer` 或作用域 API 表达关闭责任。这部分在[错误与资源](../errors-resources/)一章展开。
 
-### 选择 GC 后端
-
-预编译 SDK 和默认源码构建使用 BDWGC。从源码构建 SDK 时，可用 `-DLYRA_PRECISE_GC=ON` 选择实验性的非移动精确分代 GC。用选定的 SDK 重新编译应用，GC 后端会随运行时一同链接进产物。运行下面的命令前，请先准备相应平台的源码构建环境。[源码构建环境](https://github.com/isyuah/lyra#从源码构建)
-
-```bash
-cmake --preset release -B build/precise-gc -DLYRA_PRECISE_GC=ON
-cmake --build build/precise-gc
-```
-
-Windows 使用 `windows-release` preset。精确 GC 构建的应用可设置 `LYRA_GC_MARK_THREADS=2` 试用双线程整堆标记，默认使用一个标记线程。年轻代回收和清扫沿用各自的流程。[精确 GC 配置与验证](https://github.com/isyuah/lyra/blob/main/runtime/managed-tasks.md#非移动精确分代-gc实验性)
+预编译 SDK 已包含运行时；从源码构建见[仓库说明](https://github.com/isyuah/lyra#从源码构建)。
 
 ## 表达式导向
 
@@ -137,18 +128,18 @@ started 21
 42
 ```
 
-这个模型让“创建任务”和“开始执行”分开，也让并发边界显式可见。异步、任务组、Channel 和取消集中在[异步与并发](/guide/async-concurrency/)一章。
+这个模型让“创建任务”和“开始执行”分开，也让并发边界显式可见。异步、任务组、Channel 和取消集中在[异步与并发](../async-concurrency/)一章。
 
 ## 工具链和标准库随包提供
 
 编译器、LLVM 后端、链接器、GC、libuv 和 TLS 库由 Lyra SDK 提供。普通构建不需要宿主 `clang` 或 `cmake`。标准库源码由工具链解析，应用运行时只需相应的可执行文件及其数据。
 
-SDK 提供统一的 I/O 流接口、网络传输和 HTTP 核心。SQL 接口定义驱动、会话和连接池。需要 Web 框架或 SQLite 驱动的应用可依赖相应的外置实现。[I/O](/reference/std/io/) · [网络](/reference/std/net/) · [HTTP](/reference/std/http/) · [SQL](/reference/std/sql/)
+SDK 提供统一的 I/O 流接口、网络传输和 HTTP 核心。SQL 接口定义驱动、会话和连接池。需要 Web 框架或 SQLite 驱动的应用可依赖相应的外置实现。[I/O](../../reference/std/io/) · [网络](../../reference/std/net/) · [HTTP](../../reference/std/http/) · [SQL](../../reference/std/sql/)
 
 这意味着项目里只有几类东西：`lyra.json` 清单、`src/` 下的 Lyra 源码、`tests/` 下的测试，以及构建产物。下一章会从 `lyra new` 开始，把这个结构跑通。
 
-## 当前边界
+## 当前版本
 
-`0.1 Alpha` 不是完整语言规范。编译器已经实现的能力以仓库测试和示例为准；RFC 里标注为“已接受但未实现”或仍开放的设计，不应该当成可用 API。教程会在涉及边界时明确写出“当前限制”，而不是把设计草稿包装成承诺。
+`0.1 Alpha` 还不是完整语言规范，部分能力仍在演进。遇到文档没有覆盖的行为时，以编译器输出和仓库示例为准。
 
 下一章先安装 SDK，建立第一个项目，并用 `check`、`run`、`test` 三个命令确认工具链工作正常。

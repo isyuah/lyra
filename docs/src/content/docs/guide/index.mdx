@@ -7,18 +7,19 @@ description: 从安装 Lyra 到交付 JSONL CLI 和 HTTP 服务的完整学习�
 
 ## 学习路径
 
-教程分成四段，建议按顺序阅读。每章末尾有练习；代码块可以直接复制到本地项目运行。
+教程分成五个阶段，建议按顺序阅读。多数章节末尾有练习；完整示例可以直接运行，片段和多文件示例见对应的仓库项目。
 
 | 阶段 | 章节 | 你会做出什么 |
 |---|---|---|
-| 入门 | [Lyra 是什么](/guide/what-is-lyra/)、[第一个项目](/guide/first-project/) | 跑通项目创建、检查、运行和测试 |
-| 语言基础 | [表达式、值与控制流](/guide/values-and-control-flow/)、[数据建模](/guide/data-modeling/)、[函数、闭包与集合](/guide/functions-closures-collections/) | 用小段程序建立类型和逻辑 |
-| 语言能力 | [泛型、接口与转换](/guide/generics-interfaces/)、[错误与资源](/guide/errors-resources/)、[异步与并发](/guide/async-concurrency/) | 写出可复用接口、可靠的错误边界和并发任务 |
-| 工程与实战 | [模块、包与测试](/guide/modules-packages-testing/)、[元编程与外部边界](/guide/metaprogramming-ffi/)、[JSONL 统计 CLI](/guide/jsonlines-cli/)、[HTTP 用户服务](/guide/http-service/) | 组织可发布项目，并交付两个完整示例 |
+| 入门 | [Lyra 是什么](what-is-lyra/)、[第一个项目](first-project/) | 跑通项目创建、检查、运行和测试 |
+| 语言基础 | [表达式、值与控制流](values-and-control-flow/)、[数据建模](data-modeling/)、[函数、闭包与集合](functions-closures-collections/) | 用小段程序建立类型和逻辑 |
+| 语言能力 | [泛型、接口与转换](generics-interfaces/)、[错误与资源](errors-resources/)、[异步与并发](async-concurrency/) | 写出可复用接口、可靠的错误边界和并发任务 |
+| 工程与边界 | [模块、包与测试](modules-packages-testing/)、[元编程与外部边界](metaprogramming-ffi/) | 组织可发布项目，理解宏、构建期资源和 C 边界 |
+| 实战 | [JSONL 统计 CLI](jsonlines-cli/)、[HTTP 用户服务](http-service/) | 交付两个完整示例 |
 
-## 版本与事实来源
+## 版本
 
-当前文档对应 Lyra `0.1.0-alpha.2` 的仓库工作树。教程只把编译器已经实现、且仓库示例或测试能够验证的行为当作可写代码。语言设计仍在演进；遇到文档与编译器不一致时，以编译器输出和仓库测试为准。
+当前文档对应 Lyra `0.1.0-alpha.2`。教程只讲当前版本可以运行的行为；如果文档与编译器输出不一致，以编译器输出和仓库示例为准。语言和包格式仍在演进，部分能力尚未覆盖。
 
 需要查具体语法或标准库 API 时，先看：
 
@@ -30,4 +31,10 @@ description: 从安装 Lyra 到交付 JSONL CLI 和 HTTP 服务的完整学习�
 
 - 终端命令用 `bash` 代码块；Windows PowerShell 的差异会单独说明。
 - Lyra 源码用 `lyra` 代码块；紧跟在后面的 `output` 块是程序的标准输出。
-- 标有“当前限制”的段落说明 0.1 Alpha 尚未覆盖的能力，不把它们当成已经可用。
+- 尚未覆盖的能力不会写成可用 API；平台、运行时和标准库边界见[版本与平台限制](../about/limitations/)。
+
+## 继续阅读
+
+- [使用手册](../manual/install/)：安装、命令行、清单、编辑器、诊断和部署。
+- [标准库指南](../stdlib/)：SQL、网络、HTTP 进阶、数据格式与安全。
+- [语言结构速查](language-reference/)：声明、模式、标签、运算符和编译期能力。

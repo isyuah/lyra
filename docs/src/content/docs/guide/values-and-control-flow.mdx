@@ -36,7 +36,7 @@ Ada
 255
 ```
 
-`val` 限制的是绑定本身，不是它指向的对象。`val user = User("Ada")` 不能再让 `user` 指向另一个 `User`，但如果 `User` 的字段声明为 `var`，仍然可以改对象内容。`struct` 和 `class` 的区别会在[数据建模](/guide/data-modeling/)一章展开。
+`val` 限制的是绑定本身，不是它指向的对象。`val user = User("Ada")` 不能再让 `user` 指向另一个 `User`，但如果 `User` 的字段声明为 `var`，仍然可以改对象内容。`struct` 和 `class` 的区别会在[数据建模](../data-modeling/)一章展开。
 
 数值字面量支持下划线分组、十六进制 `0x`、八进制 `0o` 和二进制 `0b`；浮点可以用 `1.25f32` 这样的后缀指定 `Float32`，不带后缀的浮点字面量默认是 `Float64`。
 

@@ -1,0 +1,124 @@
+---
+title: SQL 与外部驱动
+description: 用外置驱动接入 std.sql，执行查询、事务和预编译语句。
+---
+
+`std.sql` 提供连接池、会话和事务的统一接口，但不包含数据库驱动。读完这页，你能把一个外置驱动接进 `withDatabase`，用 `dyn Executor` 和 `withRows` 执行参数化查询、按行解码，正确处理事务回执；如果你在写驱动，也能知道要实现哪些类型，并用 `checkDriver` 验证。
+
+## 驱动与连接池
+
+标准库不捆绑任何数据库驱动，SQLite、PostgreSQL 等驱动都按外置包提供。驱动包实现 `Driver`，应用把它传给 `withDatabase`：
+
+- `withDatabase(driver, body, options)` 创建连接池，并在回调及其子任务结束后关闭。`PoolOptions(capacity, idleMs, lifetimeMs)` 控制连接上限、空闲回收和寿命；容量为 1 就是单连接。
+- `Database` 是池句柄。普通 `execute`/`query` 自动从池中取出并归还连接；也可以显式 `connection(scope)` 取出一条物理连接，事务则在回调期间独占一条连接。
+- 连接池只在驱动明确报告“语句尚未发出”（`ConnectionDisposition.NotSent`）时换连接重试，其余失败交给调用方。`Database.stats()` 可以读取当前的占用、空闲和等待数。
+
+SQL 文本与参数分开传。`Query(text, parameters)` 的占位符写法由所选数据库决定，`?`、`$1` 或命名占位符都可以；标准库不猜也不改写 SQL。
+
+## Executor、Rows 与错误
+
+`Database`、`Connection` 和 `Transaction` 都实现 `Executor`。业务函数只接收 `dyn Executor`，就能在连接池、显式连接和事务里复用。
+
+`withRows(executor, query, read)` 打开游标，调用回调，并在回调及其子任务结束后关闭游标。`Rows.next()` 逐行返回 `Row?`；每个 `Row` 是独立快照，游标继续前进或关闭后仍然可用。`Rows.columns` 是当前结果集的列信息，`Row.columns`/`Row.values` 保存该行的列和值。按名称读取遇到重复列名会报告 `AmbiguousColumn`，按位置读取用 `readAt`。
+
+```lyra no-check
+import std.sql.{Database, Driver, Executor, PoolOptions, Query, Rows, SqlError, Value, sqlInt, sqlText, withDatabase, withRows}
+
+struct User(val id: Int, val name: String)
+
+async fn findUser(db: dyn Executor, id: Int): Result<User?, SqlError> {
+    val query = Query("SELECT id, name FROM users WHERE id = ?", FrozenList([Value.Integer(id)]))
+    await withRows<User?>(db, query, async (rows: Rows): Result<User?, SqlError> => {
+        match await rows.next()? {
+            Some(row) => Ok(Some(User(row.readAt(0, sqlInt())?, row.read("name", sqlText())?))),
+            None => Ok(None),
+        }
+    })
+}
+
+async fn printUser(driver: dyn Driver): Result<Unit, SqlError> {
+    await withDatabase<Unit>(driver, async (db: Database): Result<Unit, SqlError> => {
+        match await findUser(db as dyn Executor, 7)? {
+            Some(user) => print("${user.id}: ${user.name}"),
+            None => print("no such user"),
+        }
+        Ok({})
+    }, options: PoolOptions(capacity: 4))
+}
+```
+
+`Value` 覆盖 SQL 的通用类型：`Null(TypeId?)`、`Boolean`、`Integer`、`Real`、`Numeric(Decimal)`、`Text`、`Binary`、日期和时间类型，以及驱动定义的 `Extension`。绑定参数时由调用方选择对应的变体。
+
+`SqlError` 包含 `kind`、`operation`、`detail`、可选的 `code`（例如 SQLSTATE）和 `disposition`。`SqlErrorKind` 区分驱动失败、参数或操作非法、资源已关闭、并发占用、列名歧义、列缺失、类型不匹配、事务结果未知和驱动不支持。判断错误类别用 `kind`，不要匹配错误文本。
+
+`SqlCodec<T>` 描述应用类型与 `Value` 的双向映射。`sqlText()`、`sqlInt()`、`sqlReal()`、`sqlNumeric()`、`sqlBytes()` 和日期时间 codec 可以直接组合；`sqlNullable(codec)` 把 `T?` 映射为 SQL NULL；`sqlCodec(encode, decode)` 用于自定义类型。
+
+## 事务、预编译与多结果
+
+`Database.transaction` 为回调独占一条连接：回调返回 `Ok` 时提交，返回 `Err` 时回滚。可以在调用前创建 `TransactionReceipt`，在作用域清理后读取最终状态。
+
+```lyra no-check
+import std.sql.{Database, Query, SqlError, SqlErrorKind, Transaction, TransactionOutcome, TransactionReceipt, Value}
+
+async fn transfer(db: Database, fromId: Int, toId: Int, amount: Int): Result<Unit, SqlError> {
+    val receipt = TransactionReceipt()
+    val result = await db.transaction<Unit>(async (tx: Transaction): Result<Unit, SqlError> => {
+        await tx.execute(Query("UPDATE accounts SET balance = balance - ? WHERE id = ?",
+            FrozenList([Value.Integer(amount), Value.Integer(fromId)])))?
+        await tx.execute(Query("UPDATE accounts SET balance = balance + ? WHERE id = ?",
+            FrozenList([Value.Integer(amount), Value.Integer(toId)])))?
+        Ok({})
+    }, receipt)
+    match receipt.outcome() {
+        TransactionOutcome.Unknown => Err(SqlError(SqlErrorKind.TransactionUnknown, "transfer", "commit outcome could not be confirmed")),
+        _ => result,
+    }
+}
+```
+
+`TransactionOutcome` 分为 `Pending`、`NotStarted`、`Committed`、`RolledBack` 和 `Unknown`。提交前被取消时，事务会先等在途操作结束再回滚；COMMIT 一旦发出，就以数据库确认的结果为准。`TransactionOptions(isolation, readOnly)` 请求隔离级别或只读事务，驱动不支持时会在发送语句前返回 `Unsupported`。
+
+预编译语句分两级：
+
+- `Database.prepare(scope, text)` 创建池级逻辑语句。每条物理连接在第一次用到时各自准备，缓存随连接或语句关闭而释放。
+- `Connection` 和 `Transaction` 上的 `prepare(scope, text)` 是异步调用，把语句限定在当前会话内，随该连接或事务一起结束。
+
+语句的 `execute` 绑定一组新参数，`query` 打开游标。作用域退出或显式 `close` 会释放语句及其游标。
+
+默认查询只保留一个结果集。需要一次调用返回多组列时，用 `Query(text, parameters, multipleResults: true)`；把当前结果集读到 `next()` 返回 `None`，再调用 `Rows.nextResult()` 取下一组的列信息，最后一组之后返回 `None` 并结束游标。没有请求多结果的查询调用 `nextResult` 会得到 `Unsupported`。
+
+## 编写驱动与契约测试
+
+驱动作者实现四个类型：
+
+- `Driver.connect` 打开一条物理连接，并在拿到原生资源后通过 `Acquisition.publish` 交付。
+- `DriverConnection` 负责单条会话上的 `execute`、`query`、`prepare`、`begin`/`commit`/`rollback`、`reset` 和 `close`。
+- `DriverRows` 按列顺序逐行返回 `Value`，可选实现 `nextResult`。
+- `DriverStatement` 在一条物理连接上执行预编译语句。
+
+阻塞式原生驱动在 `blocking` 块里取得资源，并在同一个块中调用 `Acquisition.publish`；之后的清理由作用域负责。这样即使取消发生在资源已打开、尚未交货的窗口，池也能关闭它。提交路径要检查 `CommitPermit.cancelled()`，再按数据库的回复返回 `Committed`、`NotCommitted` 或 `Unknown`。
+
+驱动包可以用 `checkDriver` 运行公共契约测试。夹具提供驱动、一次性初始化、插入语句和按键查询语句；测试会检查预编译、行留存、提交、取消回滚和后续写入，带 `loseCommit` 时还会模拟 COMMIT 回执丢失。
+
+```lyra no-check
+import std.sql.{Driver, DriverAcceptanceFixture, Executor, Query, SqlError, checkDriver}
+
+async fn verify(driver: dyn Driver): Result<Unit, SqlError> {
+    val fixture = DriverAcceptanceFixture(
+        driver: driver,
+        setup: async (executor: dyn Executor): Result<Unit, SqlError> => {
+            await executor.execute(Query("CREATE TABLE fixture (id INTEGER PRIMARY KEY, label TEXT)"))?
+            Ok({})
+        },
+        insert: "INSERT INTO fixture VALUES (?, ?)",
+        lookup: "SELECT label FROM fixture WHERE id = ?")
+    await checkDriver(fixture)
+}
+```
+
+## 相关
+
+- [std.sql API 参考](../../reference/std/sql/)
+- [标准库地图](../)
+- [模块、包与测试](../../guide/modules-packages-testing/)
+- [错误与资源](../../guide/errors-resources/)

@@ -141,9 +141,109 @@ export default defineConfig({
           ],
         },
         {
+          label: "使用手册",
+          translations: { en: "User manual" },
+          items: [
+            {
+              label: "工具链",
+              translations: { en: "Toolchain" },
+              items: [
+                {
+                  label: "安装与升级 SDK",
+                  translations: { en: "Install and upgrade the SDK" },
+                  slug: "manual/install",
+                },
+                {
+                  label: "命令行参考",
+                  translations: { en: "Command-line reference" },
+                  slug: "manual/cli",
+                },
+                {
+                  label: "lyra.json 清单",
+                  translations: { en: "The lyra.json manifest" },
+                  slug: "manual/manifest",
+                },
+              ],
+            },
+            {
+              label: "开发环境",
+              translations: { en: "Development environment" },
+              items: [
+                {
+                  label: "编辑器与语言服务",
+                  translations: { en: "Editors and language service" },
+                  slug: "manual/editor",
+                },
+                {
+                  label: "诊断与错误码",
+                  translations: { en: "Diagnostics and error codes" },
+                  slug: "manual/diagnostics",
+                },
+              ],
+            },
+            {
+              label: "交付",
+              translations: { en: "Delivery" },
+              items: [
+                {
+                  label: "部署与发布",
+                  translations: { en: "Deployment and publishing" },
+                  slug: "manual/deployment",
+                },
+              ],
+            },
+          ],
+        },
+        {
+          label: "标准库指南",
+          translations: { en: "Standard library guide" },
+          items: [
+            {
+              label: "标准库地图",
+              translations: { en: "Standard library map" },
+              slug: "stdlib",
+            },
+            {
+              label: "数据库访问",
+              translations: { en: "Database access" },
+              slug: "stdlib/sql",
+            },
+            {
+              label: "网络与协议",
+              translations: { en: "Networking and protocols" },
+              slug: "stdlib/networking",
+            },
+            {
+              label: "HTTP 进阶",
+              translations: { en: "Advanced HTTP" },
+              slug: "stdlib/http-advanced",
+            },
+            {
+              label: "数据格式与压缩",
+              translations: { en: "Data formats and compression" },
+              slug: "stdlib/data-formats",
+            },
+            {
+              label: "时间与 IO 流",
+              translations: { en: "Time and IO streams" },
+              slug: "stdlib/time-io",
+            },
+            {
+              label: "安全与标识符",
+              translations: { en: "Security and identifiers" },
+              slug: "stdlib/security",
+            },
+          ],
+        },
+        {
           label: "语言与 API 参考",
           translations: { en: "Language and API reference" },
           items: [
+            {
+              label: "语言结构速查",
+              translations: { en: "Language reference" },
+              slug: "guide/language-reference",
+            },
             { slug: "reference" },
             { slug: "reference/syntax" },
             {
@@ -160,6 +260,32 @@ export default defineConfig({
               translations: { en: "Standard library" },
               collapsed: true,
               items: [{ autogenerate: { directory: "reference/std" } }],
+            },
+          ],
+        },
+        {
+          label: "项目与设计",
+          translations: { en: "Project and design" },
+          items: [
+            {
+              label: "术语表",
+              translations: { en: "Glossary" },
+              slug: "about/glossary",
+            },
+            {
+              label: "版本与平台限制",
+              translations: { en: "Version and platform limits" },
+              slug: "about/limitations",
+            },
+            {
+              label: "设计与实现入口",
+              translations: { en: "Design and implementation" },
+              slug: "about/design",
+            },
+            {
+              label: "示例索引",
+              translations: { en: "Example index" },
+              slug: "about/examples",
             },
           ],
         },

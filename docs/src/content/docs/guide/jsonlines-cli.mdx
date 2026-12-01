@@ -3,7 +3,7 @@ title: JSONL 统计 CLI
 description: 拆解 examples/jsonlines：库、CLI、配置、错误和离线构建。
 ---
 
-`examples/jsonlines` 是一个可以直接运行的双包 workspace：`metrics` 是公开库，负责解码单行 JSON 和编码报告；`stats` 是 CLI，逐行读取标准输入或文件，把合法记录的 `delta` 求和，坏行连同行号写到标准错误并继续。正常运行时标准输出只写一份 JSON 报告。
+`examples/jsonlines` 是一个可以直接运行的双包 workspace：`metrics` 是公开库，负责解码单行 JSON 和编码报告；`stats` 是 CLI，逐行读取标准输入或文件，把合法记录的 `delta` 求和，坏行连同行号写到标准错误并继续。正常运行时标准输出只写一份 JSON 报告。[完整源码](https://github.com/isyuah/lyra/tree/main/examples/jsonlines) · [示例说明](https://github.com/isyuah/lyra/blob/main/examples/jsonlines/README.md)
 
 这一章把它拆成几个部分：数据模型、JSONL 读取、命令行与配置、错误边界，最后是离线构建和发布。
 
@@ -113,7 +113,7 @@ fn aggregate(input: LineReader): Result<Unit,IoError> {
 
 几个关键点：
 
-- `jsonlReader(input, parseLine)` 把有界 `LineReader` 和单行解码器组合起来。`reader.next()?` 返回 `Option<JsonlRecord<Reading>>`；`None` 表示 EOF。
+- `jsonlReader(input, parseLine)` 把有界 `LineReader` 和单行解码器组合起来。`reader.next()?` 返回 `Option<JsonlRow<Reading>>`；`None` 表示 EOF。
 - `record.value` 是 `Result<Reading, JsonlError>`。一行解码失败不会终止整个流，程序记录行号和错误类别后继续。
 - `writeError(...)?` 把坏行写到标准错误；如果标准错误也写失败，`?` 会把 `IoError` 传播给调用者。
 - `reader.next()?` 中的 `?` 传播的是输入流读取失败；这与单行解码失败是两条不同的错误路径。
@@ -196,7 +196,7 @@ lyra test examples/jsonlines/metrics --locked --offline
 lyra pack examples/jsonlines/metrics -o metrics.lypkg
 ```
 
-仓库的验收脚本会把两个包复制到仓库外，运行库测试、发布到临时中心、锁定和抓取；然后移走库源码和中心，只用已校验缓存以 `--locked --offline` 构建 Debug 和 Release CLI。这说明部署和重建不依赖作者机器上的路径或网络。
+你可以在仓库外重复这个流程：把两个包复制出去，运行库测试、发布到临时中心、锁定并抓取；然后移走库源码和中心，只用已校验缓存以 `--locked --offline` 构建 Debug 和 Release CLI。这样可以验证部署和重建不依赖本地路径或网络。
 
 应用产物是 `stats/build/release/app.exe`（Windows）或 `stats/build/release/app`（Linux）。部署时只需要分发这个可执行文件；Lyra、LLVM 和包缓存都不需要。
 

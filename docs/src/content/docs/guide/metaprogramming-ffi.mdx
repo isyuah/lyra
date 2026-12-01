@@ -76,7 +76,7 @@ debug = true
 8080
 ```
 
-派生器本身是 Lyra 宏，源码在 `std/meta/macros/derive.ly`；生成代码和手写代码一起做静态检查。JSON/TOML 格式不能表示的多层空值、对象身份图等仍需显式映射，派生不会静默丢信息。
+派生器本身也是 Lyra 宏；生成代码和手写代码一起接受静态检查。JSON/TOML 格式不能表示的多层空值、对象身份图等仍需显式映射，派生不会静默丢信息。
 
 ## 宏的边界
 
@@ -98,7 +98,7 @@ pub fn increment(target: String, argument: String): Syntax {
 }
 ```
 
-宏读取的外部文件必须在调用包的 `macroInputs` 中按使用处名称显式授权；展开只读这些快照，不联网、不启动准备脚本、不读取其他宿主文件或环境变量。宏展开受嵌套深度、节点数、源码字节数和求值步数限制，耗尽预算会给出宏诊断。
+宏读取的外部文件必须在调用包的 `macroInputs` 中按使用处名称显式授权；展开只读这些快照，不联网、不启动准备脚本、不读取其他宿主文件或环境变量。宏展开有预算限制，耗尽时会给出宏诊断。
 
 ## const 与编译期求值
 
@@ -121,6 +121,27 @@ fn main(): Unit {
 ```
 
 `FrozenList` 是只读浅快照，适合把编译期算出的列表发布成常量。常量求值失败是编译诊断，不会留到运行时；超出求值预算也会报错。不要用 `const` 做需要外部状态的工作。
+
+## 编译期资源与代码生成
+
+在带类型的 `const` 初始化器中用 `#embed` 把包内资源编译进程序。单文件可以读成 `Bytes` 或严格 UTF-8 的 `String`。目录可以读成 `std.fs.EmbeddedFileSystem`，通过 `openRead`、`readDir` 和 `stat` 访问。
+
+```lyra no-check
+import std.fs.{EmbeddedFileSystem}
+
+const logo: Bytes = #embed("assets/logo.png")
+const ui: EmbeddedFileSystem = #embed("frontend/dist", exclude: ["**/*.map"])
+```
+
+`ui.openRead("index.html")` 从嵌入目录根读取。路径按原拼写匹配，空目录也会保留。文件内容或目录成员发生变化时，构建缓存会重新校验。源码包保留嵌入资源的原始相对路径和空目录；归档中大小写不同的文件可以共存，展开到磁盘时会检查路径冲突。
+
+需要由外部工具生成源码时，在 `lyra.json` 的 `generate` 下给任务命名，声明 `tool`、`args`、`inputs` 和 `outputs`。先运行 `lyra generate openapi --plan` 查看任务和授权摘要，再用 `lyra generate openapi --allow <摘要>` 执行。生成后的 `.ly` 与 `lyra.generated.json` 可一起提交；普通构建会核对来源记录和内容摘要。
+
+```lyra no-check
+import generated("openapi") self.generated.api.{Client}
+```
+
+在生成符号上用 F12 跳到实际 Lyra 声明；在 VS Code 中用 **Lyra: Show Generation Origin** 查看工具和原始输入。宏读取的外部文件仍通过 `macroInputs` 显式授权。[生成任务与来源记录](https://github.com/isyuah/lyra/blob/main/compiler/packages.md#代码生成) · [宏输入](#宏的边界)
 
 ## 反射
 
@@ -183,7 +204,7 @@ fn main(): Unit { print(llabs(-12)) }
 
 `lyra import-c api.h -I include -o src/bindings.ly` 用 SDK 自带的 Clang 解析 C 头文件并生成 `extern` 声明。`--link` 接受 Linux 的 `.o`、`.a`、`.so`，或 Windows x64 COFF 的 `.obj`、`.lib`、`.a`。
 
-包可在 `lyra.json` 的 `native.sources` 中同时声明 `.c`、`.cpp`、`.cc` 和 `.cxx`，用 `native.headers` 声明随包分发的头文件，用 `native.archives` 声明按目标选择的静态库。SDK 会编译 C17 和 C++23 源码，并自动链接传递依赖的原生库。C++ 封装用 `extern "C"` 导出接口，Lyra 用 `extern fn` 调用。对象可以通过 `CPtr` 句柄传递，由封装提供创建和销毁函数。
+包可在 `lyra.json` 的 `native` 下声明随包分发的原生代码：`sources` 接受 `.c`、`.cpp`、`.cc` 和 `.cxx`，`headers` 列出头文件，`includeDirs` 增加头文件搜索目录，`archives` 按目标选择静态库（`windows-x64`、`linux-x64`、`linux-arm64`）。SDK 会编译 C17 和 C++23 源码，并自动链接传递依赖的原生库。C++ 封装用 `extern "C"` 导出接口，Lyra 用 `extern fn` 调用。对象可以通过 `CPtr` 句柄传递，由封装提供创建和销毁函数。
 
 ## 常见坑
 

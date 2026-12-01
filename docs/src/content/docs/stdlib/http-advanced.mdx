@@ -1,0 +1,220 @@
+---
+title: HTTP 进阶
+description: 路由挂载与回退、连接容量与超时、TLS 与 mTLS、流式响应和 WebSocket，以及可替换的 HTTP 客户端。
+---
+
+读完这一页，你可以把 [HTTP 用户服务](../../guide/http-service/) 里的最小服务扩展成可部署的接口层：按前缀挂载一组路由并定制 404/405，按请求类型调整容量和超时，启用 HTTPS 或双向 TLS，流式读取上传、推送 SSE 和 trailers，处理 WebSocket，并用同一套 API 发起出站请求或接入自定义传输。
+
+## 路由、容量与 TLS
+
+`Router.mount(prefix, registrations)` 把一个 `RouteRegistration` 列表原子地挂到绝对前缀下。前缀必须以 `/` 开头，可以包含 `{name}` 这样的单段参数；注册项里的 `/` 保留原样，子路由 `/` 会变成 `/api/{team}/`。任一项无效或与现有路由冲突时整批不提交，诊断会列出两条冲突路由。`handler()` 和已经启动的 `serve` 持有不可变快照：修改只影响之后取得的 `handler()` 或之后启动的 `serve`，正在运行的服务继续使用旧路由。
+
+匹配时逐段比较，字面量优先于 `{name}`，`{name}` 优先于 `{*name}`。`{name}` 匹配一个非空段，`{*name}` 只能出现在末尾，所以 `/assets/{*rest}` 能匹配 `/assets/` 并让 `request.pathRest("rest")` 返回空列表。编码的 `%2F` 解码后仍留在当前段内。
+
+`RouteRegistration(method, path, handler, origin: ..., name: ...)` 也可以由其他包导出：`origin` 记录注册来源，`name` 会出现在 `router.routes()` 和命中后的 `request.routeInfo()` 中。路径没有匹配时交给 `router.notFound(handler)`；只有方法不符时默认返回 `405` 和 `Allow`，`router.methodNotAllowed(handler)` 收到允许的方法列表，返回 `405` 时 Router 会自动写入唯一一个 `Allow` 首部。
+
+```lyra no-check
+import std.http.{Request, Response, RouteRegistration, Router, listen}
+
+async fn main(): Result<Unit, Error> {
+    val router = Router()
+    router.get("/health", async (_: Request): Response => { Response.text(200, "ok") })
+    router.mount("/api/{version}", [
+        RouteRegistration("GET", "/users/{id}", async (request: Request): Response => {
+            Response.text(200, "user " + (request.path("id") ?? "?"))
+        }, name: Some("user")),
+        RouteRegistration("GET", "/files/{*rest}", async (request: Request): Response => {
+            val segments = request.pathRest("rest") ?? FrozenList<String>([])
+            Response.text(200, "segments: ${segments.size}")
+        }),
+    ])
+    router.notFound(async (_: Request): Response => { Response.text(404, "no route") })
+    router.methodNotAllowed(async (request: Request, allowed: FrozenList<String>): Response => {
+        Response.text(405, "allowed methods: ${allowed.size}")
+    })
+    val listener = listen(8080)?
+    await router.serve(listener)
+    Ok({})
+}
+```
+
+路由确定后，服务行为由 `HttpServerOptions` 和监听方式决定。`HttpServerOptions` 把并发、时间和大小分开控制。`capacity` 限制同时接手的短请求数，默认 4；流式响应首部或 `101` 写出后立即归还名额。`maxLongLived` 限制在途的流式响应与升级会话总数，默认 2048，设为 `0` 可禁用。`maxConnections` 限制底层连接数，默认是 `2 * capacity + maxLongLived`，Linux 上还会按文件描述符软上限收紧。`maxHttp2StreamsPerConnection` 单独限制每条 HTTP/2 连接的活跃流数，默认 128。
+
+时间与大小限制各有独立预算：`requestTimeoutMs` 是接入后读完整个请求的总时间，`idleReadTimeoutMs` 是等待下一个 HTTP 输入字节的空闲上限，`writeTimeoutMs` 约束单次响应写入，`handshakeTimeoutMs` 只约束 TLS 握手，`graceMs` 是优雅停机的宽限期。`maxBodyBytes` 默认 8 MiB，限制传输解码后的正文；`maxRequestBytes` 默认 16 MiB，限制整条请求的传输字节。超限返回 `413`，首部格式非法返回 `400`。
+
+`keepAliveTimeoutMs` 控制两条请求之间的空闲时间，默认 5000，设为 `0` 禁止复用。`maxRequestsPerConnection` 默认为 `None`，设为 `Some(n)` 后连接处理完 n 个请求就主动关闭。`streamRequestBody: true` 让处理函数在首部就绪后就开始运行，正文通过 `request.readBody()` 按需读取；默认先缓冲完整正文。
+
+HTTP/2 在 TLS 上通过 ALPN 协商，默认优先 `h2`，`enableHttp2: false` 只提供 HTTP/1.1。HTTP/2 的同一连接可以并发处理多个请求，短请求和长流分别受 `capacity` 与 `maxLongLived` 约束；超过协议流容量时返回 `REFUSED_STREAM`，客户端可以另行重试。停机时先发送 `GOAWAY`，已接受的请求继续完成。没有 ALPN 的明文监听器按 HTTP/1.1 处理。
+
+`std.httpTls.listenTls(port, certificateChain, privateKey, host: ..., options: ...)` 从 `Bytes` 读取 PEM 证书链和未加密私钥，先校验证书与密钥匹配再绑定端口。证书链按叶证书到中间证书的顺序提供，只接受 TLS 1.2/1.3。私钥不要提交到仓库。
+
+```lyra no-check
+import std.http.{HttpServerOptions, Request, Response, Router}
+import std.httpTls.{listenTls}
+import std.io.{readBytes}
+
+async fn main(): Result<Unit, Error> {
+    val options = HttpServerOptions(handshakeTimeoutMs: 3000, maxBodyBytes: 32 * 1024 * 1024)
+    val listener = listenTls(8443, readBytes("server-chain.pem")?, readBytes("server-key.pem")?,
+        options: options)?
+    val router = Router()
+    router.get("/", async (_: Request): Response => { Response.text(200, "ok") })
+    await router.serve(listener)
+    Ok({})
+}
+```
+
+双向 TLS 需要 `std.tls` 的完整配置：`ServerConfig` 接收证书和私钥，`clientAuthentication: Some(ClientAuthentication(trustStore))` 要求客户端出示证书并用显式信任根验证，`required: false` 时改为可选。把这个配置交给 `TlsListener`，再通过 `std.http.serveTransport` 接入同一套 Router 和请求 API。客户端直接使用 `std.tls.connect` 时，`ClientConfig(serverName, trustPem: ..., identity: ..., protocols: ...)` 负责服务端身份校验、信任根、客户端证书和 ALPN。出站 HTTP 请求的信任根由 `HttpClientOptions(caPem: ...)` 指定；内置客户端没有客户端证书字段，需要双向认证时改用自定义 `ClientTransport` 或直接用 `std.tls` 建连接。
+
+```lyra no-check
+import std.crypto.{Certificate, TrustStore}
+import std.http.{Request, Response, Router, serveTransport}
+import std.io.{readBytes, readFile}
+import std.net.{IpAddress, Listener, SocketAddress, listenTcp}
+import std.tls.{ClientAuthentication, ServerConfig, TlsListener}
+
+async fn main(): Result<Unit, Error> {
+    val roots = TrustStore.empty()?
+    roots.addRoot(Certificate.fromPem(readFile("client-ca.pem")?)?)?
+    val config = ServerConfig(readBytes("server-chain.pem")?, readBytes("server-key.pem")?,
+        clientAuthentication: Some(ClientAuthentication(roots)))
+    val tcp = await listenTcp(SocketAddress(IpAddress.parse("127.0.0.1")?, 8443))?
+    val listener = TlsListener(tcp as dyn Listener, config) as dyn Listener
+    val router = Router()
+    router.get("/", async (_: Request): Response => { Response.text(200, "client verified") })
+    (await serveTransport(listener, router.handler()))?
+    Ok({})
+}
+```
+
+## 流式正文、SSE 与 trailers
+
+开启 `streamRequestBody` 后，处理函数在首部到达后即可运行，`await request.readBody()` 返回传输解码后的下一个 `Bytes` 块，正常读完返回 `Ok(None)`。每次最多 8 KiB，不读取时接收会暂停；`maxBodyBytes` 和 `maxRequestBytes` 仍累计限制整条请求。并发读取返回 `Busy`，取消挂起读取会关闭当前连接（HTTP/2 中只重置所属流）。把 `bodyReader(request.payload())` 交给 `std.io` 的 `copyAsync`、`readExactAsync` 等算法，就不用手写读取循环。`request.trailers()` 在缓冲模式下交付时即可读，流式模式下要等正文成功读到 EOF。
+
+响应侧的 `Response.stream(code, contentType, produce)` 先发送并校验响应头，再调用生产函数。`ResponseWriter.write(bytes)` 一次只持有一个块，等网络接受后返回；也可以把 `AsyncWriter` 接到 `std.io.copyAsync` 的输出。空块不会写到线上，并发写入返回 `Busy`。`HEAD` 不执行生产函数；生产失败或取消会结束传输，不再补成功结尾。
+
+SSE 不需要单独类型，用 `text/event-stream` 的流式响应写事件即可。下面的循环同时观察优雅停机：收到停机通知后停止推送，让连接正常结束。
+
+```lyra no-check
+import std.http.{Request, Response, ResponseWriter, Router}
+
+async fn countBody(request: Request): Result<Int, Error> {
+    var total = 0
+    while let Some(chunk) = await request.readBody()? {
+        total += chunk.size
+    }
+    Ok(total)
+}
+
+fn register(router: Router): Unit {
+    router.post("/upload", async (request: Request): Response => {
+        match await countBody(request) {
+            Ok(size) => Response.text(200, "received ${size} bytes"),
+            Err(error) => Response.text(400, error.message),
+        }
+    })
+    router.get("/events", async (_: Request): Response => {
+        Response.stream(200, "text/event-stream", async (writer: ResponseWriter) => {
+            var sequence = 0
+            while true {
+                if await writer.waitShutdown() { break }
+                (await writer.write("id: ${sequence}\ndata: tick\n\n".toBytes()))?
+                sequence += 1
+                await sleepMs(1000)
+            }
+            Ok({})
+        }).withHeader("Cache-Control", "no-cache")
+    })
+}
+```
+
+`Response.streamWithTrailers` 在响应头里声明尾部字段名，正文写完后再返回实际字段；字段可以重复，但必须在响应开始前声明，控制消息格式、认证或路由的字段不能放进尾部。HTTP/1.1 在最后一个分块后发送尾部，HTTP/2 用结束流的 HEADERS 发送。客户端侧，`ClientResponse.trailers` 保存完整响应的尾部，`ClientStream.trailers()` 在正文读至 EOF 后给出快照；请求尾部用 `ClientRequest.streamWithTrailers` 声明并生产。
+
+```lyra no-check
+import std.http.{Header, Request, Response, ResponseWriter, Router}
+
+fn registerReport(router: Router): Unit {
+    router.get("/report", async (_: Request): Response => {
+        Response.streamWithTrailers(200, "text/plain", FrozenList(["X-Row-Count"]),
+            async (writer: ResponseWriter) => {
+                (await writer.write(b"a,b\n1,2\n"))?
+                Ok(FrozenList([Header.text("X-Row-Count", "2")]))
+            })
+    })
+}
+```
+
+## WebSocket
+
+`acceptWebSocket(request, use, subprotocol: ..., maxFrameBytes: ...)` 验证 HTTP/1.1 的版本 13 握手，返回可交给 Router 的 `101` 响应。握手要求 `GET`、Upgrade 首部、合法 `Host`，以及能解码为 16 字节的规范 Base64 密钥。`Origin` 是否可信由应用决定；指定 `subprotocol` 时必须与客户端提出的某个协议完全匹配。版本不符时返回 `UnsupportedVersion`，可以回 `426` 并附 `Sec-WebSocket-Version: 13`。
+
+首部写出后，`use` 收到服务器角色的 `WebSocket`。`readFrame()` 返回已解掩码的 `WebSocketFrame`，帧边界处的 EOF 返回 `Ok(None)`，帧中断开返回 `Truncated`。`writeFrame(frame)` 发送一帧，客户端角色的每帧掩码来自系统随机源；读写各允许一个在途操作。默认每帧最多 16 MiB。应用负责按 `Continuation` 和 `final` 组装分片、校验完整文本的 UTF-8 和消息大小、回复 Ping，并完成 Close 握手。Close 帧的负载是两字节网络序状态码加 UTF-8 原因；正常关闭用 `1000`，停机时库会尝试发送 `1001 Going Away`，再取消回调。
+
+```lyra no-check
+import std.http.{Request, Response, Router}
+import std.websocket.{WebSocket, WebSocketFrame, WebSocketOpcode, acceptWebSocket}
+
+async fn echo(socket: WebSocket): Unit {
+    while true {
+        match await socket.readFrame() {
+            Ok(Some(frame)) => {
+                if frame.opcode == WebSocketOpcode.Close {
+                    (await socket.writeFrame(frame)).unwrap()
+                    return
+                }
+                (await socket.writeFrame(WebSocketFrame(frame.opcode, frame.payload, frame.final))).unwrap()
+            },
+            Ok(None) => { return },
+            Err(_) => { return },
+        }
+    }
+}
+
+fn register(router: Router): Unit {
+    router.get("/socket", async (request: Request): Response => {
+        match acceptWebSocket(request, echo, subprotocol: Some("chat")) {
+            Ok(response) => response,
+            Err(error) => Response.text(400, error.message()),
+        }
+    })
+}
+```
+
+## 客户端与自定义传输
+
+`httpGet` 和 `httpRequest` 读取完整响应后返回 `ClientResponse`，`4xx` 与 `5xx` 仍然是正常响应，连接、证书、超时和传输故障才返回 `HttpClientError`。`withHttpResponse` 在最终首部到达后调用消费函数，`ClientStream` 同时提供 `read()` 和 `readInto()`，适合边读边处理大响应。响应作用域结束后再读会返回 `Closed`；每条响应允许一个挂起的读取，竞争者得到 `Busy`。
+
+`HttpClientOptions` 的 `connectTimeoutMs` 默认 5 秒，`timeoutMs` 默认 30 秒，`maxResponseBytes` 默认 8 MiB。总超时包括排队、跳转和流式消费的暂停。`proxy` 接受显式 HTTP/HTTPS 代理，`maxRedirects` 默认 0，只允许 `GET` 和 `HEAD` 跟随同源跳转，`caPem` 换成专用 PEM 信任根。请求尾部用 `ClientRequest.streamWithTrailers` 声明，默认传输用 HTTP/1.1 分块编码发送；自定义 `ClientTransport` 可以通过 `request.trailerNames` 和 `request.writeBody(writer)` 自行实现。`exchange(request, consume, options: ..., transport: ...)` 是统一入口，传入自定义传输即可替换默认的连接池和协议实现。
+
+服务端方向的 `serveTransport(incoming, handler, options: ..., shutdown: ...)` 接受任何 `std.net.Listener`，包括 `TcpListener`、`TlsListener` 或自己实现的监听器；配合 `router.handler()` 就能在自定义传输上复用路由、配额、背压、断线取消和优雅停机。传输通过 ALPN 报告 `h2` 时自动使用 HTTP/2。
+
+```lyra no-check
+import std.http.{ClientStream, HttpClientError, HttpClientOptions, httpGet, withHttpResponse}
+import std.io.{readBytes}
+
+async fn size(url: String): Result<Int, HttpClientError> {
+    await withHttpResponse("GET", url, async (response: ClientStream): Result<Int, HttpClientError> => {
+        var total = 0
+        while let Some(bytes) = await response.read()? {
+            total += bytes.size
+        }
+        Ok(total)
+    }, options: HttpClientOptions(proxy: Some("http://127.0.0.1:7890"), maxRedirects: 2, timeoutMs: 10000))
+}
+
+async fn fetch(url: String): Result<Unit, Error> {
+    val ca = readBytes("ca.pem")?
+    val response = await httpGet(url, HttpClientOptions(caPem: Some(ca)))?
+    print("${response.status} ${response.body.size}")
+    Ok({})
+}
+```
+
+## 相关
+
+- [std.http 参考](../../reference/std/http/)
+- [std.httpTls 参考](../../reference/std/httptls/)
+- [std.tls 参考](../../reference/std/tls/)
+- [std.websocket 参考](../../reference/std/websocket/)
+- [HTTP 用户服务教程](../../guide/http-service/)
+- [数据格式与压缩](../data-formats/)

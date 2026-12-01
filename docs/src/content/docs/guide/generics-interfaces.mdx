@@ -104,7 +104,7 @@ reader
 
 ## 运算符重载与全序
 
-值类型可以用 `fn operator +` 等声明实现运算符。下面的 `Addable` 用运算符签名约束泛型函数的操作数类型。
+Struct、Class 和 Enum 的实例方法可以声明运算符；运算符也可以写在类型定义模块的顶层。下面的 `Addable` 用运算符签名约束泛型函数的操作数类型。
 
 ```lyra
 trait Addable { fn operator +(rhs: Self): Self }
@@ -126,7 +126,7 @@ fn main(): Unit {
 true
 ```
 
-`Steps` 的字段 `Int` 满足 `Ord`，因此 `Steps` 按字段顺序自动获得全序。`<`、`<=`、`>`、`>=` 使用 `Ord`，`==` 和 `!=` 沿用 `Eq`。索引读写、区间和可调用值也可以定义运算符。[运算符声明与全序规则](https://github.com/isyuah/lyra/blob/main/rfc/operator-overloading.md)
+`Steps` 的字段 `Int` 满足 `Ord`，因此 `Steps` 按字段顺序自动获得全序。`<`、`<=`、`>`、`>=` 使用 `Ord`，`==` 和 `!=` 沿用 `Eq`。索引、写回和调用分别用 `fn operator [](index: Int): T`、`fn operator []=(index: Int, value: T)` 和 `fn operator (...)`；Class 的写回返回 `Unit`，Struct/Enum 返回 `Self`。完整的符号表和写回规则见 [运算符声明与全序规则](https://github.com/isyuah/lyra/blob/main/rfc/operator-overloading.md)。
 
 ## dyn：显式接口值
 

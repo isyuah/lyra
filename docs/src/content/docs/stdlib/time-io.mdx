@@ -1,0 +1,124 @@
+---
+title: 时间与 IO 流
+description: 用 std.time 处理日期、时长、时区和单调钟，用 std.io 的缓冲区、文件、标准流和管道读写字节。
+---
+
+读完这一页，你可以分清墙钟时间和单调时间，解析、格式化带偏移的时间戳，按时区解析当地时间和处理夏令时跳变；也能用统一的 `Reader`/`Writer` 抽象处理内存、文件、标准输入输出和异步管道，知道什么时候该用缓冲、限量和 `blocking`。
+
+## 日期、时长与时区
+
+`Clock.now()` 返回 UTC 的 `DateTime`。`DateTime` 保存 Unix 秒、纳秒和显示偏移；`formatUtc()` 始终输出 UTC，`toString()` 使用原偏移，`unixMs()` 取 Unix 毫秒，`instant()` 转成不带偏移的 `Instant`。`Date.parse("2024-02-29")` 检查 `YYYY-MM-DD` 和闰年；`DateTime.parse("2024-02-29T10:30:40.12+08:00")` 要求显式 `Z` 或 `±HH:MM`，小数秒最多九位。两者都返回 `Result`，日期范围是公历 `0001`–`9999`，不接受闰秒、无偏移时间、表示未知偏移的 `-00:00` 或区域时区名称。
+
+`Instant` 是 UTC 时间线上的点，`add` 沿时间线移动；`Date.addDays` 沿公历移动，跨月和闰年由它处理。两者的 `durationSince` 和 `daysSince` 保留方向。
+
+`TimeZone.load("Asia/Shanghai")` 在 Linux 读取系统 IANA 时区库，在 Windows 读取随应用链接的 IANA 数据；`fromTzif(name, bytes)` 可以加载调用方提供的 TZif v1–v4 文件，`fixed(name, offsetSeconds: ...)` 构造严格小于 24 小时的固定偏移。`at(instant)` 返回当地的日期时间、秒级 UTC 偏移、缩写和夏令时标记。反方向用 `resolve(local)`：正常时间返回 `Unique`，回拨造成的重复时间返回按时间点排序的 `Ambiguous`，被跳过的当地时间返回 `Gap`。TZif 尾部规则用于最后一条显式转换之后的时间。
+
+```lyra
+import std.time.{Clock, TimeZone}
+
+async fn main(): Result<Unit, Error> {
+    val zone = match TimeZone.load("Asia/Shanghai") {
+        Ok(value) => value,
+        Err(_) => return Err(Error("time zone is unavailable")),
+    }
+    val zoned = match zone.at(Clock.now().instant()) {
+        Ok(value) => value,
+        Err(_) => return Err(Error("instant is outside the supported range")),
+    }
+    print("${zoned.local.toString()} ${zoned.abbreviation} UTC${zoned.offsetSeconds / 3600}")
+    Ok({})
+}
+```
+
+`Duration` 用带符号整秒和非负纳秒保存时长，`fromParts` 会归一化输入，也可以从小时、分钟、秒、毫秒、微秒和纳秒构造。`Duration.parse` 接受 `-1h30m`、`250ms`、`.5s` 这类文本，`toString()` 保留纳秒精度。`totalNanoseconds`、`totalMilliseconds`、`totalSeconds`、`totalMinutes` 等向零取整；加减、整数乘除、绝对值和比较使用同一表示，溢出或除以零返回 `InvalidDuration`。
+
+`round(step, rounding:)` 从零点量化为正步长的整数倍。默认 `RoundingMode.HalfUp`，中点远离零；也可以选择 `Exact`、`TowardZero`、`Floor`、`Ceiling`、`HalfEven` 或 `AwayFromZero`。步长必须为正，`Exact` 遇到非整数倍会返回错误。
+
+```lyra
+import std.time.{Duration, RoundingMode}
+
+async fn main(): Result<Unit, Error> {
+    val raw = Duration.parse("1h37m12.5s")?
+    val rounded = raw.round(Duration.fromMinutes(5)?, rounding: RoundingMode.Ceiling)?
+    print("${raw.totalMinutes()} -> ${rounded.toString()}")
+    Ok({})
+}
+```
+
+## 单调钟与等待
+
+`Clock.monotonicMs()` 和 `Clock.monotonic()` 读取单调时钟，起点由系统决定，只适合计算耗时和截止时间，不要当成 Unix 时间。`MonotonicInstant.durationSince` 得到两个单调时间点之间的 `Duration`。需要注入时钟的库可以接受 `ClockSource`：`now()` 返回墙钟 `Instant`，`monotonic()` 返回单调时间点；`SystemClock` 是默认实现，`ManualClock(start)` 用于测试，`advance(duration)` 同时推进两个时钟并拒绝负时长和溢出，`setWall` 只改墙钟。
+
+异步延时用 `std.task.sleep(duration)` 返回冷任务，或直接用内建的 `sleepMs`。任务截止时间应基于 `Clock.monotonic()`，`std.task.withDeadline` 和 `remaining` 都使用同一套单调时间点。
+
+```lyra
+import std.task.{sleep}
+import std.time.{Clock, Duration}
+
+async fn main(): Result<Unit, Error> {
+    val started = Clock.monotonic()
+    await sleep(Duration.fromMilliseconds(250))
+    val elapsed = Clock.monotonic().durationSince(started)
+    val millis = elapsed.totalMilliseconds()?
+    print("${millis} ms")
+    Ok({})
+}
+```
+
+## 字节流、缓冲区与文件
+
+`ByteBuffer(capacity)` 分配固定容量的可变存储，`writable(start, end)` 和 `view(start, end)` 返回半开区间视图，省略区间取整块。`ByteView.of(bytes)` 创建不可变字节视图；视图切片共享存储，`snapshot()` 返回可独立保留的 `Bytes`。对同一块存储做方向相反的重叠访问会返回 `Busy`。
+
+`Reader.readInto(destination)` 报告 `Data(count)`、`End(count)` 或 `Failed(count, error)`，末尾和错误都可以带已读字节。`Writer.writeSome(source)` 报告已写前缀，失败时的 `TransferFailure` 包含已知进度和“是否还可能有额外写入”。`readExact`、`writeAll` 和 `copy` 处理短读写，`File`、`MemoryReader`、`BufferWriter` 可以直接参与。`LimitedReader`/`LimitedAsyncReader` 给读取加字节预算，`BufferedReader`/`BufferedAsyncReader` 预读并保留源流的 EOF 和部分失败。
+
+`File.openRead`、`openWrite`、`openAppend` 返回 `Result<File, IoError>`；写模式创建或截断，追加模式总是写到末尾。`read(maxBytes)` 单次最多 64 KiB，`write(bytes)` 可多次调用，`flush` 推送缓冲，`sync` 请求宿主持久化。`seek(offset, origin)` 使用 64 位偏移，`readAt`/`writeAt` 使用绝对偏移且不改变顺序游标。`File` 同时是 `Reader`、`Writer`、`ReaderAt`、`WriterAt`、`Seeker`、`Flusher` 和 `Syncer`。`withRead`、`withWrite`、`withAppend` 在回调退出时关闭句柄，包括返回 `Err` 或抛异常；别名共享同一个关闭状态。文件 I/O 是同步的，服务端要放进 `blocking` 执行。
+
+`stdin()`、`stdout()`、`stderr()` 是进程所有的字节流，`isTerminal()` 可以判断是否连接终端；`readLine` 和 `writeError` 是常用快捷入口。`pipe(capacity, chunkBytes)` 创建带背压的异步字节管道，`AsyncPipe.reader` 和 `AsyncPipe.writer` 可以独立关闭。
+
+```lyra
+import std.io.{ByteBuffer, ByteView, File, ReadResult}
+
+async fn main(): Result<Unit, Error> {
+    val file = File.openWrite("scratch.bin")?
+    defer file.close()
+    file.write(b"hello")?
+    val written = file.writeAt(0, ByteView.of(b"H"))?
+    print("overwrote ${written} byte")
+    val buffer = ByteBuffer(5)
+    match file.readAt(0, buffer.writable()) {
+        Data(count) => print("read ${count}"),
+        End(count) => print("end after ${count}"),
+        Failed(_, error) => return Err(error),
+    }
+    Ok({})
+}
+```
+
+## 同步流接入异步与行读取
+
+异步侧使用 `AsyncReader.readInto` 和 `AsyncWriter.writeSome`，配合 `readExactAsync`、`writeAllAsync`、`copyAsync`、`readAllAsync`。不要在异步循环里直接调用同步的 `File.read`/`write`，否则等待磁盘的操作会占住执行线程；用 `BlockingReader`/`BlockingWriter` 把每次同步调用放进阻塞线程池，或者在异步函数里用 `blocking` 包住整段同步 I/O。`BlockingReader` 在每次读取期间占用输入缓冲区，避免同步调用和异步操作同时碰同一块内存。
+
+`LineReader.stdin(maxBytes)` 和 `LineReader.fromFile(file, maxBytes)` 在有界行读取上共享同一套规则：`readLine()` 返回 `Ok(Some(text))`、`Ok(None)` 或错误；LF 和 CRLF 不计入行长度，其他 `CR` 保留；行长按 UTF-8 字节计，遇到非法 UTF-8 或超长行会消费完整坏行，下一次从新行开始。`LineScanner` 和 `AsyncLineScanner` 把同一规则应用到任意 `Reader`/`AsyncReader`，`std.jsonl` 就构建在它们之上。
+
+```lyra
+import std.io.{LineReader}
+
+async fn main(): Result<Unit, Error> {
+    val reader = LineReader.stdin()?
+    while let Some(line) = reader.readLine()? {
+        print(line)
+    }
+    Ok({})
+}
+```
+
+## 相关
+
+- [std.time 参考](../../reference/std/time/)
+- [std.io 参考](../../reference/std/io/)
+- [std.fs 参考](../../reference/std/fs/)
+- [std.task 参考](../../reference/std/task/)
+- [std.math 参考](../../reference/std/math/)
+- [JSONL 统计 CLI 教程](../../guide/jsonlines-cli/)
+- [安全与标识符](../security/)
+- [HTTP 进阶](../http-advanced/)

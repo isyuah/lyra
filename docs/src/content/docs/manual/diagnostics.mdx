@@ -1,0 +1,112 @@
+---
+title: 诊断与错误码
+description: 读懂 Lyra 的 JSON 诊断、常见错误码和退出码，定位编译、链接与测试失败。
+---
+
+读完后你能把 Lyra 的诊断接进编辑器或 CI，读懂诊断里的源码范围，按错误码判断问题方向，并从编译、链接和测试输出里找到失败原因。
+
+## 两种 JSON 输出
+
+`--diagnostics=json` 和 `--format=json` 解决不同问题。
+
+| 选项 | 适用命令 | 输出位置 | 内容 |
+|---|---|---|---|
+| `--diagnostics=json` | `check`、`build`、`run`、`test` 等 | 标准错误 | 诊断数组；成功时为 `[]` |
+| `--format=json` | 仅 `test` | 标准输出 | `{"tests":[...]}`，每个测试入口一条记录 |
+
+`--diagnostics=json` 输出的每个元素通常包含 `code` 和 `message`；有源码位置时还有 `file` 和 `range`。类型错误会带 `expected`、`actual`，可自动修复时带 `hint`，重载歧义或宏展开会带 `notes`、`generated`。警告也会进入数组，并带 `"severity": "warning"`。两个选项可以同时用于 `lyra test`：诊断仍走标准错误，测试结果走标准输出。
+
+`range.start` 和 `range.end` 是左闭右开区间。`offset` 是从 0 开始的 UTF-8 字节偏移，`line` 和 `column` 从 1 开始，列按 Unicode 码点计；CRLF 和 LF 都算一次换行。编辑器的 LSP 使用 UTF-16 行列，和 CLI 的 UTF-8 字节范围不要混用。
+
+例如块尾多一个分号时，`lyra check hello --diagnostics=json` 的标准错误形如：
+
+```json
+[
+  {
+    "code": "LYT0001",
+    "message": "期望 Int，实际是 Unit",
+    "file": "hello/src/main.ly",
+    "range": {
+      "start": { "offset": 19, "line": 1, "column": 20 },
+      "end": { "offset": 20, "line": 1, "column": 21 }
+    },
+    "expected": "Int",
+    "actual": "Unit",
+    "hint": "去掉末尾分号，让最后的表达式成为返回值。"
+  }
+]
+```
+
+`lyra test --format=json` 的每条记录包含 `id`、`name`、`file` 和 `status`；执行过的条目还带 `exitCode`、`stdout`、`stderr` 和 `durationMs`。失败时 `error` 给出 `code`、`message` 和 `phase`（`build` 或 `run`），有源码位置时补 `file`、`line`、`column`。一次通过的结果形如：
+
+```json
+{
+  "tests": [
+    {
+      "id": "tests/answer.ly",
+      "name": "local/hello/answer.ly",
+      "file": "hello/tests/answer.ly",
+      "status": "passed",
+      "exitCode": 0,
+      "stdout": "",
+      "stderr": "",
+      "durationMs": 4
+    }
+  ]
+}
+```
+
+`--list --format=json` 返回 `status` 为 `listed` 的条目，不编译也不运行。基准测试和模糊测试的条目还会带 `suite`，基准带 `runDurationNs`，模糊测试带 `seed`、`iterations` 和 `firstIteration`。输出超过 1 MiB 时，条目会带 `outputTruncated: true`。
+
+## 错误码速查
+
+下表只列当前编译器会实际产生的码。诊断里的 `message` 会给出具体名字和位置，先读它，再用错误码判断大致方向。
+
+| 错误码 | 含义 | 常见处理 |
+|---|---|---|
+| `LYP0001` | 解析失败：声明、导入或成员之间缺少换行/分号，或语法结构不完整 | 按 `file:line:column` 补全语法；Lyra 允许用换行分隔，不要求每条语句都写分号 |
+| `LYN0001` | 找不到绑定或函数 | 检查拼写、是否导入、公开声明是否 `pub` |
+| `LYN0003` | 模块或导入解析失败 | 没有 `lyra.json` 时不能 `import`；检查依赖简称、模块别名和成员可见性 |
+| `LYT0001` | 类型不匹配 | 看 `expected`/`actual`；块尾分号会让值变成 `Unit`，按 `hint` 删除 |
+| `LYG0007` | 泛型或动态接口的关联类型问题 | `dyn` 接口必须绑定全部关联类型（接口里用 `type Item` 声明的成员）；检查绑定冲突、循环，以及约束里是否存在该关联类型 |
+| `LYK0001` | 包清单缺失或无法解析，也用于部分包/注册中心元数据错误 | 检查 `lyra.json` 是否存在、是否为严格 JSON、包名/版本/字段是否合法；`test` 和 `--locked`/`--offline` 需要清单 |
+| `LYK0012` | 锁文件格式不受支持（当前要求格式 3） | 移开旧的 `lyra.lock`，重新运行 `lyra lock` 生成格式 3 的锁 |
+| `LYK0013` | workspace 或本地路径依赖问题 | 路径依赖要有清单且包名一致；`lyra add`/`remove` 在 workspace 根要用 `--package` 选成员 |
+| `LYB0002` | LLD 链接失败 | 检查 `--link` 输入、原生静态库的目标架构，以及 SDK 是否完整 |
+| `LYB0003` | 运行的程序没有正常退出，常见于超时或被信号终止 | 修复死循环，或加长 `--timeout-seconds`；崩溃时结合原生栈排查 |
+| `LYC0003` | 测试入口不存在、没有匹配的测试，或覆盖率数据无效 | 检查 `--case`/`--filter`、`tests/*.ly` 或覆盖率输出路径 |
+
+## 退出码与失败定位
+
+- `0`：成功。
+- `1`：诊断、编译、链接、测试或包操作失败；`lyra fmt --check` 发现格式差异也返回 1。
+- `2`：命令行用法错误，通常带 `LYC0001`。
+- `lyra run` 成功编译后返回被运行程序自己的退出码；程序非零退出不算 Lyra 的诊断失败。
+
+`lyra check` 只做类型检查，最适合先隔离编译错误；`lyra build` 继续走到代码生成和链接。文本诊断会给出 `file:line:column`、源码行、插入符和提示，`--diagnostics=json` 给机器读。编译器会在独立函数和文件之间恢复，一次列出多个错误；先修第一个，后面的可能是连带错误。
+
+链接失败通常报 `LYB0002`，消息里带 LLD 的退出码和原因。检查 `--link` 传入的文件是否存在、Windows 是否使用 x64 COFF 目标文件、Linux 静态库是否包含当前架构的 ELF 目标文件；随包分发的原生库还要和目标 ABI 匹配。
+
+测试失败先用 `--list` 和 `--filter` 缩小范围：
+
+```bash
+lyra test hello --list
+lyra test hello --filter answer --format=json --timeout-seconds 10
+```
+
+`error.phase` 指出失败发生在 `build` 还是 `run`：前者是编译诊断，后者看 `exitCode` 和标准输出/标准错误。超时通常报 `LYB0003`，先确认程序没有死循环或阻塞在等待输入。
+
+需要看原生栈时，设置 `LYRA_NATIVE_BACKTRACE=1` 再运行程序：
+
+```bash
+LYRA_NATIVE_BACKTRACE=1 ./build/debug/app
+```
+
+未捕获异常的 Lyra 源码链之后会追加原生帧，输出到标准错误。Windows PowerShell 先写 `$env:LYRA_NATIVE_BACKTRACE=1`，再运行 `.\build\debug\app.exe`。需要更完整的符号时，构建保留调试信息，例如加 `--debug-info`。
+
+## 相关
+
+- [第一个项目](../../guide/first-project/)：诊断和格式化入门。
+- [模块、包与测试](../../guide/modules-packages-testing/)：workspace、测试入口和命令。
+- [错误与资源](../../guide/errors-resources/)：运行时错误和清理。
+- [语言与 API 参考](../../reference/)：类型和标准库签名。

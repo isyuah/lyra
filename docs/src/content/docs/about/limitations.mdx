@@ -1,0 +1,59 @@
+---
+title: 版本与平台限制
+description: Lyra 0.1 Alpha 当前支持的平台、运行时边界、标准库范围和工具链限制。
+---
+
+这一页说明 Lyra `0.1.0-alpha.2` 能做什么、不能做什么。读完你应该能判断一个项目现在是否适合用 Lyra，以及在构建、运行和发布时会遇到哪些边界。功能会随版本变化；文档没有覆盖的行为，以编译器输出和仓库示例为准。
+
+## 平台与工具链
+
+Lyra 当前支持三个目标：Windows x64、Linux x86-64 和 Linux AArch64。Linux 以 Ubuntu 22.04 的 glibc 2.35 为发布基线；Windows 使用 x64 C ABI 和系统 UCRT。没有 macOS 的 SDK、编译目标、发布包或源码构建说明；在 Windows 上构建 Linux 程序需要 Linux 环境或同架构的 WSL 2，当前不做跨目标链接和 sysroot 管理。
+
+| 项目 | 发布 SDK | 源码构建 |
+|---|---|---|
+| 支持平台 | Windows x64；Ubuntu 22.04 x86-64、AArch64 | 同上 |
+| 需要的宿主工具 | 解压即用，不需要 Clang、LLVM、CMake | Clang/LLVM 18.1、CMake 3.28+、Ninja 1.11+、Python 3 和原生开发库 |
+| Windows 额外要求 | 无 | VS Build Tools、LLVM-MinGW UCRT 目标库 |
+| Linux AArch64 额外要求 | 无 | `libclang-rt-18-dev` |
+| GC | BDWGC | 默认 BDWGC，可另建目录启用实验性的精确分代 GC |
+| 部署 | 只分发应用可执行文件，不需要 SDK 或 LLVM | 可用 `cmake --install` 生成可搬迁的 SDK 前缀 |
+
+发布 SDK 目录本身可以整体搬迁，应用运行时只需要系统库和随产物静态链接进去的运行时。源码构建则要求构建机和目标平台一致：Windows 上构建 Windows 程序，Linux 程序在 Linux 或同架构的 WSL 2 中构建。项目需要额外的 C/C++ 库时，仍按包清单的 `native` 节或 `--link` 接入；普通构建不会自动查找第三方库。
+
+## 语言与运行时
+
+- **0.1 Alpha 不是完整语言规范。** 当前文档对应 `0.1.0-alpha.2`，语言和包格式仍在演进。文档与编译器输出不一致时，以编译器输出和仓库示例为准。
+- **精确 GC 是实验性选项。** 发布 SDK 和默认发布构建都使用 BDWGC。只有从源码构建时才能用 `-DLYRA_PRECISE_GC=ON` 打开非移动精确分代 GC；它不扫描 C/C++ 栈，原生代码与托管对象交互时要额外遵守运行时的规则。测试探针 `LYRA_TEST_PRECISE_ROOTS` 也只用于测试构建，不用于发版。
+- **取消是协作式的，不是强停。** 运行时在 Lyra 循环回边和递归调用处检查取消，`Task.checkCancellation()` 可以显式加检查点。已经进入的同步 C 调用不会被打断，必须让它安全返回；取消会跳过普通 `catch`，但仍执行已登记的 `defer`。
+- **C ABI 是受信任的底层边界。** `extern fn` 声明的 `Int` 是 `int64_t`，`Bool` 是 `uint8_t`；`String` 和 `Bytes` 是带长度的运行时句柄，不是 `char*`。普通 `class` 和内联 `struct` 不能直接出入 C ABI，Lyra 异常也不能未经适配越过 C 帧。作者需要自己对照 C 头文件保证 ABI、线程和生命周期一致。
+- **反射是只读的。** `std.reflect` 只读取 `Any` 的类型名和公开字段，不提供动态写入、构造、私有字段访问或 Class 身份图遍历。JSON/TOML 编解码仍应使用静态派生，反射不是自动兜底。
+
+## 标准库边界
+
+SDK 提供 `std.*` 标准包，但不把所有服务端能力都塞进工具链：
+
+- **没有内置 Web 框架。** `std.http` 提供 HTTP 客户端、服务端、Router 和请求/响应契约，可以写小型服务；需要模板、会话等完整框架能力时，可以选择外置实现，或直接基于 Router 构建。
+- **没有内置具体 SQL 驱动。** `std.sql` 只定义数据库句柄、连接池、事务、语句和驱动接口。应用要选择一个实现这些接口的驱动包，SDK 不携带 SQLite 或其他数据库驱动。
+- **WebSocket 和 TLS 是独立模块。** WebSocket 握手与帧读写使用 `std.websocket`；TLS 传输使用 `std.tls`，HTTPS 服务端使用 `std.httpTls`；`std.http` 负责 HTTP 请求、响应和路由，不包含 WebSocket 的帧处理。
+- **JSON 和 TOML 不能表达任意对象图。** 两者都用显式 `#derive(Json)` / `#derive(Toml)` 生成静态编解码；格式无法表示的多层空值、对象身份图等需要显式映射，派生器不会静默丢信息。解码默认拒绝未知键，需要宽松解码时使用对应的 `IgnoringUnknownFields` 入口。
+
+## 工具链边界
+
+- **宏只能读取显式授权的输入。** 宏读取外部文件前，调用包要在 `macroInputs` 中按使用处名称声明只读快照。展开只读取这些快照，不联网、不启动准备脚本，也不读取其他宿主文件、环境变量或通过符号链接指向包外的文件。展开深度、语法节点数和求值步数都有预算，耗尽会给出宏诊断。
+- **生成任务需要显式授权。** `lyra generate <任务>` 先展示工具、输入和授权摘要；真正执行要传入对应的 `--allow <摘要>`。普通 `check`、`build` 和 `pack` 只核对生成产物和 `lyra.generated.json`，不会运行生成器；生成结果缺失、过期或被手改时会报错并提示刷新命令。
+- **构建脚本不会自动执行。** 包声明的构建或安装脚本即使标记为必需，普通构建也只列出脚本、来源包和版本，不会自动运行。专用命令会在执行前展示来源、版本、内容摘要和权限集；任一变化都要重新授权，CI 缺少授权会直接失败。
+- **离线构建需要显式开关。** 宏展开不联网，普通构建也不会运行准备脚本；依赖解析和下载由 `lock`、`fetch` 完成。传 `--offline` 时，`check`、`build`、`test` 禁止网络，只使用本地路径、静态中心和已校验缓存；已发布依赖的制品缺失时，要先 `fetch --locked`。LSP 服务端不会下载包或运行准备脚本。
+
+```bash
+lyra generate openapi --plan
+lyra generate openapi --allow <摘要>
+```
+
+## 相关
+
+- [第一个项目](../../guide/first-project/)
+- [模块、包与测试](../../guide/modules-packages-testing/)
+- [元编程与外部边界](../../guide/metaprogramming-ffi/)
+- [异步与并发](../../guide/async-concurrency/)
+- [标准库索引](https://github.com/isyuah/lyra/blob/main/std/README.md)
+- [原生工具链说明](https://github.com/isyuah/lyra/blob/main/rfc/native-toolchain.md)

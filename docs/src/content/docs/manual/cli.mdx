@@ -1,0 +1,157 @@
+---
+title: 命令行参考
+description: Lyra CLI 的命令、常用选项、退出码、诊断 JSON 和环境变量。
+---
+
+读完这一页，你能查到每条 `lyra` 命令的用途和常用选项，读懂退出码与 `--diagnostics=json` 的输出，并把诊断接进编辑器或 CI。后文统一写 `lyra`；如果 SDK 的 `bin` 不在 `PATH`，换成实际的 `lyra` 可执行文件路径。
+
+## 命令总表
+
+`lyra --help` 打印完整用法，`lyra --version` 打印 `lyra 0.1.0-alpha.2`。下表按用途分组，列的是常用选项；某个命令的完整组合以 `--help` 为准。
+
+### 项目、构建与测试
+
+| 命令 | 用途 |
+| --- | --- |
+| `lyra new <目录> [--name <包名>] [--lib]` | 创建包。默认包名是 `local/<目录名>`；目录名不是合法包名时用 `--name` 指定。`--lib` 创建库，不生成 `main`。 |
+| `lyra check <包目录>` | 类型检查和诊断，不生成原生产物。库包可以单独检查，不需要 `main`。 |
+| `lyra build <包目录> [-o <产物>] [--release] [--debug-info]` | 编译可执行文件。默认输出 `build/debug/app`（Windows 为 `app.exe`），`--release` 输出到 `build/release/`，`-o` 指定完整目标路径。库包用 `check` 或 `test`，不执行 `build`。 |
+| `lyra run <包目录> [--release] [--debug-info] [-- <程序实参>...]` | 编译并运行，`--` 后的参数原样传给程序；命令返回被运行程序的退出码。 |
+| `lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timeout-seconds <秒>]` | 编译并运行 `tests/*.ly`；workspace 根会跑所有成员。测试需要 `lyra.json`。另有 `--bench`、`--fuzz` 和 `--coverage`。 |
+| `lyra doc <包目录> [-o <文件>]` | 从公开接口生成参考 JSON；`lyra doc --stdlib` 生成标准库、内置 API 和语法速查。 |
+| `lyra fmt [--check] <文件.ly>...` | 整理显式传入的 `.ly` 文件；`--check` 只检查，未整理时以 `LYFMT0001` 失败。 |
+| `lyra lsp --stdio` | 在标准输入输出上启动语言服务。 |
+| `lyra import-c <头文件> [-I <目录>] [-D <宏[=值]>] [-o <新文件.ly>] [--adapter <新文件.c>]` | 用 SDK 自带的 Clang 解析 C 头文件，生成 `extern` 声明，可同时生成 C 适配层。 |
+| `lyra self-update [--check] [--prerelease]` | 更新当前 SDK；`--check` 只查看，`--prerelease` 选入预发布版。 |
+
+### 依赖、缓存与打包
+
+| 命令 | 用途 |
+| --- | --- |
+| `lyra lock [目录] [--locked\|--update] [--offline]` | 解析依赖并在 workspace 根写 `lyra.lock`；`--update` 在清单范围内重选 active 版本。 |
+| `lyra fetch [目录] [--locked] [--offline]` | 下载并校验锁定制品、展开源码。 |
+| `lyra add <包名>\|--path <目录> [--version <范围>\|--exact] [--registry <URL>] [--as <简称>] [--no-fetch]` | 添加直接依赖并下载整张依赖图；workspace 里用 `--package <成员>` 指定包。 |
+| `lyra remove <简称或包名> [--offline]` | 移除直接依赖，并清掉锁中已不可达的包。 |
+| `lyra update [简称或包名] [--no-fetch]` | 保持清单范围，重选 active 版本；指定目标时只调整必要的传递依赖。 |
+| `lyra tree [--json]` | 显示锁定依赖图。 |
+| `lyra why <包名> [--json]` | 列出引入该包的依赖链。 |
+| `lyra outdated [--all] [--exit-code] [--offline] [--json]` | 显示当前版本、范围内最高版本和注册中心最高版本；`--exit-code` 在有更新时返回 1。 |
+| `lyra cache path\|verify\|prune` | 查看缓存根、校验制品和展开源码、清理未使用条目；三者都支持 `--json`，`prune` 还接受 `--older-than <时长>` 和 `--max-size <大小>`。 |
+| `lyra pack <目录> [-o <源码包>\|--registry <本地目录>]` | 生成确定性源码包，或写入本地注册中心。 |
+
+### 注册中心与代码生成
+
+| 命令 | 用途 |
+| --- | --- |
+| `lyra config set registry <URL>` / `lyra config get registry` / `lyra config unset registry` | 设置、读取或清除默认注册中心。 |
+| `lyra login [<URL>] \| lyra logout [<URL>]` | 登录或注销；不写 URL 时使用默认注册中心。 |
+| `lyra publish <目录> [--registry <URL>] [--metadata <JSON>] [--readme <Markdown>]` | 发布源码包。 |
+| `lyra search [查询] [--registry <URL>] [--limit <条数>] [--cursor <游标>] [--sort <relevance\|recent\|name>]` | 搜索注册中心并输出 JSON；`--keyword`、`--license`、`--publisher` 可以重复。 |
+| `lyra registry yank\|unyank <包名>@<版本>` | 撤回或取消撤回一个版本。 |
+| `lyra registry ban <包名>[@<版本>] --reason <原因>` | 封禁包或版本，原因 1 至 500 字符。 |
+| `lyra registry unban <包名>[@<版本>]` | 解除封禁，恢复原状态。 |
+| `lyra generate [任务] [--package <目录>] [--offline] [--plan \| --allow <摘要>...]` | 执行清单里的生成任务；`--plan` 查看工具、输入输出和授权摘要。 |
+
+`login` 从终端或标准输入读取令牌；CI 可设置 `LYRA_REGISTRY_SOURCE` 和 `LYRA_REGISTRY_TOKEN`。默认注册中心保存在用户配置目录的 `config.json` 里，`lyra config get registry` 可以查看当前值。
+
+## 常用选项
+
+| 选项 | 作用 |
+| --- | --- |
+| `--locked` | 用于 `check`、`build`、`run`、`test`、`doc`、`lock`、`fetch`。要求现有 `lyra.lock` 与清单一致，并校验完整依赖图；缺失制品仍可补下载，除非同时使用 `--offline`。 |
+| `--offline` | 用于 `check`、`build`、`run`、`test`、`doc`、`lock`、`fetch`、`remove`、`tree`、`why`、`outdated` 和 `generate`。禁用网络，只使用本地路径、静态中心或已校验缓存；网络注册中心的版本状态取最近一次缓存。`add` 和 `update` 不接受这个选项。 |
+| `--release` | 用于 `build`、`run`、`test`，以 `-O2` 构建到 `build/release/`。默认 Debug 使用 `-O0` 并带源码级调试信息。 |
+| `--debug-info` | 用于 `build`、`run`、`test`。与 `--release` 同用时保留优化版符号；Windows 的 `.pdb` 要和 `.exe` 放在同一目录。 |
+| `--diagnostics=json` | 把诊断数组写到标准错误；成功时为 `[]`。`check`、`build`、`run`、`test`、`doc` 等命令都支持。 |
+| `--format=json` | `test` 把测试结果写到标准输出；失败时仍输出报告，并以非零状态退出。 |
+| `--package <成员>` | 在 workspace 根为依赖命令或 `generate` 指定成员目录。 |
+| `--json` | 让 `tree`、`why`、`outdated` 和 `cache` 命令输出结构化 JSON。 |
+| `--no-fetch` | `add` / `update` 只改清单和锁，不下载；之后用 `lyra fetch` 继续。 |
+| `--exit-code` | `outdated` 发现有更新时返回 1。 |
+| `--rebuild` | 用于 `build`、`run`、`test`。跳过构建结果和 SDK 摘要复用；前端重新解析和类型检查，目标文件缓存仍可命中。 |
+| `--link <文件>` | 给 `build`、`run` 或 `test` 追加原生目标文件、静态库或共享库。Windows 接受 x64 COFF 的 `.obj`、`.lib`、`.a`；Linux 接受 `.o`、`.a`、`.so` 和带版本号的 soname。 |
+| `--update` | `lock` 在清单范围内重选 active 版本；不能和 `--locked` 同用。 |
+| `--timeout-seconds <秒>` | `test` 单个测试进程的超时，必须是正整数秒；不指定时不设这个超时。 |
+
+测试专用的选择器：
+
+- `--list` 只列出测试入口，不构建。
+- `--filter <片段>` 按测试名或路径片段过滤。
+- `--case <ID>` 只运行指定入口，可以重复。
+- `--bench` 运行 `benchmarks/*.ly`；基准测试自动使用 Release。
+- `--fuzz` 运行 `fuzz/*.ly`；用 `--seed`、`--iterations` 控制轮次，或用 `--iteration` 重放单轮。
+- `--coverage <LCOV 路径>` 收集覆盖率并写出 LCOV 报告，不能和 `--list` 同用。
+
+`--format=json` 的测试报告在标准输出，形状是 `{ "tests": [...] }`。每项至少有 `id`、`name`、`file`、`status`；实际执行后还有 `stdout`、`stderr`、`exitCode`、`durationMs`，失败项还有 `error`（含 `code`、`message`、`phase`）。`status` 可以是 `listed`、`passed` 或 `failed`。
+
+## 退出码与诊断
+
+`run` 是例外：它把被运行程序的退出码原样返回。除此之外：
+
+- `0`：成功。
+- `1`：编译、依赖解析、I/O 或测试失败。`test` 任一测试失败返回 1；`fmt --check` 需要整理文件时返回 1；`outdated --exit-code` 发现更新时也返回 1。
+- `2`：诊断码为 `LYC0001` 的命令行参数错误，例如给 `check` 传 `--release`，或给 `add` 传 `--offline`。其他诊断码（`LYK`、`LYT`、`LYB`、`LYI` 等）按 `1` 处理。
+
+诊断写到标准错误。`--diagnostics=json` 输出一个数组，成功时为 `[]`。数组中的一项通常包含：
+
+| 字段 | 说明 |
+| --- | --- |
+| `code` | 诊断码，例如 `LYT0001`、`LYK0001`。 |
+| `message` | 面向人的说明。 |
+| `file` | 有源码位置时的文件路径。 |
+| `range.start` / `range.end` | 左闭右开区间，每个位置含 `offset`、`line`、`column`。 |
+| `expected` / `actual` | 类型或语法错误时可选的期望值和实际值。 |
+| `hint` | 可选的修复提示。 |
+| `notes` | 可选的关联位置列表。 |
+| `generated` | 宏生成代码的可选位置。 |
+| `chain` | 依赖解析错误时的依赖链。 |
+| `detail` | 注册中心协议错误时的 `code` 和 HTTP `status`。 |
+| `severity` | 仅警告项有，值为 `warning`；错误项没有这个字段。 |
+
+`range` 的语义：`offset` 是从 0 开始的原文件 UTF-8 字节偏移；`line` 和 `column` 从 1 开始，列按 Unicode 码点计数；CRLF 和 LF 都只算一次换行。
+
+在仓库根目录运行下面的命令，可以得到一个真实的诊断数组：
+
+```bash
+lyra check examples/compiler-smoke/fail --diagnostics=json
+```
+
+```json
+[
+  {
+    "actual": "Unit",
+    "code": "LYT0001",
+    "expected": "Int",
+    "file": "examples/compiler-smoke/fail/src/main.ly",
+    "hint": "去掉末尾分号，让最后的表达式成为返回值。",
+    "message": "期望 Int，实际是 Unit",
+    "range": {
+      "end": { "column": 25, "line": 1, "offset": 24 },
+      "start": { "column": 24, "line": 1, "offset": 23 }
+    }
+  }
+]
+```
+
+输出为便于阅读重新排版，字段顺序不保证；命令以非零状态退出。
+
+测试超时用 `lyra test <包目录> --timeout-seconds <秒>`。测试进程超过时限或未能正常退出时，`--format=json` 的对应项为 `failed`，`error.code` 是 `LYB0003`，`error.phase` 是 `run`；文本模式同样以非零状态失败。`LYB0003` 的通用含义是程序未正常退出。
+
+## 环境变量
+
+| 变量 | 作用 |
+| --- | --- |
+| `LYRA_CACHE` | 指定共享缓存根。包缓存默认在 Windows 的 `%LOCALAPPDATA%\Lyra\cache`、Linux 的 `$XDG_CACHE_HOME/lyra` 或 `~/.cache/lyra`；构建记录和目标文件缓存默认在输出目录的 `.lyra-cache/` 下，设置后改到 `<LYRA_CACHE>/compiler/`。 |
+| `LYRA_PARALLEL_WORKERS` | 运行时 CPU 并行 Worker 数，范围 1 至 64，默认 2；不包含调用 `main` 的根线程。首次使用时读取，进程内固定，非法值会报运行时配置错误。 |
+| `LYRA_NATIVE_BACKTRACE` | 设为 `1` 时，未捕获异常在 Lyra 源码链后打印原生帧；其他值不启用。 |
+| `LYRA_GC_MARK_THREADS` | 仅在使用精确 GC 构建（`-DLYRA_PRECISE_GC=ON`）时生效；整堆标记线程数为 1 至 64，默认 1，包含触发回收的线程。官方预编译 SDK 使用 BDWGC，这个变量不影响它。 |
+
+依赖缓存还读取 `LYRA_REGISTRY_SOURCE`、`LYRA_REGISTRY_TOKEN`（CI 登录）和 `LYRA_REGISTRY_CA_FILE`（自定义 PEM 信任链）。
+
+## 相关
+
+- [安装与升级 SDK](../install/)
+- [lyra.json 清单参考](../manifest/)
+- [第一个项目](../../guide/first-project/)
+- [模块、包与测试](../../guide/modules-packages-testing/)
+- [元编程与外部边界](../../guide/metaprogramming-ffi/)

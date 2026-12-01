@@ -1,0 +1,105 @@
+---
+title: 安全与标识符
+description: 用 HMAC、HKDF、PBKDF2、AEAD、证书和信任根保护数据，用安全随机与 UUID 生成标识符，并正确使用编码。
+---
+
+读完这一页，你可以为消息选择 HMAC 或 AEAD，为密码和密钥选择派生函数，用 X.509 证书和显式信任根验证对端；也能分清哈希、校验和、编码与加密，知道随机数和 UUID 各适合什么场景，避免把秘密写进日志或用错算法。
+
+哈希把任意输入变成固定长度的摘要，适合内容寻址和完整性比对，但它不带密钥，不能证明“是谁产生的”。HMAC 用共享密钥给消息加标签，同时提供完整性和来源认证；AEAD 既加密又认证，适合保护传输或存储的内容；数字签名用私钥签名、公钥验证，适合跨方分发；PBKDF2、scrypt 这类慢速派生函数专门处理口令和低熵输入。十六进制、Base64 和 UTF 转码只是可逆表示，不提供任何保密性。
+
+选择时先问三个问题：数据要不要保密，要防的是意外损坏还是主动篡改，验证方能不能拿到同一个密钥。需要保密又防篡改就用 AEAD；只需要验证消息没被改且双方共享密钥就用 HMAC；需要公开验证就用签名；只需要发现传输损坏可以用校验和，但不能拿它防攻击。
+
+## 哈希、MAC 与密钥派生
+
+`std.hash.digest(algorithm, bytes)` 计算一块数据的摘要，`hasher(algorithm)` 创建增量 `Hasher`，支持 SHA-2、SHA-3、BLAKE2s-256 和 BLAKE2b-512；`Sha256()` 和 `sha256(bytes)` 是 SHA-256 的便捷入口。`Hasher` 和 `Checksum` 满足 `Digest` 和 `std.io.Writer`，可以直接交给 `copy` 从文件或网络流更新状态。`digest()` 返回不可变快照，取快照后仍可继续写入，`reset()` 清除输入并保留算法。校验和覆盖 CRC-32/ISO-HDLC、CRC-32C、CRC-64/ECMA-182、Adler-32 和零种子 XXH64。`legacyMd5()`、`legacySha1()` 只用于已有协议和标识符，不要在新设计里使用。
+
+`std.crypto.hmac` 和 `verifyHmac` 支持 SHA-256、SHA-384、SHA-512 的完整标签，`constantTimeEqual` 比较同长度字节序列，避免普通比较泄露时序信息。`hkdf` 实现 RFC 5869 的 Extract-and-Expand，最多生成 255 个摘要长度的输出；`pbkdf2` 和 `scrypt` 由调用方给出参数，scrypt 还接受显式内存预算。派生很耗时，异步代码里应放进 `blocking`。
+
+```lyra
+import std.crypto.{MacDigest, hkdf, hmac, pbkdf2, verifyHmac}
+import std.encoding.{decodeHex, encodeHex}
+
+async fn main(): Result<Unit, Error> {
+    val key = decodeHex("00112233445566778899aabbccddeeff")?
+    val tag = hmac(MacDigest.Sha256, key, b"transfer 42")?
+    print(encodeHex(tag))
+    print(verifyHmac(MacDigest.Sha256, key, b"transfer 42", tag)?)
+    val subkey = hkdf(MacDigest.Sha256, key, b"salt", b"context", 32)?
+    val passwordKey = pbkdf2(MacDigest.Sha256, b"password", b"salt", 100000, 32)?
+    print("${subkey.size} ${passwordKey.size}")
+    Ok({})
+}
+```
+
+## 认证加密、密钥与证书
+
+`seal` 和 `open` 支持 AES-128-GCM、AES-256-GCM 和 ChaCha20-Poly1305。每条消息使用 12 字节 nonce，输出是密文紧接 16 字节标签；同一个密钥下 nonce 必须唯一，重复使用会破坏 AEAD 的安全性。随机生成 96 位 nonce 时要评估消息量，高频场景更适合计数器或协议规定的构造。`sealInto`/`openInto` 写入调用方缓冲区，`openInto` 只在认证成功后写入明文；附加数据用 `associatedData` 传入，它会被认证但不加密。
+
+`PrivateKey` 和 `PublicKey` 支持 Ed25519、X25519、RSA 和 NIST P-256/P-384/P-521。Ed25519 提供完整消息签名，X25519 提供密钥协商，协商结果要再用协议约定的 KDF 处理；RSA-PSS 使用与摘要等长的盐和同一摘要的 MGF1，ECDSA 签名使用 DER。公钥以 SPKI、私钥以明文 PKCS#8 导入导出，DER 和 PEM 都支持，导出的私钥内容要按秘密保护。
+
+`Certificate` 解析和导出 X.509 证书。`TrustStore` 保存应用显式选择的受信根，`CertificateChain` 提供候选中间证书，`verify` 可以选择校验 DNS 或 IP SAN，并注入 Unix 秒数以便测试证书有效期。TLS 和 HTTP 客户端的信任根最终都落在同一类验证上，所以不要把“能建立连接”当成“证书链一定符合业务预期”。
+
+```lyra
+import std.crypto.{AeadAlgorithm, open, seal}
+import std.rand.{secureBytes}
+
+async fn main(): Result<Unit, Error> {
+    val key = secureBytes(32)?
+    val nonce = secureBytes(12)?
+    val sealed = seal(AeadAlgorithm.ChaCha20Poly1305, key, nonce, b"secret", b"header")?
+    val plain = open(AeadAlgorithm.ChaCha20Poly1305, key, nonce, sealed, b"header")?
+    print(plain.toString() ?? "<invalid UTF-8>")
+    Ok({})
+}
+```
+
+## 随机数与 UUID
+
+`std.rand.Random(seed)` 使用 SplitMix64，相同种子和调用顺序产生相同输出，适合测试、模拟和可复现的抽样；`below`、`range`、`intRange`、`nextFloat64`、`fill`、`choose`、`sample`、`shuffleInPlace` 都基于它。它不是密码学随机源，不要用来生成密钥、nonce、会话令牌或密码重置链接。`secureFill(destination)` 和 `secureBytes(size)` 从系统随机源取字节，这两个才是秘密材料的来源。
+
+`Uuid.parse` 读取标准 `8-4-4-4-12` 十六进制形式，`toString()` 输出小写文本；`fromBytes`、`fromView`、`bytes`、`writeTo` 交换网络字节序的 16 字节。`Uuid.v4()` 使用系统安全随机，适合不可预测的标识符；`Uuid.v5(namespace, name)` 使用标准 SHA-1 命名算法，同一命名空间和名称得到同一 ID，适合稳定派生；`Uuid.v7()` 按 RFC 9562 把 UTC Unix 毫秒和随机数据组合成可按时间前缀排序的 ID，`v7At` 允许显式传时间。UUID 不是秘密，v7 还会暴露大致创建时间，不要把它当访问令牌。
+
+```lyra
+import std.uuid.{Uuid}
+
+async fn main(): Result<Unit, Error> {
+    val randomId = Uuid.v4()?
+    val namespace = Uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")?
+    val nameId = Uuid.v5(namespace, b"www.example.com")?
+    val timeId = Uuid.v7()?
+    print(randomId.toString())
+    print(nameId.toString())
+    print(timeId.toString())
+    Ok({})
+}
+```
+
+## 编码与使用注意
+
+`std.encoding` 的 `Hex` 输出小写并接受大小写输入；`Base32` 和 `Base64` 使用 RFC 4648 字母表，按配置检查填充和未使用位，Base64 还提供 URL-safe 字母表。PEM 用 `PemBlock` 表示带标签的块，输出按 64 列折行。`RadixCodec` 提供 `encodeInto`、`decodeInto` 以及增量编码器和解码器：`convert` 返回本次消费与产出的字节数，`outputFull` 为真时带着剩余输入和新输出空间继续，输入结束后反复 `finish` 直到尾块通过校验。`transformStream`/`transformStreamAsync` 把编解码接到现有 I/O 接口，`transcode` 系列在严格 UTF-8、UTF-16 和 UTF-32 之间转换。`readUInt`/`writeUInt` 处理 1、2、4、8 字节整数并指定 `ByteOrder`，`readVarUInt`/`writeVarUInt` 使用规范 LEB128，`readVarInt`/`writeVarInt` 在其上使用 zigzag。
+
+日常使用中最容易犯的几类错误：把 Base64 当成加密，把校验和当成防篡改，用 `Random(seed)` 生成令牌，复用 AEAD nonce，用普通 `==` 比较认证标签，把密钥、口令、会话令牌或完整的授权头写进日志。日志里只保留请求 ID、用户 ID、密钥指纹或脱敏后的摘要；需要比较秘密时用 `verifyHmac` 或 `constantTimeEqual`；派生参数和信任根应作为配置显式管理，而不是散落在调用点。
+
+```lyra
+import std.encoding.{Base64Alphabet, ByteOrder, decodeBase64, encodeBase64, readUInt}
+import std.io.{ByteView}
+
+async fn main(): Result<Unit, Error> {
+    val token = encodeBase64(b"\x00\xff", alphabet: Base64Alphabet.UrlSafe, padded: false)
+    val bytes = decodeBase64(token, alphabet: Base64Alphabet.UrlSafe, padded: false)?
+    val value = readUInt(ByteView.of(bytes), 2, ByteOrder.BigEndian)?
+    print("${token} ${value}")
+    Ok({})
+}
+```
+
+## 相关
+
+- [std.crypto 参考](../../reference/std/crypto/)
+- [std.hash 参考](../../reference/std/hash/)
+- [std.encoding 参考](../../reference/std/encoding/)
+- [std.rand 参考](../../reference/std/rand/)
+- [std.uuid 参考](../../reference/std/uuid/)
+- [HTTP 用户服务教程](../../guide/http-service/)
+- [HTTP 进阶](../http-advanced/)
+- [时间与 IO 流](../time-io/)

@@ -101,35 +101,12 @@ lyra lock demo/app
 
 `lyra lock` 读取清单和注册中心元数据，在 workspace 根生成 `lyra.lock`，记录整张依赖图、来源、确切版本和内容摘要。准备离线构建时，先运行 `lyra fetch demo/app --locked` 下载并校验制品。将锁文件提交到版本控制。
 
-旧锁报 `LYK0012` 时，把它移出 workspace，再运行 `lyra lock` 生成格式 3 的锁。若清单仍是 `lyra.json5`，先转换为严格 JSON，文件名改为 `lyra.json`。
-
-`--locked` 校验完整的锁定图。路径包的锁摘要覆盖清单的完整字节，改依赖简称也要重锁。`--offline` 使用本地路径、静态中心和用户级缓存，包括最后获取的撤回和封禁状态。
+锁文件记录整张依赖图；如果格式已过期，编译器会提示移出旧锁并重新运行 `lyra lock`。`--locked` 校验完整的锁定图。路径包的锁摘要覆盖清单的完整字节，改依赖简称也要重锁。`--offline` 使用本地路径、静态中心和用户级缓存，包括最后获取的撤回和封禁状态。
 
 ```bash
 lyra run demo/app --release --locked --offline
 lyra test demo/app --locked --offline
 ```
-
-### 编译期文件和生成产物
-
-在带类型的 `const` 初始化器中用 `#embed` 把包内资源编译进程序。单文件可以读成 `Bytes` 或严格 UTF-8 的 `String`。目录可以读成 `std.fs.EmbeddedFileSystem`，通过 `openRead`、`readDir` 和 `stat` 访问。
-
-```lyra no-check
-import std.fs.{EmbeddedFileSystem}
-
-const logo: Bytes = #embed("assets/logo.png")
-const ui: EmbeddedFileSystem = #embed("frontend/dist", exclude: ["**/*.map"])
-```
-
-`ui.openRead("index.html")` 从嵌入目录根读取。路径按原拼写匹配，空目录也会保留。文件内容或目录成员发生变化时，构建缓存会重新校验。源码包携带嵌入资源，发布包的编译会保留原始文件名。
-
-在 `lyra.json` 的 `generate` 下给外部生成任务命名，声明 `tool`、`args`、`inputs` 和 `outputs`。先运行 `lyra generate openapi --plan` 查看任务和授权摘要，再用 `lyra generate openapi --allow <摘要>` 执行。生成后的 `.ly` 与 `lyra.generated.json` 可一起提交。普通构建核对来源记录和内容摘要，消费生成结果的环境无需安装生成器。
-
-```lyra no-check
-import generated("openapi") self.generated.api.{Client}
-```
-
-在生成符号上用 F12 跳到实际 Lyra 声明。在 VS Code 中用 **Lyra: Show Generation Origin** 查看工具和原始输入，有位置映射时可跳到输入行。宏仍通过 `macroInputs` 读取显式授权的文件快照。 [生成任务与来源记录](https://github.com/isyuah/lyra/blob/main/compiler/packages.md#代码生成) · [宏输入](../metaprogramming-ffi/#宏的边界)
 
 ## 使用注册中心
 
@@ -140,7 +117,7 @@ lyra config set registry https://registry.example
 lyra search config --sort recent --limit 20
 ```
 
-搜索支持按关键词、许可证和发布者筛选。在包目录用 `lyra add scope/name` 写入依赖并下载整张图，`lyra update` 在清单范围内更新，`lyra remove <简称>` 移除直接依赖。`lyra tree` 显示解析图，`lyra why scope/name` 列出引入路径，`lyra outdated` 检查新版本。`lyra cache path` 显示依赖缓存位置。发布源码包时，先用 `lyra login` 登录，再运行 `lyra publish demo/config`。发布前应把本地 `path` 依赖换成注册中心来源。[完整包管理命令和发布元数据](https://github.com/isyuah/lyra/blob/main/compiler/packages.md)
+搜索是否支持关键词、许可证和发布者筛选取决于注册中心声明的能力。在包目录用 `lyra add scope/name` 写入依赖并下载整张图；在 workspace 根操作时用 `--package <成员>` 指定包。`lyra update` 在清单范围内更新，`lyra remove <简称>` 移除直接依赖。`lyra tree` 显示解析图，`lyra why scope/name` 列出引入路径，`lyra outdated` 检查新版本。`lyra cache path` 显示依赖缓存位置。发布源码包时，先用 `lyra login` 登录，再运行 `lyra publish demo/config`。发布前应把本地 `path` 依赖换成注册中心来源。[完整包管理命令和发布元数据](https://github.com/isyuah/lyra/blob/main/compiler/packages.md)
 
 ## 测试
 
@@ -161,12 +138,12 @@ fn main(): Unit {
 ```bash
 lyra test demo/app --list
 lyra test demo/app --filter endpoint
-lyra test demo/app --case demo/app/tests/endpoint.ly
+lyra test demo/app --case app/tests/endpoint.ly
 lyra test demo/app --format=json
 lyra test demo/app --timeout-seconds 30
 ```
 
-`--list` 只列出测试，不构建也不写锁；`--filter` 按路径子串筛选；`--case` 精确选择；`--format=json` 输出每个测试的状态、退出码和标准输出。测试程序返回 `Int` 时，非零退出码算失败；超时也算失败，并在 JSON 结果里给出 `LYB0003`。
+`--list` 只列出测试，不构建也不写锁；`--filter` 按路径子串筛选；`--case` 按相对 workspace 根的测试 ID 精确选择；`--format=json` 输出每个测试的状态、退出码和标准输出。测试程序返回 `Int` 时，非零退出码算失败；超时也算失败，并在 JSON 结果里给出 `LYB0003`。
 
 把性能测试放进包的 `benchmarks/*.ly`，用 `lyra test demo/app --bench` 在 Release 下执行。`std.testing.benchmark` 用单调时钟计量回调，支持预热和每轮平均耗时。JSON 报告的 `runDurationNs` 是整个测试进程的耗时，回调的结果可以输出到 `stdout`。
 
