@@ -183,7 +183,7 @@ fn main(): Unit { print(llabs(-12)) }
 
 `lyra import-c api.h -I include -o src/bindings.ly` 用 SDK 自带的 Clang 解析 C 头文件并生成 `extern` 声明。`--link` 接受 Linux 的 `.o`、`.a`、`.so`，或 Windows x64 COFF 的 `.obj`、`.lib`、`.a`。
 
-包可在 `lyra.json` 的 `native.sources` 中同时声明 `.c`、`.cpp`、`.cc` 和 `.cxx`，用 `native.headers` 声明随包分发的头文件，用 `native.archives` 声明按目标选择的静态库。SDK 会编译 C17 和 C++20 源码，并自动链接传递依赖的原生库。C++ 封装用 `extern "C"` 导出接口，Lyra 用 `extern fn` 调用。对象可以通过 `CPtr` 句柄传递，由封装提供创建和销毁函数。
+包可在 `lyra.json` 的 `native.sources` 中同时声明 `.c`、`.cpp`、`.cc` 和 `.cxx`，用 `native.headers` 声明随包分发的头文件，用 `native.archives` 声明按目标选择的静态库。SDK 会编译 C17 和 C++23 源码，并自动链接传递依赖的原生库。C++ 封装用 `extern "C"` 导出接口，Lyra 用 `extern fn` 调用。对象可以通过 `CPtr` 句柄传递，由封装提供创建和销毁函数。
 
 ## 常见坑
 

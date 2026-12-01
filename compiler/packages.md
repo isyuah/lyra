@@ -92,7 +92,7 @@ lyra registry yank acme/config@0.1.0
 
 四项都可省略。仅随包编译源码时可省去 `archives`。声明目标静态库时，构建选择当前目标对应的列表。Linux 归档须包含当前架构的 ELF 目标文件，Windows 须包含 x64 COFF 目标文件。预编译 C++ 库需匹配 SDK 的目标 ABI 和标准库。Windows x64 使用 LLVM-MinGW UCRT 与 `libc++`，Linux x64 和 ARM64 使用 `libstdc++`。
 
-`build`、`run`、`test` 使用 SDK 自带的 Clang、目标头文件和归档器。`.c` 按 C17 编译，`.cpp`、`.cc` 和 `.cxx` 按 C++20 编译。同一个包可以混用两类源码。编译器默认搜索包自己的 `native/` 和显式声明的头目录，下游构建会自动链接传递依赖的原生库。
+`build`、`run`、`test` 使用 SDK 自带的 Clang、目标头文件和归档器。`.c` 按 C17 编译，`.cpp`、`.cc` 和 `.cxx` 按 C++23 编译。同一个包可以混用两类源码。可用的标准库设施取决于 SDK 随附的 `libc++` 或 `libstdc++` 版本。编译器默认搜索包自己的 `native/` 和显式声明的头目录，下游构建会自动链接传递依赖的原生库。
 
 要从 Lyra 调用 C++，在封装里用 `extern "C"` 导出函数，再用 Lyra 的 `extern fn` 绑定。可以用 `CPtr` 传递对象句柄，由 C++ 封装创建和销毁对象，并把 C++ 异常转换成错误返回值。
 

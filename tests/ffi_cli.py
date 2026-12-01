@@ -347,7 +347,13 @@ int32_t adjustedCount(int32_t amount) { return abs(amount) + 5; }
 std::string makeText(int32_t amount) { return std::string(adjustedCount(amount), 'L'); }
 ''', encoding='utf-8')
         (leaf / 'native/size.cxx').write_text('''#include <text.hpp>
-int32_t textSize(std::span<const char> text) { return static_cast<int32_t>(text.size()); }
+
+struct TextBytes {
+    std::span<const char> bytes;
+    auto size(this const TextBytes& self) { return self.bytes.size(); }
+};
+
+int32_t textSize(std::span<const char> text) { return static_cast<int32_t>(TextBytes{text}.size()); }
 ''', encoding='utf-8')
         (leaf / 'native/bridge.cpp').write_text('''#include <text.hpp>
 #include <stdexcept>

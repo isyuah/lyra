@@ -113,7 +113,7 @@ std::vector<std::string> nativeCompilerFlags(NativeSourceLanguage language, cons
     auto target = sdk / "lib/lyra/target";
     auto targetHeaders = target / "include";
     bool cxx = language == NativeSourceLanguage::Cxx;
-    std::vector<std::string> flags{"-x", cxx ? "c++" : "c", cxx ? "-std=c++20" : "-std=c17", nativeClangTarget, "-nostdinc"};
+    std::vector<std::string> flags{"-x", cxx ? "c++" : "c", cxx ? "-std=c++23" : "-std=c17", nativeClangTarget, "-nostdinc"};
     if (cxx) {
         auto headers = target / "cxx/include";
         flags.insert(flags.end(), {"-isystem", pathText(headers)});
