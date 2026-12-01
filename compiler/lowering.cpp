@@ -2288,6 +2288,8 @@ struct Emitter {
                 auto* pointer = builder.getPtrTy();
                 auto table = builder.CreateExtractValue(receiver, 1);
                 auto method = builder.CreateLoad(pointer, builder.CreateInBoundsGEP(pointer, table, builder.getInt64(info.target)));
+                // The dispatch table holds native function addresses.
+                gc.remember(method, gcNoReferences());
                 args[0] = builder.CreateExtractValue(receiver, 0);
                 if (!info.interfaceAsync) {
                     pollCancellation();

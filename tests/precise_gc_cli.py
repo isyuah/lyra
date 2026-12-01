@@ -34,6 +34,17 @@ class DelayedInit {
     }
 }
 
+trait TextMeasure { fn size(text: String): Int }
+class ByteMeasure {
+    pub fn size(text: String): Int { text.byteSize }
+}
+
+async fn measureText(measure: dyn TextMeasure): Int {
+    var chunk = "a"
+    for index in 0..<13 { chunk += chunk }
+    measure.size(chunk + chunk)
+}
+
 async fn waitForCancellation(ready: Channel<Unit>, gate: Channel<Unit>): Unit {
     val kept = Cell(None, "cancelled")
     defer print(kept.text)
@@ -42,6 +53,7 @@ async fn waitForCancellation(ready: Channel<Unit>, gate: Channel<Unit>): Unit {
 }
 
 async fn main(): Unit {
+    print(await measureText(ByteMeasure() as dyn TextMeasure))
     print(DelayedInit().child.text)
     val holder = Cell(None, "parent")
     val list = [holder]
@@ -96,7 +108,7 @@ class PreciseGc(unittest.TestCase):
                     self.assertEqual(built.returncode, 0, built.stderr)
                     run = subprocess.run([app], env=environment, capture_output=True, text=True, encoding='utf-8', timeout=25)
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertEqual(run.stdout.splitlines(), ['after collection', '5010', '5010', 'parallel', 'parallel',
+                    self.assertEqual(run.stdout.splitlines(), ['16384', 'after collection', '5010', '5010', 'parallel', 'parallel',
                                                                'blocking', 'list', 'cancelled', 'child'])
                     stats_line, = run.stderr.splitlines()
                     self.assertTrue(stats_line.startswith('LYRA_GC_STATS '), stats_line)
