@@ -392,6 +392,216 @@ async fn main(): Result<Unit, Error> {
 }
 ''')
 
+    def test_canonical_relative_and_file_uri_paths(self):
+        folder = self.package / 'actual'
+        folder.mkdir()
+        (folder / 'folder').mkdir()
+        (folder / 'file name#%.txt').write_bytes(b'payload')
+        portal = self.package / 'portal'
+        if os.name == 'nt':
+            link = subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/j', str(portal), str(folder)], capture_output=True, timeout=10)
+            self.assertEqual(link.returncode, 0, link.stderr.decode(errors='replace'))
+        else:
+            portal.symlink_to(folder / 'folder', target_is_directory=True)
+            with open(os.fsencode(folder) + b'/raw-\xff', 'wb') as output:
+                output.write(b'raw')
+        self.run_app(r'''
+import std.fs.{Path, cwdPath}
+import std.os.{Platform, platform}
+import std.text.{StringOps}
+
+async fn main(): Result<Unit, Error> {
+    val windows = platform() == Platform.Windows
+    val spelling = if windows { "portal/file name#%.txt" } else { "portal/../file name#%.txt" }
+    val path = Path.fromText(spelling)?
+    val actual = (Path.fromText("actual/file name#%.txt")?).canonicalize()?
+    #assert(actual.isAbsolute() && (path.canonicalize()?).equals(actual))
+    #assert(hasError((Path.fromText("absent")?).canonicalize(), IoErrorKind.NotFound))
+    val base = ((cwdPath()?).join(Path.fromText("actual/folder")?)).canonicalize()?
+    val relative = (actual.relativeTo(base)?).components()
+    #assert(relative.size == 2 && relative[0] == b".." && relative[1] == b"file name#%.txt")
+    #assert((base.relativeTo(base)?).bytes() == b".")
+    #assert(hasError(actual.relativeTo(Path.fromText("actual")?), IoErrorKind.Invalid))
+    #assert(hasError((Path.fromText("elsewhere")?).relativeTo(Path.fromText("../ancestors")?), IoErrorKind.Invalid))
+    val sharedParent = ((Path.fromText("../one/dir/../two")?).relativeTo(Path.fromText("../one/three")?)?).components()
+    #assert(sharedParent.size == 2 && sharedParent[0] == b".." && sharedParent[1] == b"two")
+
+    val uri = actual.toFileUri()?
+    #assert(uri.scheme() == Some("file") && uri.path().endsWith("/file%20name%23%25.txt"))
+    #assert((Path.fromFileUri(uri)?).equals(actual))
+    #assert(hasError(path.toFileUri(), IoErrorKind.Invalid))
+    for invalid in ["https://host/file", "file:relative", "file:///a%2Fb", "file:///a%00b", "file:///a%", "file://user@host/share",
+        "file://host:1/share", "file:///a?", "file:///a#"] {
+        #assert(hasError(Path.fromFileUri(invalid), IoErrorKind.Invalid), invalid)
+    }
+
+    if windows {
+        val drive = Path.fromText(r"C:\one\part")?
+        #assert((drive.toFileUri()?).toString() == "file:///C:/one/part")
+        #assert((Path.fromFileUri("FILE://LOCALHOST/C:/one/part")?).equals(drive))
+        #assert((Path.fromFileUri("file:/C:/one/part")?).equals(drive))
+        #assert((drive.relativeTo(Path.fromText("c:/one/other")?)?).bytes() == b"..\\part")
+        #assert(hasError(drive.relativeTo(Path.fromText(r"D:\one\other")?), IoErrorKind.Invalid))
+        #assert(hasError(drive.relativeTo(Path.fromText(r"\one\other")?), IoErrorKind.Invalid))
+        val share = Path.fromText(r"\\Server\Share\目录\data")?
+        val shareUri = share.toFileUri()?
+        #assert(shareUri.toString() == "file://Server/Share/%E7%9B%AE%E5%BD%95/data")
+        #assert((Path.fromFileUri(shareUri)?).equals(share))
+        #assert(((Path.fromText(r"\\?\UNC\Server\Share\目录\data")?).toFileUri()?).toString() == shareUri.toString())
+        #assert(((Path.fromText(r"\\?\C:\one\part")?).toFileUri()?).toString() == "file:///C:/one/part")
+        #assert((share.relativeTo(Path.fromText("//server/SHARE/目录")?)?).bytes() == b"data")
+        #assert(hasError(share.relativeTo(Path.fromText(r"\\Server\Other\目录")?), IoErrorKind.Invalid))
+        #assert(hasError(Path.fromFileUri("file:///C:/one%5Cpart"), IoErrorKind.Invalid))
+        #assert(hasError(Path.fromFileUri("file:///C:/one%FFpart"), IoErrorKind.InvalidUtf8))
+    } else {
+        val raw = (Path.fromBytes(b"actual/raw-\xff")?).canonicalize()?
+        #assert(raw.text() == None && raw.name() == Some(b"raw-\xff"))
+        #assert((raw.relativeTo(actual.parent().unwrap())?).bytes() == b"raw-\xff")
+        val bytes = Path.fromBytes(b"/tmp/a\\b-\xff")?
+        #assert((bytes.toFileUri()?).toString() == "file:///tmp/a%5Cb-%FF")
+        #assert((Path.fromFileUri("FILE://LOCALHOST/tmp/a%5Cb-%ff")?).equals(bytes))
+        #assert((Path.fromFileUri("file:/tmp/a%5Cb-%FF")?).equals(bytes))
+        #assert(hasError(Path.fromFileUri("file://remote/tmp/data"), IoErrorKind.Invalid))
+    }
+    Ok({})
+}
+''')
+
+    def test_file_mapping_uses_scoped_ranges_and_caller_buffers(self):
+        self.run_app(r'''
+import std.fs.{MappedFile, Path, WritableMappedFile, atomicWrite, withMappedFile, withWritableMappedFile}
+import std.io.{ByteBuffer, ByteView, File, ReadResult}
+import std.os.{Platform, platform}
+
+async fn main(): Result<Unit, Error> {
+    val path = Path.fromBytes(if platform() == Platform.Linux { b"mapping-\xff" } else { b"mapping-目录" })?
+    atomicWrite(path, b"0123456789")?
+    val buffer = ByteBuffer(7)
+    val escaped = withMappedFile<MappedFile>(path, (mapped: MappedFile): Result<MappedFile, IoError> => {
+        #assert(mapped.size() == 5)
+        #assert(match mapped.readAt(2, buffer.writable(1, 7)) { End(3) => true, _ => false })
+        #assert(buffer.view().snapshot()? == b"\x00345\x00\x00\x00")
+        #assert(match mapped.readAt(5, buffer.writable()) { End(0) => true, _ => false })
+        #assert(match mapped.readAt(-1, buffer.writable()) {
+            Failed(0, error) => (error.original as? IoError).unwrap().kind == IoErrorKind.Invalid,
+            _ => false,
+        })
+        Ok(mapped)
+    }, offset: 1, length: Some(5))?
+    #assert(match escaped.readAt(0, buffer.writable()) {
+        Failed(0, error) => (error.original as? IoError).unwrap().kind == IoErrorKind.Closed,
+        _ => false,
+    })
+    withWritableMappedFile<Unit>(path, (mapped: WritableMappedFile): Result<Unit, IoError> => {
+        #assert(mapped.size() == 4 && mapped.writeAt(1, ByteView.of(b"XY")).unwrap() == 2)
+        #assert(match mapped.writeAt(3, ByteView.of(b"ab")) { Err(failure) => failure.count == 0, _ => false })
+        #assert(mapped.writeAt(4, ByteView.of(b"")).unwrap() == 0)
+        mapped.sync()?
+        Ok({})
+    }, offset: 3, length: Some(4))?
+    val file = File.openRead(path.bytes())?
+    defer file.close()
+    #assert(file.read()? == Some(b"0123XY6789"))
+    val readEmpty = (mapped: MappedFile): Result<Unit, IoError> => {
+        #assert(mapped.size() == 0)
+        #assert(match mapped.readAt(0, buffer.writable()) { End(0) => true, _ => false })
+        Ok({})
+    }
+    withMappedFile<Unit>(path, readEmpty, offset: 10)?
+    #assert(hasError(withMappedFile<Unit>(path, readEmpty, offset: 11), IoErrorKind.Invalid))
+    #assert(hasError(withMappedFile<Unit>(path, readEmpty, length: Some(-1)), IoErrorKind.Invalid))
+    #assert(hasError(withMappedFile<Unit>(path, readEmpty, length: Some(11)), IoErrorKind.Invalid))
+    #assert(hasError(withMappedFile<Unit>(Path.fromText("absent")?, readEmpty), IoErrorKind.NotFound))
+    withMappedFile<Unit>(path, readEmpty, length: Some(0))?
+
+    var released: MappedFile? = None
+    try {
+        withMappedFile<Unit>(path, (mapped: MappedFile): Result<Unit, IoError> => {
+            released = Some(mapped)
+            throw Exception("mapping callback failed")
+        }).unwrap()
+    } catch error: Exception { #assert(error.message == "mapping callback failed") }
+    #assert(match released.unwrap().readAt(0, buffer.writable()) {
+        Failed(0, error) => (error.original as? IoError).unwrap().kind == IoErrorKind.Closed,
+        _ => false,
+    })
+
+    if platform() == Platform.Linux {
+        withMappedFile<Unit>(path, (mapped: MappedFile): Result<Unit, IoError> => {
+            val truncated = File.openWrite(path.bytes())?
+            truncated.close()
+            #assert(match mapped.readAt(0, buffer.writable()) { Failed(0, _) => true, _ => false })
+            Ok({})
+        })?
+    }
+    Ok({})
+}
+''')
+
+    def test_file_and_directory_watch_cancellation_overflow_and_native_names(self):
+        self.run_app(r'''
+import std.fs.{FileWatcher, Path, WatchEvent, atomicWrite, mkdir, removeFile, withDirectoryWatch, withFileWatch}
+import std.os.{Platform, platform}
+import std.task.{withTimeout}
+
+async fn waitName(watch: FileWatcher, name: Bytes, created: Bool): Result<Unit, IoError> {
+    while true {
+        match (await watch.next())? {
+            Created(path) => { if created && path.bytes() == name { return Ok({}) } },
+            Removed(path) => { if !created && path.bytes() == name { return Ok({}) } },
+            _ => {},
+        }
+    }
+    Ok({})
+}
+
+async fn main(): Result<Unit, Error> {
+    val directory = Path.fromText("observed")?
+    mkdir(directory)?
+    val name = if platform() == Platform.Linux { b"native-\xff" } else { b"文件🙂" }
+    val file = directory.join(Path.fromBytes(name)?)
+    val watch = await withFileWatch<FileWatcher>(file, async (watch: FileWatcher): Result<FileWatcher, IoError> => {
+        #assert(match awaitOutcome(withTimeout(30, watch.next())) { Cancelled(_) => true, _ => false })
+        atomicWrite(directory.join(Path.fromText("ignored")?), b"other")?
+        val receiving = parallel { await watch.next() }
+        atomicWrite(file, b"content")?
+        #assert(match (await receiving)? { Created(path) => path.bytes() == name, _ => false })
+        atomicWrite(file, b"replacement")?
+        (await waitName(watch, name, true))?
+        removeFile(file)?
+        (await waitName(watch, name, false))?
+        Ok(watch)
+    })?
+    #assert(hasError(await watch.next(), IoErrorKind.Closed))
+
+    val watchDir = async (watch: FileWatcher): Result<Unit, IoError> => {
+        for index in 0..<48 { mkdir(directory.join(Path.fromText("entry-${index}")?))? }
+        var rescan = false
+        while !rescan {
+            rescan = match (await watch.next())? { Rescan => true, _ => false }
+        }
+        val after = Path.fromText("after-overflow")?
+        mkdir(directory.join(after))?
+        await waitName(watch, after.bytes(), true)
+    }
+    (await withDirectoryWatch<Unit>(directory, watchDir, capacity: 1))?
+    #assert(hasError(await withDirectoryWatch<Unit>(directory, watchDir, capacity: 0), IoErrorKind.Invalid))
+    #assert(hasError(await withDirectoryWatch<Unit>(Path.fromText("absent")?, watchDir), IoErrorKind.NotFound))
+
+    val entered = Channel<FileWatcher>(0)
+    val scoped = spawn withDirectoryWatch<Unit>(directory, async (watch: FileWatcher): Result<Unit, IoError> => {
+        await entered.send(watch)
+        val _ = (await watch.next())?
+        Ok({})
+    })
+    val alias = (await entered.receive()).unwrap()
+    scoped.cancel()
+    #assert(match awaitOutcome(scoped) { Cancelled(errors) => errors.size == 0, _ => false })
+    #assert(hasError(await alias.next(), IoErrorKind.Closed))
+    Ok({})
+}
+''')
+
     def test_stdin_and_files_consume_bad_lines_and_share_their_cursor(self):
         data = '🙂\r\n'.encode() + b'12345\r\n' + b'x' * 130000 + b'\n\xff\n\nz\0\r\nlit\r'
         (self.package / '有界 输入.txt').write_bytes(data)

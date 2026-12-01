@@ -2,6 +2,7 @@
 #include "byte_buffer.h"
 #include "native_async.h"
 #include "process_group.h"
+#include "pseudo_terminal.h"
 #include "sigpipe.h"
 #include "strings.h"
 #include "tasks.h"
@@ -352,7 +353,16 @@ using lyraRuntime::GcBlocking;
 using lyraRuntime::GcCallbackScope;
 using lyraRuntime::GcNativeRoots;
 
-enum class ChildOperation { Start, Read, Write, ClosePipe, Wait, Terminate, Close };
+enum class ChildOperation { Start, Read, Write, ClosePipe, Wait, Terminate, Close, ResizeTerminal };
+
+int terminalStatus(int status) {
+    switch (status) {
+        case UV_EINVAL: return -3;
+        case UV_ENOSYS: case UV_ENOTSUP: return -4;
+        case UV_EBADF: return -5;
+        default: return -status;
+    }
+}
 struct Child;
 struct ChildLoop;
 struct ChildHandle { Child* child; };
@@ -375,9 +385,11 @@ struct ChildCall {
     ChildResult** result{};
     LyraNativeAsync* operation{};
     std::int64_t count{}, changeCount{}, mode{};
+    std::int64_t columns{}, rows{};
     int pipeIndex{};
     bool force{};
     bool isolated{};
+    bool terminal{};
     BufferLease* lease{};
     uv_write_t write{};
 
@@ -414,18 +426,26 @@ struct Child {
     ChildLoop& owner;
     uv_process_t process{};
     lyraRuntime::ProcessGroup group;
+    lyraRuntime::PseudoTerminal pty;
+#ifdef _WIN32
+    uv_async_t consoleClosed{};
+#endif
     ChildPipe pipes[3];
     std::vector<ChildCall*> exitWaiters, closeWaiters;
     std::int64_t code{}, signal{};
     int closeStatus{};
     unsigned openHandles{}, references{1};
-    bool running{}, grouped{}, closing{}, closed{};
+    bool running{}, grouped{}, closing{}, closed{}, terminal{};
 
     void release() { if (--references == 0) delete this; }
     void start(ChildCall& call);
     int terminate(int signal);
     void exited(std::int64_t status, std::int64_t terminationSignal);
     bool pollGroup();
+    int resize(std::int64_t columns, std::int64_t rows);
+#ifdef _WIN32
+    int finishConsoleOutput();
+#endif
     void wait(ChildCall& call);
     void end(ChildCall* waiter = nullptr);
     void finishClose();
@@ -566,6 +586,10 @@ void ChildPipe::read(ChildCall& call) {
         uv_read_stop(stream);
         auto& call = *std::exchange(pipe.transferring, nullptr);
         if (count < 0) {
+#ifndef _WIN32
+            // Linux PTY masters report EIO when the last slave endpoint closes.
+            if (pipe.child->terminal && count == UV_EIO) count = UV_EOF;
+#endif
             pipe.endStatus = static_cast<int>(count);
             call.finish(pipe.endStatus);
             return;
@@ -629,22 +653,25 @@ void ChildPipe::end(ChildCall* waiter, bool drain) {
 }
 
 void Child::start(ChildCall& call) {
+    terminal = call.terminal;
     LaunchOptions launch;
-    if (auto status = launch.prepare(call.args, call.count, call.cwd, call.changes, call.changeCount, call.mode)) {
+    auto status = launch.prepare(call.args, call.count, call.cwd, call.changes, call.changeCount, call.mode);
+    if (terminal && (status == invalid || !lyraRuntime::validTerminalDimensions(call.columns, call.rows))) status = -3;
+    if (status) {
         call.finish(status);
         owner.children.erase(this);
         release();
         return;
     }
-    int status = 0;
-    for (auto& pipe : pipes) {
-        status = pipe.open(*this, owner.loop);
+    for (int index = 0; index < (terminal ? 2 : 3); ++index) {
+        status = pipes[index].open(*this, owner.loop);
         if (status) break;
     }
-    if (!status && call.isolated) {
+    if (!status && (terminal || call.isolated)) {
         [[maybe_unused]] LaunchGuard launchGuard;
-        status = group.start({&pipes[0].pipe, &pipes[1].pipe, &pipes[2].pipe}, launch.argv.data(),
-            launch.env.empty() ? nullptr : launch.env.data(), launch.cwd);
+        auto* env = launch.env.empty() ? nullptr : launch.env.data();
+        if (terminal) status = pty.start(group, pipes[0].pipe, pipes[1].pipe, launch.argv.data(), env, launch.cwd, call.columns, call.rows);
+        else status = group.start({&pipes[0].pipe, &pipes[1].pipe, &pipes[2].pipe}, launch.argv.data(), env, launch.cwd);
         if (!status) {
             running = grouped = true;
             ++openHandles;
@@ -686,7 +713,7 @@ void Child::start(ChildCall& call) {
             });
         }
     }
-    if (status) { call.value().status = -status; end(&call); return; }
+    if (status) { call.value().status = terminal ? terminalStatus(status) : -status; end(&call); return; }
     auto* handle = ::new (lyraGcAllocAtomic(sizeof(ChildHandle))) ChildHandle{this};
     GcNativeRoots keep(handle);
     ++references;
@@ -718,6 +745,15 @@ void Child::exited(std::int64_t status, std::int64_t terminationSignal) {
 
 bool Child::pollGroup() {
     if (running && group.observe(code, signal, closeStatus)) exited(code, signal);
+#ifdef _WIN32
+    if (!running && !closing && pty.open()) {
+        if (!group.empty(closeStatus)) return true;
+        if (auto status = finishConsoleOutput()) {
+            if (!closeStatus) closeStatus = status;
+            end();
+        }
+    }
+#endif
     if (closing && !running && group.close(closeStatus)) {
         grouped = false;
         --openHandles;
@@ -726,6 +762,31 @@ bool Child::pollGroup() {
     }
     return running || closing;
 }
+
+int Child::resize(std::int64_t columns, std::int64_t rows) {
+    if (closing) return -5;
+    if (!lyraRuntime::validTerminalDimensions(columns, rows)) return -3;
+    return terminalStatus(pty.resize(pipes[1].pipe, columns, rows));
+}
+
+#ifdef _WIN32
+int Child::finishConsoleOutput() {
+    auto status = uv_async_init(&owner.loop, &consoleClosed, [](uv_async_t* handle) {
+        uv_close(reinterpret_cast<uv_handle_t*>(handle), [](uv_handle_t* handle) {
+            GcCallbackScope gc;
+            auto& child = *static_cast<Child*>(handle->data);
+            --child.openHandles;
+            child.finishClose();
+        });
+    });
+    if (status) return status;
+    consoleClosed.data = this;
+    ++openHandles;
+    status = pty.finishOutput(consoleClosed);
+    if (status && uv_async_send(&consoleClosed) != 0) std::abort();
+    return status;
+}
+#endif
 
 void Child::wait(ChildCall& call) {
     if (running) { exitWaiters.push_back(&call); return; }
@@ -749,6 +810,7 @@ void Child::end(ChildCall* waiter) {
 
 void Child::finishClose() {
     if (!closing || openHandles) return;
+    pty.close();
     closed = true;
     owner.children.erase(this);
     for (auto* waiter : closeWaiters) {
@@ -789,6 +851,7 @@ void ChildLoop::dispatch() {
                     case ChildOperation::Wait: child.wait(call); break;
                     case ChildOperation::Terminate: call.finish(child.terminate(call.force ? SIGKILL : SIGTERM)); break;
                     case ChildOperation::Close: child.end(&call); break;
+                    case ChildOperation::ResizeTerminal: call.finish(child.resize(call.columns, call.rows)); break;
                     case ChildOperation::Start: std::abort();
                 }
             }
@@ -819,6 +882,17 @@ extern "C" LyraTask* lyraChildStart(const void* const* args, std::int64_t count,
                                     std::uint8_t isolated) {
     return childTask({.kind = ChildOperation::Start, .scope = scope, .args = args, .cwd = cwd, .changes = changes,
         .count = count, .changeCount = changeCount, .mode = mode, .isolated = isolated != 0});
+}
+
+extern "C" LyraTask* lyraPtyStart(const void* const* args, std::int64_t count, const void* cwd,
+                                  const void* const* changes, std::int64_t changeCount, std::int64_t mode,
+                                  std::int64_t columns, std::int64_t rows, LyraTask* scope) {
+    return childTask({.kind = ChildOperation::Start, .scope = scope, .args = args, .cwd = cwd, .changes = changes,
+        .count = count, .changeCount = changeCount, .mode = mode, .columns = columns, .rows = rows, .terminal = true});
+}
+
+extern "C" LyraTask* lyraPtyResize(ChildHandle* child, std::int64_t columns, std::int64_t rows) {
+    return childTask({.kind = ChildOperation::ResizeTerminal, .handle = child, .columns = columns, .rows = rows});
 }
 
 extern "C" LyraTask* lyraChildTransfer(ChildHandle* child, const LyraByteSlice* bytes, std::int64_t pipe) {

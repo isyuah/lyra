@@ -1,5 +1,6 @@
 #include "text_io.h"
 #include "byte_buffer.h"
+#include "fs_native.h"
 #include "locks.h"
 #include "managed.h"
 #include "strings.h"
@@ -59,11 +60,6 @@ struct LyraIoFileOpen {
     LyraIoFile* file;
 };
 
-struct LyraIoPosition {
-    int status;
-    int64_t offset;
-};
-
 struct LyraFsDirectory {
     int status;
     int64_t count;
@@ -92,11 +88,8 @@ LyraIoText* lyraIoDecode(const char* data, std::size_t size, int status);
 
 namespace {
 
-enum FileStatus : int {
-    fileEof = -1, fileClosed = -2, fileBusy = -3, fileInvalid = -4, fileInvalidUtf8 = -5,
-    fileLineTooLong = -6, fileLimitExceeded = -7, fileUnsupported = -8, filePermission = -9,
-    fileCrossDevice = -10, fileNotFound = -11
-};
+using namespace lyraRuntime::fs;
+
 enum class FileMode : int64_t { Read, Write, Append };
 
 struct FileLease {
@@ -256,6 +249,30 @@ PathRoot pathRoot(Path path) {
     return {name, first, first != name || name > 2};
 }
 
+struct LexicalComponents {
+    std::vector<Path> parts;
+    bool trailingSeparator{};
+};
+
+LexicalComponents lexicalComponents(Path path, PathRoot root) {
+    LexicalComponents result;
+    for (auto start = root.first; start < path.size();) {
+        const auto end = componentEnd(path, start);
+        const auto part = path.substr(start, end - start);
+        if (part == ".") {
+            result.trailingSeparator = true;
+        } else if (part == ".." && !result.parts.empty() && result.parts.back() != "..") {
+            result.parts.pop_back();
+            result.trailingSeparator = true;
+        } else if (part != ".." || !root.rooted) {
+            result.parts.push_back(part);
+            result.trailingSeparator = end < path.size();
+        }
+        start = skipSeparators(path, end);
+    }
+    return result;
+}
+
 std::size_t filenameStart(Path path, std::size_t first) {
     auto start = path.size();
     while (start > first && !separator(path[start - 1])) --start;
@@ -280,23 +297,6 @@ bool appendPath(ByteBuffer& result, Path directory, Path name) {
         (!needsSeparator || result.append(&pathSeparator, 1)) && result.append(name.data(), name.size());
 }
 
-struct FsRequest {
-    uv_fs_t request{};
-    ~FsRequest() { uv_fs_req_cleanup(&request); }
-};
-
-int fsStatus(int status) { return status < 0 ? -status : 0; }
-
-int metadataStatus(int status) {
-    switch (status) {
-        case UV_ENOSYS: case UV_ENOTSUP: return fileUnsupported;
-        case UV_EACCES: case UV_EPERM: return filePermission;
-        case UV_EXDEV: return fileCrossDevice;
-        case UV_ENOENT: return fileNotFound;
-        default: return fsStatus(status);
-    }
-}
-
 int nativePath(const void* value, ByteBuffer& buffer) {
     auto path = pathView(value);
     if (!validPath(path)) return fileInvalid;
@@ -312,6 +312,29 @@ wchar_t* widePath(const char* path) {
     return output;
 }
 
+std::string rootSpelling(Path prefix) {
+    std::string spelling;
+    for (std::size_t start = 0; start < prefix.size();) {
+        const auto end = componentEnd(prefix, start);
+        spelling.append(prefix.substr(start, end - start));
+        if (end == prefix.size()) break;
+        spelling.push_back(pathSeparator);
+        start = skipSeparators(prefix, end);
+    }
+    return spelling;
+}
+
+bool sameRootName(Path left, Path right) {
+    if (left.empty() || right.empty()) return left.empty() && right.empty();
+    if (drive(left) || drive(right)) return drive(left) && drive(right) && asciiLower(left[0]) == asciiLower(right[0]);
+    auto* first = widePath(rootSpelling(left).c_str());
+    auto* second = widePath(rootSpelling(right).c_str());
+    const auto equal = first && second && CompareStringOrdinal(first, -1, second, -1, TRUE) == CSTR_EQUAL;
+    std::free(first);
+    std::free(second);
+    return equal;
+}
+
 HANDLE openAttributes(const char* path, bool follow, DWORD access) {
     auto* name = widePath(path);
     if (!name) return INVALID_HANDLE_VALUE;
@@ -324,9 +347,40 @@ HANDLE openAttributes(const char* path, bool follow, DWORD access) {
     return handle;
 }
 
-int windowsStatus(DWORD status) {
-    if (status == ERROR_PRIVILEGE_NOT_HELD) return filePermission;
-    return metadataStatus(uv_translate_sys_error(status));
+int canonicalWindowsPath(const char* name, std::string& path) {
+    const auto handle = openAttributes(name, true, 0);
+    if (handle == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
+    std::wstring resolved(256, L'\0');
+    int status = 0;
+    auto flags = DWORD{VOLUME_NAME_DOS};
+    for (;;) {
+        const auto length = GetFinalPathNameByHandleW(handle, resolved.data(), static_cast<DWORD>(resolved.size()), flags);
+        if (!length) {
+            const auto error = GetLastError();
+            if (error == ERROR_PATH_NOT_FOUND && flags == VOLUME_NAME_DOS) { flags = VOLUME_NAME_GUID; continue; }
+            status = windowsStatus(error);
+            break;
+        }
+        if (length < resolved.size()) { resolved.resize(length); break; }
+        resolved.resize(length);
+    }
+    CloseHandle(handle);
+    if (status) return status;
+    std::wstring_view spelling = resolved;
+    const auto verbatim = spelling.size() >= MAX_PATH || Path(name).starts_with(R"(\\?\)") ||
+        spelling.ends_with(L' ') || spelling.ends_with(L'.') || spelling.find(L" \\") != spelling.npos || spelling.find(L".\\") != spelling.npos;
+    if (!verbatim && flags == VOLUME_NAME_DOS) {
+        if (spelling.starts_with(L"\\\\?\\UNC\\")) {
+            resolved[6] = L'\\';
+            spelling.remove_prefix(6);
+        } else if (spelling.starts_with(L"\\\\?\\")) spelling.remove_prefix(4);
+    }
+    const auto length = static_cast<int>(spelling.size());
+    const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, spelling.data(), length, nullptr, 0, nullptr, nullptr);
+    if (!size) return fileInvalidUtf8;
+    path.resize(size);
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, spelling.data(), length, path.data(), size, nullptr, nullptr);
+    return 0;
 }
 
 bool fileTime(int64_t seconds, int64_t nanos, FILETIME& time) {
@@ -507,12 +561,6 @@ LyraIoBytes* bytes(const char* data, std::size_t size, int status) {
 
 LyraIoFile* wrapFile(std::FILE* stream, bool writing, bool append = false) {
     return ::new (lyraGcAllocTyped<LyraIoFile>()) LyraIoFile{{}, stream, writing, append};
-}
-
-LyraIoPosition* position(int status, int64_t offset = 0) {
-    auto* result = lyraGcAllocTyped<LyraIoPosition>();
-    *result = {status, offset};
-    return result;
 }
 
 }
@@ -958,23 +1006,7 @@ extern "C" int64_t lyraFsPathNameStatus(const void* value) {
 extern "C" const void* lyraFsPathNormalize(const void* value) {
     const auto path = pathView(value);
     const auto root = pathRoot(path);
-    std::vector<Path> parts;
-    bool trailingSeparator = false;
-    for (auto start = root.first; start < path.size();) {
-        const auto end = componentEnd(path, start);
-        const auto part = path.substr(start, end - start);
-        if (part == ".") {
-            trailingSeparator = true;
-        } else if (part == ".." && !parts.empty() && parts.back() != "..") {
-            parts.pop_back();
-            trailingSeparator = true;
-        } else if (part != ".." || !root.rooted) {
-            parts.push_back(part);
-            trailingSeparator = end < path.size();
-        }
-        start = skipSeparators(path, end);
-    }
-
+    const auto [parts, trailingSeparator] = lexicalComponents(path, root);
     std::string normalized(path.substr(0, root.name));
 #ifdef _WIN32
     std::replace(normalized.begin(), normalized.end(), '/', pathSeparator);
@@ -991,6 +1023,59 @@ extern "C" const void* lyraFsPathNormalize(const void* value) {
     if (root.first == 0 && drive(normalized)) normalized.insert(0, ".\\");
 #endif
     return lyraStringFromBytes(normalized.data(), normalized.size());
+}
+
+extern "C" LyraIoBytes* lyraFsPathRelative(const void* targetValue, const void* baseValue) {
+    const auto target = pathView(targetValue), base = pathView(baseValue);
+    const auto targetRoot = pathRoot(target), baseRoot = pathRoot(base);
+    if (targetRoot.rooted != baseRoot.rooted) return bytes(nullptr, 0, fileInvalid);
+#ifdef _WIN32
+    if (!sameRootName(target.substr(0, targetRoot.name), base.substr(0, baseRoot.name)))
+        return bytes(nullptr, 0, fileInvalid);
+#endif
+    const auto targetParts = lexicalComponents(target, targetRoot);
+    const auto baseParts = lexicalComponents(base, baseRoot);
+    const auto [targetTail, baseTail] = std::mismatch(targetParts.parts.begin(), targetParts.parts.end(),
+        baseParts.parts.begin(), baseParts.parts.end());
+    std::string relative;
+    const auto append = [&](Path part) {
+        if (!relative.empty()) relative.push_back(pathSeparator);
+        relative.append(part);
+    };
+    for (auto part = baseTail; part != baseParts.parts.end(); ++part) {
+        if (*part == "..") return bytes(nullptr, 0, fileInvalid);
+        append("..");
+    }
+    for (auto part = targetTail; part != targetParts.parts.end(); ++part) append(*part);
+    if (relative.empty()) relative = ".";
+#ifdef _WIN32
+    if (drive(relative)) relative.insert(0, ".\\");
+#endif
+    return bytes(relative.data(), relative.size(), 0);
+}
+
+extern "C" LyraIoBytes* lyraFsPathCanonicalize(const void* path) {
+    ByteBuffer name;
+    if (auto status = nativePath(path, name)) return bytes(nullptr, 0, status);
+#ifdef _WIN32
+    std::string resolved;
+    int status;
+    {
+        lyraRuntime::GcBlocking blocked;
+        status = canonicalWindowsPath(name.data, resolved);
+    }
+    return bytes(resolved.data(), resolved.size(), status);
+#else
+    FsRequest request;
+    int status;
+    {
+        lyraRuntime::GcBlocking blocked;
+        status = uv_fs_realpath(nullptr, &request.request, name.data, nullptr);
+    }
+    if (status < 0) return bytes(nullptr, 0, metadataStatus(status));
+    const auto* resolved = static_cast<const char*>(uv_fs_get_ptr(&request.request));
+    return bytes(resolved, std::strlen(resolved), 0);
+#endif
 }
 
 extern "C" uint8_t lyraFsPathAbsolute(const void* value) {

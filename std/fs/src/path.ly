@@ -1,5 +1,6 @@
 import std.io.{IoError, IoErrorKind}
 import std.os.{platform, Platform}
+import std.url.{Url}
 
 extern fn lyraFsJoinBytes(base: Bytes, part: Bytes): Bytes;
 extern fn lyraFsPathIndex(path: Bytes, index: Int): Int;
@@ -8,6 +9,10 @@ extern fn lyraFsPathComponentEnd(path: Bytes, start: Int): Int;
 extern fn lyraFsPathNameStatus(name: Bytes): Int;
 extern fn lyraFsPathNormalize(path: Bytes): Bytes;
 extern fn lyraFsPathAbsolute(path: Bytes): Bool;
+extern fn lyraFsPathRelative(path: Bytes, base: Bytes): ManagedHandle;
+extern fn lyraFsPathCanonicalize(path: Bytes): ManagedHandle;
+extern fn lyraUrlFromFilePath(path: Bytes): String;
+extern fn lyraUrlFilePath(uri: String): Bytes;
 
 const prefixEnd: Int = 0
 const rootEnd: Int = 1
@@ -117,6 +122,40 @@ pub class Path {
 
     /// Normalize separators and dot components lexically, without reading the filesystem.
     pub fn normalized(): Path { Path(lyraFsPathNormalize(raw)) }
+
+    /// Resolve an existing path to an absolute path by following filesystem links.
+    pub fn canonicalize(): Result<Path, IoError> {
+        val result = lyraFsPathCanonicalize(raw)
+        val status = lyraIoBytesStatus(result)
+        if status == 0 { Path.fromBytes(lyraIoBytesValue(result)) } else { Err(fsError("canonicalize", status)) }
+    }
+
+    /// Compute a lexical path from `base`, considered a directory, to this path.
+    /// Normalize dot components first and compare component spellings exactly. Windows volume and share names compare without case.
+    /// Different roots or an unmatched leading `..` in `base` return `Invalid`.
+    pub fn relativeTo(base: Path): Result<Path, IoError> {
+        val result = lyraFsPathRelative(raw, base.raw)
+        val status = lyraIoBytesStatus(result)
+        if status == 0 { Ok(Path(lyraIoBytesValue(result))) } else { Err(fsError("relativeTo", status)) }
+    }
+
+    /// Encode an absolute native path as an RFC 8089 file URI. Linux name bytes are percent-encoded.
+    /// Windows drive and UNC paths use slash separators and omit the extended-length prefix.
+    pub fn toFileUri(): Result<Url, IoError> {
+        val encoded = lyraUrlFromFilePath(raw)
+        if encoded == "" { Err(IoError(IoErrorKind.Invalid, "toFileUri")) } else { Ok(Url.parse(encoded).unwrap()) }
+    }
+
+    /// Decode an absolute file URI, preserving native Linux bytes and Windows drive or UNC paths.
+    /// The URI must omit credentials, a port, a query and a fragment. Only local authorities are accepted on Linux.
+    pub static fn fromFileUri(uri: String): Result<Path, IoError> {
+        val decoded = lyraUrlFilePath(uri)
+        if decoded.size == 0 { return Err(IoError(IoErrorKind.Invalid, "fromFileUri")) }
+        Path.fromBytes(decoded)
+    }
+
+    /// Decode the original spelling of a parsed file URI to a native path.
+    pub static fn fromFileUri(uri: Url): Result<Path, IoError> { Path.fromFileUri(uri.toString()) }
 
     /// Whether the spelling includes a root and, on Windows, a volume or UNC prefix.
     pub fn isAbsolute(): Bool { lyraFsPathAbsolute(raw) }

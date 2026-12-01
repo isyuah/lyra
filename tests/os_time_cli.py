@@ -636,5 +636,255 @@ async fn main(): Unit {
             self.assertFalse(marker.exists())
 
 
+    def test_native_user_and_group_lookup(self):
+        app = self.build(r'''
+import std.os.{AccountError, GroupId, Platform, UserId, args, currentGroupId, currentUserId, findGroupById,
+    findGroupByName, findUserById, findUserByName, platform}
+import std.text.{StringOps}
+
+async fn main(): Unit {
+    val user = currentUserId().unwrap()
+    val group = currentGroupId().unwrap()
+    if platform() == Platform.Linux {
+        val expected = args().unwrap()
+        #assert(match user { UserId.Uid(number) => number.toString() == expected[0], _ => false })
+        #assert(match group { GroupId.Gid(number) => number.toString() == expected[1], _ => false })
+        #assert(match await findUserById(UserId.Sid("S-1-5-18")) { Err(AccountError.Unsupported) => true, _ => false })
+    } else {
+        #assert(match user { UserId.Sid(sid) => sid.startsWith("S-1-"), _ => false })
+        #assert(match group { GroupId.Sid(sid) => sid.startsWith("S-1-"), _ => false })
+        #assert(match await findGroupById(GroupId.Gid(0)) { Err(AccountError.Unsupported) => true, _ => false })
+        #assert(match await findUserById(UserId.Sid("invalid-sid")) { Err(AccountError.Invalid) => true, _ => false })
+    }
+    val knownUser = if platform() == Platform.Linux { UserId.Uid(0) } else { UserId.Sid("S-1-5-18") }
+    val knownGroup = if platform() == Platform.Linux { GroupId.Gid(0) } else { GroupId.Sid("S-1-5-32-545") }
+    val userAccount = (await findUserById(knownUser)).unwrap().unwrap()
+    val groupAccount = (await findGroupById(knownGroup)).unwrap().unwrap()
+    #assert(userAccount.name != "" && groupAccount.name != "")
+    #assert((await findUserByName(userAccount.name)).unwrap().unwrap().id == knownUser)
+    #assert((await findGroupByName(groupAccount.name)).unwrap().unwrap().id == knownGroup)
+    #assert((await findUserByName("lyra7891noent42")).unwrap() == None)
+    #assert(match await findGroupByName("invalid\0group") { Err(AccountError.Invalid) => true, _ => false })
+}
+''')
+        ids = [] if WINDOWS else [str(os.geteuid()), str(os.getegid())]
+        result = subprocess.run([app, *ids], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_windows_file_dacl_order_and_round_trip(self):
+        target = self.root / 'original 🙂.txt'
+        target.write_bytes(b'intact')
+        app = self.build('''
+import std.os.{Platform, UserId, WindowsAce, WindowsAceKind, WindowsAcl, WindowsAclError, WindowsAclInheritance,
+    WindowsDacl, applyWindowsDacl, args, currentUserId, platform, readWindowsDacl}
+
+async fn main(): Unit {
+    val target = args().unwrap()[0]
+    if platform() == Platform.Linux {
+        #assert(match await readWindowsDacl(target) { Err(WindowsAclError.Unsupported) => true, _ => false })
+        #assert(match await applyWindowsDacl(target, WindowsDacl.Null) { Err(WindowsAclError.Unsupported) => true, _ => false })
+        return
+    }
+
+    val original = (await readWindowsDacl(target)).unwrap()
+    val user = match currentUserId().unwrap() { UserId.Sid(value) => value, _ => throw Exception("expected Windows SID") }
+    val deny = WindowsAce.deny("S-1-5-7", 0x80).unwrap()
+    val allow = WindowsAce.allow(user, 0x1f01ff).unwrap()
+    #assert(WindowsAce.fromNative(b"bad").isErr())
+    #assert(WindowsAce.fromNative(allow.nativeBytes).unwrap().trustee().unwrap() == Some(user))
+    val dacl = WindowsDacl.Entries(WindowsAcl(2, FrozenList([deny, allow])))
+    match await applyWindowsDacl(target, dacl, WindowsAclInheritance.Protect) {
+        Ok(_) => {},
+        Err(WindowsAclError.System(code)) => throw Exception("apply Windows DACL: system error ${code}"),
+        Err(WindowsAclError.Invalid) => throw Exception("apply Windows DACL: invalid ACL"),
+        Err(WindowsAclError.Unsupported) => throw Exception("apply Windows DACL: unsupported"),
+    };
+    val snapshot = (await readWindowsDacl(target)).unwrap()
+    #assert(snapshot.inheritanceProtected)
+    val acl = match snapshot.dacl { Entries(value) => value, _ => throw Exception("expected non-null DACL") }
+    #assert(acl.entries.size == 2)
+    #assert(acl.entries[0].kind == WindowsAceKind.Deny && acl.entries[0].trustee().unwrap() == Some("S-1-5-7"))
+    #assert(acl.entries[0].accessMask() == Some(0x80) && acl.entries[1].accessMask() == Some(0x1f01ff))
+    #assert(acl.entries[1].kind == WindowsAceKind.Allow && acl.entries[1].nativeBytes == allow.nativeBytes)
+    val inheritance = if original.inheritanceProtected { WindowsAclInheritance.Protect } else { WindowsAclInheritance.Inherit }
+    (await applyWindowsDacl(target, original.dacl, inheritance)).unwrap()
+    #assert((await readWindowsDacl(target)).unwrap().inheritanceProtected == original.inheritanceProtected)
+}
+''')
+        result = subprocess.run([app, target], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(target.read_bytes(), b'intact')
+
+    @unittest.skipIf(WINDOWS, 'Linux terminal attributes are inspected on the slave endpoint')
+    def test_terminal_scope_restores_mode_on_cancel_and_failure(self):
+        import fcntl
+        import pty
+        import termios
+
+        app = self.build('''
+import std.io.{readLine}
+import std.os.{TerminalError, TerminalMode, TerminalStream, terminalSize, withTerminalMode}
+
+async fn main(): Unit {
+    val size = terminalSize(TerminalStream.Input).unwrap()
+    #assert(size.columns == 94 && size.rows == 31)
+    val ready = Channel<Unit>(0)
+    val raw = spawn withTerminalMode<Unit>(TerminalStream.Input, TerminalMode.Raw, async () => {
+        await ready.send({})
+        await sleepMs(30000)
+    })
+    val _ = await ready.receive()
+    #assert(match await withTerminalMode<Unit>(TerminalStream.Input, TerminalMode.Cbreak, async () => {}) {
+        Err(TerminalError.Busy) => true, _ => false,
+    })
+    print("raw")
+    #assert((await blocking { readLine() }).unwrap() == Some("cancel"))
+    raw.cancel()
+    #assert(match awaitOutcome(raw) { Cancelled(failures) => failures.size == 0, _ => false })
+    val failing = spawn withTerminalMode<Unit>(TerminalStream.Input, TerminalMode.Cbreak, async () => {
+        throw Exception("callback failed")
+    })
+    #assert(match awaitOutcome(failing) { Failed(error) => error.message == "callback failed", _ => false })
+    print("restored")
+}
+''')
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 31, 94, 0, 0))
+        process = subprocess.Popen([app], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            from platform_cli import ProcessLines
+            output = ProcessLines(process.stdout)
+            self.assertEqual(output.line(timeout=5), b'raw\n')
+            self.assertEqual(termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO | termios.ISIG), 0)
+            os.write(master, b'cancel\n')
+            self.assertEqual(output.line(timeout=5), b'restored\n')
+            self.assertEqual(process.wait(timeout=5), 0, process.stderr.read().decode())
+            self.assertEqual(termios.tcgetattr(slave), before)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            process.stdout.close()
+            process.stderr.close()
+
+    def test_pseudo_terminal_io_resize_exit_and_cancellation(self):
+        if WINDOWS and not hasattr(ctypes.WinDLL('kernel32'), 'CreatePseudoConsole'):
+            self.skipTest('ConPTY is unavailable on this Windows version')
+        child = self.root / 'pty child 🙂.py'
+        child.write_text('''import os
+from pathlib import Path
+import sys
+import time
+
+assert all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
+if len(sys.argv) > 1:
+    Path(sys.argv[1]).write_text(str(os.getpid()))
+    print("PTY-hold", flush=True)
+    time.sleep(30)
+else:
+    columns, rows = os.get_terminal_size()
+    print(f"PTY-ready-{columns}x{rows}", flush=True)
+    value = input()
+    deadline = time.monotonic() + 4
+    while os.get_terminal_size() != (93, 29) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    columns, rows = os.get_terminal_size()
+    print(f"PTY-input-{value}-{columns}x{rows}", flush=True)
+    print("PTY-stderr", file=sys.stderr, flush=True)
+    sys.exit(19)
+''', encoding='utf-8')
+        app = self.build(r'''
+import std.io.{ByteBuffer, ByteView, readAllAsync, writeAllAsync}
+import std.os.{PseudoTerminal, PtyOptions, TerminalError, TerminalMode, TerminalSize, TerminalStream, args, executablePath,
+    terminalSize, withPseudoTerminal, withTerminalMode}
+import std.text.{BytesOps}
+
+async fn waitForOutput(terminal: PseudoTerminal, marker: Bytes): Unit {
+    val buffer = ByteBuffer(256)
+    var data = b""
+    while data.size < 4096 {
+        match await terminal.readInto(buffer.writable()) {
+            Data(count) => data += buffer.view(0, count).snapshot().unwrap(),
+            _ => throw Exception("terminal ended before marker: ${data.toString() ?? "invalid text"}"),
+        };
+        if data.indexOf(marker) != None { return }
+    }
+    throw Exception("terminal marker was not received")
+}
+
+async fn main(): Unit {
+    val values = args().unwrap()
+    if values[0] == "--mode-child" {
+        val size = (await withTerminalMode<TerminalSize>(TerminalStream.Input, TerminalMode.Raw, async () => {
+            (await withTerminalMode<TerminalSize>(TerminalStream.Output, TerminalMode.VirtualTerminal, async () => {
+                terminalSize(TerminalStream.Input).unwrap()
+            })).unwrap()
+        })).unwrap()
+        #assert(size.columns == 74 && size.rows == 22)
+        #assert((await withTerminalMode<Unit>(TerminalStream.Input, TerminalMode.Cbreak, async () => {})).isOk())
+        print("PTY-mode")
+        return
+    }
+    #assert(match terminalSize() { Err(TerminalError.NotTerminal) => true, _ => false })
+    #assert(match await withTerminalMode<Unit>(TerminalStream.Input, TerminalMode.Raw, async () => {}) {
+        Err(TerminalError.NotTerminal) => true, _ => false,
+    })
+    val arguments = [values[0], values[1]]
+    val invalid = await withPseudoTerminal<Unit>(arguments, async (_: PseudoTerminal): Result<Unit, TerminalError> => { Ok({}) },
+        PtyOptions(size: TerminalSize(0, 30)))
+    #assert(match invalid { Err(TerminalError.Invalid) => true, _ => false })
+    val exit = await withPseudoTerminal<Int>(arguments, async (terminal: PseudoTerminal): Result<Int, TerminalError> => {
+        await waitForOutput(terminal, b"PTY-ready-74x22")
+        (await terminal.resize(TerminalSize(93, 29)))?
+        (await writeAllAsync(terminal, ByteView.of(b"hello\r"))).unwrap()
+        val output = (await readAllAsync(terminal, 16384)).unwrap()
+        #assert(output.indexOf(b"PTY-input-hello-93x29") != None && output.indexOf(b"PTY-stderr") != None)
+        Ok((await terminal.wait()).exitCode)
+    }, PtyOptions(size: TerminalSize(74, 22)))
+    #assert(exit.unwrap() == 19)
+
+    val mode = await withPseudoTerminal<Int>([executablePath().unwrap(), "--mode-child"],
+        async (terminal: PseudoTerminal): Result<Int, TerminalError> => {
+            val output = (await readAllAsync(terminal, 16384)).unwrap()
+            #assert(output.indexOf(b"PTY-mode") != None)
+            Ok((await terminal.wait()).exitCode)
+        }, PtyOptions(size: TerminalSize(74, 22)))
+    #assert(mode.unwrap() == 0)
+
+    val ready = Channel<Unit>(0)
+    val running = spawn withPseudoTerminal<Unit>([values[0], values[1], values[2]],
+        async (terminal: PseudoTerminal): Result<Unit, TerminalError> => {
+            await waitForOutput(terminal, b"PTY-hold")
+            await ready.send({})
+            await sleepMs(30000)
+            Ok({})
+        })
+    val _ = await ready.receive()
+    running.cancel()
+    #assert(match awaitOutcome(running) { Cancelled(failures) => failures.size == 0, _ => false })
+}
+''')
+        marker = self.root / 'pty.pid'
+        result = subprocess.run([app, sys.executable, child, marker], capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        pid = int(marker.read_text())
+        if WINDOWS:
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            if handle := kernel.OpenProcess(0x00100000, False, pid):
+                try:
+                    self.assertEqual(kernel.WaitForSingleObject(handle, 0), 0)
+                finally:
+                    kernel.CloseHandle(handle)
+        else:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
 if __name__ == '__main__':
     unittest.main()

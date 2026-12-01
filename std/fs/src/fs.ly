@@ -113,6 +113,7 @@ fn fsError(operation: String, status: Int): IoError {
         -3 => IoErrorKind.Busy,
         -4 => IoErrorKind.Invalid,
         -5 => IoErrorKind.InvalidUtf8,
+        -7 => IoErrorKind.LimitExceeded,
         -8 => IoErrorKind.Unsupported,
         -9 => IoErrorKind.PermissionDenied,
         -10 => IoErrorKind.CrossDevice,

@@ -38,7 +38,8 @@ struct PipeFiles {
 
     ~PipeFiles() { for (auto file : child) if (file >= 0) closeFile(file); }
 
-    int open(const std::array<uv_pipe_t*, 3>& streams) {
+    template<std::size_t Count>
+    int open(const std::array<uv_pipe_t*, Count>& streams) {
         for (unsigned index = 0; index < streams.size(); ++index) {
             uv_file ends[2];
             const unsigned parentSide = index == 0 ? 1 : 0;
@@ -65,6 +66,24 @@ struct Handle {
     HANDLE value{};
     ~Handle() { if (value) CloseHandle(value); }
     HANDLE release() { return std::exchange(value, nullptr); }
+};
+
+struct LaunchAttribute {
+    std::vector<std::byte> storage;
+    PPROC_THREAD_ATTRIBUTE_LIST value{};
+
+    ~LaunchAttribute() { if (value) DeleteProcThreadAttributeList(value); }
+
+    int set(DWORD_PTR attribute, void* data, std::size_t size) {
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        storage.resize(bytes);
+        auto* list = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes)) return uv_translate_sys_error(GetLastError());
+        value = list;
+        if (!UpdateProcThreadAttribute(value, 0, attribute, data, size, nullptr, nullptr)) return uv_translate_sys_error(GetLastError());
+        return 0;
+    }
 };
 
 inline std::wstring wide(std::string_view text) {
@@ -140,85 +159,23 @@ inline std::wstring executable(std::wstring name, const std::wstring& cwd, std::
     result.resize(count);
     return result;
 }
-#endif
-
-} // namespace processGroup
-
-struct ProcessGroup {
-#ifdef _WIN32
-    processGroup::Handle process, job;
-    int stopSignal{};
-    bool active() const { return job.value != nullptr; }
 #else
-    pid_t leader = -1;
-    bool active() const { return leader > 0; }
-#endif
 
-    int start(const std::array<uv_pipe_t*, 3>& streams, char* const* argv, char* const* env, const std::string& cwd) {
-        processGroup::PipeFiles pipes;
-        if (auto status = pipes.open(streams)) return status;
-#ifdef _WIN32
-        using namespace processGroup;
-        Handle group{CreateJobObjectW(nullptr, nullptr)};
-        if (!group.value) return uv_translate_sys_error(GetLastError());
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(group.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
-            return uv_translate_sys_error(GetLastError());
-        std::array<Handle, 3> inherited;
-        std::array<HANDLE, 3> handles;
-        for (unsigned index = 0; index < handles.size(); ++index) {
-            auto file = reinterpret_cast<HANDLE>(_get_osfhandle(pipes.child[index]));
-            auto self = GetCurrentProcess();
-            if (!DuplicateHandle(self, file, self, &inherited[index].value, 0, TRUE, DUPLICATE_SAME_ACCESS))
-                return uv_translate_sys_error(GetLastError());
-            handles[index] = inherited[index].value;
-        }
-        SIZE_T bytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
-        std::vector<std::byte> storage(bytes);
-        auto* attributes = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-        if (!InitializeProcThreadAttributeList(attributes, 1, 0, &bytes)) return uv_translate_sys_error(GetLastError());
-        struct Attributes { PPROC_THREAD_ATTRIBUTE_LIST value; ~Attributes() { DeleteProcThreadAttributeList(value); } } guard{attributes};
-        if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof(handles), nullptr, nullptr))
-            return uv_translate_sys_error(GetLastError());
-        auto directory = wide(cwd);
-        std::wstring path, command;
-        auto environment = environmentBlock(env, path);
-        auto file = executable(wide(argv[0]), directory, std::move(path));
-        if (file.empty()) return UV_ENOENT;
-        for (auto argument = argv; *argument; ++argument) quote(command, wide(*argument));
-        STARTUPINFOEXW startup{};
-        startup.StartupInfo.cb = sizeof(startup);
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = handles[0];
-        startup.StartupInfo.hStdOutput = handles[1];
-        startup.StartupInfo.hStdError = handles[2];
-        startup.lpAttributeList = attributes;
-        PROCESS_INFORMATION launched{};
-        DWORD flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-        if (!CreateProcessW(file.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
-                            environment.empty() ? nullptr : environment.data(), directory.empty() ? nullptr : directory.c_str(),
-                            &startup.StartupInfo, &launched)) return uv_translate_sys_error(GetLastError());
-        Handle child{launched.hProcess}, thread{launched.hThread};
-        if (!AssignProcessToJobObject(group.value, child.value) || ResumeThread(thread.value) == static_cast<DWORD>(-1)) {
-            auto failure = uv_translate_sys_error(GetLastError());
-            TerminateProcess(child.value, 1);
-            WaitForSingleObject(child.value, INFINITE);
-            return failure;
-        }
-        process.value = child.release();
-        job.value = group.release();
-        return 0;
-#else
-        posix_spawn_file_actions_t actions;
+struct SpawnSetup {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    bool actionsReady{}, attributesReady{};
+
+    ~SpawnSetup() {
+        if (attributesReady) posix_spawnattr_destroy(&attributes);
+        if (actionsReady) posix_spawn_file_actions_destroy(&actions);
+    }
+
+    int prepare(const std::string& cwd, short flags) {
         if (auto status = posix_spawn_file_actions_init(&actions)) return uv_translate_sys_error(status);
-        struct Actions { posix_spawn_file_actions_t& value; ~Actions() { posix_spawn_file_actions_destroy(&value); } } actionGuard{actions};
-        posix_spawnattr_t attributes;
+        actionsReady = true;
         if (auto status = posix_spawnattr_init(&attributes)) return uv_translate_sys_error(status);
-        struct Attributes { posix_spawnattr_t& value; ~Attributes() { posix_spawnattr_destroy(&value); } } attributeGuard{attributes};
-        for (int index = 0; index < 3; ++index)
-            if (auto status = posix_spawn_file_actions_adddup2(&actions, pipes.child[index], index)) return uv_translate_sys_error(status);
+        attributesReady = true;
         if (!cwd.empty()) if (auto status = posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str())) return uv_translate_sys_error(status);
         sigset_t signals, mask;
         sigfillset(&signals);
@@ -226,7 +183,10 @@ struct ProcessGroup {
         posix_spawnattr_setsigdefault(&attributes, &signals);
         posix_spawnattr_setsigmask(&attributes, &mask);
         posix_spawnattr_setpgroup(&attributes, 0);
-        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+        return uv_translate_sys_error(posix_spawnattr_setflags(&attributes, flags | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
+    }
+
+    int launch(pid_t& leader, char* const* argv, char* const* env) {
         // Resolve PATH from the child's environment, after applying the working directory.
         auto* effective = env ? env : environ;
         auto spawn = [&](const char* file) {
@@ -252,6 +212,92 @@ struct ProcessGroup {
             if (colon == next.npos) return uv_translate_sys_error(failure);
             next.remove_prefix(colon + 1);
         }
+    }
+};
+#endif
+
+} // namespace processGroup
+
+struct ProcessGroup {
+#ifdef _WIN32
+    processGroup::Handle process, job;
+    int stopSignal{};
+    bool active() const { return job.value != nullptr; }
+
+    int startWindows(char* const* argv, char* const* env, const std::string& cwd,
+                     STARTUPINFOEXW& startup, BOOL inheritHandles, DWORD flags) {
+        using namespace processGroup;
+        Handle group{CreateJobObjectW(nullptr, nullptr)};
+        if (!group.value) return uv_translate_sys_error(GetLastError());
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(group.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            return uv_translate_sys_error(GetLastError());
+        auto directory = wide(cwd);
+        std::wstring path, command;
+        auto environment = environmentBlock(env, path);
+        auto file = executable(wide(argv[0]), directory, std::move(path));
+        if (file.empty()) return UV_ENOENT;
+        for (auto argument = argv; *argument; ++argument) quote(command, wide(*argument));
+        PROCESS_INFORMATION launched{};
+        flags |= CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        if (!CreateProcessW(file.c_str(), command.data(), nullptr, nullptr, inheritHandles, flags,
+                            environment.empty() ? nullptr : environment.data(), directory.empty() ? nullptr : directory.c_str(),
+                            &startup.StartupInfo, &launched)) return uv_translate_sys_error(GetLastError());
+        Handle child{launched.hProcess}, thread{launched.hThread};
+        if (!AssignProcessToJobObject(group.value, child.value) || ResumeThread(thread.value) == static_cast<DWORD>(-1)) {
+            auto failure = uv_translate_sys_error(GetLastError());
+            TerminateProcess(child.value, 1);
+            WaitForSingleObject(child.value, INFINITE);
+            return failure;
+        }
+        process.value = child.release();
+        job.value = group.release();
+        return 0;
+    }
+
+    bool empty(int& error) {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        if (QueryInformationJobObject(job.value, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr))
+            return accounting.ActiveProcesses == 0;
+        if (!error) error = uv_translate_sys_error(GetLastError());
+        return true;
+    }
+#else
+    pid_t leader = -1;
+    bool active() const { return leader > 0; }
+#endif
+
+    int start(const std::array<uv_pipe_t*, 3>& streams, char* const* argv, char* const* env, const std::string& cwd) {
+        processGroup::PipeFiles pipes;
+        if (auto status = pipes.open(streams)) return status;
+#ifdef _WIN32
+        using namespace processGroup;
+        std::array<Handle, 3> inherited;
+        std::array<HANDLE, 3> handles;
+        for (unsigned index = 0; index < handles.size(); ++index) {
+            auto file = reinterpret_cast<HANDLE>(_get_osfhandle(pipes.child[index]));
+            auto self = GetCurrentProcess();
+            if (!DuplicateHandle(self, file, self, &inherited[index].value, 0, TRUE, DUPLICATE_SAME_ACCESS))
+                return uv_translate_sys_error(GetLastError());
+            handles[index] = inherited[index].value;
+        }
+        LaunchAttribute attribute;
+        if (auto status = attribute.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), sizeof(handles))) return status;
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[2];
+        startup.lpAttributeList = attribute.value;
+        return startWindows(argv, env, cwd, startup, TRUE, CREATE_NO_WINDOW);
+#else
+        processGroup::SpawnSetup setup;
+        if (auto status = setup.prepare(cwd, POSIX_SPAWN_SETPGROUP)) return status;
+        for (int index = 0; index < 3; ++index)
+            if (auto status = posix_spawn_file_actions_adddup2(&setup.actions, pipes.child[index], index)) return uv_translate_sys_error(status);
+        return setup.launch(leader, argv, env);
 #endif
     }
 
@@ -294,10 +340,7 @@ struct ProcessGroup {
 
     bool close(int& error) {
 #ifdef _WIN32
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
-        if (QueryInformationJobObject(job.value, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), nullptr)) {
-            if (accounting.ActiveProcesses != 0) return false;
-        } else if (!error) error = uv_translate_sys_error(GetLastError());
+        if (!empty(error)) return false;
         CloseHandle(process.release());
         CloseHandle(job.release());
 #else

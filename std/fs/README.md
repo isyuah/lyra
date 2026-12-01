@@ -11,9 +11,17 @@
 
 `Path` 保留本机拼写和原生字节。Linux 可表示非 UTF-8 名称，Windows 在 UTF-8 和宿主的宽字符路径之间转换，保留卷相对路径、根相对路径和 UNC 语义。`join`、`parent`、`prefix`、`root`、`components`、`name`、`stem` 和 `extension` 按宿主规则拆分或组合路径。`components()` 保留字面的 `.` 和 `..`，从根与卷前缀之后开始。`withName` 和 `withExtension` 校验替换内容，扩展名带前导点，用空字节串移除。`normalized()` 按字面处理分隔符、`.` 和 `..`，无需访问磁盘。路径比较使用存储的拼写，已打开文件可通过 `FileInfo.identity` 比较身份。
 
+`canonicalize()` 查找实际条目并跟随符号链接，返回绝对路径。`relativeTo(base)` 按字面处理路径组件，把 `base` 视为目录并计算到达目标的路径。跨根路径及无法抵消前导 `..` 的基准路径返回 `Invalid`。`toFileUri()` 与 `Path.fromFileUri()` 在绝对 `Path` 和 RFC 8089 URI 之间转换，保留 Linux 文件名的原始字节，Windows 使用盘符或 UNC 共享路径。
+
 `cwdPath` 和 `listDir(Path)` 返回原生 `Path`。`mkdirAll`、`exists`、`isDir`、`copy`、`rename`、`removeFile`、`removeDir` 和 `atomicWrite` 都接受 `Path`。`walk` 从给定目录遍历并把符号链接作为独立条目。`createTempDir` 独占创建目录，`createTempFile` 可接收 `Path.bytes()` 并返回原生路径字节。`atomicWriteFrom` 接受 `Path` 和任意 `Reader`，可在发布前同步文件。
 
 `readlink` 返回链接中存放的目标，`symlink` 和 `link` 分别创建软链接和硬链接。`chmod`、`chown` 和 `utimes` 显式选择是否跟随链接。Linux 文件元数据包含 `mode/uid/gid` 及可用的纳秒时间。Windows 单独提供文件属性和符号链接目标种类，并使用系统权限控制创建。时间精度由目标文件系统决定。
+
+## 变更监听与内存映射
+
+`withDirectoryWatch` 监听直接子项，`withFileWatch` 监听父目录中的指定名称，文件删除后重建也能继续收到事件。`FileWatcher.next()` 异步返回创建、修改、删除事件或 `Rescan`。读取可取消，监听随回调及其子任务结束。操作系统丢失事件或队列达到容量后继续到达新事件时，应在收到 `Rescan` 后重新枚举或查询条目状态。
+
+`withMappedFile` 只读映射文件，`withWritableMappedFile` 显式创建共享可写映射。可以指定任意起始字节偏移和长度，`readAt` 与 `writeAt` 使用映射内偏移和调用方提供的缓冲区。映射在回调退出时释放。可写映射受原文件大小约束，可调用 `sync()` 请求持久化。映射期间应协调对同一文件的大小变更。
 
 ## 只读文件系统
 

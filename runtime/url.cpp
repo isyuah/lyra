@@ -174,6 +174,117 @@ std::string normalizePart(std::string_view input, bool lower = false) {
     return output;
 }
 
+void appendEscaped(std::string& output, char c) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    const auto byte = static_cast<unsigned char>(c);
+    output.push_back('%');
+    output.push_back(digits[byte >> 4]);
+    output.push_back(digits[byte & 15]);
+}
+
+#ifdef _WIN32
+constexpr char nativeSeparator = '\\';
+constexpr std::string_view nativeSeparators = "\\/";
+
+bool absoluteDrive(std::string_view input) {
+    return input.size() >= 3 && alpha(input[0]) && input[1] == ':' && nativeSeparators.find(input[2]) != input.npos;
+}
+
+bool uncPrefix(std::string_view input) {
+    return input.size() >= 4 && asciiLower(input[0]) == 'u' && asciiLower(input[1]) == 'n' && asciiLower(input[2]) == 'c' &&
+        nativeSeparators.find(input[3]) != input.npos;
+}
+
+bool uncComponent(std::string_view input) {
+    if (input.empty() || input == "." || input == "..") return false;
+    for (auto c : input) {
+        if (static_cast<unsigned char>(c) < 0x20 || std::string_view{"\\/:*?\"<>|"}.find(c) != input.npos) return false;
+    }
+    return true;
+}
+#else
+constexpr char nativeSeparator = '/';
+constexpr std::string_view nativeSeparators = "/";
+#endif
+
+// Parse has already checked the escape digits. Only raw URI slashes may introduce native components.
+bool decodeFilePart(std::string_view input, std::string& output, bool pathPart) {
+    for (std::size_t index = 0; index < input.size(); ++index) {
+        auto c = input[index];
+        if (c == '%') {
+            c = static_cast<char>(hex(input[index + 1]) * 16 + hex(input[index + 2]));
+            index += 2;
+            if (nativeSeparators.find(c) != input.npos || c == '\0') return false;
+        } else if (pathPart && c == '/') c = nativeSeparator;
+        output.push_back(c);
+    }
+    return true;
+}
+
+std::string filePath(std::string_view input) {
+    Parts parts{};
+    if (!parse(input, parts) || normalizePart(parts[scheme], true) != "file" || !parts[path].starts_with('/') ||
+        present(parts[user]) || present(parts[port]) || present(parts[query]) || present(parts[fragment])) return {};
+    std::string decoded;
+    if (!decodeFilePart(parts[path], decoded, true)) return {};
+    const auto local = parts[host].empty() || normalizePart(parts[host], true) == "localhost";
+#ifdef _WIN32
+    const auto body = std::string_view(decoded).substr(1);
+    if (local && absoluteDrive(body)) return std::string(body);
+    std::string server;
+    if (parts[host].empty() || !decodeFilePart(parts[host], server, false) || !uncComponent(server) ||
+        !uncComponent(body.substr(0, body.find(nativeSeparator)))) return {};
+    return "\\\\" + server + decoded;
+#else
+    return local ? decoded : std::string{};
+#endif
+}
+
+std::string fileUri(std::string_view input) {
+    if (input.empty() || input.find('\0') != input.npos) return {};
+    std::string output = "file://";
+#ifdef _WIN32
+    auto serverStart = std::size_t{2};
+    if (input.starts_with(R"(\\?\)")) {
+        if (uncPrefix(input.substr(4))) serverStart = 8;
+        else {
+            input.remove_prefix(4);
+            if (!absoluteDrive(input)) return {};
+        }
+    }
+    if (absoluteDrive(input)) {
+        output.push_back('/');
+        output.append(input.substr(0, 2));
+        input.remove_prefix(2);
+    } else {
+        if (input.size() <= serverStart || nativeSeparators.find(input[0]) == input.npos ||
+            nativeSeparators.find(input[1]) == input.npos) return {};
+        const auto serverEnd = input.find_first_of(nativeSeparators, serverStart);
+        if (serverEnd == input.npos) return {};
+        const auto server = input.substr(serverStart, serverEnd - serverStart);
+        const auto shareStart = input.find_first_not_of(nativeSeparators, serverEnd);
+        if (shareStart == input.npos || !uncComponent(server)) return {};
+        const auto body = input.substr(shareStart);
+        if (!uncComponent(body.substr(0, body.find_first_of(nativeSeparators)))) return {};
+        for (auto c : server) {
+            if (unreserved(c)) output.push_back(c);
+            else appendEscaped(output, c);
+        }
+        output.push_back('/');
+        input = body;
+    }
+#else
+    if (!input.starts_with('/')) return {};
+    while (input.starts_with("//")) input.remove_prefix(1);
+#endif
+    for (auto c : input) {
+        if (nativeSeparators.find(c) != input.npos) output.push_back('/');
+        else if (unreserved(c)) output.push_back(c);
+        else appendEscaped(output, c);
+    }
+    return output;
+}
+
 struct Decoded { const void* value; bool valid; };
 
 }
@@ -265,22 +376,19 @@ extern "C" uint8_t lyraUrlDecodeValid(const Decoded* value) { return value->vali
 extern "C" const void* lyraUrlDecodeBytes(const Decoded* value) { return value->value; }
 
 extern "C" const void* lyraUrlEncode(const void* bytes, uint8_t form) {
-    constexpr char digits[] = "0123456789ABCDEF";
     std::string output;
     auto input = view(bytes);
     output.reserve(input.size());
     for (auto c : input) {
         if (form ? (unreserved(c) && c != '~') || c == '*' : unreserved(c)) output.push_back(c);
         else if (form && c == ' ') output.push_back('+');
-        else {
-            auto value = static_cast<unsigned char>(c);
-            output.push_back('%');
-            output.push_back(digits[value >> 4]);
-            output.push_back(digits[value & 15]);
-        }
+        else appendEscaped(output, c);
     }
     return copy(output);
 }
+
+extern "C" const void* lyraUrlFilePath(const void* source) { return copy(filePath(view(source))); }
+extern "C" const void* lyraUrlFromFilePath(const void* source) { return copy(fileUri(view(source))); }
 
 extern "C" const void* lyraUrlReplace(const Url* value, const void* replacementPath, const void* replacementQuery, uint8_t hasQuery) {
     const auto& p = value->parts;

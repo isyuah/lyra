@@ -20,3 +20,15 @@
 `ChildOptions(isolated: true)` 让作用域管理 Linux 进程组或 Windows Job Object。作用域退出时，即使首个进程已退出，仍会终止组内的进程。Linux 上主动迁出进程组的进程拥有自己的生命周期。Windows 在子进程开始运行前把它绑定到 Job。
 
 `withPipeline(commands, body)` 把相邻命令的输出与输入连接起来。回调可使用首个命令的 `stdin`、最后一个命令的 `stdout` 和各个命令的 `stderr`。`wait()` 按命令顺序返回退出状态，并报告转发失败。按需并行消费输出。一条命令启动失败或回调被取消时，作用域回收已启动的各段。`ProcessCommand` 默认启用隔离进程组。
+
+## 终端
+
+`terminalSize(stream)` 查询标准终端窗口的行列数。`withTerminalMode(stream, mode, body)` 为回调及其子任务临时修改终端状态，并在正常返回、异常或取消后恢复原始模式。输入可使用 `Raw` 或 `Cbreak`，后者保留终端的控制信号设置。输出和错误流可使用 `VirtualTerminal`，在 Windows 控制台启用 VT 处理。Linux 终端直接接收 VT 序列。标准流被重定向时返回 `NotTerminal`。同时修改同类端点会得到 `Busy`。
+
+`withPseudoTerminal(argv, body, options)` 在 Linux PTY 或 Windows ConPTY 中启动子进程。回调可并行调用 `readInto` 和 `writeSome`，通过 `resize` 更新行列数，通过 `wait` 等待直接子进程退出。stdout 与 stderr 合并为原始终端字节流，其中可能有终端控制序列。`startPseudoTerminal(scope, argv, options)` 可登记到已有资源作用域。作用域结束时关闭终端、终止所属进程组或 Job Object，并回收直接子进程。使用 Linux 作业控制时，进程可建立独立的进程组。Windows 系统未提供 ConPTY 时返回 `Unsupported`。
+
+## 用户、组和 Windows 文件权限
+
+`currentUserId()` 和 `currentGroupId()` 返回 Linux 有效 UID、GID 或 Windows 进程访问令牌中的用户与主组 SID。`findUserByName`、`findUserById`、`findGroupByName`、`findGroupById` 查询宿主账户服务，查无对应记录时返回 `Ok(None)`。返回的 Windows SID 使用规范化文本，账户名称携带宿主提供的域名。
+
+`readWindowsDacl(path)` 读取文件或目录的 Windows 自主访问控制列表及继承保护位。结果区分省略 DACL、允许全部自主访问的空指针 DACL，以及按原生顺序排列的 ACE 列表。`WindowsAce.allow` 和 `WindowsAce.deny` 接受 SID、Win32 访问掩码和 ACE 标志，查询结果也可通过 `nativeBytes` 保留对象、回调等 ACE 的原始数据。`applyWindowsDacl` 写入列表或空指针 DACL，可保留、阻止或启用从父目录继承；Windows 负责传播可继承的条目。接口处理 DACL，SACL 审计和文件所有者由其他系统接口管理。Linux 和不支持 DACL 的文件系统返回 `Unsupported`。

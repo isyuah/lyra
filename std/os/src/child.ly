@@ -44,6 +44,29 @@ fn pipeClosed(result: ManagedHandle, operation: String): Result<Unit, IoError> {
     if lyraChildStatus(result) == 0 { Ok({}) } else { Err(pipeError(result, operation)) }
 }
 
+async fn writeChildInput(child: ManagedHandle, source: ByteView, operation: String): Result<Int, TransferFailure> {
+    val result = await lyraChildTransfer(child, source.nativeHandle(), 0)
+    val count = lyraChildCount(result)
+    if lyraChildStatus(result) == 0 { Ok(count) }
+    else { Err(TransferFailure(count, Error(pipeError(result, operation)), lyraChildUncertain(result))) }
+}
+
+async fn readChildOutput(child: ManagedHandle, pipe: Int, destination: MutableByteView, operation: String): ReadResult {
+    val result = await lyraChildTransfer(child, destination.nativeHandle(), pipe)
+    val count = lyraChildCount(result)
+    match lyraChildIoStatus(result) {
+        0 => ReadResult.Data(count),
+        1 => ReadResult.End(count),
+        _ => ReadResult.Failed(count, Error(pipeError(result, operation))),
+    }
+}
+
+async fn waitChildExit(child: ManagedHandle): ProcessExit {
+    val result = await lyraChildControl(child, 0, 0, false)
+    val signal = lyraChildExitSignal(result)
+    ProcessExit(lyraChildExitCode(result), if signal == 0 { None } else { Some(signal) })
+}
+
 /// The child's stdin. One write can be active at a time.
 pub class ChildInput {
     val child: ManagedHandle
@@ -52,10 +75,7 @@ pub class ChildInput {
 
     /// Write a prefix of the caller's bytes and preserve any known progress on failure.
     pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
-        val result = await lyraChildTransfer(child, source.nativeHandle(), 0)
-        val count = lyraChildCount(result)
-        if lyraChildStatus(result) == 0 { Ok(count) }
-        else { Err(TransferFailure(count, Error(pipeError(result, "child stdin")), lyraChildUncertain(result))) }
+        await writeChildInput(child, source, "child stdin")
     }
 
     /// Wait for a pending write to finish, then send EOF. Closing is idempotent.
@@ -73,13 +93,7 @@ pub class ChildOutput {
 
     /// Read bytes into the caller's buffer. A cancelled read leaves undelivered bytes available.
     pub async fn readInto(destination: MutableByteView): ReadResult {
-        val result = await lyraChildTransfer(child, destination.nativeHandle(), pipe)
-        val count = lyraChildCount(result)
-        match lyraChildIoStatus(result) {
-            0 => ReadResult.Data(count),
-            1 => ReadResult.End(count),
-            _ => ReadResult.Failed(count, Error(pipeError(result, "child output"))),
-        }
+        await readChildOutput(child, pipe, destination, "child output")
     }
 
     /// Close this reader and discard any buffered bytes.
@@ -107,9 +121,7 @@ pub class ChildProcess {
 
     /// Wait for process exit. Consume output pipes concurrently if the child may fill them.
     pub async fn wait(): ProcessExit {
-        val result = await lyraChildControl(handle, 0, 0, false)
-        val signal = lyraChildExitSignal(result)
-        ProcessExit(lyraChildExitCode(result), if signal == 0 { None } else { Some(signal) })
+        await waitChildExit(handle)
     }
 
     /// Request termination of the child, or of the entire isolated process group.
