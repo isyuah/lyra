@@ -38,6 +38,7 @@ class Http2Peer:
         trust = trust_local(ca)
         trust.set_alpn_protocols(['h2', 'http/1.1'])
         self.socket = trust.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=6), server_hostname='localhost')
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.socket.suppress_ragged_eofs = False
         if self.socket.selected_alpn_protocol() != 'h2':
             self.socket.close()

@@ -14,7 +14,7 @@ import threading
 import unittest
 
 from platform_cli import LINKER, assert_linkage, c_archive, executable, isolated_environment, running
-from tls_fixture import OPENSSL, tls_fixture, trust_local
+from tls_fixture import OPENSSL, loopback_https_connection, tls_fixture, trust_local
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
@@ -238,9 +238,9 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
             config_path.write_text('input = ' + json.dumps(str(input_path), ensure_ascii=False) + '\n', encoding='utf-8')
 
             def request(port, method, target, body=None):
-                protocol = http.client.HTTPSConnection if ca else http.client.HTTPConnection
-                options = {'context': trust_local(ca)} if ca else {}
-                with contextlib.closing(protocol('localhost', port, timeout=5, **options)) as connection:
+                connection = (loopback_https_connection(port, context=trust_local(ca), timeout=5)
+                              if ca else http.client.HTTPConnection('127.0.0.1', port, timeout=5))
+                with contextlib.closing(connection):
                     connection.request(method, target, body=body, headers={'Content-Type': 'application/json'} if body else {})
                     response = connection.getresponse()
                     return response.status, response.read()

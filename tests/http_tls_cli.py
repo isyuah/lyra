@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from platform_cli import assert_linkage, executable, running
-from tls_fixture import OPENSSL, tls_fixture, trust_local
+from tls_fixture import OPENSSL, loopback_https_connection, tls_fixture, trust_local
 
 
 COMPILER = Path(sys.argv.pop(1)).resolve()
@@ -153,7 +153,7 @@ async fn main(): Int {
                         framing, content = framed.split(b'\r\n\r\n', 1)
                         self.assertTrue(framing.startswith(b'HTTP/1.1 200 OK\r\n'))
                         self.assertEqual(content, b'\x00\xffAB')
-                        with contextlib.closing(http.client.HTTPSConnection('localhost', port, context=trusted, timeout=5)) as stream:
+                        with contextlib.closing(loopback_https_connection(port, context=trusted, timeout=5)) as stream:
                             stream.request('GET', '/large')
                             connection = stream.sock
                             response = stream.getresponse()
@@ -173,7 +173,7 @@ async fn main(): Int {
                             self.assertEqual((response.status, response.getheader('Transfer-Encoding'), response.read()), (200, None, b'hello TLS'))
 
                         with self.assertRaises(ssl.SSLCertVerificationError), contextlib.closing(
-                                http.client.HTTPSConnection('localhost', port, context=ssl.create_default_context(), timeout=5)) as untrusted:
+                                loopback_https_connection(port, context=ssl.create_default_context(), timeout=5)) as untrusted:
                             untrusted.request('GET', '/health')
                         with self.assertRaises(ssl.SSLCertVerificationError), contextlib.closing(
                                 http.client.HTTPSConnection('127.0.0.1', port, context=trusted, timeout=5)) as wrong_host:
@@ -196,7 +196,7 @@ async fn main(): Int {
                         for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
                             client = trust_local(ca)
                             client.minimum_version = client.maximum_version = version
-                            with contextlib.closing(http.client.HTTPSConnection('localhost', port, context=client, timeout=5)) as connection:
+                            with contextlib.closing(loopback_https_connection(port, context=client, timeout=5)) as connection:
                                 connection.request('GET', '/health')
                                 response = connection.getresponse()
                                 self.assertEqual((response.status, response.read()), (200, b'ok'))
