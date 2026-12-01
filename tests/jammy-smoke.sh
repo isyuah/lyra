@@ -110,7 +110,7 @@ case "$mode" in
         for preset in dev release; do
             cmake --preset "$preset" -DLLVM_DIR="$(llvm-config-18 --cmakedir)"
             cmake --build --preset "$preset" --parallel 4
-            ctest --preset "$preset" --no-tests=error
+            ctest --preset "$preset" --parallel 4 --no-tests=error
             test -s "build/$preset/lib/liblyraRuntime.a"
             if [ "$preset" = dev ]; then
                 profile=debug
