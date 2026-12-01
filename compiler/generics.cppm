@@ -24,6 +24,8 @@ std::optional<std::size_t> genericParameter(const Function& declaration, const s
 
 struct TypeForm { std::string name; std::vector<TypeForm> arguments; };
 
+bool functionTypeForm(std::string_view name) { return name == "$fn" || name == "$receiverFn"; }
+
 TypeForm typeForm(std::string_view canonical) {
     std::size_t pos = 0;
     auto parse = [&](auto&& self) -> TypeForm {

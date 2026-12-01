@@ -110,8 +110,12 @@ struct SyntaxArena {
                 for (const auto& arm : node.arms) { if (arm.binding) named("type", arm.binding->type); optional(arm.guard); child(arm.body); }
                 return "try";
             } else if constexpr (std::is_same_v<Node, Lambda>) {
+                if (node.label) named("label", *node.label);
                 for (const auto& parameter : node.parameters) named("name", parameter.name);
                 child(node.body); return node.isAsync ? "asyncLambda" : "lambda";
+            } else if constexpr (std::is_same_v<Node, This>) {
+                if (node.label) { named("label", *node.label); return "this"; }
+                return "expression";
             } else if constexpr (std::is_same_v<Node, TaskOp> || std::is_same_v<Node, Propagate>) {
                 child(node.operand);
                 if constexpr (std::is_same_v<Node, TaskOp>) return node.spawn ? "spawn" : "await";

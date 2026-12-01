@@ -651,6 +651,36 @@ class LanguageServer(unittest.TestCase):
             self.assertEqual(result[9]['signatures'][0]['documentation']['value'], 'Integer lookup.')
             self.assertIn('host: String', result[10]['signatures'][0]['label'])
 
+    def test_receiver_member_and_label_completion_use_lexical_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'src/main.ly'
+            source.parent.mkdir()
+            text = '''class Outer(val total: Int)
+class Inner(val name: String)
+fn outer(configure: Outer.() -> Unit): Unit { configure(Outer(1)) }
+fn inner(configure: Inner.() -> Unit): Unit { configure(Inner("inner")) }
+fn main(): Unit {
+    outer app@ {
+        inner section@ {
+            print(this.name)
+            print(this@app.total)
+        }
+    }
+}
+'''
+            source.write_text(text, encoding='utf-8')
+            points = [
+                ('completion', text.index('this.name') + len('this.')),
+                ('completion', text.index('this@app') + len('this@')),
+                ('definition', text.index('this@app') + len('this@a')),
+            ]
+            output = run_server([(source, text)], [document_request(index, source, method, position=position_at(text, point))
+                                                    for index, (method, point) in enumerate(points, 2)])
+            result = {item['id']: item['result'] for item in output if 'id' in item}
+            self.assertIn('name', {item['label'] for item in result[2]['items']})
+            self.assertEqual({item['label'] for item in result[3]['items']}, {'app', 'section'})
+            self.assertEqual(result[4][0]['range']['start'], position_at(text, text.index('app@')))
+
     def test_latest_edit_wins_during_rapid_changes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

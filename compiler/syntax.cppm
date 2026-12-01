@@ -53,7 +53,7 @@ struct Call {
 };
 struct Member { ExprId receiver; Identifier name; };
 struct QualifiedMember { TypeQualifier owner; Identifier name; };
-struct This {};
+struct This { std::optional<Identifier> label{}; };
 struct ListLiteral { std::vector<ExprId> elements; };
 struct Index { ExprId receiver, offset; Span site; };
 struct SavedOperand {};
@@ -110,7 +110,7 @@ struct UnsafeBlock { ExprId body; };
 struct AsyncBlock { enum Kind { Cold, Group, Parallel }; Kind kind; ExprId body; Span site; };
 struct Deferred { ExprId body; };
 struct LambdaParameter { Identifier name; std::optional<Identifier> type; };
-struct Lambda { std::vector<LambdaParameter> parameters; std::optional<Identifier> result; ExprId body; bool implicit; bool isAsync{}; };
+struct Lambda { std::vector<LambdaParameter> parameters; std::optional<Identifier> result; ExprId body; bool implicit; bool isAsync{}; std::optional<Identifier> label{}; };
 struct EmptyOption {};
 struct Propagate { ExprId operand; Span site; };
 struct PatternName {
@@ -231,7 +231,7 @@ std::vector<std::string_view> syntaxKeywords();
 std::vector<std::string_view> syntaxContextualKeywords();
 std::vector<SyntaxOperator> syntaxOperators();
 enum class EditorKind { Keyword, Function, Method, Constructor, Variable, Parameter, Field, Property, Constant, Class, Struct,
-    Enum, EnumCase, Trait, TypeAlias, TypeParameter, Module, Macro, Decorator, Extension };
+    Enum, EnumCase, Trait, TypeAlias, TypeParameter, Module, Macro, Decorator, Extension, Label };
 struct NameReference { SourceAnchor use, declaration; std::optional<SourceAnchor> renameTarget{}; std::optional<EditorKind> kind{}; };
 struct EditorSymbol { std::string label; EditorKind kind; Span name{}; std::string detail{}, documentation{}, insertion{}; };
 struct OutlineSymbol { std::string name; EditorKind kind; Span selection, extent; std::vector<OutlineSymbol> children{}; std::optional<Span> documentation{}; };
@@ -239,7 +239,7 @@ struct EditorParameter { std::string name, label; bool variadic{}; };
 struct EditorSignature { std::string label, documentation; std::vector<EditorParameter> parameters; std::optional<std::size_t> active{}; };
 enum class CompletionPlace { None, TopLevel, MemberDeclaration, FieldDeclaration, TraitDeclaration, ExtensionDeclaration, EnumMethod, FunctionModifier,
     Statement, Expression, AfterExpression, Type, Constraint, Import, ImportMember, ImportAlias, Member, TypeMember, ConstraintMember,
-    DeclarationMacro, ExpressionMacro, Decorator };
+    DeclarationMacro, ExpressionMacro, Decorator, Label };
 struct SyntaxCompletion {
     Span replacement;
     CompletionPlace place{};

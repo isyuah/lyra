@@ -10,6 +10,7 @@ module;
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -21,8 +22,14 @@ struct Type {
     enum Kind { Unit, Int, UInt, Real, Bool, String, Char, Bytes, Never, Record, Enum, Variable, Task, CPtr, Option, Result, List, Exception, Closure, Any, Dyn, Error, TaskLocal, Projection, IntRange, Channel, CCallback, FrozenList, ManagedHandle };
     Kind kind;
     std::size_t id{};
-    constexpr Type(Kind kind = Unit, std::size_t id = 0) : kind(kind), id(id) {}
-    auto operator<=>(const Type&) const = default;
+    // The shape retains receiver annotations for contextual typing. The id determines type identity.
+    std::size_t shape{};
+    constexpr Type(Kind kind = Unit, std::size_t id = 0) : kind(kind), id(id), shape(id) {}
+    constexpr Type(Kind kind, std::size_t id, std::size_t shape) : kind(kind), id(id), shape(shape) {}
+    constexpr Type canonical() const { return {kind, id}; }
+    constexpr auto shapeKey() const { return std::pair{kind, shape}; }
+    constexpr auto operator<=>(const Type& other) const { return std::pair{kind, id} <=> std::pair{other.kind, other.id}; }
+    constexpr bool operator==(const Type& other) const { return kind == other.kind && id == other.id; }
 };
 inline constexpr Type rangeFields[] = {Type::Int, Type::Int, Type::Bool};
 inline constexpr const char* rangeFieldNames[] = {"start", "end", "inclusive"};
@@ -99,8 +106,8 @@ struct CheckedFunction {
 };
 struct CheckedAggregate { Aggregate syntax; std::vector<Type> fields; std::size_t declaration; std::vector<Type> arguments; bool abstract; std::vector<std::optional<std::size_t>> defaultFunctions{}; };
 struct CheckedEnum { Enumeration syntax; std::vector<std::vector<Type>> payloads; std::size_t declaration; std::vector<Type> arguments; bool abstract; };
-struct SumTypes { Type success, failure; bool operator==(const SumTypes&) const = default; };
-struct FunctionShape { std::vector<Type> parameters; Type result; bool operator==(const FunctionShape&) const = default; };
+struct SumTypes { Type success, failure; };
+struct FunctionShape { std::vector<Type> parameters; Type result; bool receiver{}; };
 using ConstScalar = std::variant<std::monostate, bool, std::uint64_t, double, std::string>;
 using MacroValue = std::variant<std::monostate, bool, std::int64_t, std::string, SyntaxRef>;
 using MacroHost = std::function<MacroValue(std::string_view, std::span<const MacroValue>)>;
@@ -117,7 +124,7 @@ using ConstTag = std::variant<std::monostate, SumTag, VariantTag>;
 struct ConstComposite { Type type; ConstTag tag; std::vector<ConstValue> fields; unsigned height{}; };
 struct BlockConstant { std::size_t function; ExprId initializer; Type type; Identifier name; std::optional<ConstValue> value{}; };
 struct TypeProjection { Type owner; std::string member; bool operator==(const TypeProjection&) const = default; };
-struct DynamicType { std::size_t trait; std::vector<Type> bindings; bool operator==(const DynamicType&) const = default; };
+struct DynamicType { std::size_t trait; std::vector<Type> bindings; };
 struct DynamicMethodUse { DynamicMethodKey key; std::size_t slot; std::vector<Type> parameters; Type result; bool asynchronous; };
 struct DynamicEntry {
     enum Kind { Concrete, Source } kind;

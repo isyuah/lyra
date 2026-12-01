@@ -320,6 +320,7 @@ struct CompletionScope {
     SyntaxCompletion& result;
     std::vector<std::size_t> blocks{};
     std::map<std::string, EditorSymbol> names{};
+    std::vector<Identifier> receiverLabels{};
     bool asynchronous{}, receiver{};
     unsigned loops{};
 
@@ -720,23 +721,11 @@ private:
     Identifier type() {
         completeAt(CompletionPlace::Type);
         if (is("(")) {
-            auto start = consume().span.begin;
-            std::vector<Identifier> parameters;
-            if (!is(")")) {
-                parameters.push_back(type());
-                while (is(",")) { consume(); parameters.push_back(type()); }
-            }
-            auto end = require(")").span.end;
-            if (is("->")) {
-                consume();
-                auto result = type();
-                std::string key = "$fn<";
-                for (const auto& param : parameters) key += param.text + ',';
-                return {key + result.text + '>', {start, result.span.end}};
-            }
-            if (parameters.size() != 1) throw at(source, {start, end}, "LYP0001", "函数类型在形参列表后需要 -> 返回类型");
+            auto [parameters, span] = parenthesizedTypes();
+            if (is("->")) return functionType(parameters, span.begin);
+            if (parameters.size() != 1) throw at(source, span, "LYP0001", "函数类型在形参列表后需要 -> 返回类型");
             auto name = std::move(parameters.front());
-            name.span = {start, end};
+            name.span = span;
             return typeSuffixes(std::move(name));
         }
         if (is(Contextual::Self)) {
@@ -775,9 +764,29 @@ private:
         return typeSuffixes(std::move(name));
     }
 
+    std::pair<std::vector<Identifier>, Span> parenthesizedTypes() {
+        auto open = require("(").span;
+        std::vector<Identifier> parameters;
+        if (!is(")")) {
+            parameters.push_back(type());
+            while (is(",")) { consume(); parameters.push_back(type()); }
+        }
+        return {std::move(parameters), {open.begin, require(")").span.end}};
+    }
+
+    Identifier functionType(const std::vector<Identifier>& parameters, std::size_t start, const Identifier* receiver = nullptr) {
+        require("->");
+        auto result = type();
+        std::string key = receiver ? "$receiverFn<" + receiver->text + ',' : "$fn<";
+        for (const auto& param : parameters) key += param.text + ',';
+        return {key + result.text + '>', {start, result.span.end}};
+    }
+
+    bool receiverTypeSeparator() const { return is(".") && !token.newlineBefore && text(next) == "("; }
+
     Identifier typePath(CompletionPlace place) {
         auto name = identifier();
-        if (is(".") && !token.newlineBefore) {
+        if (is(".") && !token.newlineBefore && !receiverTypeSeparator()) {
             consume();
             qualifiedCompletion(place, &name);
             auto member = identifier();
@@ -788,13 +797,19 @@ private:
     }
 
     Identifier typeSuffixes(Identifier name) {
-        while (is(".") && !token.newlineBefore) {
+        while (is(".") && !token.newlineBefore && !receiverTypeSeparator()) {
             consume();
             auto member = identifier();
             name.text = "$assoc:" + member.text + '<' + name.text + '>';
             name.span.end = member.span.end;
         }
         while (is("?")) { name.span.end = consume().span.end; name.text = "Option<" + name.text + ">"; }
+        auto optionalReceiver = is("?.") && !token.newlineBefore && text(next) == "(";
+        if (optionalReceiver || receiverTypeSeparator()) {
+            if (optionalReceiver) name.text = "Option<" + name.text + ">";
+            consume();
+            return functionType(parenthesizedTypes().first, name.span.begin, &name);
+        }
         return name;
     }
 
@@ -1695,15 +1710,43 @@ private:
         return {{site.begin, require(")").span.end}, std::move(name), std::move(parts)};
     }
 
+    bool labelPrefix() const {
+        return (token.kind == Kind::Name || token.kind == Kind::Escaped) && text(next) == "@" && token.span.end == next.span.begin;
+    }
+
+    Identifier takeLabel() {
+        auto name = identifier();
+        consume();
+        return name;
+    }
+
+    std::optional<Identifier> receiverLabelReference(Span keyword) {
+        if (!is("@") || token.span.begin != keyword.end) return {};
+        auto marker = consume().span;
+        if (completion && token.kind == Kind::Hole) {
+            std::set<std::string> names;
+            for (auto label = completion->receiverLabels.rbegin(); label != completion->receiverLabels.rend(); ++label) {
+                if (names.insert(label->text).second)
+                    completion->result.suggestions.push_back({std::string(source.text.substr(label->span.begin, label->span.end - label->span.begin)), EditorKind::Label, label->span});
+            }
+            completeAt(CompletionPlace::Label);
+        }
+        if (token.span.begin != marker.end) throw at(source, token.span, "LYP0001", "@ 后需要紧接标签名");
+        return identifier();
+    }
+
     ExprId tailArgument(ExprId callee, bool allowed) {
-        bool async = is("async") && text(next) == "{" && !next.newlineBefore;
-        if (!allowed || (!async && !is("{")) || token.newlineBefore) return callee;
+        auto asyncBlock = [&] { return is("async") && text(next) == "{" && !next.newlineBefore; };
+        if (!allowed || token.newlineBefore || (!is("{") && !asyncBlock() && !labelPrefix())) return callee;
         auto begin = nodes[callee].span.begin;
         if (auto name = std::get_if<Identifier>(&nodes[callee].node)) callee = add(nodes[callee].span, Call{*name, {}});
         else if (auto member = std::get_if<Member>(&nodes[callee].node)) callee = add(nodes[callee].span, Call{member->name, {}, member->receiver});
         else if (!std::holds_alternative<Call>(nodes[callee].node)) return callee;
-        Lambda literal{{}, {}, 0, true, async};
+        auto label = labelPrefix() ? std::optional(takeLabel()) : std::nullopt;
+        bool async = asyncBlock();
+        Lambda literal{{}, {}, 0, true, async, std::move(label)};
         auto site = token.span;
+        if (token.newlineBefore) throw at(source, site, "LYP0001", "尾部 lambda 与标签需要在同一行");
         if (async) consume();
         auto open = require("{").span;
         Parser look(*this, Lookahead{});
@@ -1729,10 +1772,12 @@ private:
             for (const auto& parameter : literal.parameters) completion->add(parameter.name, EditorKind::Parameter);
             completion->asynchronous = async;
             completion->loops = 0;
+            if (literal.label) completion->receiverLabels.push_back(*literal.label);
         }
         literal.body = blockContents(open.begin);
         auto end = nodes[literal.body].span.end;
-        auto value = add({site.begin, end}, std::move(literal));
+        auto start = literal.label ? literal.label->span.begin : site.begin;
+        auto value = add({start, end}, std::move(literal));
         std::get<Call>(nodes[callee].node).arguments.push_back({{}, value, {}, site});
         nodes[callee].span = {begin, end};
         return callee;
@@ -1754,10 +1799,10 @@ private:
         return false;
     }
 
-    ExprId lambda(std::optional<Span> async = {}) {
+    ExprId lambda(std::optional<Span> async = {}, std::optional<Identifier> label = {}) {
         auto open = require("(").span;
-        auto start = async.value_or(open).begin;
-        Lambda literal{{}, {}, 0, false, async.has_value()};
+        auto start = label ? label->span.begin : async.value_or(open).begin;
+        Lambda literal{{}, {}, 0, false, async.has_value(), std::move(label)};
         while (!is(")")) {
             LambdaParameter parameter{identifier(), {}};
             if (is(":")) { consume(); parameter.type = type(); }
@@ -1772,6 +1817,7 @@ private:
             for (const auto& parameter : literal.parameters) completion->add(parameter.name, EditorKind::Parameter);
             completion->asynchronous = async.has_value();
             completion->loops = 0;
+            if (literal.label) completion->receiverLabels.push_back(*literal.label);
         }
         literal.body = block();
         auto end = nodes[literal.body].span.end;
@@ -1910,6 +1956,12 @@ private:
     ExprId atom(bool inParens, bool trailingBlock) {
         completeAt(CompletionPlace::Expression);
         auto start = token.span.begin;
+        if (labelPrefix()) {
+            auto label = takeLabel();
+            auto async = is("async") && !token.newlineBefore ? std::optional(consume().span) : std::nullopt;
+            if (!is("(") || token.newlineBefore) throw at(source, token.span, "LYP0001", "标签后需要同行的 lambda");
+            return lambda(async, std::move(label));
+        }
         if (is("#")) return macroExpression();
         if (macroImplementation && is(Contextual::Quote) && text(next) == "{") return quotedSyntax();
         if (is("async")) {
@@ -1948,7 +2000,12 @@ private:
             return add(item.span, text(item) == "true");
         }
         if (is("null") || is(Contextual::None)) return add(consume().span, EmptyOption{});
-        if (is("this")) return add(consume().span, This{});
+        if (is("this")) {
+            auto site = consume().span;
+            auto label = receiverLabelReference(site);
+            if (label) site.end = label->span.end;
+            return add(site, This{std::move(label)});
+        }
         if (is("throw")) {
             auto site = consume().span;
             if (token.newlineBefore || is(";") || is("}") || is(")") || is(",")) return add(site, Raise{site, {}});

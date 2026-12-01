@@ -95,6 +95,18 @@
           }
         },
         { "name": "entity.name.function.macro.lyra", "match": "#[A-Za-z_][A-Za-z0-9_]*|#`[A-Za-z_][A-Za-z0-9_]*`" },
+        {
+          "match": "\\b(this)(@)([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)",
+          "captures": {
+            "1": { "name": "variable.language.this.lyra" },
+            "2": { "name": "punctuation.separator.lyra" },
+            "3": { "name": "entity.name.label.lyra" }
+          }
+        },
+        {
+          "match": "([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)(@)(?=[ \\t]*(?:async[ \\t]+)?[({])",
+          "captures": { "1": { "name": "entity.name.label.lyra" }, "2": { "name": "punctuation.separator.lyra" } }
+        },
         { "name": "entity.name.function.decorator.lyra", "match": "@[A-Za-z_][A-Za-z0-9_]*|@`[A-Za-z_][A-Za-z0-9_]*`" },
         { "name": "variable.other.escaped.lyra", "match": "`[A-Za-z_][A-Za-z0-9_]*`" }
       ]

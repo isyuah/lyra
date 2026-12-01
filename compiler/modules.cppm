@@ -639,7 +639,7 @@ struct DeclarationTypes {
             };
             const auto& name = form.name;
             if (name == "$never") return make("builtin", "Never");
-            if (name == "$fn") return make("function", "");
+            if (functionTypeForm(name)) return make("function", "");
             if (name.starts_with("$assoc:")) return make("projection", name.substr(7));
             if (name.starts_with("$bind:")) return make("binding", name.substr(6));
             const bool dynamic = name.starts_with("$dyn:");

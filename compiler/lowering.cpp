@@ -2411,7 +2411,7 @@ struct Emitter {
                 return unit();
             case Callee::ExtensionProperty: llvm_unreachable("extension property getter is not a Call expression");
             case Callee::Constructor: {
-                auto storage = layouts.objects[info.target];
+                auto storage = layouts.objects[rawType(id).id];
                 if (destination) {
                     for (unsigned slot = 0; slot < args.size(); ++slot) builder.CreateStore(args[slot], builder.CreateStructGEP(storage, destination, slot));
                     return nullptr;
