@@ -1,24 +1,24 @@
 import std.io.{AsyncReader, ByteView, TransferFailure, writeError}
 import std.json.{JsonCodec}
+import std.net.{IpAddress, SocketAddress, Transport}
 import std.sync.{AtomicInt, Mutex, withLock}
-import std.task.{withTimeout}
 import std.text.{StringBuilder, StringOps}
 import std.url.{Url}
 
 extern fn lyraHttpListen(host: String, port: Int, options: ManagedHandle): ManagedHandle;
-extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool): ManagedHandle;
+extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool, maxLongLived: Int, maxConnections: Int, maxHttp2StreamsPerConnection: Int): ManagedHandle;
 extern fn lyraHttpStatus(server: ManagedHandle): Int;
 extern fn lyraHttpStatusDetail(server: ManagedHandle): String;
 extern fn lyraHttpErrorKind(status: Int): Int;
 extern fn lyraHttpPort(server: ManagedHandle): Int;
-extern fn lyraHttpCapacity(server: ManagedHandle): Int;
-extern fn lyraHttpGraceMs(server: ManagedHandle): Int;
-extern fn lyraHttpBeginDrain(server: ManagedHandle): Unit;
+extern fn lyraHttpIncomingLimit(server: ManagedHandle): Int;
 extern fn lyraHttpStop(server: ManagedHandle): Unit;
 extern fn lyraHttpListenerCloseAsync(server: ManagedHandle): Task<Unit>;
 extern fn lyraHttpListenerScopeAsync(server: ManagedHandle): Task<Unit>;
+extern fn lyraHttpDrainAsync(server: ManagedHandle): Task<Unit>;
 extern fn lyraHttpKeepListener(server: ManagedHandle): Unit;
 extern fn lyraHttpAcceptAsync(server: ManagedHandle, timeoutMs: Int, scoped: Bool, reportRejections: Bool): Task<ManagedHandle>;
+extern fn lyraHttpAcceptServingAsync(server: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraHttpRequestStatus(request: ManagedHandle): Int;
 extern fn lyraHttpMethod(request: ManagedHandle): String;
 extern fn lyraHttpTarget(request: ManagedHandle): String;
@@ -30,6 +30,10 @@ extern fn lyraHttpBodyReadHasBytes(result: ManagedHandle): Bool;
 extern fn lyraHttpBodyReadBytes(result: ManagedHandle): Bytes;
 extern fn lyraHttpDisconnected(request: ManagedHandle): Bool;
 extern fn lyraHttpWaitDisconnectAsync(request: ManagedHandle, timeoutMs: Int): Task<Int>;
+extern fn lyraHttpWaitShutdownAsync(request: ManagedHandle): Task<Int>;
+extern fn lyraHttpPeerHost(request: ManagedHandle): String;
+extern fn lyraHttpPeerPort(request: ManagedHandle): Int;
+extern fn lyraHttpPeerScope(request: ManagedHandle): Int;
 extern fn lyraHttpClaim(request: ManagedHandle): Int;
 extern fn lyraHttpDrop(request: ManagedHandle): Unit;
 extern fn lyraHttpRequestCloseAsync(request: ManagedHandle): Task<Unit>;
@@ -106,6 +110,10 @@ pub enum HttpErrorKind {
     HandshakeTimeout,
     /// 收到了服务端不支持的 `Expect` 请求头。
     UnsupportedExpectation,
+    /// 当前 HTTP 版本或传输不支持请求的操作。
+    Unsupported,
+    /// 监听器的流式响应或升级会话名额已用完。
+    LongLivedLimit,
     /// 借用的正文流读取失败。
     BodySource,
 }
@@ -137,6 +145,8 @@ pub struct HttpError(
             HandshakeFailed => "TLS handshake failed",
             HandshakeTimeout => "TLS handshake timed out",
             UnsupportedExpectation => "unsupported HTTP expectation",
+            Unsupported => "operation is unavailable on this HTTP connection",
+            LongLivedLimit => "long-lived HTTP session limit reached",
             BodySource => "HTTP body source failed",
         }
     }
@@ -155,6 +165,8 @@ fn httpError(operation: String, status: Int, detail: String = ""): HttpError {
         9 => HttpErrorKind.HandshakeTimeout,
         10 => HttpErrorKind.Busy,
         11 => HttpErrorKind.UnsupportedExpectation,
+        12 => HttpErrorKind.Unsupported,
+        13 => HttpErrorKind.LongLivedLimit,
         _ => HttpErrorKind.System(status),
     }
     HttpError(kind, operation, detail)
@@ -162,13 +174,13 @@ fn httpError(operation: String, status: Int, detail: String = ""): HttpError {
 
 /// 明文与 TLS 监听器共享的并发、体积和超时限制。
 pub struct HttpServerOptions(
-    /// 同时运行的请求处理器上限，范围为 `1` 到 `64`。
+    /// 同时接手的短请求上限，范围 `1..2147483647`。流式首部或 101 写出后归还名额。
     pub val capacity: Int = 4,
     /// 接入后读取完整请求的总毫秒预算；复用连接从收到新请求的首个字节计时。
     pub val requestTimeoutMs: Int = 30000,
     /// 等待下一个 HTTP 输入字节的空闲上限（毫秒）；`None` 表示不设单独的空闲上限。
     pub val idleReadTimeoutMs: Int? = None,
-    /// 从响应开始写出到传输完成的毫秒预算，包含流式正文。
+    /// 一次响应写入的毫秒预算。流式响应和升级传输的每次写入分别计时。
     pub val writeTimeoutMs: Int = 5000,
     /// TLS 握手的独立毫秒预算，不占正文读取预算。
     pub val handshakeTimeoutMs: Int = 5000,
@@ -188,6 +200,13 @@ pub struct HttpServerOptions(
     pub val streamRequestBody: Bool = false,
     /// TLS 监听器用 ALPN 协商 HTTP/2；关闭后仅协商 HTTP/1.1。
     pub val enableHttp2: Bool = true,
+    /// 一个监听器同时允许的流式响应及升级会话总数。`0` 禁用这两类长响应。
+    pub val maxLongLived: Int = 2048,
+    /// 物理连接上限。默认是 `2 * capacity + maxLongLived`，受宿主资源限制。
+    /// HTTP/1 长会话使用预留短请求接入额度后的剩余连接数。
+    pub val maxConnections: Int? = None,
+    /// 单条 HTTP/2 连接可同时承载的流数，包括短请求与长流。
+    pub val maxHttp2StreamsPerConnection: Int = 128,
 )
 
 fn serverOptions(options: HttpServerOptions): ManagedHandle {
@@ -199,7 +218,10 @@ fn serverOptions(options: HttpServerOptions): ManagedHandle {
         None => 0,
         Some(requests) => requests,
     }
-    lyraHttpOptions(options.capacity, options.requestTimeoutMs, idle, options.writeTimeoutMs, options.handshakeTimeoutMs, options.graceMs, options.claimTimeoutMs, options.maxBodyBytes, options.maxRequestBytes, options.keepAliveTimeoutMs, maxRequests, options.streamRequestBody, options.enableHttp2)
+    val maxConnections = match options.maxConnections { None => 0, Some(count) => if count < 1 { -1 } else { count } }
+    lyraHttpOptions(options.capacity, options.requestTimeoutMs, idle, options.writeTimeoutMs, options.handshakeTimeoutMs,
+        options.graceMs, options.claimTimeoutMs, options.maxBodyBytes, options.maxRequestBytes, options.keepAliveTimeoutMs,
+        maxRequests, options.streamRequestBody, options.enableHttp2, options.maxLongLived, maxConnections, options.maxHttp2StreamsPerConnection)
 }
 
 fn acceptResult(request: ManagedHandle): Result<Request, HttpError> {
@@ -245,12 +267,20 @@ pub struct Header(
 /// 流式响应正文的写入端，应在生产函数作用域内按顺序等待每次写入。
 pub class ResponseWriter {
     val sink: (Bytes) -> Task<Result<Unit, HttpError>>
-    init(sink: (Bytes) -> Task<Result<Unit, HttpError>>) { this.sink = sink }
+    val shuttingDown: () -> Task<Bool>
+    init(sink: (Bytes) -> Task<Result<Unit, HttpError>>, shuttingDown: () -> Task<Bool>) {
+        this.sink = sink
+        this.shuttingDown = shuttingDown
+    }
 
     /// 用自定义异步接收端构造写入器，适合在传输前串接正文转换。
-    pub static fn fromSink(sink: (Bytes) -> Task<Result<Unit, HttpError>>): ResponseWriter {
-        ResponseWriter(sink)
+    pub static fn fromSink(sink: (Bytes) -> Task<Result<Unit, HttpError>>, shutdown: (() -> Task<Bool>)? = None): ResponseWriter {
+        val observe = shutdown ?? (async (): Bool => { false })
+        ResponseWriter(sink, observe)
     }
+
+    /// 等待优雅停机通知。响应完成或关闭在先时返回 `false`。
+    pub async fn waitShutdown(): Bool { await shuttingDown() }
 
     /// 传递一个原始字节块并等待下游写入。网络写入并发竞争返回 `Busy`，空块不写到线上。
     pub async fn write(content: Bytes): Result<Unit, HttpError> { await sink(content) }
@@ -276,7 +306,23 @@ async fn writeResponseChunk(handle: ManagedHandle, content: Bytes): Result<Unit,
     if status == 0 { Ok({}) } else { Err(httpError("response.write", status)) }
 }
 
-/// 响应正文可以是已备好的字节，也可以按需生产。
+fn responseWriter(handle: ManagedHandle): ResponseWriter {
+    ResponseWriter((content: Bytes) => { writeResponseChunk(handle, content) }, () => { waitRequestShutdown(handle) })
+}
+
+async fn waitRequestShutdown(handle: ManagedHandle): Bool {
+    val status = await lyraHttpWaitShutdownAsync(handle)
+    if status < 0 { throw Exception(httpError("request.shutdown", -status).message()) }
+    status == 1
+}
+
+fn requestPeer(handle: ManagedHandle): SocketAddress? {
+    val host = lyraHttpPeerHost(handle)
+    if host == "" { return None }
+    Some(SocketAddress(IpAddress.parse(host).unwrap(), lyraHttpPeerPort(handle), lyraHttpPeerScope(handle)))
+}
+
+/// 响应可以发送正文，也可以切换当前连接的协议。
 pub enum ResponseBody {
     /// 要发送的完整正文，已在内存中准备好。
     Buffered(Bytes),
@@ -284,6 +330,8 @@ pub enum ResponseBody {
     Streaming((ResponseWriter) -> Task<Result<Unit, HttpError>>),
     /// Stream the body and return its trailing fields at successful completion.
     StreamingWithTrailers(FrozenList<String>, (ResponseWriter) -> Task<Result<FrozenList<Header>, HttpError>>),
+    /// 确认 HTTP/1.1 Upgrade 后，将后续双向字节流交给回调。
+    Upgraded(String, (dyn Transport) -> Task<Unit>),
 }
 
 /// 等待写出的 HTTP 响应；首部与状态会在写出时校验，不会在构造时发送。
@@ -292,7 +340,7 @@ pub struct Response(
     pub val code: Int,
     /// 正文的媒体类型，由传输层写为 `Content-Type`。
     pub val contentType: String,
-    /// 预缓冲正文或随后运行的流式生产函数。
+    /// 缓冲正文、流式生产函数或协议升级回调。
     pub val body: ResponseBody,
     /// 应用附加的只读首部列表；长度与连接管理字段由传输层维护。
     pub val headers: FrozenList<Header> = FrozenList<Header>([])
@@ -310,6 +358,11 @@ pub struct Response(
     pub static fn streamWithTrailers(code: Int, contentType: String, names: FrozenList<String>,
         produce: (ResponseWriter) -> Task<Result<FrozenList<Header>, HttpError>>): Response {
         Response(code, contentType, ResponseBody.StreamingWithTrailers(names, produce))
+    }
+    /// 用 `101 Switching Protocols` 接受 HTTP/1.1 协议升级。可用 `withHeader` 添加协议握手字段。
+    /// 写出首部后运行 `use`；回调及其结构化子任务退出后关闭传输。
+    pub static fn upgrade(protocol: String, use: (dyn Transport) -> Task<Unit>): Response {
+        Response(101, "", ResponseBody.Upgraded(protocol, use))
     }
     /// 立即用指定 codec 编码正文，媒体类型为 `application/json`，状态默认 `200`。
     pub static fn json<T>(value: T, codec: JsonCodec<T>, code: Int = 200): Response {
@@ -371,6 +424,10 @@ pub class Request {
 
     /// 返回客户端发送的 HTTP 方法。
     pub fn method(): String { lyraHttpMethod(handle) }
+    /// 直接传输的数值对端地址，可用于访问日志和可信代理判定。
+    pub fn peerAddress(): SocketAddress? { requestPeer(handle) }
+    /// 检查请求是否通过 HTTP/1.1 Upgrade 首部提出所选协议。协议自身的握手字段由应用验证。
+    pub fn upgradeRequested(protocol: String): Bool { lyraHttpUpgradeRequested(handle, protocol) }
     /// 返回原始请求目标，保留查询串。
     pub fn target(): String { lyraHttpTarget(handle) }
     /// 将原始请求目标解析为 URL，保留路径和查询的转义。
@@ -525,12 +582,15 @@ pub class Request {
         if status < 0 { throw Exception(httpError("request.disconnect", -status).message()) }
         status == 1
     }
+    /// 等待监听器开始优雅停机。请求已结束或直接关闭时返回 `false`。
+    pub async fn waitShutdown(): Bool { await waitRequestShutdown(handle) }
     /// 认领裸 `accept` 得到的请求，避免等待认领超时；读流或写响应也会认领。
     pub fn claim(): Result<Unit, HttpError> {
         val status = lyraHttpClaim(handle)
         if status == 0 { Ok({}) } else { Err(httpError("request.claim", status)) }
     }
     /// 校验并发送响应，成功后释放请求；并发响应至多一个成功，写前校验失败时可修正重试。
+    /// 协议升级会等待传输回调及其子任务结束，并关闭升级后的连接。
     pub async fn respond(response: Response): Result<Unit, HttpError> {
         val headers = outgoingFields(response.headers, "respond")?
         val status = match response.body {
@@ -539,20 +599,24 @@ pub class Request {
                 val started = await lyraHttpStartStreamAsync(handle, response.code, response.contentType, headers)
                 if started != 0 { return Err(httpError("respond", started)) }
                 if method() != "HEAD" {
-                    val writer = ResponseWriter.fromSink((content: Bytes) => { writeResponseChunk(handle, content) })
+                    val writer = responseWriter(handle)
                     (await produce(writer))?
-                }
+                } else { return Ok({}) }
                 await lyraHttpWriteStreamAsync(handle, b"", true)
             },
             StreamingWithTrailers(names, produce) => {
                 announceResponseTrailers(headers, names)?
                 val started = await lyraHttpStartStreamAsync(handle, response.code, response.contentType, headers)
                 if started != 0 { return Err(httpError("respond", started)) }
-                if method() == "HEAD" { return finishStream(await lyraHttpWriteStreamAsync(handle, b"", true), "respond") }
-                val writer = ResponseWriter.fromSink((content: Bytes) => { writeResponseChunk(handle, content) })
+                if method() == "HEAD" { return Ok({}) }
+                val writer = responseWriter(handle)
                 val fields = (await produce(writer))?
                 val trailers = outgoingFields(fields, "response.trailers")?
                 return finishStream(await lyraHttpFinishStreamAsync(handle, trailers), "response.trailers")
+            },
+            Upgraded(protocol, use) => {
+                if response.code != 101 { return Err(HttpError(HttpErrorKind.Invalid, "respond", "an upgraded response requires status 101")) }
+                return await runUpgrade(handle, protocol, headers, use)
             },
         }
         finishStream(status, "respond")
@@ -753,15 +817,13 @@ pub async fn serve(listener: Listener, handler: (Request) -> Task<Response>, shu
 async fn serveRequests(listener: Listener, handler: (Request) -> Task<Response>, shutdown: Shutdown?): Unit {
     lyraHttpKeepListener(listener.handle)
     taskGroup {
-        val listening = spawn lyraHttpListenerScopeAsync(listener.handle)
-        val slots: List<Task<Unit>> = []
-        for slot in 0..<lyraHttpCapacity(listener.handle) { slots.add(spawn serveSlot(listener, handler)) }
+        val serving = spawn serveSlots(listener, handler)
         if let Some(stop) = shutdown {
-            val stopping = spawn drainOnShutdown(listener, stop, slots)
-            await joinSlots(slots)
+            val stopping = spawn drainOnShutdown(listener, stop, serving)
+            if let Failed(error) = awaitOutcome(serving) { throw error }
             stopping.cancel()
-        } else { await joinSlots(slots) }
-        await listening
+        } else { await serving }
+        await lyraHttpListenerScopeAsync(listener.handle)
     };
 }
 
@@ -801,6 +863,10 @@ async fn respond(request: Request, handler: (Request) -> Task<Response>): Unit {
         return
     }
     if let Err(error) = sent {
+        if error.kind == HttpErrorKind.LongLivedLimit {
+            val _ = await request.respond(Response.text(503, "long-lived HTTP session limit reached").withHeader("Retry-After", "1"))
+            return
+        }
         val _ = writeError("HTTP response failed: ${error.message()}\n")
         if error.kind == HttpErrorKind.Invalid || error.kind == HttpErrorKind.TooLarge {
             val _ = await request.respond(Response.text(500, "internal server error"))
@@ -808,33 +874,34 @@ async fn respond(request: Request, handler: (Request) -> Task<Response>): Unit {
     }
 }
 
-async fn serveSlot(listener: Listener, handle: (Request) -> Task<Response>): Unit {
+async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>): Unit {
     while true {
-        val request = match acceptResult(await lyraHttpAcceptAsync(listener.handle, -1, true, false)) {
-            Ok(value) => value,
-            Err(error) => {
-                if error.kind == HttpErrorKind.Closed { return }
-                throw Exception(error.message())
-            }
-        }
-        taskGroup {
-            val handler = spawn respond(request, handle)
-            val watcher = spawn cancelOnDisconnect(request, handler)
-            if let Failed(error) = awaitOutcome(handler) { throw error }
-            watcher.cancel()
-        };
+        val accepted = Channel<Bool>(1)
+        spawn serveRequest(listener, handle, accepted);
+        if (await accepted.receive()) != Some(true) { return }
     }
 }
 
-async fn drainOnShutdown(listener: Listener, stop: Shutdown, slots: List<Task<Unit>>): Unit {
+async fn serveRequest(listener: Listener, handle: (Request) -> Task<Response>, accepted: Channel<Bool>): Unit {
+    val request = match acceptResult(await lyraHttpAcceptServingAsync(listener.handle)) {
+        Ok(value) => value,
+        Err(error) => {
+            val _ = accepted.trySend(false)
+            if error.kind == HttpErrorKind.Closed { return }
+            throw Exception(error.message())
+        },
+    }
+    val _ = accepted.trySend(true)
+    taskGroup {
+        val handler = spawn respond(request, handle)
+        val watcher = spawn cancelOnDisconnect(request, handler)
+        if let Failed(error) = awaitOutcome(handler) { throw error }
+        watcher.cancel()
+    };
+}
+
+async fn drainOnShutdown(listener: Listener, stop: Shutdown, serving: Task<Unit>): Unit {
     await stop.wait()
-    lyraHttpBeginDrain(listener.handle)
-    if let Cancelled(_) = awaitOutcome(withTimeout(lyraHttpGraceMs(listener.handle), joinSlots(slots))) {
-        lyraHttpStop(listener.handle)
-        for slot in slots { slot.cancel() }
-    }
-}
-
-async fn joinSlots(slots: List<Task<Unit>>): Unit {
-    for slot in slots { val _ = awaitOutcome(slot) }
+    await lyraHttpDrainAsync(listener.handle)
+    serving.cancel()
 }

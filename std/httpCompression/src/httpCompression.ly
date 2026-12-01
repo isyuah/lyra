@@ -176,9 +176,10 @@ async fn writeEncoded(encoder: GzipEncoder, writer: ResponseWriter, content: Byt
 }
 
 /// 按请求的 `Accept-Encoding` 协商 gzip 或原响应；两种编码均被拒绝时返回 `406`。
-/// 已有内容编码、范围响应、禁止转换的响应和带尾部字段的流保留原正文。
+/// 已有内容编码、范围响应、禁止转换的响应和带尾部字段的流保留原正文。协议升级直接传递。
 pub fn gzipResponse(request: Request, response: Response, level: Int = -1): Result<Response, HttpError> {
     if level < -1 || level > 9 { return Err(HttpError(HttpErrorKind.Invalid, "gzipResponse", "compression level must be -1 through 9")) }
+    if let Upgraded(_, _) = response.body { return Ok(response) }
     if response.code == 204 || response.code == 205 || response.code == 206 || response.code == 304 ||
         responseFields(response, "Content-Encoding").size != 0 || responseFields(response, "Content-Range").size != 0 ||
         noTransform(responseFields(response, "Cache-Control")) || request.method() == "TRACE" {
@@ -194,7 +195,7 @@ pub fn gzipResponse(request: Request, response: Response, level: Int = -1): Resu
     val produce: (ResponseWriter) -> Task<Result<Unit, HttpError>> = match response.body {
         Buffered(content) => (writer: ResponseWriter) => { writer.write(content) },
         Streaming(produce) => produce,
-        StreamingWithTrailers(_, _) => { return Ok(selected) },
+        StreamingWithTrailers(_, _) | Upgraded(_, _) => { return Ok(selected) },
     }
     val compressed = Response.stream(selected.code, selected.contentType, async (writer: ResponseWriter) => {
         val encoder = checked(GzipEncoder.open(level, maxInputChunkBytes: 16384))?
@@ -206,7 +207,7 @@ pub fn gzipResponse(request: Request, response: Response, level: Int = -1): Resu
             defer busy.store(0)
             if active.load() == 0 { return Err(HttpError(HttpErrorKind.Closed, "gzipResponse.write")) }
             await writeEncoded(encoder, writer, content)
-        })
+        }, shutdown: () => { writer.waitShutdown() })
         defer active.store(0)
         (await produce(downstream))?
         if !busy.compareExchange(0, 1) {

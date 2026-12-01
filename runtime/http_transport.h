@@ -7,12 +7,14 @@ namespace lyraRuntime::http {
 inline constexpr int tlsConfig = 1000001;
 inline constexpr int handshakeFailed = 1000002;
 inline constexpr int handshakeTimeout = 1000003;
+inline constexpr int longLivedLimit = 1000005;
 
 struct ServerOptions {
     int64_t capacity, requestTimeoutMs, idleReadTimeoutMs, writeTimeoutMs, handshakeTimeoutMs, graceMs, claimTimeoutMs;
     int64_t maxBodyBytes, maxRequestBytes, keepAliveTimeoutMs, maxRequestsPerConnection;
     bool streamRequestBody{};
     bool enableHttp2{true};
+    int64_t maxLongLived{2048}, maxConnections{}, maxHttp2StreamsPerConnection{128};
 };
 
 enum class TlsProgress { Done, WantInput, WantOutput, End, Failed };

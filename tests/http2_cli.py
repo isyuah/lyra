@@ -231,7 +231,10 @@ async fn main(): Int {
     val values = match args() { Ok(value) => value, Err(error) => throw Exception(error.message()) }
     if values[0] == "client" { await checkHeaders(values[1], values[2]); return 0 }
     val mode = if values.size > 2 { values[2] } else { "default" }
-    val listener = match listenTls(0, pem(values[0]), pem(values[1]), options: HttpServerOptions(capacity: 8,
+    val listener = match listenTls(0, pem(values[0]), pem(values[1]), options: HttpServerOptions(
+        capacity: if mode == "long-lived" { 1 } else { 8 },
+        maxLongLived: if mode == "long-lived" { 1 } else { 2048 },
+        maxHttp2StreamsPerConnection: if mode == "long-lived" { 3 } else { 128 },
         streamRequestBody: true, maxBodyBytes: 1048576, maxRequestBytes: 2097152,
         graceMs: if mode == "grace" { 100 } else { 1000 },
         enableHttp2: mode != "http1", keepAliveTimeoutMs: if mode == "no-keepalive" { 0 } else { 5000 },
@@ -241,6 +244,7 @@ async fn main(): Int {
     val shutdown = Shutdown()
     val router = Router()
     router.get("/health", async (request: Request) => { Response.text(200, "healthy") })
+    router.get("/peer", async (request: Request) => { Response.text(200, request.peerAddress().unwrap().toString()) })
     router.get("/headers", async (request: Request) => {
         Response.bytes(200, "application/x-custom; charset=utf-8", b"payload").withHeader("X-MiXeD", "yes")
             .withHeader("Set-Cookie", "a=1").withHeader("set-cookie", "b=2")
@@ -322,6 +326,20 @@ async fn main(): Int {
     router.get("/stream", async (request: Request) => {
         Response.stream(200, "text/plain", async (writer: ResponseWriter) => {
             for index in 0..<40 { (await writer.write("0123456789".toBytes()))? }
+            Ok({})
+        })
+    })
+    router.get("/events", async (request: Request) => {
+        Response.stream(200, "text/event-stream", async (writer: ResponseWriter) => {
+            defer { if request.target() == "/events?probe" { print("events-released") } }
+            (await writer.write(b"data: ready\\n\\n"))?
+            if await writer.waitShutdown() { (await writer.write(b"data: bye\\n\\n"))? }
+            Ok({})
+        })
+    })
+    router.get("/invalid-stream", async (request: Request) => {
+        Response.stream(204, "text/plain", async (writer: ResponseWriter) => {
+            #assert(false)
             Ok({})
         })
     })
@@ -535,6 +553,32 @@ async fn main(): Int {
                             self.assertEqual(output.line(), b'slow-cleaned\n')
                             self.assertEqual(output.line(), b'stopped\n')
                             self.assertEqual(process.wait(timeout=6), 0)
+
+                    with running([app, chain, key, 'long-lived']) as (process, output):
+                        port = int(output.line())
+                        with contextlib.closing(Http2Peer(port, ca)) as peer:
+                            for _ in range(3):
+                                self.assertEqual(peer.body(peer.request('/invalid-stream')), b'internal server error')
+                            events = peer.request('/events?probe')
+                            peer.until(lambda: events in peer.bodies)
+                            self.assertEqual(peer.bodies[events], b'data: ready\n\n')
+                            host, client_port = peer.socket.getsockname()
+                            self.assertEqual(peer.body(peer.request('/peer')), f'{host}:{client_port}'.encode())
+                            self.assertEqual(peer.body(peer.request('/events')), b'long-lived HTTP session limit reached')
+                            self.assertEqual(peer.body(peer.request('/events', method='HEAD')), b'')
+                            self.assertNotIn(events, peer.ended)
+                            peer.send(3, 0, events, struct.pack('!I', 8))
+                            self.assertEqual(output.line(), b'events-released\n')
+                            replacement = peer.request('/events')
+                            peer.until(lambda: replacement in peer.bodies)
+                            self.assertEqual(peer.bodies[replacement], b'data: ready\n\n')
+                            stop = peer.request('/stop')
+                            self.assertEqual(peer.body(stop), b'stopping')
+                            self.assertEqual(peer.body(replacement), b'data: ready\n\ndata: bye\n\n')
+                            peer.until(lambda: peer.goaway is not None)
+                            self.assertEqual(peer.goaway, (stop, 0))
+                        self.assertEqual(output.line(), b'stopped\n')
+                        self.assertEqual(process.wait(timeout=6), 0, process.stderr.read())
 
 
 if __name__ == '__main__':

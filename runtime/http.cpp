@@ -77,6 +77,12 @@ constexpr auto parserSettings = [] {
         if (parsed.error) return -1;
         parsed.trailersBegin = parsed.headerCount;
         parsed.trailersOffset = parsed.headerBytes.size();
+        // The request is complete at this boundary. Leave any following bytes for the connection.
+        if (parsed.request.upgradeRequested) {
+            parsed.complete = true;
+            return static_cast<int>(HPE_PAUSED);
+        }
+        parser->upgrade = 0;
         parsed.headersPaused = parsed.request.streamingBody && ((parser->flags & F_CHUNKED) ||
             ((parser->flags & F_CONTENT_LENGTH) && parser->content_length != 0));
         return parsed.headersPaused ? static_cast<int>(HPE_PAUSED) : 0;
@@ -107,6 +113,35 @@ bool validFieldName(std::string_view value) {
         return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') ||
             std::string_view("!#$%&'*+-.^_`|~").find(byte) != std::string_view::npos;
     });
+}
+
+template<class Visit>
+bool headerList(std::string_view value, Visit visit) {
+    return split(value, ',', [&](std::string_view part) {
+        const auto item = trimField(part);
+        return item.empty() || visit(item);
+    });
+}
+
+bool validUpgradeProtocol(std::string_view protocol) {
+    const auto separator = protocol.find('/');
+    return validFieldName(first(protocol, separator)) &&
+        (separator == protocol.npos || validFieldName(protocol.substr(separator + 1)));
+}
+
+bool offersUpgrade(const Request& request, std::string_view protocol) {
+    if (!request.upgradeRequested || !validUpgradeProtocol(protocol)) return false;
+    const auto selectedName = first(protocol, protocol.find('/'));
+    const auto selectedVersion = protocol.substr(selectedName.size());
+    for (std::size_t index = 0; index < request.headerCount; ++index) {
+        const auto& field = request.headers[index];
+        if (!fieldEqual(text(field.name), "Upgrade")) continue;
+        if (!headerList(text(field.value), [&](std::string_view candidate) {
+            const auto name = first(candidate, candidate.find('/'));
+            return !fieldEqual(name, selectedName) || candidate.substr(name.size()) != selectedVersion;
+        })) return true;
+    }
+    return false;
 }
 
 const void* decoded(std::string_view input, bool query) {
@@ -189,7 +224,7 @@ int parseHeaders(const llhttp_t& parser, const RequestParser& parsed) {
     if ((parser.flags & F_CONTENT_LENGTH) && parser.content_length > parsed.maxBodyBytes) return EMSGSIZE;
     auto& request = parsed.request;
     if (parsed.headerCount) request.headers = fieldArray(parsed.headerCount);
-    bool host = false, expect = false;
+    bool host = false, expect = false, upgradeConnection = false, upgradeProtocol = false;
     std::size_t start = 0;
     for (std::size_t index = 0; index < parsed.headerCount; ++index) {
         auto [nameSize, valueSize] = parsed.headers[index];
@@ -202,11 +237,26 @@ int parseHeaders(const llhttp_t& parser, const RequestParser& parsed) {
             host = true;
         }
         if (fieldEqual(name, "Expect")) expect = true;
+        if (parser.http_minor == 1) {
+            if (fieldEqual(name, "Connection") && !headerList(value, [&](std::string_view token) {
+                upgradeConnection |= fieldEqual(token, "Upgrade");
+                return validFieldName(token);
+            })) return EPROTO;
+            if (fieldEqual(name, "Upgrade") && !headerList(value, [&](std::string_view protocol) {
+                upgradeProtocol = true;
+                return validUpgradeProtocol(protocol);
+            })) return EPROTO;
+        }
         storeHeader(request.headers, request.headerCount++, name, raw);
         start += nameSize + valueSize;
     }
     if (parser.http_minor == 1 && !host) return EPROTO;
-    return expect ? unsupportedExpectation : 0;
+    if (expect) return unsupportedExpectation;
+    const auto upgrade = upgradeConnection && upgradeProtocol;
+    if (upgrade && ((parser.flags & F_TRANSFER_ENCODING) ||
+        ((parser.flags & F_CONTENT_LENGTH) && parser.content_length != 0))) return EPROTO;
+    request.upgradeRequested = upgrade;
+    return 0;
 }
 
 int parseTrailers(RequestParser& parsed) {
@@ -229,7 +279,7 @@ int parseTrailers(RequestParser& parsed) {
 }
 
 int setRequestHead(const llhttp_t& parser, const RequestParser& parsed) {
-    if (parser.upgrade) return EPROTO;
+    if (parser.method == HTTP_CONNECT) return EPROTO;
     gcWrite(&parsed.request);
     if (auto status = parseHeaders(parser, parsed)) return status;
     auto& request = parsed.request;
@@ -274,7 +324,7 @@ void storeHeader(Field* fields, std::size_t index, std::string_view name, std::s
 
 int populateRequest(Request& request, std::string_view method, std::string_view target, std::span<const Field> fields) {
     if (fields.size() > maxHeaderFields || target.size() > maxTarget) return EMSGSIZE;
-    if (!validFieldName(method) || !target.starts_with('/') || !lyraUtf8Valid(target.data(), target.size()) ||
+    if (!validFieldName(method) || method == "CONNECT" || !target.starts_with('/') || !lyraUtf8Valid(target.data(), target.size()) ||
         !parseTarget(&request, target)) return EPROTO;
     auto* headers = fieldArray(fields.size());
     bool host = false, expect = false;
@@ -335,6 +385,7 @@ extern "C" const void* lyraHttpMethod(const Request* req) { return req->method; 
 extern "C" const void* lyraHttpTarget(const Request* req) { return req->target; }
 extern "C" const void* lyraHttpBody(const Request* req) { return req->body; }
 extern "C" uint8_t lyraHttpBodyStreaming(const Request* req) { return req->streamingBody; }
+extern "C" uint8_t lyraHttpUpgradeRequested(const Request* req, const void* protocol) { return offersUpgrade(*req, text(protocol)); }
 extern "C" int64_t lyraHttpQueryCount(const Request* req) { return req->queryCount; }
 extern "C" const void* lyraHttpQueryName(const Request* req, int64_t index) { return req->query[index].name; }
 extern "C" const void* lyraHttpQueryValue(const Request* req, int64_t index) { return req->query[index].value; }
@@ -432,6 +483,22 @@ void lyraRuntime::http::appendResponseFields(std::string& wire, const ResponseFi
         const auto& [name, value] = headers.fields[index];
         wire.append(text(name)).append(": ").append(text(value)).append("\r\n");
     }
+}
+
+int lyraRuntime::http::formatUpgrade(std::string& wire, const Request& request, const void* protocol, const ResponseFields& fields) {
+    const auto selected = text(protocol);
+    if (fields.trailerNames || !offersUpgrade(request, selected)) return EINVAL;
+    constexpr std::string_view status = "HTTP/1.1 101 Switching Protocols\r\n";
+    constexpr std::string_view upgradeFields = "Connection: Upgrade\r\nUpgrade: ";
+    constexpr std::size_t overhead = upgradeFields.size() + 2;
+    const auto remaining = maxHeaderBytes - fields.wireSize;
+    if (fields.count > maxHeaderFields - 2 || remaining < overhead || selected.size() > remaining - overhead) return EMSGSIZE;
+    wire.assign(status);
+    wire.reserve(status.size() + overhead + selected.size() + fields.wireSize + 2);
+    wire.append(upgradeFields).append(selected).append("\r\n");
+    appendResponseFields(wire, fields);
+    wire.append("\r\n");
+    return 0;
 }
 
 int lyraRuntime::http::formatResponse(std::string& wire, int64_t status, const void* mediaType, const void* body, const ResponseFields& headers,

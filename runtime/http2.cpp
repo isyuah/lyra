@@ -140,7 +140,7 @@ struct Session::Impl {
         nghttp2_option_del(settings);
         if (result) { failure = nativeStatus(result); return; }
         const std::array<nghttp2_settings_entry, 5> initial{{
-            {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, static_cast<uint32_t>(options.capacity)},
+            {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, static_cast<uint32_t>(options.maxHttp2StreamsPerConnection)},
             {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, receiveWindow},
             {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, maxHeaderBytes},
             {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, 4096},
@@ -259,7 +259,7 @@ struct Session::Impl {
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
         if (self.draining || self.reachedRequestLimit() ||
-            self.streams.size() >= static_cast<std::size_t>(self.options.capacity)) {
+            self.streams.size() >= static_cast<std::size_t>(self.options.maxHttp2StreamsPerConnection)) {
             self.submit(nghttp2_submit_rst_stream(self.session, NGHTTP2_FLAG_NONE, id, NGHTTP2_REFUSED_STREAM));
             return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
@@ -564,12 +564,14 @@ int Session::respond(Request& request, int64_t code, const void* mediaType, cons
     if (!streaming && code != 204 && code != 304) fields.push_back(field("content-length", lengthText));
     if (headers.trailerNames) fields.push_back(field("trailer", text(headers.trailerNames)));
     for (std::size_t index = 0; index < headers.count; ++index) fields.push_back(field(text(headers.fields[index].name), text(headers.fields[index].value)));
+    const bool head = text(request.method) == "HEAD";
+    streaming = streaming && !head;
     stream->responding = true;
     stream->streaming = streaming;
     stream->writePending = true;
-    stream->startOnly = streaming;
     stream->finalWrite = !streaming;
-    const bool hasBody = text(request.method) != "HEAD" && lyraStringLength(body) != 0;
+    const bool hasBody = !head && lyraStringLength(body) != 0;
+    stream->startOnly = streaming;
     stream->finishWhenHeaders = !streaming && !hasBody;
     if (hasBody) stream->pin(body);
     const nghttp2_data_provider2 provider{{.ptr = stream}, Impl::provide};

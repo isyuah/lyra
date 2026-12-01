@@ -24,7 +24,7 @@ inline constexpr auto invalidSocket = -1;
 int error();
 bool retry(int status);
 Socket open(int family);
-Socket accept(Socket socket);
+Socket accept(Socket socket, sockaddr_storage& peer);
 void close(Socket socket);
 std::mutex& libraryInitializationMutex();
 

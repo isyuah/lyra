@@ -38,7 +38,9 @@ curl -i http://127.0.0.1:8080/users/8
 
 用 `--cert` 和 `--key` 为监听器配置 PEM 证书和私钥。用 `--upstream URL` 启用 `GET /upstream`。该路由通过 `std.http.httpGet` 发出请求，默认使用系统信任根。`--ca` 可指定出站连接专用的 PEM 信任根。
 
-可把 `Shutdown()` 传给 `router.serve`。调用 `request()` 后停止接入，已开始的请求可在 `graceMs` 内完成。宽限期结束时服务取消余下的处理任务，并等它们清理资源。
+可把 `Shutdown()` 传给 `router.serve`。调用 `request()` 后停止接入，已开始的请求可在 `graceMs` 内完成。流式响应可以通过 `writer.waitShutdown()` 感知停机并写出结束事件。宽限期结束时服务关闭余下的传输，取消对应任务并等待清理资源。
+
+`request.peerAddress()` 可用于记录直接连接的 IP 和端口。SSE 流式响应和 WebSocket 升级写完首部后归还短请求名额，由 `maxLongLived` 单独限额。部署时可单独配置短请求容量、长会话和底层连接总数。[HTTP API](/reference/std/http/) · [WebSocket API](/reference/std/websocket/)
 
 ```bash
 lyra build examples/http-service --release --locked --offline

@@ -1,6 +1,6 @@
 import std.crypto.{Certificate, TrustStore}
 import std.io.{ByteBuffer, ByteView, MutableByteView, ReadResult, TransferFailure, writeAllAsync}
-import std.net.{IpAddress, Listener, NetError, NetErrorKind, Transport, domainToAscii}
+import std.net.{IpAddress, Listener, NetError, NetErrorKind, SocketAddress, Transport, domainToAscii}
 import std.sync.{Mutex, withLock}
 import std.task.{ResourceScope, withResources, withTimeout}
 import std.text.{StringOps}
@@ -167,6 +167,8 @@ pub class TlsConnection {
 
     /// Return the negotiated ALPN identifier if one was selected.
     pub fn negotiatedProtocol(): Bytes? { if selected.size == 0 { None } else { Some(selected) } }
+    /// Retain the underlying transport's numeric peer address through TLS.
+    pub fn remoteAddress(): SocketAddress? { base.remoteAddress() }
 
     /// The negotiated peer's leaf certificate, available while this connection is open.
     pub fn peerCertificate(): Certificate? {

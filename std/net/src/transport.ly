@@ -57,6 +57,8 @@ pub trait Transport {
     async fn close(): Unit
     /// Protocol selected by a negotiation such as TLS ALPN, if available.
     fn negotiatedProtocol(): Bytes?
+    /// Numeric IP address of the connected peer, when the transport has one.
+    fn remoteAddress(): SocketAddress? { None }
 }
 
 /// An acceptor for transports. Concurrent accept calls wait independently.
@@ -125,6 +127,8 @@ pub class TcpConnection {
     pub fn localAddress(): SocketAddress { socketAddress(socket, false) }
     /// Numeric address at the remote end of the socket.
     pub fn peerAddress(): SocketAddress { socketAddress(socket, true) }
+    /// Expose the TCP peer through the common transport interface.
+    pub fn remoteAddress(): SocketAddress? { Some(peerAddress()) }
     /// A plain TCP socket has no negotiated application protocol.
     pub fn negotiatedProtocol(): Bytes? { None }
 

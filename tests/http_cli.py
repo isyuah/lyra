@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 from platform_cli import WINDOWS, executable, running
+from tls_fixture import OPENSSL, tls_fixture, trust_local
 
 
 COMPILER = Path(sys.argv.pop(1)).resolve()
@@ -1089,6 +1090,208 @@ async fn main(): Unit {
                 self.assertEqual((status, media_type), (200, "text/plain"))
                 self.assertIn(body, (b"first", b"second"))
                 self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
+
+    def test_http1_upgrade_preserves_buffered_bytes_and_owns_duplex_transport(self):
+        package = self.root / 'upgrade'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/http-upgrade","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + r'''
+import std.http.{Request, Router, listenTls, serveTransport}
+import std.io.{ByteBuffer, ByteView, readBytes, readExactAsync, writeAllAsync}
+import std.net.{IpAddress, Listener as NetListener, SocketAddress, TcpListener, Transport, withTcpListener}
+import std.os.{args}
+
+const protocol: String = "packet/One"
+
+async fn echo(transport: dyn Transport): Unit {
+    val before = ByteBuffer(5)
+    (await readExactAsync(transport, before.writable())).unwrap()
+    #assert(before.view().snapshot().unwrap() == b"\x00\xffone")
+    val writing = spawn writeAllAsync(transport, before.view())
+    val after = ByteBuffer(5)
+    (await readExactAsync(transport, after.writable())).unwrap()
+    (await writing).unwrap()
+    #assert(after.view().snapshot().unwrap() == b"two\xff\x00")
+    (await writeAllAsync(transport, after.view())).unwrap()
+}
+
+async fn suspend(transport: dyn Transport): Unit {
+    defer { print(if Task.cancelled() { "upgrade cancelled" } else { "upgrade ended" }) }
+    print("upgrade entered")
+    val never = Channel<Unit>(0)
+    val _ = await never.receive()
+}
+
+async fn unexpected(transport: dyn Transport): Unit { throw Exception("the rejected upgrade callback ran") }
+
+async fn main(): Result<Unit, Error> {
+    val values = args()?
+    val mode = values[0]
+    val options = HttpServerOptions(capacity: 1, enableHttp2: false, streamRequestBody: mode != "tcp")
+    val router = Router()
+    router.get("/duplex", async (request: Request): Response => {
+        if !request.upgradeRequested(protocol) { return Response.text(400, "protocol not offered") }
+        #assert(request.upgradeRequested("ignored") && !request.upgradeRequested("packet/one"))
+        if request.bodyStreaming() { #assert((await request.readBody()).unwrap() == None) }
+        else { #assert(request.body().size == 0) }
+        Response.upgrade(protocol, echo).withHeader("X-Protocol-Info", "kept")
+    })
+    router.get("/decline", async (request: Request): Response => {
+        #assert(request.upgradeRequested(protocol))
+        Response.text(200, "still HTTP")
+    })
+    router.get("/unoffered", async (request: Request): Response => { Response.upgrade("packet/Two", unexpected) })
+    router.get("/reserved", async (request: Request): Response => {
+        Response.upgrade(protocol, unexpected).withHeader("Content-Length", "1")
+    })
+    router.get("/cancel", async (request: Request): Response => { Response.upgrade(protocol, suspend) })
+    router.get("/ready", async (request: Request): Response => { Response.text(200, "ready") })
+    if mode == "transport" {
+        val address = SocketAddress(IpAddress.parse("127.0.0.1")?, 0)
+        (await withTcpListener<Unit>(address, async (tcp: TcpListener): Unit => {
+            print(tcp.localAddress().port)
+            requireHttp(await serveTransport(tcp as dyn NetListener, router.handler(), options: options))
+        }))?
+    } else {
+        val listener = if mode == "tls" {
+            listenTls(0, readBytes(values[1])?, readBytes(values[2])?, options: options)?
+        } else { listen(0, options: options)? }
+        print(listener.port())
+        await router.serve(listener)
+    }
+    Ok({})
+}
+''', encoding='utf-8')
+        modes = [('tcp', (), None), ('transport', (), None)]
+        if OPENSSL:
+            ca, chain, key = tls_fixture(self.root / 'upgrade certs')
+            tls = trust_local(ca)
+            tls.set_alpn_protocols(['http/1.1'])
+            modes.append(('tls', (chain, key), tls))
+
+        offers = b'Connection: Keep-Alive, UpGrAdE\r\nUpgrade: ignored\r\nUpgrade: , PaCkEt/One\r\n'
+
+        @contextlib.contextmanager
+        def peer(port, tls):
+            with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
+                if tls:
+                    with tls.wrap_socket(raw, server_hostname='localhost') as secured:
+                        yield secured
+                else:
+                    yield raw
+
+        def request(target, head=offers, version=b'HTTP/1.1', method=b'GET'):
+            return method + b' ' + target + b' ' + version + b'\r\nHost: localhost\r\n' + head + b'\r\n'
+
+        def read_switch(stream, application_header=b''):
+            self.assertEqual(stream.readline(), b'HTTP/1.1 101 Switching Protocols\r\n')
+            self.assertEqual(stream.readline(), b'Connection: Upgrade\r\n')
+            self.assertEqual(stream.readline(), b'Upgrade: packet/One\r\n')
+            if application_header:
+                self.assertEqual(stream.readline(), application_header)
+            self.assertEqual(stream.readline(), b'\r\n')
+
+        for profile, app in self.profiles(package):
+            for mode, arguments, tls in modes:
+                with self.subTest(profile=profile, transport=mode), server(app, mode, *arguments) as (port, _, output):
+                    before, after = b'\x00\xffone', b'two\xff\x00'
+                    with peer(port, tls) as connection, connection.makefile('rb') as stream:
+                        connection.sendall(request(b'/duplex', offers + b'Content-Length: 0\r\n') + before)
+                        read_switch(stream, b'X-Protocol-Info: kept\r\n')
+                        self.assertEqual(stream.read(len(before)), before)
+                        connection.sendall(after)
+                        self.assertEqual(stream.read(len(after)), after)
+
+                    for wire, status, body in (
+                        (request(b'/decline'), 200, b'still HTTP'),
+                        (request(b'/duplex', version=b'HTTP/1.0'), 400, b'protocol not offered'),
+                        (request(b'/duplex', b'Upgrade: packet/One\r\nConnection: close\r\n'), 400, b'protocol not offered'),
+                        (request(b'/duplex', b'Connection: Upgrade\r\n'), 400, b'protocol not offered'),
+                        (request(b'/duplex', b'Connection: Upgrade\r\nUpgrade: packet/One/Extra\r\n'), 400, b''),
+                        (request(b'/duplex', b'Connection: Up grade\r\nUpgrade: packet/One\r\n'), 400, b''),
+                        (request(b'/duplex', offers + b'Content-Length: 1\r\n'), 400, b''),
+                        (request(b'/duplex', offers + b'Transfer-Encoding: chunked\r\n'), 400, b''),
+                        (request(b'localhost:80', b'', method=b'CONNECT'), 400, b''),
+                        (request(b'/unoffered'), 500, b'internal server error'),
+                        (request(b'/reserved'), 500, b'internal server error'),
+                    ):
+                        with self.subTest(wire=wire), peer(port, tls) as connection:
+                            connection.sendall(wire)
+                            with contextlib.closing(http.client.HTTPResponse(connection)) as response:
+                                response.begin()
+                                self.assertEqual((response.status, response.read()), (status, body))
+                    with peer(port, tls) as connection:
+                        connection.sendall(request(b'/cancel'))
+                        with connection.makefile('rb') as stream:
+                            read_switch(stream)
+                            self.assertEqual(output.line(), b'upgrade entered\n')
+                        reset_on_close(connection)
+                    self.assertEqual(output.line(), b'upgrade cancelled\n')
+                    with peer(port, tls) as connection:
+                        connection.sendall(request(b'/ready', b'Connection: close\r\n'))
+                        with contextlib.closing(http.client.HTTPResponse(connection)) as response:
+                            response.begin()
+                            self.assertEqual((response.status, response.read()), (200, b'ready'))
+
+    def test_websocket_handshake_and_masked_frames_on_upgraded_transport(self):
+        package = self.root / 'websocket'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/websocket-wire","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+import std.http.{Request, Router}
+import std.websocket.{WebSocket, WebSocketOpcode, acceptWebSocket}
+
+async fn echo(socket: WebSocket): Unit {
+    val data = (await socket.readFrame()).unwrap().unwrap()
+    #assert(data.opcode == WebSocketOpcode.Binary && data.final)
+    (await socket.writeFrame(data)).unwrap()
+    val closing = (await socket.readFrame()).unwrap().unwrap()
+    #assert(closing.opcode == WebSocketOpcode.Close && closing.final)
+    (await socket.writeFrame(closing)).unwrap()
+}
+
+async fn main(): Unit {
+    val router = Router()
+    router.get("/ws", async (request: Request): Response => {
+        match acceptWebSocket(request, echo, subprotocol: Some("binary-echo")) {
+            Ok(response) => response,
+            Err(_) => Response.text(400, "handshake refused"),
+        }
+    })
+    val listener = requireHttp(listen(0))
+    print(listener.port())
+    await router.serve(listener)
+}
+''', encoding='utf-8')
+
+        def request(version):
+            return (b'GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n'
+                    b'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: ' + version +
+                    b'\r\nSec-WebSocket-Protocol: chat, binary-echo\r\n\r\n')
+
+        def masked(opcode, payload):
+            key = b'\x18\xc7\x6a\x51'
+            return bytes([0x80 | opcode, 0x80 | len(payload)]) + key + bytes(byte ^ key[index % len(key)] for index, byte in enumerate(payload))
+
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile), server(app) as (port, _, _):
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as connection, connection.makefile('rb') as stream:
+                    data = b'\x00\xffabc'
+                    connection.sendall(request(b'13') + masked(2, data))
+                    self.assertEqual(stream.readline(), b'HTTP/1.1 101 Switching Protocols\r\n')
+                    fields = http.client.parse_headers(stream)
+                    self.assertEqual(fields['Upgrade'], 'websocket')
+                    self.assertEqual(fields['Sec-WebSocket-Accept'], 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=')
+                    self.assertEqual(fields['Sec-WebSocket-Protocol'], 'binary-echo')
+                    self.assertEqual(stream.read(2 + len(data)), bytes([0x82, len(data)]) + data)
+                    closing = b'\x03\xe8done'
+                    connection.sendall(masked(8, closing))
+                    self.assertEqual(stream.read(2 + len(closing)), bytes([0x88, len(closing)]) + closing)
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as connection:
+                    connection.sendall(request(b'12'))
+                    with contextlib.closing(http.client.HTTPResponse(connection)) as response:
+                        response.begin()
+                        self.assertEqual((response.status, response.read()), (400, b'handshake refused'))
 
     def test_cancel_disconnect_wait_without_closing_connection(self):
         package = self.root / "wait-disconnect"

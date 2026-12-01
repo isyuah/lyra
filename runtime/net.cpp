@@ -55,9 +55,11 @@ Socket open(int family) {
 #endif
 }
 
-Socket accept(Socket socket) {
+Socket accept(Socket socket, sockaddr_storage& peer) {
+    AddressLength length = sizeof(peer);
+    auto* address = reinterpret_cast<sockaddr*>(&peer);
 #ifdef _WIN32
-    auto accepted = ::accept(socket, nullptr, nullptr);
+    auto accepted = ::accept(socket, address, &length);
     if (accepted == invalidSocket) return accepted;
     if (!SetHandleInformation(reinterpret_cast<HANDLE>(accepted), HANDLE_FLAG_INHERIT, 0)) {
         auto status = GetLastError();
@@ -72,7 +74,7 @@ Socket accept(Socket socket) {
     WSASetLastError(status);
     return invalidSocket;
 #else
-    return ::accept4(socket, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    return ::accept4(socket, address, &length, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #endif
 }
 

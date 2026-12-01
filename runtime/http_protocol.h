@@ -21,9 +21,11 @@ struct RoutePattern;
 struct Wire;
 struct Field { const void* name; const void* value; };
 struct RequestPath { const void** segments; std::size_t count; };
+struct PeerAddress { const void* host; int64_t port, scope; };
 struct ResponseFields { Field* fields; std::size_t count; std::size_t wireSize; const void* trailerNames{}; };
 
 enum class Delivery { Pending, Offered, Claimed, Closing, Closed };
+enum class RequestCapacity { Short, StartingLong, Long };
 
 struct Session {
     Endpoint* endpoint{};
@@ -31,8 +33,10 @@ struct Session {
     Connection* connection{};
     Request* request{};
     Wire* wire{};
+    const PeerAddress* peer{};
     net::Socket socket{net::invalidSocket};
     bool overload{};
+    bool incoming{}; // Owned by the connection reactor after accept.
     int ingressError{};
     int64_t acceptedAt{};
 };
@@ -46,6 +50,7 @@ struct Request {
     bool keepAlive{};
     bool http10{};
     bool streamingBody{};
+    bool upgradeRequested{};
     int status{};
     int bodyError{};
     const void* method{};
@@ -62,6 +67,7 @@ struct Request {
     std::atomic<bool> trailersComplete{};
     const void* responseTrailerNames{};
     int32_t streamId{};
+    RequestCapacity capacity{RequestCapacity::Short}; // Owned by the connection's reactor.
 };
 
 inline Field* fieldArray(std::size_t count) {
@@ -101,5 +107,6 @@ int validateResponseTrailers(const Request&, const ResponseFields*);
 void appendResponseFields(std::string& wire, const ResponseFields& fields);
 int formatResponse(std::string& wire, int64_t status, const void* type, const void* body, const ResponseFields& headers,
     bool keepAlive, bool chunked, bool streaming = false);
+int formatUpgrade(std::string& wire, const Request& request, const void* protocol, const ResponseFields& fields);
 
 }

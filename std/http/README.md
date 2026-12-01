@@ -19,7 +19,9 @@ async fn main(): Unit {
 }
 ```
 
-`listen(port, host: "127.0.0.1", options: HttpServerOptions())` 返回 `Result<Listener, HttpError>`。`host` 使用数值 IPv4 或 IPv6 地址；如需对外监听，显式用 `0.0.0.0` 或 `::`。端口 `0` 让系统分配，`port()` 读取实际值。`Router.serve(listener, shutdown: …)` 接管监听器，使用 `options.capacity`（默认 4，范围 1..64）限制同时处理的请求。容量 `N` 的 listener 最多持有 `2N` 条普通连接和一个限时拒绝槽，过载尽力返回 `503` 与 `Retry-After: 1`。
+`listen(port, host: "127.0.0.1", options: HttpServerOptions())` 返回 `Result<Listener, HttpError>`。`host` 使用数值 IPv4 或 IPv6 地址。对外监听可显式用 `0.0.0.0` 或 `::`。端口 `0` 让系统分配，`port()` 读取实际值。
+
+`Router.serve(listener, shutdown: …)` 使用 `capacity` 限制同时接手的短请求，默认 4。流式响应首部或 `101` 写出后，短请求名额立即可供下一条请求使用。`maxLongLived` 独立限制在途的流式响应和升级会话，默认 2048，设为 `0` 可禁用。`maxConnections` 限制底层连接数，默认 `2 * capacity + maxLongLived`。Linux 还根据进程的文件描述符软上限收紧该值，并给其他用途预留描述符。先留出最多 `2 * capacity` 条连接供短请求接入，HTTP/1 长会话使用剩余连接。流式或升级名额用尽时，`serve` 和 `Router.serve` 返回 `503` 与 `Retry-After: 1`。手动调用 `request.respond` 会收到 `HttpErrorKind.LongLivedLimit`，此时可改发普通响应。
 
 不用 Router 时，推荐 `await listener.withAccepted<T>(timeoutMs, handler)`，其中 `handler` 的类型为 `(Request) -> Task<T>`：
 
@@ -37,6 +39,7 @@ val handled = await server.withAccepted<Unit>(5000, async (request: Request) => 
 ## 请求、路由、响应
 
 - `target()` 和 `url()` 保留原始路径、查询与转义。`path(name)` 读取路由模板绑定，`pathInt(name)` 区分未绑定、合法整数、非法或越界的值。`queryAll(name)` 保留重复值及出现顺序。
+- `peerAddress()` 返回直接 TCP 对端的 `SocketAddress?`，含 IP、端口和适用的 IPv6 作用域。HTTP/1.1、HTTP/2 及 TLS 都可取得地址。反代部署时，其值为转发请求的代理地址，可作为应用验证代理首部的起点。
 - `headerFields()` 返回有序的 `Header` 列表，`headerValues(name)` 读取指定字段的原始字节值。字段名按 ASCII 大小写无关匹配。文本便捷入口 `header(name)` 读取单值，缺失为 `Ok(None)`，重复返回 `DuplicateHeader`，非法 UTF-8 返回 `InvalidUtf8`。`headers(name)` 返回能解码为 UTF-8 的同名值。`cookie(name)` 查找 `Cookie` 内的同名项，Cookie 名区分大小写。
 - `body()` 提供原始 `Bytes`，保留 NUL 和非 UTF-8 字节；`text()` 显式验证 UTF-8，`json(codec)` 在此基础上按 codec 解码，两者都返回 `Result`。用 `Response.text`、`Response.bytes` 或 `Response.json` 创建响应；`withHeader` 返回带新增字段的独立响应。响应写出时验证字段名和值，`Content-Length`、`Content-Type`、`Connection` 等由库维护。
 - `Router.get/post/put/delete/patch/options/head(pattern, handler)` 都调用 `route(method, pattern, handler)`；方法区分大小写。同方法的路径同时匹配时，从左往右比较，首个有区别的段按字面量、`{name}`、`{*name}` 的顺序选择。`{name}` 匹配一个非空段，`{*name}` 只允许出现在末尾。`/assets/{*rest}` 匹配 `/assets/`，此时 `request.pathRest("rest")` 返回空列表。`%2F` 解码后留在原段内。显式 `HEAD` 优先于回退到 `GET`，两者都只发送响应头。
@@ -49,7 +52,7 @@ val handled = await server.withAccepted<Unit>(5000, async (request: Request) => 
 
 HTTP/1.1 默认支持 keep-alive，HTTP/1.0 通过 `Connection: keep-alive` 开启。`request.respond(response)` 返回 `Result<Unit, HttpError>`，成功写完后释放当前请求并复用连接，客户端要求关闭、服务停机或达到单连接请求上限时关闭连接。每条请求独立保留自己的正文、首部与路由，完成后的旧 Request 无法关闭或响应下一条请求。
 
-HTTPS 默认通过 ALPN 优先协商 HTTP/2，客户端也可使用 HTTP/1.1。`HttpServerOptions(enableHttp2: false)` 只协商 HTTP/1.1。HTTP/2 同一连接可并发处理多个请求，继续复用 Router、Request 和响应 API。每条连接最多有 `capacity` 个活跃流，整个 listener 最多有 `2 × capacity` 个活跃 HTTP/2 请求，实际运行的 handler 仍受 `capacity` 限制。超过流容量时返回 `REFUSED_STREAM`，客户端可另行重试。
+HTTPS 默认通过 ALPN 优先协商 HTTP/2，客户端也可使用 HTTP/1.1。`HttpServerOptions(enableHttp2: false)` 只协商 HTTP/1.1。HTTP/2 同一连接可并发处理多个请求，继续复用 Router、Request 和响应 API。`maxHttp2StreamsPerConnection` 单独限制每条连接的活跃流数，默认 128。一个连接可以同时承载长流和短流，两类处理使用各自的配额。超过协议流容量时返回 `REFUSED_STREAM`，客户端可另行重试。
 
 `HttpServerOptions` 的 `maxBodyBytes` 默认 8 MiB，`maxRequestBytes` 默认 16 MiB，分别限制解码后正文和整条请求的传输字节。目标最多 8 KiB，头部最多 100 项且字段名和值合计最多 32 KiB。`keepAliveTimeoutMs` 默认 5000，控制两条请求之间的空闲时间，设为 0 关闭复用。`maxRequestsPerConnection` 默认 `None`，连接不会因处理过一定数量的请求而主动轮换；设为 `Some(n)` 可在连接处理完 n 个请求后关闭连接，`n` 的范围为 `1..2147483647`。同一连接顺序处理 HTTP/1 请求，管线输入只保留有界读取窗口。
 
@@ -86,9 +89,15 @@ HTTP/2 用 DATA 帧发送正文并受每流和连接窗口约束。窗口不足�
 
 `Response.streamWithTrailers` 在 HTTP/1.1 和 HTTP/2 响应头声明尾部字段，生产函数写完正文后返回实际字段。尾部可以保留重复项。字段必须在响应开始前声明，控制消息格式、身份认证或路由的字段不能放入尾部。HTTP/1.1 在最后一个分块之后发送尾部，HTTP/2 通过结束流的 HEADERS 发送。请求取消或正文生产失败时，连接或所属流随传输结束，不发送成功结尾。
 
+### HTTP/1.1 协议升级
+
+用 `request.upgradeRequested(protocol)` 检查对端是否提出指定协议，再按该协议验证握手。`Response.upgrade(protocol, use)` 生成 `101 Switching Protocols`，验证所选协议在客户端提供的首部中，并写入 `Connection` 和 `Upgrade`。其他握手字段通过 `withHeader` 添加。`101` 写完后，`use` 得到一个 `dyn std.net.Transport`，从 HTTP 首部后的第一个字节开始直接双向读写。TLS 在底层继续工作。升级后停止 HTTP 请求读取计时，每次写入仍受 `writeTimeoutMs` 限制。回调及其结构化子任务结束后关闭传输。`Request.waitShutdown()` 可用于发送升级协议的停机通知。
+
+WebSocket 握手和帧读写见 [`std.websocket`](../websocket/README.md)。
+
 ## 关闭与断线
 
-`Shutdown.request()` 停止接入并丢弃未认领请求，等待已进入的 handler 最多 `options.graceMs` 毫秒（默认 5000）；到期取消剩余任务，再等原生工作和清理结束。直接取消服务则跳过宽限期。`Listener` 和 `Request` 的 `close()` 只请求关闭，可重复调用；`await closeAndWait()` 等待资源回收。并发响应只有一个胜者，另一个得到 `Busy` 或 `Closed`。
+`Shutdown.request()` 停止接入并丢弃未认领请求，等待已进入的短请求和长会话最多 `options.graceMs` 毫秒，默认 5000。`await request.waitShutdown()` 和 `await writer.waitShutdown()` 在优雅停机开始时返回 `true`，应用可用剩余时间发结束事件或协议关闭通知。当前请求已经结束或直接关闭时返回 `false`。到期强制关闭余下的传输、取消所属任务，并等待原生工作和清理结束。直接取消服务则跳过宽限期。`Listener` 和 `Request` 的 `close()` 只请求关闭，可重复调用，`await closeAndWait()` 等待资源回收。并发响应只有一个胜者，另一个得到 `Busy` 或 `Closed`。
 
 ```lyra
 val shutdown = Shutdown()
@@ -108,7 +117,7 @@ await serving
 
 ## 接入自定义监听器
 
-`await serveTransport(listener, handler, options: ..., shutdown: ...)` 接收 `std.net.Listener` 和 `(Request) -> Task<Response>`。可以传入 `std.net.TcpListener`、`std.tls.TlsListener`，或实现 `Listener` 和 `Transport` 的普通包。使用 Router 时传入 `router.handler()`。同一入口负责正文背压、断线取消与优雅停机，传输通过 ALPN 报告 `h2` 时使用 HTTP/2。
+`await serveTransport(listener, handler, options: ..., shutdown: ...)` 接收 `std.net.Listener` 和 `(Request) -> Task<Response>`。可以传入 `std.net.TcpListener`、`std.tls.TlsListener`，或实现 `Listener` 和 `Transport` 的普通包。使用 Router 时传入 `router.handler()`。同一入口负责配额、正文背压、断线取消与优雅停机，传输通过 ALPN 报告 `h2` 时使用 HTTP/2。`Request.peerAddress()` 使用传输的 `remoteAddress()`，自定义传输默认返回 `None`。
 
 ## HTTP 客户端
 

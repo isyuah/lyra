@@ -1,3 +1,4 @@
+#include "byte_buffer.h"
 #include "http_protocol.h"
 #include "http2.h"
 #include "http_transport.h"
@@ -23,6 +24,10 @@
 #include <unordered_set>
 #include <utility>
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
 namespace lyraRuntime::http {
 
 namespace {
@@ -35,9 +40,9 @@ constexpr int64_t rejectionTimeoutMs = 1000, tcpDrainTimeoutMs = 1000;
 constexpr std::string_view overloadResponse = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
 
 enum class Stop { Open, Drain, Close };
-enum class OperationKind { Accept, ReadBody, Respond, StartStream, WriteStream, Observe, CloseRequest, CloseListener, ListenerScope,
-    WireAttach, WireRead, WireInput, WireOutput, WireSent, WireClose };
-enum class Phase { Handshake, Idle, Reading, ReadingBody, Ready, StreamReady, Writing, Http2, EndingTls, EndingTcp, DrainingTcp, Closing };
+enum class OperationKind { Accept, ReadBody, Respond, StartStream, WriteStream, Observe, ObserveShutdown, CloseRequest, CloseServing, CloseListener, ListenerScope, DrainListener,
+    WireAttach, WireRead, WireInput, WireOutput, WireSent, WireClose, Upgrade, UpgradeRead, UpgradeWrite, UpgradeShutdown };
+enum class Phase { Handshake, Idle, Reading, ReadingBody, Ready, StreamReady, Writing, Upgraded, Http2, EndingTls, EndingTcp, DrainingTcp, Closing };
 
 void require(bool condition, const char* message) {
     if (condition) return;
@@ -132,7 +137,8 @@ struct Endpoint {
     void* tlsContext{};
     std::atomic<Stop> requested{Stop::Open};
     std::atomic<bool> stopped{};
-    std::atomic<std::size_t> http2Streams{};
+    std::atomic<std::size_t> incoming{}, http2Short{}, longLived{}, longConnections{};
+    std::size_t connectionLimit{}, incomingLimit{}, longConnectionLimit{};
     int port{}, status{};
     bool external{};
     const void* detail{};
@@ -180,6 +186,10 @@ struct Operation {
     bool scoped{}, reportRejections{};
     int64_t expires{forever};
     LyraNativeAsync* task{};
+    const LyraByteSlice* bytes{};
+    LyraTask* scope{};
+    int64_t peerPort{}, peerScope{};
+    bool managedAccept{};
 
     void start();
     void cancel();
@@ -189,6 +199,8 @@ struct Slot {
     LyraGcRoot* root;
     std::list<Request*>::iterator ready;
     bool issued{};
+    bool managed{};
+    bool promoted{};
 };
 
 struct Server {
@@ -199,21 +211,26 @@ struct Server {
     uv_timer_t timer;
     Stop stopping{Stop::Open};
     bool polling{}, listenerClosed{}, finishing{}, rejecting{};
-    std::size_t ordinary{}, issued{};
+    std::size_t issued{};
     int64_t retryAt{forever}, retryMs{};
     std::unordered_map<Session*, LyraGcRoot*> connections;
     std::unordered_map<Request*, Slot> requests;
     std::list<Request*> ready;
-    std::list<Operation*> accepts, closeWaiters;
+    std::list<Operation*> accepts, closeWaiters, drainWaiters, pendingWires;
 
     Server(Endpoint& endpoint, net::Socket socket) : endpoint(endpoint), root(lyraGcRootCreate(&endpoint)), socket(socket) {}
     int start();
     int pollForAccept();
     void acceptReady();
-    void addConnection(net::Socket socket, Wire* wire, bool overload);
+    bool full() const;
+    void addConnection(net::Socket socket, Wire* wire, const PeerAddress* peer, bool overload);
+    void attach(Operation& operation);
+    void dispatchWires();
     void offer(Request& request);
-    bool removeRequest(Request& request);
-    void released(Request& request);
+    bool removeRequest(Request& request, bool handlerFinished = false);
+    void released(Request& request, bool handlerFinished = false);
+    void promoted(Request& request);
+    void incomingReleased();
     void closed(Session& session);
     void dispatch();
     void registerAccept(Operation& operation);
@@ -235,22 +252,57 @@ void* box(Value value) {
 
 Request* acceptError(int status) { return ::new (requestStorage()) Request{.status = status}; }
 struct BodyRead { int status; const void* bytes; };
+struct UpgradeTransfer { int status; int64_t count; bool uncertain; };
 
 BodyRead* box(BodyRead value) { return ::new (lyraGcAllocTyped<BodyRead, offsetof(BodyRead, bytes)>()) BodyRead(value); }
 
 Endpoint* endpointStorage() { return lyraGcAllocTyped<Endpoint, offsetof(Endpoint, detail)>(); }
 Wire* wireStorage() { return lyraGcAllocTyped<Wire, offsetof(Wire, endpoint)>(); }
 
+const PeerAddress* peerAddress(const sockaddr_storage& address) {
+    if (address.ss_family != AF_INET && address.ss_family != AF_INET6) return nullptr;
+    char host[INET6_ADDRSTRLEN];
+    if (uv_ip_name(reinterpret_cast<const sockaddr*>(&address), host, sizeof(host))) return nullptr;
+    auto* name = lyraStringFromBytes(host, std::strlen(host));
+    GcNativeRoots keep(name);
+    const bool ipv6 = address.ss_family == AF_INET6;
+    const auto& v6 = *reinterpret_cast<const sockaddr_in6*>(&address);
+    const auto& v4 = *reinterpret_cast<const sockaddr_in*>(&address);
+    return ::new (lyraGcAllocTyped<PeerAddress, offsetof(PeerAddress, host)>())
+        PeerAddress{name, ntohs(ipv6 ? v6.sin6_port : v4.sin_port), ipv6 ? v6.sin6_scope_id : 0};
+}
+
+void* upgradeResult(int status, int64_t count = 0, bool uncertain = false) {
+    auto* result = ::new (lyraGcAllocAtomic(sizeof(UpgradeTransfer))) UpgradeTransfer{status, count, uncertain};
+    GcNativeRoots keep(result);
+    return box(result);
+}
+
+void finishUpgradeTransfer(Operation& operation, int status, int64_t count = 0, bool uncertain = false) {
+    auto* result = upgradeResult(status, count, uncertain);
+    lyraNativeComplete(std::exchange(operation.task, nullptr), result);
+}
+
 uint8_t unit{};
 
 void finish(Operation& operation, int status = 0) {
+    if (operation.kind == OperationKind::UpgradeRead || operation.kind == OperationKind::UpgradeWrite) {
+        finishUpgradeTransfer(operation, status);
+        return;
+    }
     auto* task = operation.task;
     operation.task = nullptr;
+    if (operation.kind == OperationKind::CloseServing) {
+        operation.endpoint->reactor->post<[](Request& request) {
+            if (auto* server = request.session->endpoint->server) server->released(request, true);
+        }>(*operation.request);
+    }
     switch (operation.kind) {
         case OperationKind::Accept: lyraNativeComplete(task, box(acceptError(status))); break;
         case OperationKind::ReadBody: lyraNativeComplete(task, box(box(BodyRead{status, nullptr}))); break;
         case OperationKind::Respond: case OperationKind::StartStream: case OperationKind::WriteStream:
         case OperationKind::Observe: case OperationKind::WireRead: case OperationKind::WireInput: case OperationKind::WireSent:
+        case OperationKind::Upgrade: case OperationKind::UpgradeShutdown: case OperationKind::ObserveShutdown:
             lyraNativeComplete(task, box<int64_t>(status)); break;
         case OperationKind::WireOutput: lyraNativeComplete(task, box(box(BodyRead{status, nullptr}))); break;
         case OperationKind::WireAttach: lyraNativeComplete(task, box(::new (wireStorage()) Wire{.status = status})); break;
@@ -259,31 +311,40 @@ void finish(Operation& operation, int status = 0) {
 }
 
 LyraTask* nativeTask(Operation input) {
+    GcNativeRoots parameters(input.endpoint, input.request, input.mediaType, input.body, input.headers, input.wire, input.bytes, input.scope);
     auto* memory = lyraGcAllocTyped<Operation, offsetof(Operation, endpoint), offsetof(Operation, request), offsetof(Operation, mediaType),
-        offsetof(Operation, body), offsetof(Operation, headers), offsetof(Operation, task), offsetof(Operation, wire)>();
+        offsetof(Operation, body), offsetof(Operation, headers), offsetof(Operation, task), offsetof(Operation, wire),
+        offsetof(Operation, bytes), offsetof(Operation, scope)>();
     auto* operation = ::new (memory) Operation(input);
+    GcNativeRoots keepOperation(operation);
     void* rejected = nullptr;
     switch (operation->kind) {
         case OperationKind::Accept: rejected = box(acceptError(EBUSY)); break;
         case OperationKind::ReadBody: rejected = box(box(BodyRead{EBUSY, nullptr})); break;
         case OperationKind::Respond: case OperationKind::StartStream: case OperationKind::WriteStream: rejected = box<int64_t>(EBUSY); break;
-        case OperationKind::Observe: rejected = box<int64_t>(-EBUSY); break;
+        case OperationKind::Observe: case OperationKind::ObserveShutdown: rejected = box<int64_t>(-EBUSY); break;
         case OperationKind::WireOutput: rejected = box(box(BodyRead{EBUSY, nullptr})); break;
         case OperationKind::WireAttach: rejected = box(::new (wireStorage()) Wire{.status = EBUSY}); break;
         case OperationKind::WireRead: case OperationKind::WireInput: case OperationKind::WireSent: rejected = box<int64_t>(EBUSY); break;
+        case OperationKind::Upgrade: case OperationKind::UpgradeShutdown: rejected = box<int64_t>(EBUSY); break;
+        case OperationKind::UpgradeRead: case OperationKind::UpgradeWrite: rejected = upgradeResult(EBUSY); break;
         default: lyraGcImmortal(&unit); rejected = &unit; break;
     }
+    GcNativeRoots keepRejection(rejected);
     return lyraTaskNative([](LyraNativeAsync* task, void* data) {
         auto& operation = *static_cast<Operation*>(data);
         if (operation.kind == OperationKind::CloseRequest && operation.request->delivery.load() == Delivery::Closed) return false;
-        if ((operation.kind == OperationKind::CloseListener || operation.kind == OperationKind::ListenerScope) && operation.endpoint->stopped.load())
+        if ((operation.kind == OperationKind::CloseListener || operation.kind == OperationKind::ListenerScope ||
+             operation.kind == OperationKind::DrainListener) && operation.endpoint->stopped.load())
             return false;
         gcWrite(&operation);
         operation.task = task;
         if (operation.kind == OperationKind::Accept || operation.kind == OperationKind::Observe)
             operation.expires = validWait(operation.argument) ? deadline(operation.argument) : forever;
-        const bool limited = operation.kind == OperationKind::Accept || operation.kind == OperationKind::ReadBody || operation.kind == OperationKind::Respond ||
-            operation.kind == OperationKind::StartStream || operation.kind == OperationKind::WriteStream || operation.kind == OperationKind::Observe;
+        const bool limited = operation.kind == OperationKind::ReadBody || operation.kind == OperationKind::Respond ||
+            operation.kind == OperationKind::StartStream || operation.kind == OperationKind::WriteStream || operation.kind == OperationKind::Observe ||
+            operation.kind == OperationKind::Upgrade || operation.kind == OperationKind::UpgradeRead || operation.kind == OperationKind::UpgradeWrite ||
+            operation.kind == OperationKind::UpgradeShutdown;
         return operation.reactor->post<&Operation::start>(operation, limited);
     }, [](void* data) {
         auto& operation = *static_cast<Operation*>(data);
@@ -291,8 +352,9 @@ LyraTask* nativeTask(Operation input) {
     }, operation, rejected);
 }
 
-LyraTask* requestCloseTask(Request& request) {
-    return nativeTask({OperationKind::CloseRequest, request.session->reactor, request.session->endpoint, &request});
+LyraTask* requestCloseTask(Request& request, bool serving = false) {
+    return nativeTask({serving ? OperationKind::CloseServing : OperationKind::CloseRequest,
+        request.session->reactor, request.session->endpoint, &request});
 }
 
 void applyStop(Endpoint& endpoint) {
@@ -309,6 +371,14 @@ void requestStop(Endpoint& endpoint, Stop mode) {
 
 void closeRequest(Request& request, bool includeClaimed);
 
+bool reserve(std::atomic<std::size_t>& count, std::size_t limit) {
+    auto current = count.load(std::memory_order_relaxed);
+    while (current < limit) {
+        if (count.compare_exchange_weak(current, current + 1, std::memory_order_relaxed)) return true;
+    }
+    return false;
+}
+
 }
 
 struct Connection {
@@ -319,8 +389,9 @@ struct Connection {
         Operation* writer{};
         std::list<Operation*> observers, closes;
         int64_t requestDue, idleDue, writeDue{forever}, claimDue{forever};
-        bool ready{}, changed{}, closed{}, peer{};
+        bool ready{}, changed{}, closed{}, peer{}, responding{};
         int status{};
+        std::list<Operation*> shutdownObservers;
     };
     Session& session;
     Request* request;
@@ -350,7 +421,12 @@ struct Connection {
     std::string_view outgoingHead, outgoingBody, outgoingTail;
     Operation* response{};
     Operation* bodyReader{};
+    Operation *upgradeReader{}, *upgradeWriter{}, *upgradeShutdown{};
+    std::unique_ptr<BufferLease> upgradeReadLease, upgradeWriteLease;
+    std::size_t upgradeReadOffset{}, upgradeWriteSize{};
+    bool upgradeWriteClosed{}, upgradeShutdownPending{};
     std::list<Operation*> observers, closeWaiters;
+    std::list<Operation*> shutdownObservers;
 
     explicit Connection(Session& session) : session(session), request(session.request), reactor(*session.reactor), transport(session.endpoint->transport) {}
     void open();
@@ -367,6 +443,15 @@ struct Connection {
     void completeBodyRead(int status, const void* chunk = nullptr);
     void startResponse(Operation& operation);
     void writeStream(Operation& operation);
+    void startUpgrade(Operation& operation);
+    void finishUpgrade();
+    void readUpgrade(Operation& operation);
+    void supplyUpgrade(std::string_view bytes);
+    std::size_t copyUpgrade(std::string_view bytes);
+    void finishUpgradeRead(int status, int64_t count = 0);
+    void writeUpgrade(Operation& operation);
+    void finishUpgradeWrite();
+    void shutdownUpgrade(Operation& operation);
     void sendRejection(std::string_view wire, int status);
     void pump();
     void pumpTls();
@@ -380,6 +465,11 @@ struct Connection {
     std::string_view nextChunk();
     void consumeChunk(std::size_t count);
     void observe(Operation& operation);
+    void observeShutdown(Operation& operation);
+    bool reserveLongLived(Request& message);
+    void promote(Request& message);
+    void releaseLongLived(Request& message);
+    void releaseIncoming();
     void openHttp2();
     void processHttp2();
     void readHttp2(Operation& operation);
@@ -433,6 +523,7 @@ void Connection::open() {
     auto socket = session.socket;
     if (session.endpoint->requested.load() != Stop::Open) {
         if (!session.wire) net::close(socket);
+        releaseIncoming();
         notifyClosed(session);
         delete this;
         return;
@@ -513,6 +604,7 @@ void Connection::readResult(std::ptrdiff_t count) {
         if (!tls && (phase == Phase::Reading || phase == Phase::ReadingBody || phase == Phase::Idle || phase == Phase::Http2)) {
             beginClose(ECONNRESET, true); return;
         }
+        if (!tls && phase == Phase::Upgraded && upgradeReader) finishUpgradeRead(-1);
     } else if (tls) {
         inputOffset = 0;
         inputSize = static_cast<std::size_t>(count);
@@ -533,6 +625,7 @@ void Connection::beginMessage() {
 }
 
 void Connection::openHttp2() {
+    releaseIncoming();
     phase = Phase::Http2;
     phaseDue = deadline(session.endpoint->options.requestTimeoutMs);
     idleDue = claimDue = forever;
@@ -540,17 +633,16 @@ void Connection::openHttp2() {
         [](void* data, int32_t id) -> Request* {
             auto& connection = *static_cast<Connection*>(data);
             auto& endpoint = *connection.session.endpoint;
-            auto count = endpoint.http2Streams.fetch_add(1, std::memory_order_relaxed);
-            if (count >= static_cast<std::size_t>(2 * endpoint.options.capacity) || endpoint.requested.load() != Stop::Open) {
-                endpoint.http2Streams.fetch_sub(1, std::memory_order_relaxed);
-                return nullptr;
-            }
+            if (endpoint.requested.load() != Stop::Open) return nullptr;
+            if (!reserve(endpoint.http2Short, endpoint.incomingLimit)) return nullptr;
             auto* request = ::new (requestStorage()) Request{
                 .session = &connection.session, .connection = &connection, .streamId = id,
             };
             auto time = now();
-            connection.streams.emplace(id, Http2Stream{request, lyraGcRootCreate(request), nullptr, nullptr, {}, {},
-                deadline(endpoint.options.requestTimeoutMs, time), deadline(endpoint.options.idleReadTimeoutMs, time)});
+            connection.streams.emplace(id, Http2Stream{
+                .request = request, .root = lyraGcRootCreate(request),
+                .requestDue = deadline(endpoint.options.requestTimeoutMs, time), .idleDue = deadline(endpoint.options.idleReadTimeoutMs, time),
+            });
             connection.phaseDue = connection.idleDue = forever;
             return request;
         },
@@ -573,12 +665,14 @@ void Connection::finishHttp2(Http2Stream& stream, int status, bool peer) {
     if (peer) message.peerLost.store(true);
     if (!message.bodyError && status) message.bodyError = status;
     message.delivery.store(Delivery::Closed);
+    if (message.capacity != RequestCapacity::Long) session.endpoint->http2Short.fetch_sub(1, std::memory_order_relaxed);
+    releaseLongLived(message);
     session.endpoint->reactor->post<[](Request& message) { message.session->endpoint->server->released(message); }>(message);
     if (stream.reader) finish(*stream.reader, message.bodyError);
     if (stream.writer) finish(*stream.writer, status);
     for (auto* observer : stream.observers) finish(*observer, message.peerLost.load());
+    for (auto* observer : stream.shutdownObservers) finish(*observer);
     for (auto* close : stream.closes) finish(*close);
-    session.endpoint->http2Streams.fetch_sub(1, std::memory_order_relaxed);
     lyraGcRootDrop(stream.root);
 }
 
@@ -615,6 +709,7 @@ void Connection::processHttp2() {
             auto* operation = std::exchange(stream.writer, nullptr);
             stream.writeDue = forever;
             if (!*status && operation->kind == OperationKind::StartStream) {
+                if (message.capacity == RequestCapacity::StartingLong) promote(message);
                 if (lyraNativeTryComplete(operation->task, box<int64_t>(0), requestCloseTask(message))) operation->task = nullptr;
                 else { finish(*operation, ECANCELED); http2->reset(message, ECANCELED); }
             } else finish(*operation, *status);
@@ -650,11 +745,18 @@ void Connection::respondHttp2(Operation& operation) {
     auto& message = *operation.request;
     auto& stream = streams.at(message.streamId);
     if (message.delivery.load() >= Delivery::Closing) { finish(operation, EBADF); return; }
-    if (stream.writer || stream.reader) { finish(operation, EBUSY); return; }
+    if (stream.writer || stream.reader || stream.responding) { finish(operation, EBUSY); return; }
     if (auto status = claim(message)) { finish(operation, status); return; }
-    auto status = http2->respond(message, operation.argument, operation.mediaType, operation.body, *operation.headers,
-        operation.kind == OperationKind::StartStream);
-    if (status) { finish(operation, status); return; }
+    const bool startStream = operation.kind == OperationKind::StartStream;
+    const bool streaming = startStream && text(message.method) != "HEAD";
+    if (streaming && !reserveLongLived(message)) { finish(operation, longLivedLimit); return; }
+    auto status = http2->respond(message, operation.argument, operation.mediaType, operation.body, *operation.headers, startStream);
+    if (status) {
+        if (streaming) releaseLongLived(message);
+        finish(operation, status);
+        return;
+    }
+    stream.responding = true;
     stream.writer = &operation;
     stream.writeDue = deadline(session.endpoint->options.writeTimeoutMs);
     processHttp2();
@@ -690,11 +792,14 @@ void Connection::drain() {
     if (session.endpoint->requested.load() == Stop::Close) { beginClose(EBADF); return; }
     if (http2) {
         http2->drain();
-        for (auto& [id, stream] : streams)
+        for (auto& [id, stream] : streams) {
             if (stream.request->delivery.load() != Delivery::Claimed) http2->reset(*stream.request, EBADF);
+            else for (auto* observer : std::exchange(stream.shutdownObservers, {})) finish(*observer, 1);
+        }
         processHttp2();
         pump();
     } else if (request->delivery.load() != Delivery::Claimed) beginClose(EBADF);
+    else for (auto* observer : std::exchange(shutdownObservers, {})) finish(*observer, 1);
 }
 
 void Connection::holdInput(std::string_view bytes) {
@@ -708,6 +813,7 @@ void Connection::offerRequest() {
 }
 
 void Connection::messageBytes(std::string_view bytes) {
+    if (phase == Phase::Upgraded) { supplyUpgrade(bytes); return; }
     if (http2) {
         if (auto status = http2->feed(bytes)) { beginClose(status, true); return; }
         processHttp2();
@@ -796,7 +902,7 @@ void Connection::startResponse(Operation& operation) {
     const bool stream = operation.kind == OperationKind::StartStream;
     const bool chunked = stream && !request->http10;
     if (operation.headers->trailerNames && !chunked) { finish(operation, EINVAL); return; }
-    const bool persistent = !unread && request->keepAlive && (!stream || chunked) && session.endpoint->options.keepAliveTimeoutMs != 0 &&
+    const bool persistent = !unread && !request->upgradeRequested && request->keepAlive && (!stream || chunked) && session.endpoint->options.keepAliveTimeoutMs != 0 &&
         (!session.endpoint->options.maxRequestsPerConnection || completedRequests + 1 < static_cast<std::size_t>(session.endpoint->options.maxRequestsPerConnection)) &&
         session.endpoint->requested.load() == Stop::Open && !tcpEof;
     if (auto status = formatResponse(responseHead, operation.argument, operation.mediaType, operation.body, *operation.headers, persistent, chunked, stream)) {
@@ -804,6 +910,10 @@ void Connection::startResponse(Operation& operation) {
         return;
     }
     if (auto status = claim(*request)) { finish(operation, status); return; }
+    if (stream && text(request->method) != "HEAD" && !reserveLongLived(*request)) {
+        finish(operation, longLivedLimit);
+        return;
+    }
     gcWrite(request);
     request->responseTrailerNames = operation.headers->trailerNames;
     if (unread) {
@@ -818,6 +928,109 @@ void Connection::startResponse(Operation& operation) {
     outgoingHead = responseHead;
     if (text(request->method) != "HEAD") outgoingBody = text(operation.body);
     phase = Phase::Writing;
+    phaseDue = deadline(session.endpoint->options.writeTimeoutMs);
+    refreshTimer();
+    pump();
+}
+
+void Connection::startUpgrade(Operation& operation) {
+    if (http2 || request->http10) { finish(operation, ENOTSUP); return; }
+    if (response || bodyReader) { finish(operation, EBUSY); return; }
+    if (phase != Phase::Ready || request->delivery.load() >= Delivery::Closing) { finish(operation, EBADF); return; }
+    if (auto status = formatUpgrade(responseHead, *request, operation.mediaType, *operation.headers)) { finish(operation, status); return; }
+    if (auto status = claim(*request)) { finish(operation, status); return; }
+    if (!reserveLongLived(*request)) { finish(operation, longLivedLimit); return; }
+    response = &operation;
+    outgoingHead = responseHead;
+    phase = Phase::Writing;
+    phaseDue = deadline(session.endpoint->options.writeTimeoutMs);
+    pauseRead();
+    refreshTimer();
+    pump();
+}
+
+void Connection::finishUpgrade() {
+    promote(*request);
+    auto* cleanup = requestCloseTask(*request);
+    GcNativeRoots keep(cleanup);
+    if (!lyraNativeTryComplete(response->task, box<int64_t>(0), cleanup, response->scope)) {
+        beginClose(ECANCELED);
+        return;
+    }
+    response->task = nullptr;
+    response = nullptr;
+    phase = Phase::Upgraded;
+    phaseDue = idleDue = claimDue = forever;
+    refreshTimer();
+    readFromSocket();
+}
+
+void Connection::readUpgrade(Operation& operation) {
+    if (phase != Phase::Upgraded) { finish(operation, EBADF); return; }
+    if (upgradeReader) { finish(operation, EBUSY); return; }
+    if (!operation.bytes->size) { finish(operation); return; }
+    auto lease = std::make_unique<BufferLease>(*operation.bytes, true);
+    if (!*lease) { finish(operation, EBUSY); return; }
+    upgradeReader = &operation;
+    upgradeReadLease = std::move(lease);
+    if (!pendingInput.empty()) {
+        auto count = copyUpgrade(std::string_view(pendingInput).substr(upgradeReadOffset));
+        upgradeReadOffset += count;
+        if (upgradeReadOffset == pendingInput.size()) {
+            pendingInput.clear();
+            upgradeReadOffset = 0;
+        }
+        finishUpgradeRead(0, count);
+    } else if (tls ? tlsReadEnded : tcpEof) finishUpgradeRead(-1);
+    readFromSocket();
+    pump();
+}
+
+std::size_t Connection::copyUpgrade(std::string_view bytes) {
+    auto count = std::min(bytes.size(), upgradeReader->bytes->size);
+    std::memcpy(upgradeReadLease->writableData(), bytes.data(), count);
+    return count;
+}
+
+void Connection::supplyUpgrade(std::string_view bytes) {
+    if (!upgradeReader) { holdInput(bytes); return; }
+    auto count = copyUpgrade(bytes);
+    if (count < bytes.size()) holdInput(bytes.substr(count));
+    finishUpgradeRead(0, count);
+}
+
+void Connection::finishUpgradeRead(int status, int64_t count) {
+    upgradeReadLease.reset();
+    finishUpgradeTransfer(*std::exchange(upgradeReader, nullptr), status, count);
+}
+
+void Connection::writeUpgrade(Operation& operation) {
+    if (phase != Phase::Upgraded || upgradeWriteClosed) { finish(operation, EBADF); return; }
+    if (upgradeWriter || upgradeShutdown) { finish(operation, EBUSY); return; }
+    if (!operation.bytes->size) { finish(operation); return; }
+    auto lease = std::make_unique<BufferLease>(*operation.bytes, false);
+    if (!*lease) { finish(operation, EBUSY); return; }
+    upgradeWriteSize = std::min(operation.bytes->size, writeChunk);
+    outgoingBody = {lease->data(), upgradeWriteSize};
+    upgradeWriter = &operation;
+    upgradeWriteLease = std::move(lease);
+    phaseDue = deadline(session.endpoint->options.writeTimeoutMs);
+    refreshTimer();
+    pump();
+}
+
+void Connection::finishUpgradeWrite() {
+    upgradeWriteLease.reset();
+    phaseDue = forever;
+    refreshTimer();
+    finishUpgradeTransfer(*std::exchange(upgradeWriter, nullptr), 0, upgradeWriteSize);
+}
+
+void Connection::shutdownUpgrade(Operation& operation) {
+    if (phase != Phase::Upgraded) { finish(operation, EBADF); return; }
+    if (upgradeWriteClosed) { finish(operation); return; }
+    if (upgradeWriter || upgradeShutdown) { finish(operation, EBUSY); return; }
+    upgradeShutdown = &operation;
     phaseDue = deadline(session.endpoint->options.writeTimeoutMs);
     refreshTimer();
     pump();
@@ -939,7 +1152,8 @@ void Connection::notifyWireWriter() {
 }
 
 void Connection::finishTcp() {
-    phase = Phase::EndingTcp;
+    if (phase == Phase::Upgraded) upgradeShutdownPending = true;
+    else phase = Phase::EndingTcp;
     if (session.wire) {
         session.wire->halfClose = true;
         notifyWireWriter();
@@ -953,6 +1167,17 @@ void Connection::finishTcp() {
 }
 
 void Connection::shut(int status) {
+    if (phase == Phase::Closing) return;
+    if (phase == Phase::Upgraded) {
+        if (status) { beginClose(statusCode(status), true); return; }
+        upgradeWriteClosed = true;
+        upgradeShutdownPending = false;
+        phaseDue = forever;
+        refreshTimer();
+        finish(*std::exchange(upgradeShutdown, nullptr));
+        pump();
+        return;
+    }
     if (!status && (http2 || ingressError || discardBody) && !tcpEof) {
         phase = Phase::DrainingTcp;
         phaseDue = deadline(tcpDrainTimeoutMs);
@@ -964,18 +1189,23 @@ void Connection::shut(int status) {
 }
 
 void Connection::finishResponse() {
-    if (!response || !request->keepAlive || tcpEof || tlsReadEnded || session.endpoint->requested.load() != Stop::Open) {
+    auto& endpoint = *session.endpoint;
+    const bool reusable = response && request->keepAlive && !tcpEof && !tlsReadEnded && endpoint.requested.load() == Stop::Open;
+    if (!reusable || (!session.incoming && !reserve(endpoint.incoming, endpoint.incomingLimit))) {
         if (tls) phase = Phase::EndingTls;
         else finishTcp();
         return;
     }
+    session.incoming = true;
     auto* completed = request;
     auto* operation = std::exchange(response, nullptr);
     completed->connection = nullptr;
     completed->delivery.store(Delivery::Closed);
     completed->session->endpoint->reactor->post<[](Request& request) { request.session->endpoint->server->released(request); }>(*completed);
+    releaseLongLived(*completed);
     auto pendingObservers = std::move(observers);
     for (auto* observer : pendingObservers) finish(*observer);
+    for (auto* observer : std::exchange(shutdownObservers, {})) finish(*observer);
     ++completedRequests;
     gcWrite(&session);
     request = session.request = ::new (requestStorage()) Request{.session = &session, .connection = this};
@@ -991,11 +1221,14 @@ void Connection::finishResponse() {
 }
 
 void Connection::completeWrite() {
+    if (response && response->kind == OperationKind::Upgrade) { finishUpgrade(); return; }
     if (!response || response->kind == OperationKind::Respond || (response->kind == OperationKind::WriteStream && response->argument)) {
         finishResponse();
         return;
     }
     if (response->kind == OperationKind::StartStream) {
+        if (request->capacity == RequestCapacity::Short) { finishResponse(); return; }
+        promote(*request);
         if (!lyraNativeTryComplete(response->task, box<int64_t>(0), requestCloseTask(*request))) {
             beginClose(ECANCELED);
             return;
@@ -1022,6 +1255,14 @@ void Connection::pump() {
         }
         return;
     }
+    if (phase == Phase::Upgraded) {
+        if (upgradeWriter) {
+            auto bytes = nextChunk();
+            if (bytes.empty()) finishUpgradeWrite();
+            else { consumeChunk(bytes.size()); queueWrite(bytes); }
+        } else if (upgradeShutdown && !upgradeShutdownPending) finishTcp();
+        return;
+    }
     if (phase != Phase::Writing) return;
     auto bytes = nextChunk();
     if (bytes.empty()) completeWrite();
@@ -1042,6 +1283,7 @@ void Connection::pumpTls() {
         if (step.progress == TlsProgress::End) {
             tlsReadEnded = true;
             if (phase == Phase::Reading || phase == Phase::ReadingBody || phase == Phase::Idle || phase == Phase::Http2) beginClose(ECONNRESET, true);
+            else if (phase == Phase::Upgraded && upgradeReader) finishUpgradeRead(-1);
         }
         return step.progress;
     };
@@ -1091,14 +1333,21 @@ void Connection::pumpTls() {
             if (tlsReadEnded || !pendingInput.empty() || (phase == Phase::ReadingBody && !bodyReader)) return;
             progress = receive();
         } else if (bioInputEnded && !tlsReadEnded && !tlsWriteRetry && pendingInput.empty()) progress = receive();
-        else if (phase == Phase::Writing) {
+        else if (phase == Phase::Writing || (phase == Phase::Upgraded && upgradeWriter)) {
             auto bytes = nextChunk();
-            if (bytes.empty()) { completeWrite(); continue; }
+            if (bytes.empty()) {
+                if (phase == Phase::Upgraded) finishUpgradeWrite();
+                else completeWrite();
+                continue;
+            }
             auto step = transport->write(tls, bytes.data(), bytes.size());
             progress = step.progress;
             tlsWriteRetry = progress == TlsProgress::WantInput || progress == TlsProgress::WantOutput;
             if (progress == TlsProgress::Done) consumeChunk(step.bytes);
             if (progress == TlsProgress::End) { beginClose(ECONNRESET, true); return; }
+        } else if (phase == Phase::Upgraded && (!upgradeShutdown || upgradeShutdownPending)) {
+            if (tlsReadEnded || !pendingInput.empty()) return;
+            progress = receive();
         } else {
             if (tlsShutdownDone) { finishTcp(); return; }
             progress = transport->shutdown(tls).progress;
@@ -1140,6 +1389,48 @@ void Connection::observe(Operation& operation) {
     if (operation.expires <= now()) { finish(operation, request->peerLost.load()); return; }
     observers.push_back(&operation);
     refreshTimer();
+}
+
+void Connection::observeShutdown(Operation& operation) {
+    if (phase == Phase::Closing || operation.request->delivery.load() >= Delivery::Closing) { finish(operation); return; }
+    const auto stop = session.endpoint->requested.load();
+    if (stop != Stop::Open) { finish(operation, stop == Stop::Drain); return; }
+    auto& waiting = http2 ? streams.at(operation.request->streamId).shutdownObservers : shutdownObservers;
+    if (waiting.size() >= 64) { finish(operation, -EBUSY); return; }
+    waiting.push_back(&operation);
+}
+
+bool Connection::reserveLongLived(Request& message) {
+    require(message.capacity == RequestCapacity::Short, "long-lived request was reserved twice");
+    auto& endpoint = *session.endpoint;
+    if (!http2 && !reserve(endpoint.longConnections, endpoint.longConnectionLimit)) return false;
+    if (!reserve(endpoint.longLived, static_cast<std::size_t>(endpoint.options.maxLongLived))) {
+        if (!http2) endpoint.longConnections.fetch_sub(1, std::memory_order_relaxed);
+        return false;
+    }
+    message.capacity = RequestCapacity::StartingLong;
+    return true;
+}
+
+void Connection::promote(Request& message) {
+    require(message.capacity == RequestCapacity::StartingLong, "request promoted without a long-lived reservation");
+    message.capacity = RequestCapacity::Long;
+    if (http2) session.endpoint->http2Short.fetch_sub(1, std::memory_order_relaxed);
+    else releaseIncoming();
+    session.endpoint->reactor->post<[](Request& request) { request.session->endpoint->server->promoted(request); }>(message);
+}
+
+void Connection::releaseLongLived(Request& message) {
+    if (std::exchange(message.capacity, RequestCapacity::Short) == RequestCapacity::Short) return;
+    auto& endpoint = *session.endpoint;
+    endpoint.longLived.fetch_sub(1, std::memory_order_relaxed);
+    if (!http2) endpoint.longConnections.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void Connection::releaseIncoming() {
+    if (!std::exchange(session.incoming, false)) return;
+    session.endpoint->incoming.fetch_sub(1, std::memory_order_relaxed);
+    session.endpoint->reactor->post<[](Session& session) { session.endpoint->server->incomingReleased(); }>(session);
 }
 
 void Connection::refreshTimer() {
@@ -1243,18 +1534,28 @@ void Connection::finalize() {
     auto* closed = &session;
     auto* root = lyraGcRootCreate(closed);
     auto pendingObservers = std::move(observers), pendingCloses = std::move(closeWaiters);
+    auto pendingShutdown = std::move(shutdownObservers);
     auto* pendingResponse = response;
     auto* pendingBody = bodyReader;
+    auto* pendingUpgradeRead = upgradeReader;
+    auto* pendingUpgradeWrite = upgradeWriter;
+    auto* pendingUpgradeShutdown = upgradeShutdown;
     auto bodyError = request->bodyError;
     auto status = closeStatus;
     auto lost = request->peerLost.load();
     closed->connection = request->connection = nullptr;
     closed->ingressError = ingressError;
+    if (!http2) releaseLongLived(*request);
+    releaseIncoming();
     delete this;
     notifyClosed(*closed);
     for (auto* operation : pendingObservers) finish(*operation, lost);
+    for (auto* operation : pendingShutdown) finish(*operation);
     if (pendingResponse) finish(*pendingResponse, status);
     if (pendingBody) finish(*pendingBody, bodyError);
+    if (pendingUpgradeRead) finish(*pendingUpgradeRead, status ? status : EBADF);
+    if (pendingUpgradeWrite) finishUpgradeTransfer(*pendingUpgradeWrite, status ? status : EBADF, 0, true);
+    if (pendingUpgradeShutdown) finish(*pendingUpgradeShutdown, status ? status : EBADF);
     for (auto* operation : pendingCloses) finish(*operation);
     lyraGcRootDrop(root);
 }
@@ -1421,7 +1722,7 @@ int Server::start() {
 
 int Server::pollForAccept() {
     if (endpoint.external || stopping != Stop::Open) return 0;
-    const bool paused = (ordinary >= static_cast<std::size_t>(2 * endpoint.options.capacity) && rejecting) || retryAt != forever;
+    const bool paused = (full() && rejecting) || retryAt != forever;
     if (paused) {
         if (polling) uv_poll_stop(&poll);
         polling = false;
@@ -1441,9 +1742,9 @@ int Server::pollForAccept() {
 
 void Server::acceptReady() {
     for (std::size_t batch = 0; batch < ingressBatch && endpoint.requested.load() == Stop::Open; ++batch) {
-        const bool overload = ordinary >= static_cast<std::size_t>(2 * endpoint.options.capacity);
-        if (overload && rejecting) break;
-        auto accepted = net::accept(socket);
+        if (full() && rejecting) break;
+        sockaddr_storage address{};
+        auto accepted = net::accept(socket, address);
         if (accepted == net::invalidSocket) {
             auto status = net::error();
             if (status == EINTR || status == ECONNABORTED || status == ECONNRESET) continue;
@@ -1458,25 +1759,62 @@ void Server::acceptReady() {
             return;
         }
         retryMs = 0;
-        addConnection(accepted, nullptr, overload);
+        const bool overload = connections.size() - rejecting >= endpoint.connectionLimit ||
+            !reserve(endpoint.incoming, endpoint.incomingLimit);
+        if (overload && rejecting) { net::close(accepted); break; }
+        addConnection(accepted, nullptr, overload ? nullptr : peerAddress(address), overload);
     }
     if (endpoint.requested.load() != Stop::Open) applyStop(endpoint);
     else if (auto status = pollForAccept()) stop(Stop::Close, status);
 }
 
-void Server::addConnection(net::Socket socket, Wire* wire, bool overload) {
+bool Server::full() const {
+    return endpoint.incoming.load(std::memory_order_relaxed) >= endpoint.incomingLimit ||
+        connections.size() - rejecting >= endpoint.connectionLimit;
+}
+
+void Server::addConnection(net::Socket socket, Wire* wire, const PeerAddress* peer, bool overload) {
+    GcNativeRoots keepPeer(peer);
     auto& reactor = wire ? *endpoint.reactor : endpoint.reactor->pool->place();
-    auto* memory = lyraGcAllocTyped<Session, offsetof(Session, endpoint), offsetof(Session, request), offsetof(Session, wire)>();
+    auto* memory = lyraGcAllocTyped<Session, offsetof(Session, endpoint), offsetof(Session, request), offsetof(Session, wire), offsetof(Session, peer)>();
     auto* session = ::new (memory) Session{
-        .endpoint = &endpoint, .reactor = &reactor, .wire = wire, .socket = socket, .overload = overload, .acceptedAt = now(),
+        .endpoint = &endpoint, .reactor = &reactor, .wire = wire, .peer = peer, .socket = socket,
+        .overload = overload, .incoming = !overload, .acceptedAt = now(),
     };
     GcNativeRoots keep(session);
     session->request = ::new (requestStorage()) Request{.session = session};
     connections.emplace(session, lyraGcRootCreate(session));
     if (overload) rejecting = true;
-    else ++ordinary;
     if (wire) (new Connection(*session))->open();
     else reactor.post<[](Session& session) { (new Connection(session))->open(); }>(*session);
+}
+
+void Server::attach(Operation& operation) {
+    pendingWires.push_back(&operation);
+    dispatchWires();
+}
+
+void Server::dispatchWires() {
+    while (!pendingWires.empty() && endpoint.requested.load() == Stop::Open && connections.size() < endpoint.connectionLimit &&
+           reserve(endpoint.incoming, endpoint.incomingLimit)) {
+        auto* operation = pendingWires.front();
+        pendingWires.pop_front();
+        auto* result = ::new (wireStorage()) Wire{.endpoint = &endpoint, .http2 = operation->argument != 0};
+        GcNativeRoots keep(result);
+        const PeerAddress* peer = nullptr;
+        if (operation->mediaType) {
+            peer = ::new (lyraGcAllocTyped<PeerAddress, offsetof(PeerAddress, host)>())
+                PeerAddress{operation->mediaType, operation->peerPort, operation->peerScope};
+        }
+        addConnection(net::invalidSocket, result, peer, false);
+        auto* cleanup = nativeTask({.kind = OperationKind::WireClose, .reactor = endpoint.reactor, .endpoint = &endpoint, .wire = result});
+        GcNativeRoots release(cleanup);
+        if (lyraNativeTryComplete(operation->task, box(result), cleanup)) operation->task = nullptr;
+        else {
+            if (result->connection) result->connection->beginClose(ECANCELED);
+            finish(*operation, ECANCELED);
+        }
+    }
 }
 
 void Server::offer(Request& request) {
@@ -1486,21 +1824,38 @@ void Server::offer(Request& request) {
     dispatch();
 }
 
-bool Server::removeRequest(Request& request) {
+bool Server::removeRequest(Request& request, bool handlerFinished) {
     auto entry = requests.find(&request);
     if (entry == requests.end()) return false;
     auto& slot = entry->second;
+    if (slot.managed && !handlerFinished) return true;
     auto delivered = slot.issued;
     if (slot.ready != ready.end()) ready.erase(slot.ready);
-    if (delivered) --issued;
+    if (delivered && !slot.promoted) --issued;
     lyraGcRootDrop(slot.root);
     requests.erase(entry);
     return delivered;
 }
 
-void Server::released(Request& request) {
-    removeRequest(request);
+void Server::released(Request& request, bool handlerFinished) {
+    removeRequest(request, handlerFinished);
     dispatch();
+    maybeFinish();
+}
+
+void Server::promoted(Request& request) {
+    auto& slot = requests.at(&request);
+    require(slot.issued && !slot.promoted, "request was promoted without a short request slot");
+    if (slot.managed) {
+        slot.promoted = true;
+        --issued;
+        dispatch();
+    } else released(request, true);
+}
+
+void Server::incomingReleased() {
+    dispatchWires();
+    if (auto status = pollForAccept()) stop(Stop::Close, status);
 }
 
 void Server::closed(Session& session) {
@@ -1508,7 +1863,6 @@ void Server::closed(Session& session) {
     auto delivered = removeRequest(*session.request);
     session.request = nullptr;
     if (session.overload) rejecting = false;
-    else --ordinary;
     if (!session.wire) endpoint.reactor->pool->release(*session.reactor);
     lyraGcRootDrop(entry->second);
     connections.erase(entry);
@@ -1516,6 +1870,7 @@ void Server::closed(Session& session) {
     if (endpoint.requested.load() != Stop::Open) { applyStop(endpoint); return; }
     if (!session.overload && !delivered && session.ingressError) reportRejected(session.ingressError);
     dispatch();
+    dispatchWires();
     if (auto status = pollForAccept()) stop(Stop::Close, status);
 }
 
@@ -1534,7 +1889,8 @@ void Server::dispatch() {
             continue;
         }
         accepts.pop_front();
-        auto* cleanup = operation.scoped ? requestCloseTask(request) : nullptr;
+        auto* cleanup = operation.scoped ? requestCloseTask(request, operation.managedAccept) : nullptr;
+        GcNativeRoots keepCleanup(cleanup);
         if (!lyraNativeTryComplete(operation.task, box(&request), cleanup)) {
             auto previous = delivery;
             request.delivery.compare_exchange_strong(previous, Delivery::Pending);
@@ -1545,8 +1901,9 @@ void Server::dispatch() {
         ready.pop_front();
         slot.ready = ready.end();
         slot.issued = true;
+        slot.managed = operation.managedAccept;
         ++issued;
-        if (!operation.scoped) {
+        if (delivery == Delivery::Offered) {
             request.offerExpires = deadline(endpoint.options.claimTimeoutMs);
             request.session->reactor->post<[](Request& request) {
                 auto* connection = request.connection;
@@ -1625,6 +1982,8 @@ void Server::stop(Stop mode, int error) {
         }
         for (auto* operation : accepts) finish(*operation, error);
         accepts.clear();
+        for (auto* operation : pendingWires) finish(*operation, error);
+        pendingWires.clear();
     }
     stopping = mode;
     for (const auto& entry : connections) {
@@ -1632,11 +1991,20 @@ void Server::stop(Stop mode, int error) {
             if (auto* connection = session.connection) connection->drain();
         }>(*entry.first);
     }
+    if (stopping == Stop::Drain) {
+        arm(timer, [](uv_timer_t* timer) {
+            GcCallbackScope gc;
+            static_cast<Server*>(timer->data)->stop(Stop::Close);
+        }, deadline(endpoint.options.graceMs));
+    } else {
+        uv_timer_stop(&timer);
+        for (auto* operation : std::exchange(drainWaiters, {})) finish(*operation);
+    }
     maybeFinish();
 }
 
 void Server::maybeFinish() {
-    if (!listenerClosed || !connections.empty() || finishing) return;
+    if (!listenerClosed || !connections.empty() || finishing || (stopping == Stop::Drain && !requests.empty())) return;
     finishing = true;
     uv_close(reinterpret_cast<uv_handle_t*>(&timer), [](uv_handle_t* handle) {
         GcCallbackScope gc;
@@ -1646,11 +2014,14 @@ void Server::maybeFinish() {
         if (endpoint.transport) endpoint.transport->releaseListener(endpoint.tlsContext);
         endpoint.server = nullptr;
         auto pendingCloses = std::move(server->closeWaiters);
+        auto pendingDrains = std::move(server->drainWaiters);
         auto* root = server->root;
         reactor.listeners.erase(server);
+        for (auto& [request, slot] : server->requests) lyraGcRootDrop(slot.root);
         delete server;
         endpoint.stopped.store(true);
         for (auto* operation : pendingCloses) finish(*operation);
+        for (auto* operation : pendingDrains) finish(*operation);
         lyraGcRootDrop(root);
         reactor.pool->listenerRemoved();
     });
@@ -1674,11 +2045,31 @@ void Operation::start() {
             if (auto* connection = request->connection) connection->writeStream(*this);
             else finish(*this, EBADF);
             break;
+        case OperationKind::Upgrade:
+            if (auto* connection = request->connection) connection->startUpgrade(*this);
+            else finish(*this, EBADF);
+            break;
+        case OperationKind::UpgradeRead:
+            if (auto* connection = request->connection) connection->readUpgrade(*this);
+            else finish(*this, EBADF);
+            break;
+        case OperationKind::UpgradeWrite:
+            if (auto* connection = request->connection) connection->writeUpgrade(*this);
+            else finish(*this, EBADF);
+            break;
+        case OperationKind::UpgradeShutdown:
+            if (auto* connection = request->connection) connection->shutdownUpgrade(*this);
+            else finish(*this, EBADF);
+            break;
         case OperationKind::Observe:
             if (auto* connection = request->connection) connection->observe(*this);
             else finish(*this, validWait(argument) ? request->peerLost.load() : -EINVAL);
             break;
-        case OperationKind::CloseRequest:
+        case OperationKind::ObserveShutdown:
+            if (auto* connection = request->connection) connection->observeShutdown(*this);
+            else finish(*this);
+            break;
+        case OperationKind::CloseRequest: case OperationKind::CloseServing:
             if (auto* connection = request->connection) {
                 if (connection->http2) connection->streams.at(request->streamId).closes.push_back(this);
                 else connection->closeWaiters.push_back(this);
@@ -1692,20 +2083,18 @@ void Operation::start() {
                 if (kind == OperationKind::CloseListener) server->stop(Stop::Close);
             } else finish(*this);
             break;
-        case OperationKind::WireAttach: {
-            auto* server = endpoint->server;
-            if (!server || endpoint->requested.load() != Stop::Open) { finish(*this, EBADF); break; }
-            auto* result = ::new (wireStorage()) Wire{.endpoint = endpoint, .http2 = argument != 0};
-            GcNativeRoots keep(result);
-            server->addConnection(net::invalidSocket, result, false);
-            auto* cleanup = nativeTask({.kind = OperationKind::WireClose, .reactor = endpoint->reactor, .endpoint = endpoint, .wire = result});
-            GcNativeRoots release(cleanup);
-            if (!lyraNativeTryComplete(task, box(result), cleanup)) {
-                if (result->connection) result->connection->beginClose(ECANCELED);
-                finish(*this, ECANCELED);
-            } else task = nullptr;
+        case OperationKind::DrainListener:
+            if (auto* server = endpoint->server; server && server->stopping < Stop::Close) {
+                server->drainWaiters.push_back(this);
+                auto open = Stop::Open;
+                endpoint->requested.compare_exchange_strong(open, Stop::Drain);
+                server->stop(endpoint->requested.load());
+            } else finish(*this);
             break;
-        }
+        case OperationKind::WireAttach:
+            if (auto* server = endpoint->server; server && endpoint->requested.load() == Stop::Open) server->attach(*this);
+            else finish(*this, EBADF);
+            break;
         case OperationKind::WireRead:
             if (!wire->connection) { finish(*this, EBADF); break; }
             if (wire->reader || wire->reading) { finish(*this, EBUSY); break; }
@@ -1764,6 +2153,7 @@ void Operation::cancel() {
             break;
         }
         case OperationKind::ReadBody: case OperationKind::Respond: case OperationKind::StartStream: case OperationKind::WriteStream:
+        case OperationKind::Upgrade: case OperationKind::UpgradeRead: case OperationKind::UpgradeWrite: case OperationKind::UpgradeShutdown:
             request->connection->closeMessage(*request, ECANCELED);
             break;
         case OperationKind::Observe: {
@@ -1775,7 +2165,22 @@ void Operation::cancel() {
             finish(*this, -ECANCELED);
             break;
         }
+        case OperationKind::ObserveShutdown: {
+            auto& connection = *request->connection;
+            if (connection.http2) connection.streams.at(request->streamId).shutdownObservers.remove(this);
+            else connection.shutdownObservers.remove(this);
+            finish(*this, -ECANCELED);
+            break;
+        }
+        case OperationKind::WireAttach:
+            endpoint->server->pendingWires.remove(this);
+            finish(*this, ECANCELED);
+            break;
         case OperationKind::ListenerScope: endpoint->server->stop(Stop::Close); break;
+        case OperationKind::DrainListener:
+            endpoint->server->drainWaiters.remove(this);
+            finish(*this);
+            break;
         case OperationKind::WireRead:
             if (wire->reader == this) { wire->reader = nullptr; finish(*this, ECANCELED); }
             break;
@@ -1788,12 +2193,30 @@ void Operation::cancel() {
 
 bool validOptions(const ServerOptions& options) {
     auto positive = [](int64_t value) { return value >= 1 && value <= INT_MAX; };
-    return options.capacity >= 1 && options.capacity <= 64 && positive(options.requestTimeoutMs) &&
+    return positive(options.capacity) && positive(options.requestTimeoutMs) &&
         (options.idleReadTimeoutMs == -1 || positive(options.idleReadTimeoutMs)) && positive(options.writeTimeoutMs) &&
         positive(options.handshakeTimeoutMs) && options.graceMs >= 0 && options.graceMs <= INT_MAX && positive(options.claimTimeoutMs) &&
         positive(options.maxBodyBytes) && positive(options.maxRequestBytes) && options.maxRequestBytes >= options.maxBodyBytes &&
         options.keepAliveTimeoutMs >= 0 && options.keepAliveTimeoutMs <= INT_MAX && options.maxRequestsPerConnection >= 0 &&
-        (options.maxRequestsPerConnection == 0 || positive(options.maxRequestsPerConnection));
+        (options.maxRequestsPerConnection == 0 || positive(options.maxRequestsPerConnection)) &&
+        options.maxLongLived >= 0 && options.maxLongLived <= INT_MAX &&
+        (options.maxConnections == 0 || positive(options.maxConnections)) && positive(options.maxHttp2StreamsPerConnection);
+}
+
+void setLimits(Endpoint& endpoint) {
+    const auto& options = endpoint.options;
+    endpoint.incomingLimit = 2 * static_cast<std::size_t>(options.capacity);
+    std::size_t connections = options.maxConnections == 0
+        ? endpoint.incomingLimit + static_cast<std::size_t>(options.maxLongLived) : static_cast<std::size_t>(options.maxConnections);
+#ifndef _WIN32
+    rlimit limit{};
+    if (!getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur != RLIM_INFINITY) {
+        const auto available = limit.rlim_cur > 32 ? limit.rlim_cur - 32 : std::max<rlim_t>(1, limit.rlim_cur / 2);
+        connections = std::min<std::size_t>(connections, available);
+    }
+#endif
+    endpoint.connectionLimit = connections;
+    endpoint.longConnectionLimit = connections - std::min(connections, endpoint.incomingLimit);
 }
 
 }
@@ -1805,10 +2228,12 @@ namespace net = lyraRuntime::net;
 
 extern "C" const ServerOptions* lyraHttpOptions(int64_t capacity, int64_t requestTimeoutMs, int64_t idleReadTimeoutMs,
     int64_t writeTimeoutMs, int64_t handshakeTimeoutMs, int64_t graceMs, int64_t claimTimeoutMs,
-    int64_t maxBodyBytes, int64_t maxRequestBytes, int64_t keepAliveTimeoutMs, int64_t maxRequestsPerConnection, uint8_t streamRequestBody, uint8_t enableHttp2) {
+    int64_t maxBodyBytes, int64_t maxRequestBytes, int64_t keepAliveTimeoutMs, int64_t maxRequestsPerConnection,
+    uint8_t streamRequestBody, uint8_t enableHttp2, int64_t maxLongLived, int64_t maxConnections, int64_t maxHttp2StreamsPerConnection) {
     return ::new (lyraGcAllocAtomic(sizeof(ServerOptions))) ServerOptions{
         capacity, requestTimeoutMs, idleReadTimeoutMs, writeTimeoutMs, handshakeTimeoutMs, graceMs, claimTimeoutMs,
         maxBodyBytes, maxRequestBytes, keepAliveTimeoutMs, maxRequestsPerConnection, streamRequestBody != 0, enableHttp2 != 0,
+        maxLongLived, maxConnections, maxHttp2StreamsPerConnection,
     };
 }
 
@@ -1858,6 +2283,7 @@ extern "C" void* lyraHttpListenWithTransport(const void* host, int64_t port, con
     auto* endpoint = ::new (endpointStorage()) Endpoint{
         .options = *options, .transport = transport, .tlsContext = state, .port = bound,
     };
+    setLimits(*endpoint);
     lyraRuntime::GcNativeRoots roots(endpoint);
     auto& pool = processPool();
     if (transport) {
@@ -1882,6 +2308,7 @@ extern "C" Endpoint* lyraHttpExternalListener(const ServerOptions* options) {
     auto* endpoint = ::new (endpointStorage()) Endpoint{.options = *options, .external = true};
     lyraRuntime::GcNativeRoots keep(endpoint);
     if (!validOptions(*options)) { endpoint->status = EINVAL; return endpoint; }
+    setLimits(*endpoint);
     auto& pool = processPool();
     if (auto status = pool.start()) { endpoint->status = status; return endpoint; }
     endpoint->reactor = &pool.coordinator();
@@ -1889,8 +2316,9 @@ extern "C" Endpoint* lyraHttpExternalListener(const ServerOptions* options) {
     return endpoint;
 }
 
-extern "C" LyraTask* lyraHttpWireAttach(Endpoint* endpoint, uint8_t http2) {
-    return nativeTask({.kind = OperationKind::WireAttach, .reactor = endpoint->reactor, .endpoint = endpoint, .argument = http2 != 0});
+extern "C" LyraTask* lyraHttpWireAttach(Endpoint* endpoint, uint8_t http2, const void* host, int64_t port, int64_t scope) {
+    return nativeTask({.kind = OperationKind::WireAttach, .reactor = endpoint->reactor, .endpoint = endpoint,
+        .argument = http2 != 0, .mediaType = port < 0 ? nullptr : host, .peerPort = port, .peerScope = scope});
 }
 extern "C" int64_t lyraHttpWireStatus(const Wire* wire) { return wire->status; }
 extern "C" LyraTask* lyraHttpWireRead(Wire* wire) {
@@ -1910,17 +2338,29 @@ extern "C" int64_t lyraHttpStatus(const Endpoint* endpoint) { return endpoint->s
 extern "C" const void* lyraHttpStatusDetail(const Endpoint* endpoint) {
     return endpoint->detail ? endpoint->detail : lyraStringFromBytes(nullptr, 0);
 }
-extern "C" int64_t lyraHttpCapacity(const Endpoint* endpoint) { return endpoint->options.capacity; }
-extern "C" int64_t lyraHttpGraceMs(const Endpoint* endpoint) { return endpoint->options.graceMs; }
-extern "C" void lyraHttpBeginDrain(Endpoint* endpoint) { requestStop(*endpoint, Stop::Drain); }
+extern "C" int64_t lyraHttpIncomingLimit(const Endpoint* endpoint) { return std::min(endpoint->incomingLimit, endpoint->connectionLimit); }
 extern "C" void lyraHttpStop(Endpoint* endpoint) { requestStop(*endpoint, Stop::Close); }
 extern "C" void lyraHttpDrop(Request* request) { closeRequest(*request, true); }
 extern "C" int64_t lyraHttpClaim(Request* request) { return claim(*request); }
 extern "C" uint8_t lyraHttpDisconnected(const Request* request) { return request->peerLost.load(); }
+extern "C" const void* lyraHttpPeerHost(const Request* request) {
+    return request->session->peer ? request->session->peer->host : lyraStringFromBytes(nullptr, 0);
+}
+extern "C" int64_t lyraHttpPeerPort(const Request* request) { return request->session->peer->port; }
+extern "C" int64_t lyraHttpPeerScope(const Request* request) { return request->session->peer->scope; }
 
 extern "C" LyraTask* lyraHttpAcceptAsync(Endpoint* endpoint, int64_t timeoutMs, uint8_t scoped, uint8_t reportRejections) {
     return nativeTask({.kind = OperationKind::Accept, .reactor = endpoint->reactor, .endpoint = endpoint, .argument = timeoutMs,
         .scoped = scoped != 0, .reportRejections = reportRejections != 0});
+}
+
+extern "C" LyraTask* lyraHttpAcceptServingAsync(Endpoint* endpoint) {
+    return nativeTask({.kind = OperationKind::Accept, .reactor = endpoint->reactor, .endpoint = endpoint,
+        .argument = -1, .scoped = true, .managedAccept = true});
+}
+
+extern "C" LyraTask* lyraHttpDrainAsync(Endpoint* endpoint) {
+    return nativeTask({OperationKind::DrainListener, endpoint->reactor, endpoint});
 }
 
 extern "C" LyraTask* lyraHttpRespondAsync(Request* request, int64_t code, const void* mediaType, const void* body, const ResponseFields* headers) {
@@ -1954,7 +2394,35 @@ extern "C" LyraTask* lyraHttpWaitDisconnectAsync(Request* request, int64_t timeo
     return nativeTask({OperationKind::Observe, request->session->reactor, request->session->endpoint, request, timeoutMs});
 }
 
+extern "C" LyraTask* lyraHttpWaitShutdownAsync(Request* request) {
+    return nativeTask({OperationKind::ObserveShutdown, request->session->reactor, request->session->endpoint, request});
+}
+
 extern "C" LyraTask* lyraHttpRequestCloseAsync(Request* request) { return requestCloseTask(*request); }
+
+extern "C" LyraTask* lyraHttpUpgradeStartAsync(Request* request, const void* protocol, const ResponseFields* headers, LyraTask* scope) {
+    return nativeTask({.kind = OperationKind::Upgrade, .reactor = request->session->reactor, .endpoint = request->session->endpoint,
+        .request = request, .mediaType = protocol, .headers = headers, .scope = scope});
+}
+
+extern "C" LyraTask* lyraHttpUpgradeReadAsync(Request* request, const LyraByteSlice* destination) {
+    return nativeTask({.kind = OperationKind::UpgradeRead, .reactor = request->session->reactor, .endpoint = request->session->endpoint,
+        .request = request, .bytes = destination});
+}
+
+extern "C" LyraTask* lyraHttpUpgradeWriteAsync(Request* request, const LyraByteSlice* source) {
+    return nativeTask({.kind = OperationKind::UpgradeWrite, .reactor = request->session->reactor, .endpoint = request->session->endpoint,
+        .request = request, .bytes = source});
+}
+
+extern "C" LyraTask* lyraHttpUpgradeShutdownAsync(Request* request) {
+    return nativeTask({.kind = OperationKind::UpgradeShutdown, .reactor = request->session->reactor, .endpoint = request->session->endpoint,
+        .request = request});
+}
+
+extern "C" int64_t lyraHttpUpgradeTransferStatus(const UpgradeTransfer* result) { return result->status; }
+extern "C" int64_t lyraHttpUpgradeTransferCount(const UpgradeTransfer* result) { return result->count; }
+extern "C" uint8_t lyraHttpUpgradeTransferUncertain(const UpgradeTransfer* result) { return result->uncertain; }
 
 extern "C" LyraTask* lyraHttpListenerCloseAsync(Endpoint* endpoint) {
     return nativeTask({OperationKind::CloseListener, endpoint->reactor, endpoint});
@@ -1979,6 +2447,8 @@ extern "C" int64_t lyraHttpErrorKind(int64_t status) {
         case handshakeTimeout: return 9;
         case EBUSY: return 10;
         case unsupportedExpectation: return 11;
+        case ENOTSUP: return 12;
+        case longLivedLimit: return 13;
         default: return 0;
     }
 }

@@ -13,7 +13,7 @@
 | 并发、上下文与同步 | 内置 `Channel<T>`、`select`、`for await`、`awaitOutcome` 和 `FrozenList<T>`；[`std.task`](task/README.md) 的 `TaskLocal` 用法；[`std.sync`](sync/README.md) 的 `Locked<T>` 和原子操作 |
 | 结构化数据 | [`std.json`](json/README.md) 的有界流与精确整数，[`std.jsonl`](jsonl/README.md) 的按行编解码，[`std.toml`](toml/README.md) 的日期时间映射，[`std.csv`](csv/README.md)、[`std.xml`](xml/README.md) 和 [`std.cbor`](cbor/README.md) 的流 API |
 | SQL | [`std.sql`](sql/README.md) 的连接池、事务、预编译语句和驱动接口 |
-| 网络、HTTP 与 TLS | [`std.net`](net/README.md) 的 TCP、UDP、CIDR 和 DNS，[`std.url`](url/README.md) 的 URL、相对引用和 IDNA，[`std.tls`](tls/README.md) 的双向传输、mTLS 与 SNI，以及 [`std.http`](http/README.md) 的请求和响应核心 |
+| 网络、HTTP 与 TLS | [`std.net`](net/README.md) 的 TCP、UDP、CIDR 和 DNS，[`std.url`](url/README.md) 的 URL、相对引用和 IDNA，[`std.tls`](tls/README.md) 的双向传输、mTLS 与 SNI，[`std.http`](http/README.md) 的请求、响应与协议升级，以及 [`std.websocket`](websocket/README.md) 的握手和帧接口 |
 | 字节、摘要与安全 | [`std.encoding`](encoding/README.md) 的字节编码与增量转码，[`std.hash`](hash/README.md) 的摘要和校验和，[`std.crypto`](crypto/README.md) 的消息鉴别、密钥、证书和认证加密 |
 | 标识符、匹配和数值 | [`std.rand`](rand/README.md) 的伪随机和系统随机，[`std.uuid`](uuid/README.md) 的 v4、v5、v7，[`std.regex`](regex/README.md) 的线性正则，[`std.math`](math/README.md) 的常用数学及 BigInt，以及 [`std.decimal`](decimal/README.md) 的十进制运算 |
 | 压缩、归档和上传 | [`std.compression`](compression/README.md) 的 gzip、zlib、DEFLATE、Zstd，[`std.archive`](archive/README.md) 的 TAR/PAX、ZIP64，[`std.httpMultipart`](httpMultipart/README.md) 和 [`std.httpCompression`](httpCompression/README.md) 的正文适配器 |
