@@ -24,7 +24,10 @@ jobs:
           DOCKERFILE
           docker build --progress plain --secret id=apt-ca,src=/etc/ssl/certs/ca-certificates.crt \
             -f "$dockerfile" -t lyra-http-diagnosis .
-      - name: Exercise HTTP/2 on the same runtime as the release
+      - name: Verify HTTP and async socket behavior
         run: |
-          docker run --rm lyra-http-diagnosis ctest --preset release --no-tests=error \
-            --repeat until-fail:30 -R '^http2$'
+          docker run --rm lyra-http-diagnosis sh -ec '
+            ctest --preset release --no-tests=error --parallel 4 \
+              -R "^(http|http-transport|http-capacity|http2|net-contract|local-ipc)$"
+            ctest --preset release --no-tests=error --repeat until-fail:40 -R "^http2$"
+          '
