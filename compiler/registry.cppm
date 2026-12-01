@@ -312,7 +312,7 @@ RegistryDiscovery parseDiscovery(const string& source, string_view bytes) {
             auto api = field->getAsString();
             auto address = api ? parseAddress(*api) : optional<Address>{};
             if (!address || !address->permitsCredentials()) invalidRegistry("发现文档的 write.api 必须为 HTTPS 或 loopback");
-            if (address->path.ends_with('/')) address->path.pop_back();
+            while (address->path.ends_with('/')) address->path.pop_back();
             result.api = address->base();
         }
     }
@@ -550,7 +550,7 @@ string selectedToken(const string& source) {
     if (!environmentSource.empty() && !environmentToken.empty()) {
         auto address = parseAddress(environmentSource);
         if (!address) invalidRegistry("LYRA_REGISTRY_SOURCE 必须是 HTTP(S) 注册中心的基地址");
-        if (address->path.ends_with('/')) address->path.pop_back();
+        while (address->path.ends_with('/')) address->path.pop_back();
         if (address->base() == source) {
 #ifdef _WIN32
             string token(environmentToken.begin(), environmentToken.end());
@@ -605,7 +605,7 @@ bool runRequestHelper(const fs::path& output, const fs::path& body, string_view 
     Handle reader, writer;
     if (!CreatePipe(&reader.value, &writer.value, &inherited, 0) ||
         !SetHandleInformation(writer.value, HANDLE_FLAG_INHERIT, 0)) return false;
-    Handle response{CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherited, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    Handle response{CreateFileW(longWindowsPath(output).c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherited, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
     Handle errors{CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherited, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (response.value == INVALID_HANDLE_VALUE || errors.value == INVALID_HANDLE_VALUE) return false;
     STARTUPINFOW start{};
@@ -614,7 +614,7 @@ bool runRequestHelper(const fs::path& output, const fs::path& body, string_view 
     start.hStdInput = reader.value;
     start.hStdOutput = response.value;
     start.hStdError = errors.value;
-    auto command = L"\"" + program.native() + L"\" request \"" + body.native() + L"\"";
+    auto command = L"\"" + program.native() + L"\" request \"" + longWindowsPath(body) + L"\"";
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &child)) return false;
     Handle process{child.hProcess}, thread{child.hThread};
@@ -822,7 +822,7 @@ fs::path localRegistryDirectory(string_view source) { return fromUtf8(source.sub
 string normalizeRemoteRegistry(string_view url) {
     auto address = parseAddress(url);
     if (!address) invalidRegistry("注册中心地址必须是有效的 HTTP(S) 基地址，且禁止 userinfo、query 和 fragment");
-    if (address->path.ends_with('/')) address->path.pop_back();
+    while (address->path.ends_with('/')) address->path.pop_back();
     return address->base();
 }
 
@@ -969,16 +969,21 @@ RegistryResource RegistryClient::readResource(const string& source, const string
     // Writers serialize revalidation with publication so an older reply cannot overwrite a newer state.
     std::shared_ptr<FileLock> access;
     if (!readOnly) access = std::make_shared<FileLock>(lockPath, FileLockMode::Exclusive);
+    std::optional<FileLock> reader;
+    if (readOnly && fs::exists(lockPath)) {
+        reader.emplace(lockPath, FileLockMode::Shared, false, false);
+        if (!reader->acquired()) throw RegistryError{"offline_missing", "缓存正在更新：" + label, cached};
+    }
     if (!network) {
         if (fs::is_regular_file(local)) return {readBounded(local, limit, label), {}, cached, local, true, {}, std::move(access)};
         if (!offline) registryFailure(string(missing), "缺少注册中心资源：" + label);
     }
     auto previous = cachedResource(cached, limit, label);
-    if (offline) {
-        if (previous) return std::move(*previous);
-        throw RegistryError{"offline_missing", "离线缺少 " + label, network ? cached : local};
+    if (previous && (offline || !mutableResource)) {
+        if (!readOnly) fs::last_write_time(cached, fs::file_time_type::clock::now());
+        return std::move(*previous);
     }
-    if (!mutableResource && previous) return std::move(*previous);
+    if (offline) throw RegistryError{"offline_missing", "离线缺少 " + label, network ? cached : local};
     auto response = request(scratch(), "GET", source + '/' + relative, token,
         previous ? string_view(previous->etag) : string_view{}, limit, {}, {}, label);
     if (response.status == 304) {
@@ -1039,9 +1044,9 @@ string RegistryClient::artifact(const string& source, const string& name, const 
     const auto& discovery = discover(source);
     auto label = "制品 " + name + '@' + version + " sha256=" + hash + " (" + source + ")";
     auto limit = std::min(discovery.artifactBytes, wire::maxBodyBytes);
-    if (linkLike(paths.artifact)) registryFailure("cache_corrupt", "制品缓存不可为链接：" + pathText(paths.artifact));
-    if (fs::exists(paths.artifact)) {
-        if (fs::is_regular_file(paths.artifact) && fs::file_size(paths.artifact) <= limit) {
+    auto linked = linkLike(paths.artifact);
+    if (linked || fs::exists(paths.artifact)) {
+        if (!linked && fs::is_regular_file(paths.artifact) && fs::file_size(paths.artifact) <= limit) {
             auto bytes = readBounded(paths.artifact, limit, label);
             if (digest(bytes) == hash) return bytes;
         }

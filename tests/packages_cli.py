@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -438,6 +439,34 @@ class Packages(unittest.TestCase):
         self.assertEqual((app / 'lyra.lock').read_bytes(), before)
         self.cli('build', app, '--locked', '--offline')
 
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows sharing modes')
+    def test_manifest_rolls_back_when_lock_replacement_fails(self):
+        import ctypes
+        from ctypes import wintypes
+
+        app = self.pkg('app', 'acme/app')
+        library = self.pkg('library', 'acme/library')
+        self.cli('lock', app)
+        lock = app / 'lyra.lock'
+        manifest = app / 'lyra.json'
+        before = manifest.read_bytes(), lock.read_bytes()
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = kernel.CreateFileW(str(lock), 0x80000000, 3, None, 3, 0, None)
+        self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+        try:
+            failed = self.cli('add', '--path', library, '--no-fetch', '--diagnostics=json', cwd=app, good=False)
+            self.assertEqual(json.loads(failed.stderr)[0]['code'], 'LYK0006')
+            self.assertEqual((manifest.read_bytes(), lock.read_bytes()), before)
+        finally:
+            kernel.CloseHandle(handle)
+        self.assertFalse((app / '.lyra/dependency-transaction.json').exists())
+        self.cli('add', '--path', library, '--no-fetch', cwd=app)
+        self.cli('lock', '--locked', cwd=app)
+
     def test_recover_interrupted_manifest_and_lock_write(self):
         app = self.pkg('app', 'acme/app')
         self.cli('lock', app)
@@ -516,6 +545,79 @@ class Packages(unittest.TestCase):
         self.assertEqual((app / 'lyra.json').read_bytes(), before)
         self.cli('update', '--no-fetch', cwd=app)
         self.assertEqual(self.locked(app, 'acme/other')['version'], '1.1.0')
+
+    def test_verify_reports_corrupt_sources_and_prune_preserves_recent_entries(self):
+        self.publish('acme/notes', '1.0.0')
+        server, base = self.serve()
+        app = self.pkg('app', 'acme/app', deps={'notes': self.dep('acme/notes', '1.0.0', base)})
+        self.cli('fetch', app)
+        digest = self.locked(app, 'acme/notes')['sha256']
+        artifact = self.cache / 'artifacts' / f'{digest}.lypkg'
+        expanded = self.cache / 'sources' / digest
+        cached_source = expanded / 'src/main.ly'
+        self.assertEqual(Path(json.loads(self.cli('cache', 'path', '--json').stdout)['path']), self.cache)
+        self.assertEqual(json.loads(self.cli('cache', 'verify', '--json').stdout), {'checked': 1, 'invalid': []})
+        cached_source.chmod(cached_source.stat().st_mode | stat.S_IWUSR)
+        cached_source.write_bytes(b'tampered source')
+        verify = self.cli('cache', 'verify', '--json', '--diagnostics=json', good=False)
+        self.assertEqual(json.loads(verify.stdout)['invalid'][0]['sha256'], digest)
+        self.assertEqual(json.loads(verify.stderr)[0]['code'], 'LYK0011')
+        self.assertEqual(cached_source.read_bytes(), b'tampered source')
+        requests = server.requests.count(f'/artifacts/{digest}.lypkg')
+        self.cli('fetch', app)
+        self.assertEqual(server.requests.count(f'/artifacts/{digest}.lypkg'), requests)
+        self.cli('cache', 'verify')
+        result = self.cli('cache', 'prune', '--older-than', '1s', '--max-size', '0', '--json')
+        self.assertEqual(json.loads(result.stdout)['removed'], [])
+        old = time.time() - 72 * 3600
+        os.utime(self.cache / 'locks' / f'{digest}.write', (old, old))
+        result = self.cli('cache', 'prune', '--older-than', '2d', '--json')
+        self.assertGreater(json.loads(result.stdout)['freedBytes'], 0)
+        self.assertFalse(artifact.exists())
+        self.assertFalse(expanded.exists())
+        offline = self.cli('check', app, '--locked', '--offline', good=False)
+        self.assertIn('LYK0009', offline.stderr)
+        self.assertIn(digest, offline.stderr)
+        self.cli('fetch', app, '--locked')
+        self.cli('check', app, '--locked', '--offline')
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows path semantics')
+    def test_dependency_cache_works_beyond_windows_max_path(self):
+        self.publish('acme/notes', '1.0.0')
+        _, base = self.serve()
+        app = self.pkg('app', 'acme/app', deps={'notes': self.dep('acme/notes', '1.0.0', base)})
+        cache = self.root / ('a' * 54) / ('b' * 54) / ('c' * 54)
+        env = {**self.env, 'LYRA_CACHE': str(cache)}
+        self.cli('fetch', app, env=env)
+        self.cli('check', app, '--locked', '--offline', env=env)
+        digest = self.locked(app, 'acme/notes')['sha256']
+        source = cache / 'sources' / digest / 'src/main.ly'
+        self.assertGreater(len(str(source)), 260)
+        self.assertTrue(source.is_file())
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows path semantics')
+    def test_archive_rejects_case_colliding_files_on_windows(self):
+        import struct
+
+        self.publish('acme/notes', '1.0.0')
+        manifest = b'{"name":"acme/notes","version":"1.0.0"}'
+        contents = b'LYRA-PACK-1\n' + b''.join(
+            struct.pack('>II', len(path), len(data)) + path + data
+            for path, data in ((b'lyra.json', manifest), (b'src/Main.ly', b'fn first(): Unit {}'),
+                               (b'src/main.ly', b'fn second(): Unit {}')))
+        digest = hashlib.sha256(contents).hexdigest()
+        (self.registry / 'artifacts' / f'{digest}.lypkg').write_bytes(contents)
+        summary = self.registry / 'packages/acme/notes.json'
+        document = json.loads(summary.read_bytes())
+        document['versions'][0]['sha256'] = digest
+        summary.write_text(json.dumps(document))
+        version = self.registry / 'packages/acme/notes/1.0.0.json'
+        document = json.loads(version.read_bytes())
+        document['sha256'] = digest
+        version.write_text(json.dumps(document))
+        app = self.pkg('app', 'acme/app', deps={'notes': self.dep('acme/notes', '1.0.0')})
+        self.assertIn('Windows', self.cli('fetch', app, good=False).stderr)
+        self.assertFalse((self.cache / 'sources' / digest).exists())
 
     def test_compatible_pin_update_and_explicit_prerelease(self):
         self.publish('acme/text', '0.2.3')
@@ -639,7 +741,7 @@ class Packages(unittest.TestCase):
         self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), chosen['sha256'])
         current['sha256'] = '0' * 64
         index.write_text(json.dumps(data))
-        self.assertIn('LYK0005', self.cli('fetch', app, '--locked', good=False).stderr)
+        self.assertIn('LYK0003', self.cli('fetch', app, '--locked', good=False).stderr)
         current.update(sha256=chosen['sha256'], status='banned', bannedAt=current['publishedAt'], banReason='fixture ban')
         index.write_text(json.dumps(data))
         self.assertIn('fixture ban', self.cli('fetch', app, '--locked', '--offline', good=False).stderr)
@@ -689,7 +791,7 @@ class Packages(unittest.TestCase):
         self.publish('acme/notes', '1.0.0')
         server, base = self.serve(ApiRegistryHandler)
         self.assertIn('lyra config set registry', self.cli('search', good=False).stderr)
-        self.cli('config', 'set', 'registry', 'HTTPS://registry.invalid:443/')
+        self.cli('config', 'set', 'registry', 'HTTPS://registry.invalid:443///')
         self.assertEqual(self.cli('config', 'get', 'registry').stdout.strip(), 'https://registry.invalid')
         self.cli('search', 'explicit', '--registry', base)
 

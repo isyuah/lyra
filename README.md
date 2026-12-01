@@ -139,7 +139,11 @@ lyra doc <包目录> [--locked] [--offline] [-o <文件>]
 lyra doc --stdlib [-o <文件>]
 lyra build <包目录> [-o <产物>] [--release] [--debug-info]
 lyra run <包目录> [--release] [-- <程序参数>...]
-lyra lock|fetch <目录> [--locked] [--offline]
+lyra lock|fetch [目录] [--locked] [--offline]
+lyra add <包名>|--path <目录> [--version <范围>|--exact] [--as <简称>]
+lyra remove <简称或包名> | lyra update [简称或包名]
+lyra tree | lyra why <包名> | lyra outdated [--all]
+lyra cache path|verify|prune
 lyra pack <目录> [-o <源码包>|--registry <本地目录>]
 lyra config set registry <URL> | config get|unset registry
 lyra login|logout [<注册中心 URL>]

@@ -26,7 +26,7 @@ lyra new demo/config --name acme/config --lib
 
 `lyra lock demo/app` 会为整个 workspace 生成 `demo/lyra.lock`。`lyra fetch demo --locked --offline` 校验同一张图；workspace 全部是本地依赖时不需要注册中心、缓存或 `curl`。本地成员的锁摘要针对清单；编辑本地 `.ly` 文件不需要重新锁，和已发布包的整包摘要不同。
 
-`lyra.json` 使用严格 UTF-8 JSON，字段名和字符串使用双引号。包名采用小写 ASCII `scope/name`，各段以字母开头、以字母或数字结尾，中间允许数字和连字符。`scope` 最多 39 字节，`name` 最多 64 字节。依赖简称须是标识符。版本和范围都写成字符串，SemVer 禁止 `+` 构建元数据。版本约束支持精确版本、`^1.2.3`、`^0.2.3`、`^0.0.3`；预发布版要显式选择。解析器优先沿用满足条件的锁，对不兼容依赖会回溯尝试其他可行版本；没有解时给出依赖链。
+`lyra.json` 使用严格 UTF-8 JSON，字段名和字符串使用双引号。包名采用小写 ASCII `scope/name`，各段以字母开头、以字母或数字结尾，中间允许数字和连字符。`scope` 最多 39 字节，`name` 最多 64 字节。依赖简称须是标识符，`self` 和 `std` 用作内置导入根。版本和范围都写成字符串，SemVer 禁止 `+` 构建元数据。版本约束支持精确版本、`^1.2.3`、`^0.2.3`、`^0.0.3`；预发布版要显式选择。解析器优先沿用满足条件的锁，对不兼容依赖会回溯尝试其他可行版本；没有解时给出依赖链。
 
 ## 分发源码包
 
@@ -39,14 +39,32 @@ lyra pack demo/config --registry ./center
 
 在上例把 `cfg` 的 `path` 换成 `"registry": "../../center"`，用 `lyra lock demo` 锁定发布版本，再用 `lyra fetch demo --locked` 下载制品。将同一个目录树交给静态 HTTP(S) 服务后，可以将 `registry` 改为服务基地址并重新生成锁。协议布局见[注册中心 RFC](../rfc/registry-protocol.md)。
 
+## 增删、更新和检查依赖
+
+从包目录运行这些命令。工作区根下可以通过 `--package app` 选择成员。
+
 | 命令 | 行为 |
 |---|---|
-| `lyra lock DIR` | 只读取元数据生成格式 2 锁，已有且可用的锁优先。 |
-| `lyra lock DIR --update` | 主动重选满足约束的 active 版本。 |
-| `lyra fetch DIR --locked` | 校验锁与清单，获取并展开锁定制品，校验版本文档引用的 README。 |
-| `lyra fetch DIR --locked --offline` | 使用本地路径、静态中心和已校验的缓存，缺项时报所需资源和对应版本。 |
+| `lyra add acme/my-tool` | 从默认注册中心选最新 active 正式版本，写入 `^<版本>`，并下载整张依赖图。显式来源用 `--registry`。 |
+| `lyra add --path ../config --as cfg` | 从目标清单读取包名和版本。也可以用 `--exact` 固定版本，或用 `--version` 指定范围。 |
+| `lyra remove cfg` | 按依赖简称或完整包名移除一个直接依赖，并从锁中删去已不可达的包。 |
+| `lyra update [目标]` | 保持清单范围，重选 active 版本。指定目标时，可以同时调整必要的传递依赖，其他仍兼容的直接依赖继续用锁定版本。 |
+| `lyra tree` / `lyra why acme/json` | 查看锁定图或引入某包的依赖链。已下载的包可显示清单里的依赖简称。 |
+| `lyra outdated [--all] [--exit-code]` | 显示当前版本、已知范围内的最高 active 版本和注册中心最高 active 版本。`--all` 包含传递依赖。 |
+| `lyra lock [DIR]` | 只读元数据，生成格式 3 的锁。`--update` 重选 active 版本。 |
+| `lyra fetch [DIR] --locked` | 验证锁并获取制品、展开源码和 README。 |
 
-公开包缓存默认在 `<workspace>/.lyra/cache/`，可用 `LYRA_CACHE` 改路径。受限资源使用用户级缓存，按规范化来源和凭据隔离。HTTP(S) 传输使用 SDK 自带的 libcurl 程序，`LYRA_REGISTRY_CA_FILE` 可指定 PEM 信任链。在线解析重验摘要，包括使用已缓存制品的构建。离线构建只能看到最后获取的撤回或封禁状态。旧格式锁需要删除后重新运行 `lyra lock`，新锁可提交到源码管理。
+默认简称取包名末段，把连字符换成下划线。若已占用，尝试在前面加 scope 和下划线。两者都已占用时，用 `--as` 指定。再次添加同一身份会更新已有声明，显式指定新简称可为它增加一条声明。`add`、`remove` 将清单和锁成对写入。`add`、`update` 可用 `--no-fetch` 跳过下载，下载失败后可运行 `lyra fetch` 继续。
+
+格式 3 在 `members` 记录工作区成员的相对路径和包身份。`packages` 记录确切版本、来源、摘要和直接依赖边。路径包的 `manifestSha256` 覆盖整个清单，改简称或空白后也要重锁。注册中心包的 `sha256` 对应制品。将格式 2 的旧锁移出工作区，运行 `lyra lock` 生成新锁后提交。
+
+`--locked` 检查完整的锁定图，允许补下载缺失的制品。预热后可用 `lyra build . --locked --offline` 构建。`--offline` 禁用网络，可以读取本地静态注册中心。网络注册中心的离线状态取自最近的摘要。在线解析会重新检查撤回和封禁，已锁的撤回版本可按原摘要沿用，封禁版本不可构建。查询支持 `--json`，结构化诊断用 `--diagnostics=json` 写到 stderr。
+
+## 依赖缓存
+
+`lyra cache path` 显示实际位置。可用 `LYRA_CACHE` 覆盖，默认使用 Windows 的 `%LOCALAPPDATA%/Lyra/cache`、Linux 的 `$XDG_CACHE_HOME/lyra` 或 `~/.cache/lyra`。公开制品和展开源码按 SHA-256 跨项目共享，元数据按来源分区。受限资源在同一来源和凭据下跨项目共享。编辑器只读已展开的依赖，缺包时用 `lyra fetch` 预热。HTTP(S) 传输使用 SDK 自带的 libcurl helper，`LYRA_REGISTRY_CA_FILE` 可指定 PEM 信任链。
+
+`lyra cache verify` 检查制品摘要和展开源码。用 `lyra fetch` 修复损坏条目。`lyra cache prune` 默认清理 30 天未使用的条目，可设置 `--older-than 7d` 或 `--max-size 2GiB`。正在使用或一小时内访问过的条目会保留。清理后如需离线构建，可先运行 `lyra fetch --locked`。
 
 ## 远程发布和搜索
 

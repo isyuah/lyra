@@ -10,6 +10,7 @@ module;
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -51,7 +52,11 @@ struct PackageError {
     std::optional<ProtocolDetail> protocolDetail{};
 
     Diagnostic diagnostic() const {
-        return {code, message, {}, {}, {}, suggestion, {}, {}, {}, false, chain, protocolDetail};
+        Diagnostic result{code, message};
+        result.hint = suggestion;
+        result.chain = chain;
+        result.protocolDetail = protocolDetail;
+        return result;
     }
 };
 struct NativePackage {
@@ -809,12 +814,11 @@ void removeCachedTree(const fs::path& root) {
     if (linkLike(root)) { fs::remove(root); return; }
     if (fs::is_directory(root)) {
         fs::permissions(root, fs::perms::owner_write, fs::perm_options::add);
-        for (auto entry = fs::recursive_directory_iterator(root); entry != fs::recursive_directory_iterator(); ++entry) {
-            if (linkLike(entry->path())) { entry.disable_recursion_pending(); continue; }
-            fs::permissions(entry->path(), fs::perms::owner_write, fs::perm_options::add);
-        }
+        for (const auto& entry : fs::directory_iterator(root)) removeCachedTree(entry.path());
+    } else if constexpr (windows) {
+        if (fs::exists(root)) fs::permissions(root, fs::perms::owner_write, fs::perm_options::add);
     }
-    fs::remove_all(root);
+    fs::remove(root);
 }
 
 bool expandedMatches(const fs::path& root, const Files& files, const string& hash) {
@@ -968,9 +972,11 @@ struct Store {
             exclusive.reset();
             if (!lease) lease = std::make_shared<FileLock>(paths.lease, FileLockMode::Shared);
         }
-        if (!options.readOnly && (!fs::is_regular_file(paths.artifact) || fs::file_size(paths.artifact) != artifact.size() ||
-                hashOf(readFile(paths.artifact)) != node.hash))
+        if (!options.readOnly && (linkLike(paths.artifact) || !fs::is_regular_file(paths.artifact) ||
+                fs::file_size(paths.artifact) != artifact.size() || hashOf(readFile(paths.artifact)) != node.hash)) {
+            if (linkLike(paths.artifact) || fs::is_directory(paths.artifact)) removeCachedTree(paths.artifact);
             publishArtifact(paths.artifact, artifact);
+        }
         if (!options.readOnly) fs::last_write_time(paths.writer, fs::file_time_type::clock::now());
         leases.push_back(std::move(lease));
         return {std::move(manifest), std::move(root)};
@@ -1025,10 +1031,11 @@ void expand(Store& store, const Node& node, const Need& parent, std::vector<Need
     }
 }
 
-const Record* pinnedRecord(const std::vector<Record>& records, const Request& request, const LockedNode& lock) {
+const Record* pinnedRecord(const std::vector<Record>& records, const Request& request, const LockedNode& lock, bool lockedMode = false) {
     auto found = std::ranges::find_if(records, [&](const Record& item) { return item.version.text == lock.version; });
     if (found == records.end()) return nullptr;
-    if (found->hash != lock.hash) fail("digest_mismatch", request.name + "@" + lock.version + " 的发布摘要与锁不符");
+    if (found->hash != lock.hash)
+        fail(lockedMode ? "LYK0003" : "digest_mismatch", request.name + "@" + lock.version + " 的发布摘要与锁不符");
     return &*found;
 }
 
@@ -1107,7 +1114,7 @@ std::variant<State, Conflict> solve(Store& store, State state, std::vector<Need>
                 throw;
             }
         });
-        auto* previous = pinned ? pinnedRecord(versions, req, lock->second) : nullptr;
+        auto* previous = pinned ? pinnedRecord(versions, req, lock->second, store.options.locked) : nullptr;
         if (requirePin && !previous)
             return Conflict{"注册中心缺少锁定版本：" + joined(need.path) + "@" + lock->second.version, need.chain, "LYK0003"};
         if (previous && keepPin && range.accepts(previous->version)) {
@@ -1244,13 +1251,19 @@ std::optional<string> readOptional(const fs::path& file) {
 }
 
 struct WorkspaceAccess {
-    fs::path root, journal;
+    fs::path root, journal, guard;
     FileLock file;
 
+    static fs::path guardPath(const fs::path& root) {
+        auto folder = root / ".lyra";
+        if (linkLike(folder)) io("工作区的 .lyra 目录不能是链接：" + pathText(folder));
+        return folder / "dependencies.lock";
+    }
+
     WorkspaceAccess(const fs::path& root, bool write, bool wait = true)
-        : root(root), journal(root / ".lyra/dependency-transaction.json"),
-          file(root / ".lyra/dependencies.lock", write ? FileLockMode::Exclusive : FileLockMode::Shared, write, wait) {
-        if (!file.acquired() && fs::exists(root / ".lyra/dependencies.lock"))
+        : root(root), journal(root / ".lyra/dependency-transaction.json"), guard(guardPath(root)),
+          file(guard, write ? FileLockMode::Exclusive : FileLockMode::Shared, write, wait) {
+        if (!file.acquired() && fs::exists(guard))
             io("工作区依赖正在更新，请稍后重试：" + pathText(root));
         if (!fs::exists(journal)) return;
         if (!write) io("工作区有尚未完成的依赖写入，请运行 lyra lock 恢复：" + pathText(root));
@@ -1263,7 +1276,9 @@ struct WorkspaceAccess {
         auto member = pathText(manifest.parent_path().lexically_relative(root));
         json::Object record{{"member", member}, {"oldManifest", before}, {"newManifestSha256", hashOf(after)},
             {"oldLock", oldLock ? json::Value(*oldLock) : json::Value(nullptr)}, {"newLockSha256", hashOf(newLock)}};
-        replaceFile(journal, render(json::Value(std::move(record))));
+        auto recovery = render(json::Value(std::move(record)));
+        if (recovery.size() > maxBytes) io("依赖事务记录超过文件大小限制");
+        replaceFile(journal, recovery);
         try {
             replaceFile(manifest, after);
             replaceFile(lock, newLock);
@@ -1367,7 +1382,7 @@ struct Resolution {
     Store store;
     std::unique_ptr<WorkspaceAccess> access;
     std::optional<string> originalLock;
-    string entry;
+    string workspaceManifest, entry;
     Strings members;
     std::vector<Diagnostic> warnings;
     std::map<string, const Node*> chosen;
@@ -1376,8 +1391,12 @@ struct Resolution {
 
     Resolution(const fs::path& directory, PackageOptions options, string_view member = {})
         : ws(layout(directory)), lockPath(ws.root / "lyra.lock"), store(ws.root, resolutionOptions(options)) {
-        selectMember(ws, member);
         access = std::make_unique<WorkspaceAccess>(ws.root, !options.locked && !options.readOnly, !options.readOnly);
+        workspaceManifest = readFile(ws.root / manifestFile);
+        auto currentLayout = layout(directory);
+        if (currentLayout.root != ws.root) io("工作区根已变化，请重试：" + pathText(directory));
+        ws = std::move(currentLayout);
+        selectMember(ws, member);
     }
 
     void loadLock() {
@@ -1467,10 +1486,15 @@ struct Resolution {
         Strings visiting;
         for (const auto& [id, targets] : edges) visitGraph(id, edges, done, visiting);
         changedLock = graphLock != store.lock;
-        if (changedLock && options.locked) fail("LYK0003", "清单与锁文件不符：" + pathText(lockPath));
+        if (options.locked) {
+            if (changedLock) fail("LYK0003", "清单与锁文件不符：" + pathText(lockPath));
+            checkSnapshot();
+        }
     }
 
     void checkSnapshot() const {
+        if (readFile(ws.root / manifestFile) != workspaceManifest || (!access->file.acquired() && fs::exists(access->guard)))
+            io("工作区在读取期间发生变化，请重试：" + pathText(ws.root));
         if (readOptional(lockPath) != originalLock) io("解析期间锁发生变化，请重试：" + pathText(lockPath));
         for (const auto& [file, bytes] : store.originalManifests)
             if (readFile(file) != bytes) io("解析期间清单发生变化，请重试：" + pathText(file));
@@ -1523,16 +1547,17 @@ struct Resolution {
 }
 
 PackageGraph resolvePackages(const fs::path& directory, PackageOptions options) {
-    Resolution resolution(directory, options);
+    std::optional<Resolution> current;
     try {
+        auto& resolution = current.emplace(directory, options);
         resolution.resolve();
         auto graph = resolution.materialize(false);
         resolution.saveLock();
         return graph;
     } catch (const RegistryError& error) {
         auto diagnostic = dependencyError(error);
-        if (options.readOnly) {
-            auto& paths = resolution.store.inputs;
+        if (options.readOnly && current) {
+            auto& paths = current->store.inputs;
             if (!error.resource.empty()) paths.insert(error.resource);
             diagnostic.registryInputs.assign(paths.begin(), paths.end());
             if (diagnostic.code == "LYK0009" && !diagnostic.message.contains("lyra fetch"))
@@ -1541,8 +1566,10 @@ PackageGraph resolvePackages(const fs::path& directory, PackageOptions options) 
         throw diagnostic;
     } catch (PackageError& error) {
         mapDependencyError(error);
-        if (options.readOnly) error.registryInputs.assign(resolution.store.inputs.begin(), resolution.store.inputs.end());
+        if (options.readOnly && current) error.registryInputs.assign(current->store.inputs.begin(), current->store.inputs.end());
         throw;
+    } catch (const fs::filesystem_error& error) {
+        io(error.what());
     }
 }
 
@@ -2291,6 +2318,7 @@ struct DependencyQuery {
                 return std::tie(left.target, left.alias, left.range) < std::tie(right.target, right.alias, right.range);
             });
         }
+        resolution.checkSnapshot();
     }
 };
 
@@ -2563,6 +2591,222 @@ void localPackageCommand(const std::vector<string_view>& args) {
     else packPackage(directory, output, registry);
 }
 
+constexpr auto cacheUsage = "lyra cache path|verify [--json]\nlyra cache prune [--older-than <时长>] [--max-size <大小>] [--json]";
+
+bool cacheDigest(string_view name) {
+    return name.size() == 64 && std::ranges::all_of(name, [](char ch) {
+        return digit(ch) || (ch >= 'a' && ch <= 'f');
+    });
+}
+
+struct CacheContent {
+    fs::path partition;
+    string digest;
+
+    ContentPaths paths() const {
+        auto locks = partition / "locks";
+        return {partition / "artifacts" / (digest + ".lypkg"), partition / "sources" / digest,
+            locks / (digest + ".lease"), locks / (digest + ".write")};
+    }
+};
+
+bool cacheDirectory(const fs::path& directory) { return !linkLike(directory) && fs::is_directory(directory); }
+
+std::vector<fs::path> cachePartitions(const fs::path& root) {
+    std::vector<fs::path> partitions;
+    if (!cacheDirectory(root)) return partitions;
+    partitions.push_back(root);
+    auto restricted = root / "restricted";
+    if (cacheDirectory(restricted)) for (const auto& entry : fs::directory_iterator(restricted))
+        if (cacheDigest(pathText(entry.path().filename())) && cacheDirectory(entry.path())) partitions.push_back(entry.path());
+    std::ranges::sort(partitions);
+    return partitions;
+}
+
+std::vector<CacheContent> cacheContent(const std::vector<fs::path>& partitions) {
+    std::vector<CacheContent> result;
+    for (const auto& partition : partitions) {
+        std::set<string> digests;
+        if (auto artifacts = partition / "artifacts"; cacheDirectory(artifacts)) {
+            for (const auto& entry : fs::directory_iterator(artifacts)) {
+                auto digest = pathText(entry.path().stem());
+                if (entry.path().extension() == ".lypkg" && cacheDigest(digest)) digests.insert(std::move(digest));
+            }
+        }
+        if (auto sources = partition / "sources"; cacheDirectory(sources)) {
+            for (const auto& entry : fs::directory_iterator(sources)) {
+                auto digest = pathText(entry.path().filename());
+                if (cacheDigest(digest)) digests.insert(std::move(digest));
+            }
+        }
+        if (!digests.empty() && (linkLike(partition / "artifacts") || linkLike(partition / "sources") || linkLike(partition / "locks")))
+            fail("LYK0011", "缓存目录不能包含链接：" + pathText(partition));
+        for (const auto& digest : digests) result.push_back({partition, digest});
+    }
+    return result;
+}
+
+int cacheVerify(const fs::path& root, bool jsonOutput, AnalysisDiagnostics& diagnostics) {
+    auto entries = cacheContent(cachePartitions(root));
+    json::Array problems;
+    for (const auto& entry : entries) {
+        auto files = entry.paths();
+        try {
+            FileLock writer(files.writer, FileLockMode::Shared, false);
+            FileLock lease(files.lease, FileLockMode::Shared, false);
+            if (linkLike(files.artifact)) io("制品缓存不可为链接");
+            if (!fs::exists(files.artifact) && !fs::exists(files.sources)) continue;
+            auto artifact = readFile(files.artifact);
+            if (hashOf(artifact) != entry.digest) io("制品摘要不匹配");
+            auto source = unpack(artifact, entry.digest);
+            if ((linkLike(files.sources) || fs::exists(files.sources)) && !expandedMatches(files.sources, source, entry.digest))
+                io("展开源码或校验标记与制品不一致");
+        } catch (const PackageError& error) {
+            problems.emplace_back(json::Object{{"sha256", entry.digest}, {"path", pathText(files.artifact)}, {"message", error.message}});
+            diagnostics.errors.push_back({"LYK0011", pathText(files.artifact) + "：" + error.message, {}, {}, {}, "运行 lyra fetch 修复依赖缓存"});
+        } catch (const fs::filesystem_error& error) {
+            problems.emplace_back(json::Object{{"sha256", entry.digest}, {"path", pathText(files.artifact)}, {"message", error.what()}});
+            diagnostics.errors.push_back({"LYK0011", error.what()});
+        }
+    }
+    auto status = problems.empty() ? 0 : 1;
+    if (jsonOutput) std::cout << render(json::Value(json::Object{{"checked", entries.size()}, {"invalid", std::move(problems)}}));
+    else std::cout << "已检查 " << entries.size() << " 个制品缓存条目\n";
+    return status;
+}
+
+using CacheUnits = std::initializer_list<std::pair<string_view, std::uint64_t>>;
+
+std::uint64_t cacheQuantity(string_view input, CacheUnits units) {
+    std::uint64_t value{};
+    auto end = input.data() + input.size();
+    auto parsed = std::from_chars(input.data(), end, value);
+    auto suffix = string_view(parsed.ptr, end);
+    auto unit = std::ranges::find(units, suffix, &std::pair<string_view, std::uint64_t>::first);
+    if (parsed.ec != std::errc{} || unit == units.end() || value > std::numeric_limits<std::uint64_t>::max() / unit->second)
+        throw Diagnostic{"LYC0001", "无效的缓存清理参数：" + string(input)};
+    return value * unit->second;
+}
+
+struct PruneOptions {
+    std::optional<std::chrono::seconds> age;
+    std::optional<std::uint64_t> bytes;
+    bool json{};
+};
+
+std::uint64_t cacheSize(const fs::path& path) {
+    if (linkLike(path) || !fs::exists(path)) return 0;
+    if (fs::is_regular_file(path)) return fs::file_size(path);
+    if (!cacheDirectory(path)) return 0;
+    std::uint64_t size = 0;
+    for (auto entry = fs::recursive_directory_iterator(path); entry != fs::recursive_directory_iterator(); ++entry) {
+        if (linkLike(entry->path())) { entry.disable_recursion_pending(); continue; }
+        if (entry->is_regular_file()) size += entry->file_size();
+    }
+    return size;
+}
+
+struct PruneItem {
+    fs::path path, source, lease, writer;
+    fs::file_time_type used;
+    std::uint64_t bytes;
+};
+
+std::vector<PruneItem> pruneItems(const fs::path& root) {
+    auto partitions = cachePartitions(root);
+    std::vector<PruneItem> items;
+    auto observed = [](const fs::path& path) {
+        std::error_code error;
+        auto time = fs::last_write_time(path, error);
+        return error ? fs::file_time_type::min() : time;
+    };
+    for (const auto& entry : cacheContent(partitions)) {
+        auto files = entry.paths();
+        FileLock writer(files.writer, FileLockMode::Shared, false, false);
+        if (!writer.acquired()) continue;
+        auto used = observed(files.writer);
+        items.push_back({files.artifact, files.sources, files.lease, files.writer, used, cacheSize(files.artifact) + cacheSize(files.sources)});
+    }
+    for (const auto& partition : partitions) {
+        auto metadata = partition / "metadata";
+        if (!cacheDirectory(metadata)) continue;
+        for (auto entry = fs::recursive_directory_iterator(metadata); entry != fs::recursive_directory_iterator(); ++entry) {
+            auto file = entry->path();
+            if (linkLike(file)) { entry.disable_recursion_pending(); continue; }
+            if (file.extension() != ".cache" || !cacheDigest(pathText(file.stem())) || !entry->is_regular_file()) continue;
+            auto lock = file; lock += ".lock";
+            FileLock read(lock, FileLockMode::Shared, false, false);
+            if (read.acquired()) items.push_back({file, {}, {}, lock, observed(file), cacheSize(file)});
+        }
+    }
+    std::ranges::sort(items, [](const auto& left, const auto& right) {
+        return std::tie(left.used, left.path) < std::tie(right.used, right.path);
+    });
+    return items;
+}
+
+int cachePrune(const fs::path& root, const PruneOptions& options) {
+    const auto now = fs::file_time_type::clock::now();
+    auto items = pruneItems(root);
+    std::uint64_t size = 0, freed = 0;
+    for (const auto& item : items) size += item.bytes;
+    json::Array removed;
+    for (const auto& item : items) {
+        if (item.used == fs::file_time_type::min()) continue;
+        auto age = std::chrono::duration_cast<std::chrono::seconds>(now - item.used);
+        if (age < std::chrono::hours(1)) continue;
+        if ((!options.age || age < *options.age) && (!options.bytes || size <= *options.bytes)) continue;
+        FileLock writer(item.writer, FileLockMode::Exclusive, false, false);
+        if (!writer.acquired()) continue;
+        std::optional<FileLock> lease;
+        if (!item.lease.empty()) {
+            lease.emplace(item.lease, FileLockMode::Exclusive, false, false);
+            if (!lease->acquired()) continue;
+        }
+        std::error_code changed;
+        if (fs::last_write_time(item.lease.empty() ? item.path : item.writer, changed) != item.used || changed) continue;
+        if (!item.source.empty()) removeCachedTree(item.source);
+        fs::remove(item.path);
+        freed += item.bytes;
+        size -= item.bytes;
+        removed.emplace_back(pathText(item.path));
+    }
+    if (options.json) std::cout << render(json::Value(json::Object{{"removed", std::move(removed)}, {"freedBytes", freed}, {"remainingBytes", size}}));
+    else std::cout << "已清理 " << removed.size() << " 个条目，释放 " << freed << " 字节\n";
+    return 0;
+}
+
+int cacheCommand(const std::vector<string_view>& args, AnalysisDiagnostics& diagnostics) {
+    if (args.size() == 2 && args[1] == "--help") { std::cout << cacheUsage << '\n'; return 0; }
+    auto usage = [] { throw Diagnostic{"LYC0001", cacheUsage}; };
+    if (args.size() < 2) { usage(); return 2; }
+    auto verb = args[1];
+    if (verb != "path" && verb != "verify" && verb != "prune") usage();
+    PruneOptions options;
+    for (std::size_t index = 2; index < args.size(); ++index) {
+        auto option = args[index];
+        if (option == "--json" && !options.json) options.json = true;
+        else if (verb != "prune" || index + 1 == args.size()) usage();
+        else if (option == "--older-than" && !options.age) {
+            auto age = cacheQuantity(args[++index], {{"s", 1}, {"m", 60}, {"h", 3600}, {"d", 86400}, {"w", 604800}});
+            if (age > static_cast<std::uint64_t>(std::chrono::seconds::max().count())) usage();
+            options.age = std::chrono::seconds(age);
+        } else if (option == "--max-size" && !options.bytes) {
+            options.bytes = cacheQuantity(args[++index], {{"", 1}, {"B", 1}, {"KB", 1000}, {"MB", 1000000}, {"GB", 1000000000},
+                {"KiB", 1024}, {"MiB", 1024ull * 1024}, {"GiB", 1024ull * 1024 * 1024}});
+        } else usage();
+    }
+    auto root = dependencyCachePath();
+    if (verb == "verify") return cacheVerify(root, options.json, diagnostics);
+    if (verb == "prune") {
+        if (!options.age && !options.bytes) options.age = std::chrono::hours(24 * 30);
+        return cachePrune(root, options);
+    }
+    if (options.json) std::cout << render(json::Value(json::Object{{"path", pathText(root)}}));
+    else std::cout << pathText(root) << '\n';
+    return 0;
+}
+
 bool localCommand(string_view name) {
     return name == "new" || name == "pack";
 }
@@ -2570,24 +2814,25 @@ bool localCommand(string_view name) {
 
 bool isPackageCommand(string_view name) {
     constexpr std::array commands{"config", "login", "logout", "publish", "search", "registry"};
-    return dependencyCommandName(name) || localCommand(name) || std::ranges::find(commands, name) != commands.end();
+    return name == "cache" || dependencyCommandName(name) || localCommand(name) || std::ranges::find(commands, name) != commands.end();
 }
 
 int packageCommand(const std::vector<string_view>& args, AnalysisDiagnostics& diagnostics) {
     if (args.empty() || !isPackageCommand(args.front())) invalid(string(packageUsage) + '\n' + registryUsage + '\n' + governanceUsage + '\n' + configUsage);
     try {
+        if (args.front() == "cache") return cacheCommand(args, diagnostics);
         if (dependencyCommandName(args.front())) return dependencyCommand(args, diagnostics);
         if (localCommand(args.front())) localPackageCommand(args);
         else if (args.front() == "config") configCommand(args);
         else registryCommand(args);
     } catch (const RegistryError& error) {
-        if (dependencyCommandName(args.front())) throw dependencyError(error);
+        if (args.front() == "cache" || dependencyCommandName(args.front())) throw dependencyError(error);
         throw PackageError{error.code, error.message, {}, {}, {}, {}, ProtocolDetail{error.code, error.httpStatus}};
     } catch (PackageError& error) {
         if (dependencyCommandName(args.front())) mapDependencyError(error);
         throw;
     } catch (const fs::filesystem_error& error) {
-        if (dependencyCommandName(args.front())) io(error.what());
+        if (args.front() == "cache" || dependencyCommandName(args.front())) io(error.what());
         throw;
     }
     return 0;

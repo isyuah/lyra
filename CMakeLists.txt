@@ -84,7 +84,9 @@ target_include_directories(lyra SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 if(WIN32)
     set_property(TARGET lyra PROPERTY MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
     # Match the usual Linux stack size for the compiler's recursive expression passes.
-    target_link_options(lyra PRIVATE -Wl,/STACK:8388608)
+    target_link_options(lyra PRIVATE -Wl,/STACK:8388608
+        "-Wl,/MANIFEST:EMBED,/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/compiler/lyra.manifest")
+    set_property(TARGET lyra APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/lyra.manifest")
     target_link_libraries(lyra PRIVATE LLVMCore LLVMPasses LLVMX86CodeGen LLVMObject advapi32)
 else()
     target_link_libraries(lyra PRIVATE LLVM)
