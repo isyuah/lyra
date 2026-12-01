@@ -2,6 +2,7 @@
 #include "managed.h"
 #include "native_async.h"
 #include "net.h"
+#include "sigpipe.h"
 #include "strings.h"
 
 #include <algorithm>
@@ -219,6 +220,7 @@ struct Reactor {
         if (uv_thread_create(&thread, [](void* data) {
                 auto& reactor = *static_cast<Reactor*>(data);
                 auto registration = lyraGcEnterWorker();
+                [[maybe_unused]] lyraRuntime::SuppressSigpipe signals;
                 { GcBlocking gc; uv_run(&reactor.loop, UV_RUN_DEFAULT); }
                 lyraGcLeaveWorker(registration);
             }, this)) std::abort();

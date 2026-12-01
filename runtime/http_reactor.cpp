@@ -3,6 +3,7 @@
 #include "http2.h"
 #include "http_transport.h"
 #include "native_async.h"
+#include "sigpipe.h"
 #include "strings.h"
 
 #include <algorithm>
@@ -1570,6 +1571,7 @@ int Reactor::initialize() {
     if (auto status = uv_thread_create(&thread, [](void* data) {
         auto& reactor = *static_cast<Reactor*>(data);
         auto registration = lyraGcEnterWorker();
+        [[maybe_unused]] SuppressSigpipe signals;
         { GcBlocking gc; uv_run(&reactor.loop, UV_RUN_DEFAULT); }
         require(uv_loop_close(&reactor.loop) == 0, "reactor loop has unclosed handles");
         lyraGcLeaveWorker(registration);
