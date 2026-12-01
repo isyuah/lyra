@@ -10,7 +10,7 @@ from tls_fixture import OPENSSL, tls_fixture
 COMPILER = Path(sys.argv.pop(1)).resolve()
 PROGRAM = r'''
 import std.http.{Body, ClientRequest, ClientStream, ClientTransport, Header, HttpClientError, HttpClientErrorKind, HttpClientOptions, HttpError, HttpServerOptions, Request, Response, ResponseWriter, Shutdown, bodyReader, exchange, httpGet, serveTransport, withHttpResponse}
-import std.io.{AsyncReader, ByteBuffer, ByteView, MutableByteView, ReadResult, TransferFailure, copyAsync, readBytes, readExactAsync, writeAllAsync}
+import std.io.{AsyncReader, AsyncWriter, ByteBuffer, ByteView, MutableByteView, ReadResult, TransferFailure, copyAsync, readBytes, readExactAsync, writeAllAsync}
 import std.net.{Endpoint, IpAddress, Listener, NetError, NetErrorKind, SocketAddress, TcpConnection, TcpListener, Transport, withTcp, withTcpListener}
 import std.os.{args}
 import std.task.{ResourceScope, withResources, withTimeout}
@@ -51,6 +51,63 @@ class Substitute {
             }, async (): Unit => {})
         await consume(response)
     }
+}
+
+class ShortSink(val failing: Bool) {
+    pub var content: Bytes = b""
+
+    pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
+        if failing && content.size != 0 {
+            content += source.slice(0, 1).snapshot().unwrap()
+            return Err(TransferFailure(1, Error("test transport write interrupted"), uncertain: true))
+        }
+        val count = if source.size < 2 { source.size } else { 2 }
+        content += source.slice(0, count).snapshot().unwrap()
+        Ok(count)
+    }
+}
+
+class UploadSubstitute(val sink: ShortSink) {
+    pub async fn exchange(request: ClientRequest, options: HttpClientOptions,
+        consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError> {
+        #assert(request.trailerNames.size == 1 && request.trailerNames[0] == "X-Written")
+        val trailing = await request.writeBody(sink as dyn AsyncWriter)?
+        #assert(trailing.size == 1 && trailing[0].matches("x-written") && trailing[0].value == b"yes")
+        val stream = ClientStream(201, FrozenList<Header>([]), async (): Result<Bytes?, HttpClientError> => { Ok(None) }, async (): Unit => {})
+        await consume(stream)
+    }
+}
+
+async fn checkCustomUpload(url: Url): Result<Unit, HttpClientError> {
+    var escaped: Option<dyn AsyncWriter> = None
+    val request = ClientRequest.streamWithTrailers("POST", url, FrozenList(["X-Written"]),
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            escaped = Some(writer)
+            await writeAllAsync(writer, ByteView.of(b"payload"))?
+            Ok(FrozenList([Header.text("X-Written", "yes")]))
+        })?
+    val short = ShortSink(false)
+    val response = await exchange<Int>(request, async (stream: ClientStream): Result<Int, HttpClientError> => { Ok(stream.status) },
+        transport: UploadSubstitute(short) as dyn ClientTransport)?
+    #assert(response == 201 && short.content == b"payload")
+    #assert(match await escaped.unwrap().writeSome(ByteView.of(b"late")) {
+        Err(error) => error.count == 0 && (error.cause.original as? HttpClientError).unwrap().kind == HttpClientErrorKind.Closed,
+        _ => false,
+    })
+
+    val failing = ShortSink(true)
+    val failed = await exchange<Unit>(request, async (stream: ClientStream): Result<Unit, HttpClientError> => {
+        throw Exception("failed writer reached response callback")
+    }, transport: UploadSubstitute(failing) as dyn ClientTransport)
+    #assert(match failed {
+        Err(error) => {
+            val failure = error.transfer.unwrap()
+            error.kind == HttpClientErrorKind.Body && failure.count == 3 && failure.uncertain
+        },
+        _ => false,
+    })
+    #assert(failing.content == b"pay")
+    Ok({})
 }
 
 async fn handler(request: Request): Response {
@@ -261,6 +318,7 @@ async fn main(): Result<Unit, Error> {
         Err(error) => error.kind == HttpClientErrorKind.TooLarge,
         _ => false,
     })
+    await checkCustomUpload(Url.parse(url)?)?
     val pem = args()?
     if pem.size == 0 { return await withTimeout(12000, probe(None, None)) }
     val ca = readBytes(pem[0])?

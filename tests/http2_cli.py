@@ -175,9 +175,10 @@ class Http2(unittest.TestCase):
             source.write_text('''
 import std.http.{Header, HttpError, Request, Response, ResponseWriter, Router, Shutdown}
 import std.httpTls.{HttpServerOptions, listenTls}
-import std.http.{ClientResponse, HttpClientOptions, httpRequest}
-import std.io.{readBytes}
+import std.http.{ClientRequest, ClientResponse, HttpClientOptions, httpRequest}
+import std.io.{AsyncWriter, ByteView, TransferFailure, readBytes, writeAllAsync}
 import std.os.{args}
+import std.url.{Url}
 
 fn pem(path: String): Bytes {
     match readBytes(path) { Ok(value) => value, Err(error) => throw Exception(error.message()) }
@@ -214,6 +215,15 @@ async fn checkHeaders(ca: String, port: String): Unit {
     #assert(streamed.header("trailer") == Some(b"X-Checksum"))
     #assert(streamed.trailers.size == 2 && streamed.trailers[0].matches("X-Checksum") && streamed.trailers[1].matches("X-Checksum"))
     #assert(streamed.trailers[0].value == b"one" && streamed.trailers[1].value == b"two")
+    val upload = ClientRequest.streamWithTrailers("POST", Url.parse(base + "/trailers?client").unwrap(), FrozenList(["X-Checksum"]),
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            await writeAllAsync(writer, ByteView.of(b"abc"))?
+            Ok(FrozenList([Header.text("X-Checksum", "one"), Header.text("x-checksum", "two")]))
+        }).unwrap()
+    val sent = match await httpRequest(upload, options) {
+        Ok(result) => result, Err(error) => throw Exception(error.message()),
+    }
+    #assert(sent.status == 200 && sent.body == b"trailers-ok")
     print("client-headers-ok")
 }
 
@@ -257,6 +267,10 @@ async fn main(): Int {
     })
     router.post("/trailers", async (request: Request) => {
         #assert(request.trailers() == None)
+        if request.target() == "/trailers?client" {
+            #assert(request.header("Transfer-Encoding").unwrap() == Some("chunked"))
+            #assert(request.header("Trailer").unwrap() == Some("X-Checksum"))
+        }
         var content = b""
         while true {
             match await request.readBody() {

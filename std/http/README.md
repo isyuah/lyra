@@ -132,3 +132,7 @@ async fn downloadSize(url: String): Result<Int, HttpClientError> {
 - HTTPS 校验主机名和证书，默认使用系统信任根。指定 `caPem` 可以选用专用 PEM 信任根。
 - 每条响应允许一个挂起的读取，竞争者得到 `Busy`。读完正文后连接可复用，响应作用域结束后的读取返回 `Closed`。
 - `ClientResponse.trailers` 保存响应的尾部字段。对流式响应，`ClientStream.trailers()` 在正文成功读至 EOF 后提供快照。尾部字段与初始首部共同计入响应大小限制。
+
+用 `ClientRequest.streamWithTrailers` 声明请求尾部字段。生产函数通过 `AsyncWriter` 写正文，成功时返回尾部字段。实际字段名必须已声明，可保留重复值和原有顺序。部分写入或失败可通过 `writeAllAsync`、`copyAsync` 和 `TransferFailure` 跟踪。生产失败或取消会结束上传，生产作用域退出后 writer 随之关闭。
+
+SDK 自带的 libcurl 对带请求尾部的请求使用 HTTP/1.1 分块编码。自定义 `ClientTransport` 可以用 `request.trailerNames` 和 `await request.writeBody(writer)` 实现所需协议，在正文成功结束后发送返回的尾部字段。传输无法承载尾部时，在发送前返回 `HttpClientErrorKind.Unsupported`。

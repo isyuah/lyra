@@ -111,6 +111,38 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
         content = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         self.reply(201, content, [('X-Echo', self.headers['X-Echo'])])
 
+    def do_POST(self):
+        if self.path == '/trailer-rejected':
+            self.close_connection = True
+            self.reply(413, b'rejected', [('Connection', 'close')])
+            return
+        if self.path == '/trailer-legacy':
+            self.close_connection = True
+            self.protocol_version = 'HTTP/1.0'
+            self.reply(505)
+            return
+        if self.path not in self.server.upload_ended:
+            self.reply(404)
+            return
+        body = bytearray()
+        fields = []
+        try:
+            while size_line := self.rfile.readline():
+                size = int(size_line, 16)
+                if size == 0:
+                    while field := self.rfile.readline():
+                        if field == b'\r\n':
+                            self.server.uploaded[self.path] = (dict(self.headers), bytes(body), fields)
+                            self.reply(201, b'uploaded')
+                            return
+                        fields.append(field)
+                    break
+                body.extend(self.rfile.read(size))
+                if self.rfile.read(2) != b'\r\n':
+                    break
+        finally:
+            self.server.upload_ended[self.path].set()
+
 
 @contextlib.contextmanager
 def server(tls=None):
@@ -121,6 +153,10 @@ def server(tls=None):
         fixture.release = threading.Event()
         fixture.lock = threading.Lock()
         fixture.connections = 0
+        fixture.uploaded = {}
+        fixture.upload_ended = {path: threading.Event() for path in (
+            '/upload', '/trailer-only', '/invalid-trailer', '/undeclared-trailer', '/writer-error', '/cancelled-upload',
+        )}
         thread = threading.Thread(target=fixture.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
         thread.start()
         try:
@@ -253,6 +289,116 @@ async fn main(): Result<Unit, Error> {
             with self.subTest(mode=app.stem), server() as fixture:
                 result = subprocess.run([app, f'http://127.0.0.1:{fixture.server_port}'], capture_output=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_request_trailers_follow_the_body_and_failures_abort_upload(self):
+        for app in self.programs(r'''
+import std.http.{ClientRequest, Header, HttpClientError, HttpClientErrorKind, httpRequest}
+import std.io.{AsyncWriter, ByteBuffer, ByteView, TransferFailure, writeAllAsync}
+import std.os.{args}
+import std.url.{Url}
+
+async fn unused(writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> {
+    throw Exception("invalid request started its producer")
+}
+
+fn invalid(result: Result<ClientRequest, HttpClientError>): Bool {
+    match result { Err(error) => error.kind == HttpClientErrorKind.InvalidRequest, _ => false }
+}
+
+async fn main(): Result<Unit, Error> {
+    val base = (args()?)[0]
+    val target = Url.parse(base + "/upload")?
+    val names = FrozenList(["X-Checksum", "X-Empty"])
+    #assert(invalid(ClientRequest.streamWithTrailers("GET", target, names, unused)))
+    #assert(invalid(ClientRequest.streamWithTrailers("POST", target, FrozenList(["Content-Length"]), unused)))
+    #assert(invalid(ClientRequest.streamWithTrailers("POST", target, FrozenList(["Bad Name"]), unused)))
+    #assert(invalid(ClientRequest.streamWithTrailers("POST", target, FrozenList(["X-Checksum", "x-CHECKSUM"]), unused)))
+    #assert(invalid(ClientRequest.streamWithTrailers("POST", target, names, unused, headers: FrozenList([Header.text("Trailer", "X-Other")]))))
+
+    val request = ClientRequest.streamWithTrailers("POST", target, names,
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            val payload = ByteBuffer(40000)
+            payload.writable().fill(0xab).unwrap()
+            await writeAllAsync(writer, ByteView.of(b"a\x00b"))?
+            await writeAllAsync(writer, payload.view())?
+            Ok(FrozenList([Header.text("X-Checksum", "first"), Header("x-checksum", b"\xff"), Header.text("X-Empty", "")]))
+        })?
+    val received = await httpRequest(request)?
+    #assert(received.status == 201 && received.body == b"uploaded")
+
+    val only = ClientRequest.streamWithTrailers("POST", Url.parse(base + "/trailer-only")?, FrozenList(["X-Checksum"]),
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            Ok(FrozenList([Header.text("X-Checksum", "empty body")]))
+        })?
+    #assert((await httpRequest(only)?).status == 201)
+
+    val invalidPaths = ["/invalid-trailer", "/undeclared-trailer"]
+    val invalidFields = [Header.text("X-Checksum", "before\r\nafter"), Header.text("X-Other", "valid")]
+    for index in 0..<invalidPaths.size {
+        val field = invalidFields[index]
+        val malformed = ClientRequest.streamWithTrailers("POST", Url.parse(base + invalidPaths[index])?, names,
+            async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+                await writeAllAsync(writer, ByteView.of(b"prefix"))?
+                Ok(FrozenList([field]))
+            })?
+        #assert(match await httpRequest(malformed) { Err(error) => error.kind == HttpClientErrorKind.InvalidRequest, _ => false })
+    }
+
+    val failed = ClientRequest.streamWithTrailers("POST", Url.parse(base + "/writer-error")?, names,
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            await writeAllAsync(writer, ByteView.of(b"prefix"))?
+            Err(TransferFailure(6, Error("producer refused")))
+        })?
+    #assert(match await httpRequest(failed) {
+        Err(error) => error.kind == HttpClientErrorKind.Body && error.transfer.unwrap().count == 6 && error.cause.unwrap().message == "producer refused",
+        _ => false,
+    })
+
+    val park = Channel<Unit>(0)
+    val started = Channel<Unit>(1)
+    var producerCancelled = false
+    val cancel = ClientRequest.streamWithTrailers("POST", Url.parse(base + "/cancelled-upload")?, names,
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            defer { producerCancelled = Task.cancelled() }
+            await writeAllAsync(writer, ByteView.of(b"prefix"))?
+            await started.send({})
+            val _ = await park.receive()
+            Ok(FrozenList([Header.text("X-Checksum", "unreachable")]))
+        })?
+    val ongoing = spawn httpRequest(cancel)
+    val _ = await started.receive()
+    ongoing.cancel()
+    #assert(match awaitOutcome(ongoing) { Cancelled(_) => producerCancelled, _ => false })
+
+    val reject = ClientRequest.streamWithTrailers("POST", Url.parse(base + "/trailer-rejected")?, names,
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            val _ = await park.receive()
+            Ok(FrozenList<Header>([]))
+        })?
+    val rejected = await httpRequest(reject)?
+    #assert(rejected.status == 413 && rejected.body == b"rejected")
+
+    val legacy = ClientRequest.streamWithTrailers("POST", Url.parse(base + "/trailer-legacy")?, names,
+        async (writer: dyn AsyncWriter): Result<FrozenList<Header>, TransferFailure> => {
+            Ok(FrozenList([Header.text("X-Checksum", "value")]))
+        })?
+    #assert(match await httpRequest(legacy) { Err(error) => error.kind == HttpClientErrorKind.Unsupported, _ => false })
+    Ok({})
+}
+'''):
+            with self.subTest(mode=app.stem), server() as fixture:
+                result = subprocess.run([app, f'http://127.0.0.1:{fixture.server_port}'], capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                for path in ('/writer-error', '/invalid-trailer', '/undeclared-trailer', '/cancelled-upload'):
+                    self.assertTrue(fixture.upload_ended[path].wait(timeout=3), path)
+                    self.assertNotIn(path, fixture.uploaded)
+                headers, body, fields = fixture.uploaded['/upload']
+                self.assertEqual(headers['Trailer'], 'X-Checksum, X-Empty')
+                self.assertEqual(headers['Transfer-Encoding'], 'chunked')
+                self.assertNotIn('X-Checksum', headers)
+                self.assertEqual(body, b'a\x00b' + b'\xab' * 40000)
+                self.assertEqual(fields, [b'X-Checksum: first\r\n', b'x-checksum: \xff\r\n', b'X-Empty: \r\n'])
+                self.assertEqual(fixture.uploaded['/trailer-only'][1:], (b'', [b'X-Checksum: empty body\r\n']))
 
     @unittest.skipUnless(OPENSSL, 'local OpenSSL command is needed to generate an isolated test certificate')
     def test_https_validates_trust_and_hostname(self):

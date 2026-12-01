@@ -1,12 +1,14 @@
-import std.io.{AsyncReader, ByteBuffer, IoError, IoErrorKind, MutableByteView, ReadResult, readAllAsync}
+import std.io.{AsyncReader, AsyncWriter, ByteBuffer, ByteView, IoError, IoErrorKind, MutableByteView, ReadResult, TransferFailure, copyAsync, readAllAsync, writeAllAsync}
 import std.sync.{AtomicInt, Locked}
 import std.task.{ResourceScope, withResources}
+import std.text.{StringBuilder}
 import std.url.{Url}
 
-extern fn lyraHttpClientPrepare(method: String, url: String, target: String, body: Bytes, proxy: String, caPem: Bytes,
+extern fn lyraHttpClientPrepare(method: String, url: String, target: String, body: Bytes, proxy: String, caPem: Bytes, trailerNames: String,
     connectTimeoutMs: Int, timeoutMs: Int, maxResponseBytes: Int, maxRedirects: Int,
     hasBody: Bool, hasProxy: Bool, hasCa: Bool, streamed: Bool, count: Int): ManagedHandle;
 extern fn lyraHttpClientSetHeader(request: ManagedHandle, index: Int, name: String, value: Bytes): Unit;
+extern fn lyraHttpClientAllowedTrailerName(name: String): Bool;
 extern fn lyraHttpClientOpenAsync(request: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraHttpClientReadAsync(response: ManagedHandle): Task<ManagedHandle>;
 extern fn lyraHttpClientCloseAsync(response: ManagedHandle): Task<ManagedHandle>;
@@ -46,6 +48,8 @@ pub enum HttpClientErrorKind {
     Body,
     /// A custom transport violated the response consumption contract.
     InvalidResponse,
+    /// The selected transport or HTTP version cannot send request trailers.
+    Unsupported,
 }
 
 /// 结构化的客户端操作错误，不携带目标或代理 URL。
@@ -56,6 +60,8 @@ pub struct HttpClientError(
     pub val code: Int,
     /// 流式请求正文产生的原始错误，可读取其中保留的具体错误类型。
     pub val cause: Error? = None,
+    /// Confirmed byte progress and uncertainty reported by a failed body producer or I/O operation.
+    pub val transfer: TransferFailure? = None,
 ) {
     /// 生成人类可读的错误详情，不打印请求地址。
     pub fn message(): String {
@@ -72,6 +78,7 @@ pub struct HttpClientError(
             Closed => "HTTP response stream is closed",
             Body => (cause ?? Error("request body failed")).message,
             InvalidResponse => "invalid response from HTTP client transport",
+            Unsupported => "HTTP transport does not support request trailers",
         }
     }
 }
@@ -208,9 +215,15 @@ fn responseError(response: ManagedHandle): HttpClientError {
         8 => HttpClientErrorKind.Cancelled,
         9 => HttpClientErrorKind.Busy,
         10 => HttpClientErrorKind.Closed,
+        11 => HttpClientErrorKind.Unsupported,
         _ => throw Exception("unexpected native HTTP client status"),
     }
     HttpClientError(kind, lyraHttpClientErrorCode(response))
+}
+
+fn streamsRequest(request: ClientRequest): Bool {
+    if let Some(_) = request.upload { return true }
+    match request.body { Some(Stream(_)) => true, _ => false }
 }
 
 fn clientConfig(request: ClientRequest, options: HttpClientOptions): Result<ManagedHandle, HttpClientError> {
@@ -218,11 +231,12 @@ fn clientConfig(request: ClientRequest, options: HttpClientOptions): Result<Mana
         return Err(HttpClientError(HttpClientErrorKind.InvalidRequest, 0))
     }
     val bytes = match request.body { Some(Buffered(value)) => value, _ => b"" }
-    val streamed = match request.body { Some(Stream(_)) => true, _ => false }
+    val streamed = streamsRequest(request)
     val count = request.headers.size
     val native = lyraHttpClientPrepare(request.method, request.url.toString(), request.url.requestTarget(), bytes, options.proxy ?? "", options.caPem ?? b"",
+        request.upload.map { it.announcement } ?? "",
         options.connectTimeoutMs, options.timeoutMs, options.maxResponseBytes, options.maxRedirects,
-        (match request.body { None => false, _ => true }), options.proxy != None, options.caPem != None, streamed, count)
+        streamed || (match request.body { None => false, _ => true }), options.proxy != None, options.caPem != None, streamed, count)
     for index in 0..<count {
         val header = request.headers[index]
         lyraHttpClientSetHeader(native, index, header.name, header.value)
@@ -287,6 +301,9 @@ fn nativeResponse(response: ManagedHandle): ClientStream {
     }, () => { closeClientStream(response) }, () => { trailerFields })
 }
 
+struct ClientUpload(val names: FrozenList<String>, val announcement: String,
+    val produce: (dyn AsyncWriter) -> Task<Result<FrozenList<Header>, TransferFailure>>)
+
 /// Outbound request metadata and an optional buffered or streaming payload.
 pub struct ClientRequest(
     /// HTTP method token.
@@ -295,40 +312,131 @@ pub struct ClientRequest(
     pub val url: Url,
     /// Headers in send order, including repeated fields.
     pub val headers: FrozenList<Header> = FrozenList<Header>([]),
-    /// Optional payload. A streaming source is consumed once.
+    /// Optional reader-backed or buffered payload. Writer-produced payloads are available through `writeBody`.
     pub val body: Body? = None,
-)
+    val upload: ClientUpload? = None,
+) {
+    /// Names the transport advertises in the request head before sending the body.
+    pub val trailerNames: FrozenList<String> get() { upload.map { it.names } ?? FrozenList<String>([]) }
+
+    /// Build a request whose producer writes the body and returns its trailers on success.
+    /// The producer receives the transport's `AsyncWriter` for the duration of its scope.
+    pub static fn streamWithTrailers(method: String, url: Url, names: FrozenList<String>,
+        produce: (dyn AsyncWriter) -> Task<Result<FrozenList<Header>, TransferFailure>>,
+        headers: FrozenList<Header> = FrozenList<Header>([])): Result<ClientRequest, HttpClientError> {
+        val invalid = HttpClientError(HttpClientErrorKind.InvalidRequest, 0)
+        if method == "GET" || method == "HEAD" || lyraHttpHeaderNameEqual(method, "CONNECT") || !httpToken(method.toBytes()) ||
+            names.size == 0 || names.size > 100 { return Err(invalid) }
+        for field in headers {
+            if field.matches("Trailer") || field.matches("Transfer-Encoding") || field.matches("Content-Length") { return Err(invalid) }
+        }
+        val announcement = StringBuilder()
+        var length = 0
+        for index in 0..<names.size {
+            val name = names[index]
+            if !lyraHttpClientAllowedTrailerName(name) { return Err(invalid) }
+            for earlier in 0..<index {
+                if lyraHttpHeaderNameEqual(name, names[earlier]) { return Err(invalid) }
+            }
+            length += name.size + 2
+            if length > 32768 { return Err(invalid) }
+            if index != 0 { announcement.append(", ") }
+            announcement.append(name)
+        }
+        Ok(ClientRequest(method, url, headers, upload: Some(ClientUpload(names, announcement.toString(), produce))))
+    }
+
+    /// Send this payload through a transport-supplied writer. A producer error retains its known I/O progress.
+    /// The returned fields belong after the body, and the writer given to the producer closes when its scope ends.
+    pub async fn writeBody(sink: dyn AsyncWriter): Result<FrozenList<Header>, HttpClientError> {
+        if let Some(writer) = upload { return await produceClientBody(writer, sink) }
+        if let Some(payload) = body {
+            val result = match payload {
+                Buffered(bytes) => await writeAllAsync(sink, ByteView.of(bytes)),
+                Stream(source) => (await copyAsync(source, sink, ByteBuffer(16384))).map { {} },
+            }
+            if let Err(failure) = result { return Err(clientBodyFailure(failure)) }
+        }
+        Ok(FrozenList<Header>([]))
+    }
+}
 
 /// The transport owns a response until `consume` and its structured children finish.
 pub trait ClientTransport {
     /// Execute the request, call `consume` once with the final response and return its result after cleanup.
+    /// Stream `writeBody` to the request body, advertise `trailerNames` in its head, and send the returned fields after the body.
+    /// Return `Unsupported` before sending a request whose trailers cannot be carried by the transport.
     async fn exchange(request: ClientRequest, options: HttpClientOptions,
         consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError>
 }
 
-async fn upload(request: ManagedHandle, source: dyn AsyncReader): Result<Unit, HttpClientError> {
-    val buffer = ByteBuffer(16384)
-    while true {
-        val read = await source.readInto(buffer.writable())
-        val count = match read { Data(size) => size, End(size) => size, Failed(size, _) => size }
-        if count < 0 || count > buffer.capacity { throw Exception("invalid request body read count") }
-        val accepted = if count > 0 {
-            val bytes = buffer.view(0, count).snapshot().unwrap()
-            (await lyraHttpClientUploadAsync(request, bytes, false)) != 0
-        } else { true }
-        match read {
-            Data(_) => {
-                if count == 0 { throw Exception("invalid request body read count") }
-                if !accepted { return Ok({}) }
-            },
-            End(_) => {
-                if accepted { val _ = await lyraHttpClientUploadAsync(request, b"", true) }
-                return Ok({})
-            },
-            Failed(_, error) => { return Err(HttpClientError(HttpClientErrorKind.Body, 0, Some(error))) },
+fn clientBodyFailure(failure: TransferFailure): HttpClientError {
+    HttpClientError(HttpClientErrorKind.Body, 0, Some(failure.cause), Some(failure))
+}
+
+class ScopedClientWriter(val sink: dyn AsyncWriter) {
+    val state: AtomicInt = AtomicInt()
+    val failure: Locked<TransferFailure?> = Locked<TransferFailure?>(None)
+
+    fn close(): Unit { state.store(2) }
+
+    pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
+        if !state.compareExchange(0, 1) {
+            val kind = if state.load() == 2 { HttpClientErrorKind.Closed } else { HttpClientErrorKind.Busy }
+            return Err(TransferFailure(0, Error(HttpClientError(kind, 0))))
+        }
+        defer { val _ = state.compareExchange(1, 0) }
+        if source.size == 0 { return Ok(0) }
+        val result = await sink.writeSome(source)
+        if let Err(error) = result { failure.update { _ => Some(error) }; close() }
+        result
+    }
+}
+
+async fn produceClientBody(upload: ClientUpload, sink: dyn AsyncWriter): Result<FrozenList<Header>, HttpClientError> {
+    val writer = ScopedClientWriter(sink)
+    defer writer.close()
+    val result = taskGroup { await upload.produce(writer as dyn AsyncWriter) }
+    val fields = match result { Ok(value) => value, Err(error) => { return Err(clientBodyFailure(error)) } }
+    if let Some(error) = writer.failure.snapshot() { return Err(clientBodyFailure(error)) }
+    val invalid = HttpClientError(HttpClientErrorKind.InvalidRequest, 0)
+    if fields.size > 100 { return Err(invalid) }
+    var length = 0
+    for field in fields {
+        var declared = false
+        for name in upload.names { if field.matches(name) { declared = true; break } }
+        if !declared { return Err(invalid) }
+        length += field.name.size + 4 + field.value.size
+        if length > 32768 { return Err(invalid) }
+        for index in 0..<field.value.size {
+            val byte = field.value[index]
+            if (byte < 32 && byte != 9) || byte == 127 { return Err(invalid) }
         }
     }
-    Ok({})
+    Ok(fields)
+}
+
+class NativeClientWriter(val request: ManagedHandle) {
+    var stopped: Bool = false
+
+    pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
+        if source.size == 0 { return Ok(0) }
+        val prefix = if source.size > 16384 { source.slice(0, 16384) } else { source }
+        val bytes = match prefix.snapshot() {
+            Ok(value) => value,
+            Err(error) => { return Err(TransferFailure(0, Error(error))) },
+        }
+        val progress = await lyraHttpClientUploadAsync(request, bytes, false)
+        if progress >= 0 { return Ok(progress) }
+        stopped = true
+        Err(TransferFailure(-1 - progress, Error(HttpClientError(HttpClientErrorKind.Closed, 0))))
+    }
+}
+
+fn wireClientTrailers(fields: FrozenList<Header>): Bytes {
+    var output = b""
+    for field in fields { output += field.name.toBytes() + b": " + field.value + b"\r\n" }
+    output
 }
 
 async fn consumeClient(request: ManagedHandle, consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError> {
@@ -340,11 +448,16 @@ async fn consumeClient(request: ManagedHandle, consume: (ClientStream) -> Task<R
     })
 }
 
-async fn uploadAndAbortOnFailure(request: ManagedHandle, source: dyn AsyncReader,
+async fn uploadAndAbortOnFailure(native: ManagedHandle, request: ClientRequest,
     exchanging: Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError> {
-    val result = await upload(request, source)
-    if let Err(_) = result { exchanging.cancel() }
-    result
+    if await lyraHttpClientUploadAsync(native, b"", false) < 0 { return Ok({}) }
+    val writer = NativeClientWriter(native)
+    val result = await request.writeBody(writer as dyn AsyncWriter)
+    if writer.stopped { return Ok({}) }
+    match result {
+        Ok(fields) => { val _ = await lyraHttpClientUploadAsync(native, wireClientTrailers(fields), true); Ok({}) },
+        Err(error) => { exchanging.cancel(); Err(error) },
+    }
 }
 
 /// The default HTTP/HTTPS transport, with streamed uploads and responses.
@@ -352,17 +465,21 @@ pub class DefaultClientTransport {
     /// Construct a transport using the SDK's shared libcurl connection pool.
     pub init() {}
 
-    /// Execute the request, applying the configured time, size and TLS limits.
+    /// Execute the request, applying time, size and TLS limits. Requests with trailers use HTTP/1.1.
     pub async fn exchange(request: ClientRequest, options: HttpClientOptions,
         consume: (ClientStream) -> Task<Result<Unit, HttpClientError>>): Result<Unit, HttpClientError> {
         val native = clientConfig(request, options)?
-        if let Some(Stream(source)) = request.body {
+        if streamsRequest(request) {
             return taskGroup {
                 val exchanging = spawn consumeClient(native, consume)
-                val uploading = spawn uploadAndAbortOnFailure(native, source, exchanging)
+                val uploading = spawn uploadAndAbortOnFailure(native, request, exchanging)
                 val result = awaitOutcome(exchanging)
                 uploading.cancel()
-                if let Completed(Err(error)) = awaitOutcome(uploading) { return Err(error) }
+                match awaitOutcome(uploading) {
+                    Completed(Err(error)) => { return Err(error) },
+                    Failed(error) => throw error,
+                    _ => {},
+                }
                 match result {
                     Completed(value) => value,
                     Failed(error) => throw error,

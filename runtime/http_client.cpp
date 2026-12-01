@@ -38,7 +38,7 @@ using Url = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
 using Easy = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
 using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
 
-enum class Status : int64_t { Ok, InvalidRequest, TimedOut, TooLarge, TooManyRedirects, RedirectRejected, Tls, Network, Cancelled, Busy, Closed };
+enum class Status : int64_t { Ok, InvalidRequest, TimedOut, TooLarge, TooManyRedirects, RedirectRejected, Tls, Network, Cancelled, Busy, Closed, Unsupported };
 
 struct Failure {
     Status status = Status::Ok;
@@ -51,7 +51,8 @@ struct UploadOperation;
 struct UploadState {
     Job* job{};
     UploadOperation* pending{};
-    bool eof{}, closed{}, paused{};
+    const void* trailers{};
+    bool eof{}, closed{}, paused{}, sentTrailers{};
 };
 
 struct Request {
@@ -61,6 +62,7 @@ struct Request {
     const void* body;
     const void* proxy;
     const void* caPem;
+    const void* trailerNames;
     UploadState* upload;
     int64_t connectTimeoutMs;
     int64_t timeoutMs;
@@ -96,6 +98,7 @@ struct Transfer {
     bool paused{};
     bool readingHeaders = false;
     bool overBudget = false;
+    bool unsupportedTrailers = false;
 
     bool consume(size_t count) {
         if (count > remaining) { overBudget = true; return false; }
@@ -133,7 +136,9 @@ struct UploadOperation {
 };
 
 void uploadDone(UploadOperation& operation, bool consumed) {
-    *operation.result = consumed;
+    // On closure, encode the number of bytes already taken by curl in the negative result.
+    const auto count = static_cast<int64_t>(operation.offset);
+    *operation.result = consumed ? count : -1 - count;
     lyraNativeComplete(std::exchange(operation.task, nullptr), operation.result);
 }
 
@@ -215,6 +220,8 @@ Failure requestHeaders(const Request& request, Headers& list, bool sendsBody) {
     }
     if (sendsBody && !contentType && !addHeader(list, "Content-Type:")) return {Status::Network, CURLE_OUT_OF_MEMORY};
     if (request.upload && !addHeader(list, "Expect:")) return {Status::Network, CURLE_OUT_OF_MEMORY};
+    const auto trailerNames = bytes(request.trailerNames);
+    if (!trailerNames.empty() && !addHeader(list, std::string("Trailer: ").append(trailerNames))) return {Status::Network, CURLE_OUT_OF_MEMORY};
     return {};
 }
 
@@ -259,14 +266,18 @@ void acceptHead(Transfer& transfer) {
     if (lyraNativeTryComplete(job.task, job.result, closeStreamTask(job))) job.task = nullptr;
 }
 
-size_t headerCallback(char* bytes, size_t width, size_t items, void* context) {
+size_t headerCallback(char* data, size_t width, size_t items, void* context) {
     auto& transfer = *static_cast<Transfer*>(context);
     const auto count = width * items;
     if (!transfer.consume(count)) return 0;
-    auto line = std::string_view(bytes, count);
+    auto line = std::string_view(data, count);
     if (line.ends_with('\n')) line.remove_suffix(1);
     if (line.ends_with('\r')) line.remove_suffix(1);
     if (line.starts_with("HTTP/")) {
+        if (!bytes(transfer.job.request->trailerNames).empty() && !line.starts_with("HTTP/1.1 ")) {
+            transfer.unsupportedTrailers = true;
+            return 0;
+        }
         transfer.headers.clear();
         transfer.trailers.clear();
         transfer.body.clear();
@@ -323,16 +334,39 @@ size_t uploadCallback(char* destination, size_t width, size_t items, void* data)
     if (upload.eof) return 0;
     auto* operation = upload.pending;
     if (!operation) { upload.paused = true; return CURL_READFUNC_PAUSE; }
+    if (operation->eof) {
+        lyraRuntime::gcWrite(&upload);
+        upload.trailers = operation->bytes;
+        upload.eof = true;
+        upload.pending = nullptr;
+        uploadDone(*operation, true);
+        return 0;
+    }
     auto chunk = bytes(operation->bytes).substr(operation->offset);
     auto count = std::min(chunk.size(), width * items);
     if (count) std::memcpy(destination, chunk.data(), count);
     operation->offset += count;
     if (count == chunk.size()) {
-        upload.eof = operation->eof;
         upload.pending = nullptr;
         uploadDone(*operation, true);
     }
+    // An empty nonfinal operation waits until curl first requests body bytes.
+    if (chunk.empty()) { upload.paused = true; return CURL_READFUNC_PAUSE; }
     return count;
+}
+
+int uploadTrailers(curl_slist** output, void* context) {
+    auto& upload = *static_cast<UploadState*>(context);
+    auto remaining = bytes(upload.trailers);
+    Headers fields{nullptr, curl_slist_free_all};
+    while (!remaining.empty()) {
+        const auto end = remaining.find("\r\n");
+        if (end == remaining.npos || !addHeader(fields, std::string(remaining.substr(0, end)))) return CURL_TRAILERFUNC_ABORT;
+        remaining.remove_prefix(end + 2);
+    }
+    *output = fields.release();
+    upload.sentTrailers = true;
+    return CURL_TRAILERFUNC_OK;
 }
 
 Failure curlFailure(CURLcode code) {
@@ -375,7 +409,9 @@ Failure configure(CURL* easy, CURLU* url, const Request& request, const std::str
         settings.set(CURLOPT_REQUEST_TARGET, target.c_str());
     }
     settings.set(CURLOPT_PROTOCOLS_STR, "http,https");
-    settings.set(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+    // libcurl 8.23 only calls its trailer callback from the HTTP/1 chunked encoder.
+    const auto sendsTrailers = !bytes(request.trailerNames).empty();
+    settings.set(CURLOPT_HTTP_VERSION, static_cast<long>(sendsTrailers ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS));
     settings.set(CURLOPT_PIPEWAIT, 1L);
     settings.set(CURLOPT_CUSTOMREQUEST, method.c_str());
     settings.set(CURLOPT_HTTPHEADER, headers.get());
@@ -420,6 +456,10 @@ Failure configure(CURL* easy, CURLU* url, const Request& request, const std::str
         settings.set(CURLOPT_READFUNCTION, uploadCallback);
         settings.set(CURLOPT_READDATA, request.upload);
         settings.set(CURLOPT_EXPECT_100_TIMEOUT_MS, 0L);
+        if (sendsTrailers) {
+            settings.set(CURLOPT_TRAILERFUNCTION, uploadTrailers);
+            settings.set(CURLOPT_TRAILERDATA, request.upload);
+        }
     } else if (request.hasBody || method == "POST") {
         const auto body = bytes(request.body);
         settings.set(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(body.size()));
@@ -795,7 +835,7 @@ class ClientLoop {
         transfer.body.clear();
         transfer.status = 0;
         transfer.discardBody = transfer.paused = false;
-        transfer.readingHeaders = transfer.overBudget = false;
+        transfer.readingHeaders = transfer.overBudget = transfer.unsupportedTrailers = false;
         auto* easy = active->easy.get();
         curl_easy_reset(easy);
         auto error = configure(easy, active->url.get(), *job.request, active->method, active->proxy, active->headers, timeout, transfer, active->followed == 0);
@@ -830,6 +870,10 @@ class ClientLoop {
         auto active = take(handle);
         auto& job = active->job;
         auto failure = active->transfer.overBudget ? Failure{Status::TooLarge} : curlFailure(result);
+        const auto* upload = job.request->upload;
+        if (active->transfer.unsupportedTrailers ||
+            (failure.status == Status::Ok && !bytes(job.request->trailerNames).empty() && upload->eof && !upload->sentTrailers))
+            failure = {Status::Unsupported};
         if (failure.status == Status::Ok && status < 100) failure = {Status::Network};
         bool again = false;
         if (failure.status == Status::Ok) failure = active->next(status, again);
@@ -949,16 +993,16 @@ LyraTask* closeStreamTask(Job& job) { return streamTask(job, true); }
 
 }
 
-extern "C" Request* lyraHttpClientPrepare(const void* method, const void* url, const void* target, const void* body, const void* proxy, const void* caPem,
+extern "C" Request* lyraHttpClientPrepare(const void* method, const void* url, const void* target, const void* body, const void* proxy, const void* caPem, const void* trailerNames,
                                           int64_t connectTimeoutMs, int64_t timeoutMs, int64_t maxResponseBytes, int64_t maxRedirects,
                                           uint8_t hasBody, uint8_t hasProxy, uint8_t hasCa, uint8_t streamed, int64_t count) {
     auto* request = lyraGcAllocTyped<Request, offsetof(Request, method), offsetof(Request, url), offsetof(Request, target), offsetof(Request, body),
-        offsetof(Request, proxy), offsetof(Request, caPem), offsetof(Request, headers), offsetof(Request, upload)>();
+        offsetof(Request, proxy), offsetof(Request, caPem), offsetof(Request, trailerNames), offsetof(Request, headers), offsetof(Request, upload)>();
     lyraRuntime::GcNativeRoots keep(request);
-    auto* upload = streamed ? ::new (lyraGcAllocTyped<UploadState, offsetof(UploadState, job), offsetof(UploadState, pending)>()) UploadState{} : nullptr;
+    auto* upload = streamed ? ::new (lyraGcAllocTyped<UploadState, offsetof(UploadState, job), offsetof(UploadState, pending), offsetof(UploadState, trailers)>()) UploadState{} : nullptr;
     lyraRuntime::GcNativeRoots keepUpload(upload);
     auto size = static_cast<size_t>(count);
-    *request = {method, url, target, body, proxy, caPem, upload, connectTimeoutMs, timeoutMs, maxResponseBytes, maxRedirects,
+    *request = {method, url, target, body, proxy, caPem, trailerNames, upload, connectTimeoutMs, timeoutMs, maxResponseBytes, maxRedirects,
         hasBody != 0, hasProxy != 0, hasCa != 0, headerArray(size), size};
     return request;
 }
@@ -966,7 +1010,7 @@ extern "C" Request* lyraHttpClientPrepare(const void* method, const void* url, c
 extern "C" LyraTask* lyraHttpClientUploadAsync(const Request* request, const void* chunk, uint8_t eof) {
     lyraRuntime::GcNativeRoots roots(request, chunk);
     auto* result = static_cast<int64_t*>(lyraGcAllocAtomic(sizeof(int64_t)));
-    *result = 0;
+    *result = -1;
     lyraRuntime::GcNativeRoots keep(result);
     auto* data = ::new (lyraGcAllocTyped<UploadOperation, offsetof(UploadOperation, state), offsetof(UploadOperation, bytes),
         offsetof(UploadOperation, task), offsetof(UploadOperation, result)>()) UploadOperation{.state = request->upload, .bytes = chunk,
@@ -982,6 +1026,11 @@ extern "C" LyraTask* lyraHttpClientUploadAsync(const Request* request, const voi
 extern "C" void lyraHttpClientSetHeader(Request* request, int64_t index, const void* name, const void* value) {
     lyraRuntime::gcWrite(request->headers);
     request->headers[index] = {name, value};
+}
+
+extern "C" uint8_t lyraHttpClientAllowedTrailerName(const void* name) {
+    const auto field = bytes(name);
+    return token(field) && lyraRuntime::http::trailerAllowed(field);
 }
 
 extern "C" LyraTask* lyraHttpClientSendAsync(const Request* request) {
