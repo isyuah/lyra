@@ -46,8 +46,8 @@ sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 **Windows x64：** 解压 Lyra SDK 即可，在普通 PowerShell 中运行。无需安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable，也不需要 Developer PowerShell：
 
 ```powershell
-Expand-Archive lyra-0.1.0-alpha.2-windows-x64.zip -DestinationPath .
-$lyra = Resolve-Path 'lyra-0.1.0-alpha.2-windows-x64/bin/lyra.exe'
+Expand-Archive lyra-0.1.0-alpha.3-windows-x64.zip -DestinationPath .
+$lyra = Resolve-Path 'lyra-0.1.0-alpha.3-windows-x64/bin/lyra.exe'
 & $lyra new hello
 & $lyra lock hello --offline
 & $lyra test hello --locked --offline
@@ -57,8 +57,8 @@ $lyra = Resolve-Path 'lyra-0.1.0-alpha.2-windows-x64/bin/lyra.exe'
 **Ubuntu 22.04 x86-64：** 解压 Lyra SDK 即可，无需另装 LLVM、Clang 或链接器。发布包以 Ubuntu 22.04 的 glibc 为基线；`bin/lyra` 启动器会为编译器设置 SDK 内 LLVM 库的搜索路径：
 
 ```sh
-tar -xzf lyra-0.1.0-alpha.2-ubuntu22.04-x86_64.tar.gz
-export PATH="$PWD/lyra-0.1.0-alpha.2-ubuntu22.04-x86_64/bin:$PATH"
+tar -xzf lyra-0.1.0-alpha.3-ubuntu22.04-x86_64.tar.gz
+export PATH="$PWD/lyra-0.1.0-alpha.3-ubuntu22.04-x86_64/bin:$PATH"
 lyra new hello
 lyra lock hello --offline
 lyra test hello --locked --offline
@@ -117,14 +117,15 @@ printf '%s\n' '{"station":"东区","delta":7}' '{"station":"西区","delta":-2}'
 
 ## 发布 SDK
 
-在 `main` 提交 `VERSION` 后，推送同名的 `v` 前缀 tag。例如当前版本是 `0.1.0-alpha.2`：
+在 `main` 提交 `VERSION` 后，把发布说明存为 `release-notes.md`，用它创建同版本的附注标签：
 
 ```sh
-git tag -a v0.1.0-alpha.2 -m "Lyra 0.1.0-alpha.2"
-git push origin v0.1.0-alpha.2
+tag="v$(cat VERSION)"
+git tag -a "$tag" --cleanup=verbatim -F release-notes.md
+git push origin "$tag"
 ```
 
-GitHub Actions 校验 tag 和该提交的 `VERSION` 一致，在 Windows x64 及 Ubuntu 22.04 x86-64、AArch64 验收 Debug、Release、可搬迁 SDK、安装与覆盖升级。通过后将安装脚本、各平台的 SDK 和 `SHA256SUMS` 发布到同一 GitHub Release。带预发布后缀的版本标记为 Pre-release。分支和 PR 只跑验收；在 Actions 手动选择 `package_sdk` 可验证出包并下载临时制品，不会发布。
+GitHub Actions 校验 tag 和该提交的 `VERSION` 一致，在 Windows x64 及 Ubuntu 22.04 x86-64、AArch64 验收 Debug、Release、可搬迁 SDK、安装与覆盖升级。通过后将标签附注作为 GitHub Release 正文，并上传安装脚本、各平台的 SDK 和 `SHA256SUMS`。带预发布后缀的版本标记为 Pre-release。分支和 PR 只跑验收；在 Actions 手动选择 `package_sdk` 可验证出包并下载临时制品，不会发布。
 
 Windows CI 固定使用 Clang 23.1.6 构建 Lyra，避免依赖 Runner 自带的 Clang；SDK 内仍使用 LLVM 18.1.8。
 

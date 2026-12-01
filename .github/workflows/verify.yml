@@ -193,6 +193,14 @@ jobs:
             echo 'The tag no longer points at the verified commit.' >&2
             exit 1
           fi
-          flags=(--verify-tag --generate-notes --title "Lyra $version")
+          flags=(--verify-tag --title "Lyra $version")
+          tag_object=$(gh api "repos/$GH_REPO/git/ref/tags/$SDK_TAG" --jq '.object | select(.type == "tag") | .sha')
+          if [[ -n "$tag_object" ]]; then
+            notes="$RUNNER_TEMP/lyra-release-notes.md"
+            gh api "repos/$GH_REPO/git/tags/$tag_object" --jq '.message' > "$notes"
+            flags+=(--notes-file "$notes")
+          else
+            flags+=(--generate-notes)
+          fi
           if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$SDK_TAG" "$windows" "$ubuntu" "$arm" lyra-install.ps1 lyra-install.sh SHA256SUMS "${flags[@]}"
