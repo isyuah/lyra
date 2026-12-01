@@ -2556,10 +2556,10 @@ struct DependencyQuery {
             const auto& node = source.released(request, *record);
             if (source.options.readOnly && record->status != ReleaseStatus::Banned) {
                 try {
-                    auto [manifest, root] = source.materialize(node, false);
+                    auto input = source.materialize(node, false);
                     std::vector<Request> dependencies;
-                    for (const auto& [alias, dep] : manifest.dependencies)
-                        dependencies.push_back(source.dependency(node.source, root, dep, alias));
+                    for (const auto& [alias, dep] : input.manifest.dependencies)
+                        dependencies.push_back(source.dependency(node.source, input.root, dep, alias));
                     return dependencies;
                 } catch (const RegistryError& error) {
                     if (error.code != "offline_missing") throw;
