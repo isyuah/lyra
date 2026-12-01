@@ -7,19 +7,19 @@ description: 用 lyra new 建立项目，跑通 check、run 和 test。
 
 ## 安装 SDK
 
-从 [GitHub Releases](https://github.com/isyuah/lyra/releases) 下载对应平台的 SDK。Windows 解压后直接使用 `bin/lyra.exe`，不需要安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable；Ubuntu 22.04 解压后把 `bin` 加入 `PATH` 即可。Linux AArch64 使用 `lyra-0.1.0-alpha.3-ubuntu22.04-aarch64.tar.gz`，步骤与 x86-64 相同。也可以用仓库提供的 `install.ps1` / `install.sh` 安装脚本，它会校验 `SHA256SUMS` 并处理升级。
+从 [GitHub Releases](https://github.com/isyuah/lyra/releases) 下载对应平台的 SDK。Windows 解压后直接使用 `bin/lyra.exe`，不需要安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable；Ubuntu 22.04 解压后把 `bin` 加入 `PATH` 即可。Linux AArch64 使用 `lyra-0.1.0-alpha.4-ubuntu22.04-aarch64.tar.gz`，步骤与 x86-64 相同。也可以用仓库提供的 `install.ps1` / `install.sh` 安装脚本，它会校验 `SHA256SUMS` 并处理升级。
 
 ```bash
 # Linux x86-64
-tar -xzf lyra-0.1.0-alpha.3-ubuntu22.04-x86_64.tar.gz
-export PATH="$PWD/lyra-0.1.0-alpha.3-ubuntu22.04-x86_64/bin:$PATH"
+tar -xzf lyra-0.1.0-alpha.4-ubuntu22.04-x86_64.tar.gz
+export PATH="$PWD/lyra-0.1.0-alpha.4-ubuntu22.04-x86_64/bin:$PATH"
 lyra --version
 ```
 
 ```powershell
 # Windows x64（普通 PowerShell 即可）
-Expand-Archive lyra-0.1.0-alpha.3-windows-x64.zip -DestinationPath .
-$lyra = Resolve-Path 'lyra-0.1.0-alpha.3-windows-x64/bin/lyra.exe'
+Expand-Archive lyra-0.1.0-alpha.4-windows-x64.zip -DestinationPath .
+$lyra = Resolve-Path 'lyra-0.1.0-alpha.4-windows-x64/bin/lyra.exe'
 & $lyra --version
 ```
 

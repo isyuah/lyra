@@ -3,7 +3,7 @@ title: 安装与升级 SDK
 description: 下载并校验 Lyra SDK，配置 PATH，使用安装脚本和 self-update 升级，了解 SDK 目录布局。
 ---
 
-读完这一页，你可以在 Windows x64 或 Linux 上装好 Lyra SDK，在终端直接运行 `lyra`，把现有 SDK 升级到新版本，并在安装失败时找回旧版本；也能看懂 SDK 目录里每一部分的作用。当前发布版本是 `0.1.0-alpha.3`。
+读完这一页，你可以在 Windows x64 或 Linux 上装好 Lyra SDK，在终端直接运行 `lyra`，把现有 SDK 升级到新版本，并在安装失败时找回旧版本；也能看懂 SDK 目录里每一部分的作用。当前发布版本是 `0.1.0-alpha.4`。
 
 ## 获取并安装 SDK
 
@@ -11,9 +11,9 @@ SDK 发布在 [GitHub Releases](https://github.com/isyuah/lyra/releases)。按�
 
 | 平台 | 资产 |
 | --- | --- |
-| Windows x64 | `lyra-0.1.0-alpha.3-windows-x64.zip` |
-| Ubuntu 22.04+ x86-64 | `lyra-0.1.0-alpha.3-ubuntu22.04-x86_64.tar.gz` |
-| Ubuntu 22.04+ AArch64 | `lyra-0.1.0-alpha.3-ubuntu22.04-aarch64.tar.gz` |
+| Windows x64 | `lyra-0.1.0-alpha.4-windows-x64.zip` |
+| Ubuntu 22.04+ x86-64 | `lyra-0.1.0-alpha.4-ubuntu22.04-x86_64.tar.gz` |
+| Ubuntu 22.04+ AArch64 | `lyra-0.1.0-alpha.4-ubuntu22.04-aarch64.tar.gz` |
 
 SDK 自带编译器、LLVM、链接器、标准库和运行时。Windows 不需要安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable；Linux 不需要另装 LLVM、Clang 或链接器。Linux 发布包以 Ubuntu 22.04 的 glibc 为基线。
 
@@ -55,18 +55,18 @@ sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 不运行脚本时，直接解压归档并把 `bin` 放进 `PATH`：
 
 ```powershell
-Expand-Archive .\lyra-0.1.0-alpha.3-windows-x64.zip -DestinationPath .
-$env:Path = "$PWD\lyra-0.1.0-alpha.3-windows-x64\bin;$env:Path"
+Expand-Archive .\lyra-0.1.0-alpha.4-windows-x64.zip -DestinationPath .
+$env:Path = "$PWD\lyra-0.1.0-alpha.4-windows-x64\bin;$env:Path"
 lyra --version
 ```
 
 ```bash
-tar -xzf ./lyra-0.1.0-alpha.3-ubuntu22.04-x86_64.tar.gz
-export PATH="$PWD/lyra-0.1.0-alpha.3-ubuntu22.04-x86_64/bin:$PATH"
+tar -xzf ./lyra-0.1.0-alpha.4-ubuntu22.04-x86_64.tar.gz
+export PATH="$PWD/lyra-0.1.0-alpha.4-ubuntu22.04-x86_64/bin:$PATH"
 lyra --version
 ```
 
-上面的 PATH 修改只影响当前终端；长期使用要把 SDK 的 `bin` 加入用户 PATH 或 shell 配置。AArch64 把归档名换成 `lyra-0.1.0-alpha.3-ubuntu22.04-aarch64.tar.gz`，命令不变。
+上面的 PATH 修改只影响当前终端；长期使用要把 SDK 的 `bin` 加入用户 PATH 或 shell 配置。AArch64 把归档名换成 `lyra-0.1.0-alpha.4-ubuntu22.04-aarch64.tar.gz`，命令不变。
 
 移动 SDK 时整体搬走整个目录，`bin` 里的启动器会从相对位置找库。部署应用时只需要分发构建产物，不需要带 Lyra 或 SDK。
 
@@ -103,7 +103,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 ```powershell
-(Get-FileHash .\lyra-0.1.0-alpha.3-windows-x64.zip -Algorithm SHA256).Hash
+(Get-FileHash .\lyra-0.1.0-alpha.4-windows-x64.zip -Algorithm SHA256).Hash
 ```
 
 把输出的哈希和 `SHA256SUMS` 中该文件那一行对比。Windows 的哈希通常是大写，按值比较即可。
@@ -112,14 +112,14 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 ```bash
 sh ./lyra-install.sh --install-dir "$HOME/.local/opt/lyra" \
-  --tag v0.1.0-alpha.3 \
-  --archive ./lyra-0.1.0-alpha.3-ubuntu22.04-x86_64.tar.gz \
+  --tag v0.1.0-alpha.4 \
+  --archive ./lyra-0.1.0-alpha.4-ubuntu22.04-x86_64.tar.gz \
   --sha256 '<64 位 SHA-256>'
 ```
 
 ```powershell
-.\lyra-install.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\Lyra" -Tag v0.1.0-alpha.3 `
-  -ArchivePath .\lyra-0.1.0-alpha.3-windows-x64.zip -Sha256 '<64 位 SHA-256>'
+.\lyra-install.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\Lyra" -Tag v0.1.0-alpha.4 `
+  -ArchivePath .\lyra-0.1.0-alpha.4-windows-x64.zip -Sha256 '<64 位 SHA-256>'
 ```
 
 本地归档必须同时给标签和 SHA-256。Linux 的本地归档模式不再需要 `curl`，但仍需要 `tar`、`sha256sum` 和 `flock`。手动解压不会校验 SDK 内部清单；即使先按上面的命令校验了归档，也只覆盖归档本身。要完整校验内部文件，用安装脚本的本地归档模式。
