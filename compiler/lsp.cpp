@@ -42,6 +42,7 @@ module lyra.lsp;
 
 import lyra.check;
 import lyra.format;
+import lyra.generation;
 import lyra.macros;
 import lyra.modules;
 import lyra.packages;
@@ -223,6 +224,7 @@ Workspace loadWorkspace(const fs::path& root, const SourceOverlay& overlays, con
     try {
         Compilation program;
         if (graph) {
+            if (!probe) for (const auto& error : graph->generationErrors) workspace.diagnostics.add(error);
             program = loadProgram(*graph, graph->entry, testFile, &overlays, &parseCache, probe != nullptr, probe ? nullptr : &workspace.diagnostics);
         } else {
             auto sources = loadSources(root);
@@ -1123,7 +1125,9 @@ json::Array importActions(const Source& source, const Document& document, const 
             return entry.second.module == candidate.module && unshadowed(entry.first);
         });
         auto alias = existing == catalog.namespaces.end() ? route.back() : existing->first;
-        auto directive = "import " + path;
+        std::string directive = "import ";
+        if (!candidate.generator.empty()) directive += "generated(\"" + candidate.generator + "\") ";
+        directive += path;
         if (existing == catalog.namespaces.end()) {
             for (unsigned suffix = 2; occupied.contains(alias) || !unshadowed(alias); ++suffix) alias = route.back() + std::to_string(suffix);
             if (alias != route.back()) directive += " as " + editorModuleAlias(alias);
@@ -1715,6 +1719,23 @@ private:
                     recordTree(inputs, package.root / "src", true);
                 }
                 recordMacroSources(inputs, package.root, extraOverlayPaths);
+                if (package.generation && !package.resources) {
+                    trackFile(inputs, package.root / generationRecordFile, InputContents::File, package.root);
+                    trackFile(inputs, package.root / ".lyra/generate/pending", InputContents::Metadata, package.root);
+                    auto track = [&](const auto& path) {
+                        auto absolute = package.root / fromUtf8(path.path);
+                        if (!trackFile(inputs, absolute, path.directory ? InputContents::Metadata : InputContents::File, package.root) || !path.directory) return;
+                        trackTree(inputs, absolute, "**/*");
+                        try {
+                            auto tree = selectResources(package.root, nullptr, sourceText(package.root / manifestFile, {}, {}), EmbedExpression{{path.path, {}}});
+                            inputs.files.at(absolute) += resourceDigest(tree);
+                        } catch (const Diagnostic& error) { inputs.files.at(absolute) += error.message; }
+                    };
+                    for (const auto& [name, task] : package.generation->tasks) {
+                        for (const auto& path : task.inputs) track(path);
+                        for (const auto& path : task.outputs) track(path);
+                    }
+                }
                 for (const auto& [alias, target] : package.dependencies) pending.push_back(target);
                 for (const auto& [macro, files] : package.macroInputs) for (const auto& [alias, path] : files) {
                     auto grant = package.root / path;
@@ -2121,6 +2142,71 @@ private:
         return decodeUri(*uri);
     }
 
+    json::Value generationOrigin(const Document& document, const json::Object& params, const Documents& documents) {
+        const auto source = sourceText(document.path, document.text(), {});
+        const auto offset = requestOffset(source, params.getObject("position"));
+        auto path = document.path;
+        auto line = static_cast<std::int64_t>(lspPosition(source, offset).line) + 1;
+        std::optional<std::string> selected;
+        const auto& syntax = editorFileSyntax(source, editorParseCache);
+        for (const auto& use : syntax.imports) if (use.generator && use.generator->span.begin <= offset && offset < use.generator->span.end) {
+            selected = use.generator->text;
+            break;
+        }
+        if (!selected) {
+            const auto& workspace = analyze(analysisView(document.path), documents);
+            if (auto authored = sourceFor(workspace, document.path))
+                if (const auto* reference = referenceAt(workspace, *authored, offset))
+                    if (auto resolved = resolveAnchor(workspace, reference->declaration)) {
+                        const auto& [target, span] = *resolved;
+                        path = target->path;
+                        line = static_cast<std::int64_t>(lspPosition(*target, span.begin).line) + 1;
+                    }
+        }
+        const auto [base, overlays] = collectInputs(analysisView(document.path), documents);
+        if (!base->graph) return nullptr;
+        const auto& graph = *base->graph;
+        auto package = std::ranges::find_if(graph.packages, [&](const auto& item) { return item.generation && inside(item.root, path); });
+        if (package == graph.packages.end()) return nullptr;
+        auto relative = pathText(path.lexically_relative(package->root));
+        auto owner = selected ? std::optional<std::string_view>(*selected) : generationOwner(package->generation->tasks, relative);
+        if (!owner) return nullptr;
+        auto task = package->generation->tasks.find(*owner);
+        auto record = package->generation->records.find(*owner);
+        if (task == package->generation->tasks.end() || record == package->generation->records.end()) return nullptr;
+        const auto& [name, details] = *task;
+        const auto& provenance = record->second;
+        json::Array inputs;
+        auto location = [&](std::string_view relative) -> std::optional<std::string> {
+            try { return encodeUri(resourceLocation(package->root, source, EmbedExpression{{std::string(relative), {}}})); }
+            catch (const Diagnostic&) { return {}; }
+            catch (const fs::filesystem_error&) { return {}; }
+        };
+        for (const auto& [input, digest] : provenance.inputs) {
+            json::Object entry{{"path", input}, {"sha256", digest}};
+            if (auto target = location(input)) entry["uri"] = std::move(*target);
+            inputs.emplace_back(std::move(entry));
+        }
+        json::Object result{{"task", name}, {"tool", provenance.tool}, {"platform", provenance.platform},
+            {"sha256", provenance.toolDigest}, {"inputs", std::move(inputs)}};
+        if (!details.sourceMap) return result;
+        std::string mapping;
+        if (package->resources) {
+            if (auto entry = package->resources->find(*details.sourceMap); entry != package->resources->end() && entry->second) mapping = *entry->second;
+        } else if (location(*details.sourceMap)) {
+            std::ifstream input(package->root / fromUtf8(*details.sourceMap), std::ios::binary);
+            mapping.assign(std::istreambuf_iterator<char>(input), {});
+        }
+        if (!mapping.empty()) for (const auto& entry : generationMappings(details, mapping)) {
+            if (entry.generated != relative || line < entry.generatedLine || line >= entry.generatedLine + entry.lineCount) continue;
+            json::Object mapped{{"path", entry.input}, {"line", entry.inputLine + (line - entry.generatedLine)}};
+            if (auto target = location(entry.input)) mapped["uri"] = std::move(*target);
+            result["location"] = std::move(mapped);
+            break;
+        }
+        return result;
+    }
+
     static json::Value unavailable(std::string_view method) {
         if (method == "textDocument/completion") return json::Object{{"isIncomplete", false}, {"items", json::Array{}}};
         if (method == "textDocument/semanticTokens/full") return json::Object{{"data", json::Array{}}};
@@ -2185,6 +2271,7 @@ private:
                 {"textEdit", json::Object{{"range", jsonRange(source, entry.replacement)}, {"newText", std::move(entry.text)}}}});
             return json::Object{{"isIncomplete", false}, {"items", std::move(items)}};
         }
+        if (method == "textDocument/lyraGenerationOrigin") return generationOrigin(document, params, documents);
         if (method == "textDocument/documentSymbol" || method == "textDocument/foldingRange") {
             auto source = sourceText(document.path, document.text(), {});
             const auto& syntax = editorFileSyntax(source, editorParseCache);

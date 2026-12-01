@@ -17,6 +17,7 @@ module;
 
 export module lyra.modules;
 import lyra.check;
+import lyra.generation;
 import lyra.generics;
 import lyra.packages;
 import lyra.macros;
@@ -46,7 +47,7 @@ Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* d
 struct EditorFileSyntax { std::string text; Module syntax; std::vector<ExpressionExpansion> expressions; std::optional<std::string> catalogKey{}; };
 struct EditorParseCache { std::map<std::filesystem::path, EditorFileSyntax> files; };
 struct EditorDeclaration { std::size_t file; std::string name; EditorSymbol symbol; bool visible; };
-struct EditorImport { ImportKind kind; std::vector<std::string> path; EditorSymbol symbol; bool automatic{}; std::optional<MacroKind> macro{}; std::string module{}; };
+struct EditorImport { ImportKind kind; std::vector<std::string> path; EditorSymbol symbol; bool automatic{}; std::optional<MacroKind> macro{}; std::string module{}, generator{}; };
 struct EditorNamespace { std::string module; std::vector<EditorSymbol> members; };
 struct EditorMacro { MacroKind kind; EditorSymbol symbol; };
 struct EditorDefinition { Span use; std::filesystem::path path; Span target; EditorSymbol symbol; };
@@ -117,6 +118,24 @@ std::string directoryModule(std::string prefix, const fs::path& directory, const
     return prefix;
 }
 
+std::optional<std::string_view> moduleGenerator(const ResolvedPackage& package, const fs::path& directory, const Source& source, Span span) {
+    if (!package.generation) return {};
+    std::optional<std::string_view> owner;
+    bool handwritten = false;
+    const auto& tasks = package.generation->tasks;
+    auto path = package.root / "src" / directory;
+    if (!fs::is_directory(path)) return {};
+    for (const auto& file : fs::directory_iterator(path)) {
+        if (file.path().extension() != ".ly" || file.is_directory()) continue;
+        auto generated = generationOwner(tasks, pathText(file.path().lexically_relative(package.root)));
+        if (generated && owner && generated != owner) throw at(source, span, "LYGEN0001", "生成模块中的 Lyra 文件需要同一任务：" + pathText(path));
+        if (generated) owner = generated;
+        else handwritten = true;
+    }
+    if (owner && handwritten) throw at(source, span, "LYGEN0001", "生成模块目录包含手写 Lyra 文件：" + pathText(path));
+    return owner;
+}
+
 const std::string& declarationGroup(const Function& function) {
     return function.owner ? function.owner->text : function.extensionGroup ? function.extensionGroup->text : function.name.text;
 }
@@ -157,6 +176,7 @@ struct Linker {
     std::map<std::size_t, std::map<std::string, Import>> fileImports{};
     std::map<const Import*, Symbol> resolvedImports{};
     bool documenting{};
+    mutable std::map<std::string, std::optional<std::string_view>> generatedModules{};
 
     void declare(std::size_t file, Identifier& id, bool visible, bool rewriteName, SymbolKind kind = SymbolKind::Type) {
         auto scope = sources[file].moduleId;
@@ -212,6 +232,21 @@ struct Linker {
                 }
             }
             throw error;
+        }
+        const auto& owner = *spaces.at(source.moduleId).package;
+        const bool samePackage = owner.id == target.package;
+        if (use.generator && !samePackage) throw at(source, use.generator->span, "LYGEN0001", "generated 只能用于同包的生成模块");
+        if (samePackage && (owner.generation || use.generator)) {
+            auto cached = generatedModules.find(target.module);
+            if (cached == generatedModules.end())
+                cached = generatedModules.emplace(target.module, moduleGenerator(owner, target.directory, source, use.path.back().span)).first;
+            auto producer = cached->second;
+            if (use.generator) {
+                if (producer != use.generator->text) throw at(source, use.generator->span, "LYGEN0001",
+                    producer ? "模块由生成任务 " + std::string(*producer) + " 负责" : "此模块没有生成任务");
+            } else if (producer && !generationOwner(owner.generation->tasks, pathText(source.path.lexically_relative(owner.root)))) {
+                throw at(source, use.path.front().span, "LYGEN0001", "请用 import generated(\"" + std::string(*producer) + "\") 标明模块的生成任务");
+            }
         }
         if (!use.member) return {std::move(target.module), SymbolKind::Module, false, true, {}, SourceAnchor{use.file, use.alias.span}};
         if (auto symbol = exported(found->second, use.member->text, active)) return std::move(*symbol);
@@ -1204,6 +1239,11 @@ void ModuleCatalog::runtimeSymbols() {
         if (!directories.contains(module)) continue;
         auto [first, last] = routes.equal_range(space.package->id);
         if (first == last) continue;
+        std::string generator;
+        if (space.package->id == entry.id && entry.generation) {
+            try { generator = moduleGenerator(entry, directories.at(module), source, {0, 0}).value_or(""); }
+            catch (const Diagnostic&) { continue; }
+        }
         std::vector<std::pair<std::string, EditorSymbol>> exports;
         listExports(module, [&](const auto& name, const auto& symbol) { exports.emplace_back(name, describe(symbol, name)); });
         for (auto base = first; base != last; ++base) {
@@ -1221,7 +1261,7 @@ void ModuleCatalog::runtimeSymbols() {
             for (const auto& [name, symbol] : exports) {
                 auto qualified = route;
                 qualified.push_back(name);
-                index.imports.push_back({ImportKind::Runtime, std::move(qualified), symbol, false, {}, module});
+                index.imports.push_back({ImportKind::Runtime, std::move(qualified), symbol, false, {}, module, generator});
             }
         }
     }
@@ -1437,6 +1477,7 @@ std::string editorCatalogKey(const Source& source, EditorParseCache& cache) {
     auto name = [&](const Identifier& value) { text(value.text); span(value.span); };
     for (const auto& use : file.syntax.imports) {
         text("import"); text(std::to_string(static_cast<int>(use.kind))); text(use.isPublic ? "public" : "private");
+        if (use.generator) name(*use.generator);
         text(std::to_string(use.path.size()));
         for (const auto& part : use.path) name(part);
         text(use.member ? "member" : "namespace");

@@ -112,7 +112,24 @@ lyra test demo/app --locked --offline
 
 ### 编译期文件和生成产物
 
-宏可读取 `macroInputs` 按宏调用名声明的文件快照，并把内容转换成程序常量。`scripts.prepare` 可声明项目准备命令和预期输出。调用方运行准备命令，构建检查声明的文件是否已生成。 [宏输入](../metaprogramming-ffi/#宏的边界) · [构建脚本](https://github.com/isyuah/lyra/blob/main/compiler/packages.md#构建脚本)
+在带类型的 `const` 初始化器中用 `#embed` 把包内资源编译进程序。单文件可以读成 `Bytes` 或严格 UTF-8 的 `String`。目录可以读成 `std.fs.EmbeddedFileSystem`，通过 `openRead`、`readDir` 和 `stat` 访问。
+
+```lyra no-check
+import std.fs.{EmbeddedFileSystem}
+
+const logo: Bytes = #embed("assets/logo.png")
+const ui: EmbeddedFileSystem = #embed("frontend/dist", exclude: ["**/*.map"])
+```
+
+`ui.openRead("index.html")` 从嵌入目录根读取。路径按原拼写匹配，空目录也会保留。文件内容或目录成员发生变化时，构建缓存会重新校验。源码包携带嵌入资源，发布包的编译会保留原始文件名。
+
+在 `lyra.json` 的 `generate` 下给外部生成任务命名，声明 `tool`、`args`、`inputs` 和 `outputs`。先运行 `lyra generate openapi --plan` 查看任务和授权摘要，再用 `lyra generate openapi --allow <摘要>` 执行。生成后的 `.ly` 与 `lyra.generated.json` 可一起提交。普通构建核对来源记录和内容摘要，消费生成结果的环境无需安装生成器。
+
+```lyra no-check
+import generated("openapi") self.generated.api.{Client}
+```
+
+在生成符号上用 F12 跳到实际 Lyra 声明。在 VS Code 中用 **Lyra: Show Generation Origin** 查看工具和原始输入，有位置映射时可跳到输入行。宏仍通过 `macroInputs` 读取显式授权的文件快照。 [生成任务与来源记录](https://github.com/isyuah/lyra/blob/main/compiler/packages.md#代码生成) · [宏输入](../metaprogramming-ffi/#宏的边界)
 
 ## 使用注册中心
 

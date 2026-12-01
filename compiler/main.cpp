@@ -56,6 +56,7 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
                        "lyra build|run|test <包目录> [--rebuild]\n"
                        "lyra lock|fetch <目录> [--locked] [--offline] | lock <目录> --update\n"
+                       "lyra generate [任务] [--package <目录>] [--offline] [--plan | --allow <摘要>...]\n"
                        "lyra pack <目录> [-o <源码包>|--registry <本地目录>]\n"
                        "lyra config set registry <URL> | config get|unset registry\n"
                        "lyra login|logout [<注册中心 URL>]\n"
@@ -245,6 +246,7 @@ int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& dia
         graph = resolvePackages(opts.directory, opts.packages);
         if (!jsonDiagnostics) for (const auto& warning : graph.warnings) std::cerr << "warning: " << warning << '\n';
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
+        if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
         auto ids = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
         for (const auto& id : ids) {
             const auto& package = *std::ranges::find(graph.packages, id, &ResolvedPackage::id);
@@ -385,6 +387,7 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
     auto graph = resolvePackages(opts.directory, opts.packages);
     if (!json) for (const auto& warning : graph.warnings) std::cerr << "warning: " << warning << '\n';
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
+    if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
     if (graph.entry.empty() && opts.command != "check") throw Diagnostic{"LYC0002", "请指定要运行的 workspace 成员目录"};
     if (opts.output && fs::exists(*opts.output)) {
         for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / manifestFile)) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
@@ -400,6 +403,7 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
         auto output = binary(package.root);
         compileCached(opts, package.root, &graph, id, output, package.library, diagnostics.warnings,
             [&] { return loadProgram(graph, id); });
+        graph.generationLocks.clear();
         return opts.command == "build" ? 0 : execute(output, opts.arguments);
     }
     return !diagnostics.errors.empty();

@@ -27,8 +27,14 @@
   },
   "contributes": {
     "commands": [
-      { "command": "lyra.tests.refresh", "title": "Lyra: Refresh Tests" }
+      { "command": "lyra.tests.refresh", "title": "Lyra: Refresh Tests" },
+      { "command": "lyra.showGenerationOrigin", "title": "Lyra: Show Generation Origin" }
     ],
+    "menus": {
+      "editor/context": [
+        { "command": "lyra.showGenerationOrigin", "when": "editorLangId == lyra", "group": "navigation" }
+      ]
+    },
     "debuggers": [
       {
         "type": "lyra",

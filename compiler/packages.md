@@ -97,3 +97,46 @@ lyra registry yank acme/config@0.1.0
 ## 构建脚本
 
 包可以声明 `"scripts": { "prepare": { "command": "generate-inputs", "outputs": ["src/generated.ly"] } }`。构建报告包名、版本、来源、声明命令和缺失产物。脚本授权的边界见[模块与包 RFC](../rfc/modules-packages.md)。
+
+## 代码生成
+
+在 `lyra.json` 的 `generate` 对象中声明具名任务。下面的 `openapi` 任务把描述文件传给 `my-openapi-generator`，生成 `self.generated.api` 模块。
+
+```json
+{
+  "generate": {
+    "openapi": {
+      "tool": "my-openapi-generator",
+      "args": ["api/openapi.yml", "src/generated/api"],
+      "inputs": ["api/openapi.yml"],
+      "outputs": ["src/generated/api/"],
+      "publishInputs": ["api/openapi.yml"]
+    }
+  }
+}
+```
+
+```lyra
+import generated("openapi") self.generated.api.{Client}
+```
+
+`tool` 可以是 `PATH` 中的可执行文件名，或包内路径，例如 `tools/openapi.exe`。参数直接传给可执行文件。目录输入和输出以 `/` 结尾。同一任务可以声明多个输出，目录输出中的文件由该任务负责。不同任务的输出路径不能重叠。一个生成模块的 `.ly` 源文件由同一任务负责，其他包通过公开 API 导入。
+
+在包目录运行 `lyra generate openapi --plan` 查看工具、输入输出、权限及授权摘要，再运行 `lyra generate openapi --allow <摘要>`。可以用 `--package <目录>` 从其他目录运行。`lyra generate` 按输入输出关系执行所有任务，每个任务有自己的授权摘要。指定任务时，其上游产物应已生成且通过校验。工具发生变更时使用新摘要授权。可以用 `toolDigests` 按 `windows-x64`、`linux-x64` 或 `linux-arm64` 固定工具 SHA-256。
+
+工具在独立暂存目录运行，相对路径沿用包内拼写。工具获得声明输入的副本。Windows 使用 AppContainer，Linux 使用 Landlock 与 seccomp。`network: true` 声明网络需求，`--offline` 关闭网络并使用对应的授权摘要。工具成功并校验产物后，Lyra 一起发布任务的输出及 `lyra.generated.json`。进程中断留下的发布事务由下次生成恢复。将生成源码和来源记录一同提交，可以在无需安装生成工具的环境构建。
+
+`check`、`build` 和 `pack` 对本地任务的声明、输入、产物和记录做摘要校验。源码包包含生成源码、产物和记录。`publishInputs` 中的输入也随包交付，其他仅供重新生成的输入可保留在作者工程中。已发布依赖可以在缺少这些输入和工具的环境构建。
+
+任务可将 `sourceMap` 指向其声明的 JSON 产物。映射按行记录，行号从 1 开始。省略 `lineCount` 时映射一行。
+
+```json
+{
+  "version": 1,
+  "mappings": [
+    {"generated": "src/generated/api/client.ly", "generatedLine": 12, "input": "api/openapi.yml", "inputLine": 40, "lineCount": 3}
+  ]
+}
+```
+
+编辑器的定义跳转打开生成的 Lyra 声明。VS Code 中的 **Lyra: Show Generation Origin** 显示任务、工具摘要和原始输入，有位置映射时可跳到对应输入行。 [设计记录](../docs/adr/0008-explicit-embed-and-generation.md)

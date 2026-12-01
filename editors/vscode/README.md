@@ -37,6 +37,8 @@ code --install-extension lyra-language.vsix --force
 
 输入 `import std.`、`import self.` 或 `import <依赖简称>.` 选择模块。输入 `import std.http.{` 可选公开声明；只写 `import std.http` 时，输入 `http.` 才补全该模块的公开成员，普通名称补全不会混入全部依赖的 API。`pub import std.http.{…}`、`import macro` 和 `import decorator` 也支持补全。
 
+`#embed` 的路径可打开本地资源。F12 从 `import generated("任务")` 或使用处跳到实际生成的 Lyra 声明。**Lyra: Show Generation Origin** 显示任务名、工具摘要和原始输入，可用时打开源码映射对应的输入行。
+
 普通名称报未解析时，按 `Ctrl+.` 打开 Quick Fix。编辑器优先复用现有模块别名，否则可添加模块导入并把当前用处改成限定名。同名声明分来源列出；默认别名冲突时，建议一个未占用的别名。块尾分号使返回值误变成 `Unit` 时可直接删掉它；**Fix All** 批量修复当前文件中确定多余的分号，不替用户选择导入来源。
 
 输入 `http.listen(8080, ho` 会提示 `host:`；参数提示会列出匹配已输入实参的重载。声明前的 `///` 文档显示在补全、悬停和签名提示里。可从宏、装饰器调用或导入跳到实现。重命名默认模块别名会补 `as`，保留导入路径。诊断在后台合并连续编辑，只发布当前版本，源码错误不会变成悬停或跳转失败弹窗。

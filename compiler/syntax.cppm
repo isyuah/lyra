@@ -229,6 +229,7 @@ struct Import {
     Identifier alias;
     ImportKind kind{};
     std::optional<Identifier> member{};
+    std::optional<Identifier> generator{};
 };
 enum class ExpansionTarget { Function, Aggregate, Enumeration };
 struct Expansion { std::size_t file; Identifier name; std::optional<Identifier> argument; bool decorator; ExpansionTarget kind; std::size_t target; std::vector<Identifier> exports{}; };

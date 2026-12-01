@@ -525,6 +525,13 @@ private:
         if ((is(Contextual::Macro) || is(Contextual::Decorator)) && !next.newlineBefore &&
             (next.kind == Kind::Name || next.kind == Kind::Escaped || next.kind == Kind::Hole))
             kind = text(consume()) == word(Contextual::Macro) ? ImportKind::Macro : ImportKind::Decorator;
+        std::optional<Identifier> generator;
+        if (kind == ImportKind::Runtime && is("generated") && text(next) == "(" && !next.newlineBefore) {
+            consume(); consume();
+            if (token.kind != Kind::String) throw at(source, token.span, "LYGEN0001", "generated 需要生成任务名字面量");
+            generator = stringLiteral();
+            require(")");
+        }
         importCompletion(kind, {});
         std::vector<Identifier> path{identifier()};
         std::vector<Import> items;
@@ -533,7 +540,7 @@ private:
             if (is("as")) { consume(); alias = identifier(); }
             else if (!token.newlineBefore) completeAt(CompletionPlace::ImportAlias);
             alias.documentation = documentation;
-            items.push_back({file, pub, path, std::move(alias), kind, std::move(member)});
+            items.push_back({file, pub, path, std::move(alias), kind, std::move(member), generator});
         };
         bool grouped = false;
         while (is(".")) {

@@ -46,6 +46,8 @@
 | `packages/<scope>/<name>/<version>/readme.md` | 可选的 UTF-8 Markdown |
 | `artifacts/<sha256>.lypkg` | `application/vnd.lyra.source-package`，`LYRA-PACK-1` 源码归档 |
 
+源包可包含 `lyra.generated.json` 以及 `.lyra/resources-v1`。后者保存按原始路径排序的构建资源，包括大小写不同的名称和空目录。项目的生成任务声明可指定额外随包发布的输入路径。中心按整包字节计算 SHA-256，SDK 校验生成来源和资源条目后将编译所需的普通源码展开到磁盘。
+
 包摘要由 `schema: 1`、`name`、`updatedAt`、`versions` 组成。`versions` 按 SemVer 升序排列，每项有 `version`、`sha256`、`publishedAt` 和 `status`。`yanked` 项必须给出 `yankedAt`，`banned` 项必须给出 `bannedAt` 和至多 500 字符的公开 `banReason`。
 
 版本文档由 `schema: 1`、`name`、`version`、`sha256`、`kind`、`dependencies`、`publishedAt` 和可选的 `display`、`readme`、`signatures` 组成。`kind` 为 `app` 或 `lib`。依赖项含 `name`、`range`、`registry`，按这三个字段排序。`registry` 为 `self` 或规范化的 HTTP(S) 来源，`self` 继承当前包来源。清单里的依赖简称留在制品内。发布包只能依赖注册中心中的包。

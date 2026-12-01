@@ -1,4 +1,4 @@
-const { DebugAdapterExecutable, debug, workspace, window } = require('vscode');
+const { DebugAdapterExecutable, Position, Range, Uri, commands, debug, workspace, window } = require('vscode');
 const { existsSync } = require('node:fs');
 const { join } = require('node:path');
 const { LanguageClient } = require('vscode-languageclient/node');
@@ -56,6 +56,48 @@ async function activate(context) {
         documentSelector: [{ scheme: 'file', language: 'lyra' }, { scheme: 'file', pattern: '**/lyra.json' }],
     });
     await client.start();
+    context.subscriptions.push(commands.registerCommand('lyra.showGenerationOrigin', async () => {
+        const editor = window.activeTextEditor;
+        if (editor?.document.languageId !== 'lyra') return;
+        const { line, character } = editor.selection.active;
+        const origin = await client.sendRequest('textDocument/lyraGenerationOrigin', {
+            textDocument: { uri: editor.document.uri.toString() },
+            position: { line, character },
+        });
+        if (!origin) {
+            await window.showInformationMessage('The current selection has no recorded Lyra generator.');
+            return;
+        }
+        const inputs = [];
+        if (origin.location) {
+            inputs.push({
+                label: `${origin.location.path}:${origin.location.line}`,
+                description: 'Mapped input',
+                target: origin.location.uri,
+                line: origin.location.line - 1,
+            });
+        }
+        for (const input of origin.inputs) {
+            inputs.push({ label: input.path, detail: input.sha256, description: input.uri ? 'Input' : 'Input omitted from package', target: input.uri });
+        }
+        if (!inputs.length) {
+            await window.showInformationMessage(`${origin.task} · ${origin.tool} · ${origin.sha256}`);
+            return;
+        }
+        const selected = await window.showQuickPick(inputs, {
+            title: `${origin.task} · ${origin.tool} · ${origin.platform}`,
+            placeHolder: origin.sha256,
+            matchOnDetail: true,
+        });
+        if (!selected?.target) return;
+        const target = Uri.parse(selected.target);
+        if (selected.line === undefined) {
+            await commands.executeCommand('vscode.open', target);
+        } else {
+            const position = new Position(selected.line, 0);
+            await window.showTextDocument(target, { selection: new Range(position, position) });
+        }
+    }));
 }
 
 async function deactivate() {
