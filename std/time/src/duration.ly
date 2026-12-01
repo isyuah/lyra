@@ -1,7 +1,10 @@
+pub import std.math.{RoundingMode}
+
 extern fn lyraDurationFromParts(seconds: Int, nanoseconds: Int): ManagedHandle;
 extern fn lyraDurationCombine(seconds: Int, nanoseconds: Int, otherSeconds: Int, otherNanoseconds: Int, subtract: Bool): ManagedHandle;
 extern fn lyraDurationScale(seconds: Int, nanoseconds: Int, factor: Int): ManagedHandle;
 extern fn lyraDurationDivide(seconds: Int, nanoseconds: Int, divisor: Int): ManagedHandle;
+extern fn lyraDurationRound(seconds: Int, nanoseconds: Int, stepSeconds: Int, stepNanosecond: Int, rounding: Int): ManagedHandle;
 extern fn lyraDurationParse(value: String): ManagedHandle;
 extern fn lyraDurationText(seconds: Int, nanoseconds: Int): String;
 extern fn lyraDurationWhole(seconds: Int, nanoseconds: Int, unit: Int): ManagedHandle;
@@ -92,6 +95,13 @@ pub struct Duration(val wholeSeconds: Int, val fraction: Int) {
     /// Divide by a nonzero signed integer, rounding toward zero at nanosecond precision.
     pub fn divide(divisor: Int): Result<Duration, TimeError> {
         durationResult(lyraDurationDivide(seconds, nanosecond, divisor))
+    }
+
+    /// Round to a multiple of a positive `step`, measured from zero.
+    /// Nonpositive steps, overflow and inexact results in `Exact` mode return `InvalidDuration`.
+    pub fn round(step: Duration, rounding: RoundingMode = RoundingMode.HalfUp): Result<Duration, TimeError> {
+        val mode = match rounding { Exact => 0, TowardZero => 1, Floor => 2, Ceiling => 3, HalfUp => 4, HalfEven => 5, AwayFromZero => 6 }
+        durationResult(lyraDurationRound(seconds, nanosecond, step.seconds, step.nanosecond, mode))
     }
 
     /// Compare signed durations with nanosecond precision.

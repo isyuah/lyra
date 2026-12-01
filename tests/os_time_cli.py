@@ -35,7 +35,7 @@ class OsTime(unittest.TestCase):
 import std.fs.{Path, isDir, stat}
 import std.io.{stderr, stdin, stdout}
 import std.os.{executablePath, executablePathBytes, homeDir, hostname, parentProcessId, processId, tempDir}
-import std.time.{Duration}
+import std.time.{Duration, RoundingMode}
 
 async fn main(): Result<Unit, Error> {
     val executable = Path.fromBytes(executablePathBytes()?)?
@@ -59,6 +59,20 @@ async fn main(): Result<Unit, Error> {
     #assert(Duration.parse("9223372036854775808s").isErr() && Duration.parse("1 ms").isErr())
     #assert(Duration.fromHours(9223372036854775807).isErr())
     #assert(Duration.fromSeconds(9223372036854775807).totalNanoseconds().isErr())
+    val step = Duration.fromMilliseconds(100)
+    val half = Duration.fromMilliseconds(-250)
+    #assert((half.round(step)?).totalMilliseconds()? == -300)
+    #assert((half.round(step, RoundingMode.HalfEven)?).totalMilliseconds()? == -200)
+    #assert((Duration.fromMilliseconds(150).round(step, RoundingMode.HalfEven)?).totalMilliseconds()? == 200)
+    #assert((half.round(step, RoundingMode.Floor)?).totalMilliseconds()? == -300)
+    #assert((half.round(step, RoundingMode.Ceiling)?).totalMilliseconds()? == -200)
+    #assert((half.round(step, RoundingMode.TowardZero)?).totalMilliseconds()? == -200)
+    #assert((half.round(step, RoundingMode.AwayFromZero)?).totalMilliseconds()? == -300)
+    #assert(half.round(step, RoundingMode.Exact).isErr() && half.round(Duration.fromSeconds(0)).isErr())
+    #assert(step.round(step, RoundingMode.Exact)? == step)
+    val wideStep = Duration.fromSeconds(9223372036854775807)
+    #assert(wideStep.round(Duration.fromSeconds(1))? == wideStep)
+    #assert(wideStep.round(Duration.fromSeconds(2)).isErr())
     Ok({})
 }
 '''

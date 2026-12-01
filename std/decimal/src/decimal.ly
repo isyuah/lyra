@@ -1,3 +1,5 @@
+pub import std.math.{RoundingMode}
+
 extern fn lyraDecimalParts(coefficient: String, scale: Int): ManagedHandle;
 extern fn lyraDecimalParse(value: String): ManagedHandle;
 extern fn lyraDecimalCoefficient(value: ManagedHandle): String;
@@ -17,24 +19,6 @@ pub struct DecimalError(
 ) {
     /// Describe the parse or construction error.
     pub fn message(): String { detail }
-}
-
-/// How to map a result with discarded decimal digits to a target scale.
-pub enum RoundingMode {
-    /// Require a mathematically exact result.
-    Exact,
-    /// Truncate toward zero.
-    TowardZero,
-    /// Round toward negative infinity.
-    Floor,
-    /// Round toward positive infinity.
-    Ceiling,
-    /// Round to the nearest value, with ties away from zero.
-    HalfUp,
-    /// Round to the nearest value, with ties toward an even final digit.
-    HalfEven,
-    /// Round away from zero whenever digits are discarded.
-    AwayFromZero,
 }
 
 fn roundingId(rounding: RoundingMode): Int {

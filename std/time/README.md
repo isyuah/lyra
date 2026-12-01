@@ -5,7 +5,7 @@
 - `Date.parse("2024-02-29")` 检查 `YYYY-MM-DD` 和闰年。`DateTime.parse("2024-02-29T10:30:40.12+08:00")` 支持显式 `Z` 或 `±HH:MM`，小数秒最多九位。`date()` 和 `toString()` 使用原偏移，`formatUtc()` 转成 UTC。
 - 两种解析返回 `Result`。日期采用公历的 `0001`–`9999` 年；不接受闰秒、无偏移时间、表示未知偏移的 `-00:00` 或区域时区名称。
 
-`Duration` 以带符号整秒和非负纳秒分量保存时长。`fromParts` 归一化输入，也可从小时、分钟、秒、毫秒、微秒和纳秒构造。`Duration.parse` 接受 `-1h30m`、`250ms`、`.5s` 等文本，`toString()` 保留纳秒精度。`totalNanoseconds`、`totalMicroseconds`、`totalMilliseconds`、`totalSeconds`、`totalMinutes` 和 `totalHours` 向零取整。加减、整数乘除、绝对值和比较使用同一表示，运算溢出和除以零返回 `InvalidDuration`。
+`Duration` 以带符号整秒和非负纳秒分量保存时长。`fromParts` 归一化输入，也可从小时、分钟、秒、毫秒、微秒和纳秒构造。`Duration.parse` 接受 `-1h30m`、`250ms`、`.5s` 等文本，`toString()` 保留纳秒精度。`totalNanoseconds`、`totalMicroseconds`、`totalMilliseconds`、`totalSeconds`、`totalMinutes` 和 `totalHours` 向零取整。加减、整数乘除、绝对值和比较使用同一表示，运算溢出和除以零返回 `InvalidDuration`。`round(step, rounding:)` 从零点量化为正步长的整数倍。默认取最近倍数，中点远离零。也可显式选择向上、向下、向零、远离零、中点取偶或要求精确。
 
 `Instant.add` 沿 UTC 时间线移动，`Date.addDays` 沿公历移动。各自的 `durationSince` 和 `daysSince` 保留方向。
 

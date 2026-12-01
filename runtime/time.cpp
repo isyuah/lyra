@@ -477,6 +477,30 @@ extern "C" const Timestamp* lyraDurationDivide(std::int64_t seconds, std::int64_
     return divisor ? durationValue(nanosecondCount(seconds, nanoseconds) / divisor) : nullptr;
 }
 
+extern "C" const Timestamp* lyraDurationRound(int64_t seconds, int64_t nanoseconds, int64_t stepSeconds,
+    int64_t stepNanosecond, int64_t mode) {
+    auto step = nanosecondCount(stepSeconds, stepNanosecond);
+    if (step <= 0) return nullptr;
+    auto value = nanosecondCount(seconds, nanoseconds);
+    auto quotient = value / step;
+    auto remainder = value % step;
+    if (remainder == 0) return durationValue(value);
+    const bool negative = remainder < 0;
+    const auto twice = (negative ? -remainder : remainder) * 2;
+    const auto sign = negative ? -1 : 1;
+    switch (mode) {
+        case 0: return nullptr;
+        case 1: break;
+        case 2: if (negative) --quotient; break;
+        case 3: if (!negative) ++quotient; break;
+        case 4: if (twice >= step) quotient += sign; break;
+        case 5: if (twice > step || (twice == step && quotient % 2 != 0)) quotient += sign; break;
+        case 6: quotient += sign; break;
+        default: std::abort();
+    }
+    return durationValue(quotient * step);
+}
+
 extern "C" const Timestamp* lyraDurationParse(const void* value) {
     auto input = std::string_view(lyraStringBytes(value), lyraStringLength(value));
     if (input.empty()) return nullptr;
