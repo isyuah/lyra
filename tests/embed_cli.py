@@ -134,6 +134,21 @@ fn verify(): Result<Unit, Error> {{
                 errors = json.loads(self.cli('check', app, '--diagnostics=json', ok=False).stderr)
                 self.assertTrue(any(item['code'] == diagnostic and 'main.ly' in str(item) for item in errors), errors)
 
+    def test_directory_filter_skips_excluded_links(self):
+        app = self.package('app', 'test/embed-links', '')
+        (app / 'assets').mkdir()
+        (app / 'file.txt').write_bytes(b'resource')
+        try:
+            (app / 'assets/link.txt').symlink_to(app / 'file.txt')
+        except OSError as error:
+            self.skipTest(str(error))
+        source = app / 'src/main.ly'
+        beginning = 'import std.fs.{EmbeddedFileSystem}\nfn main(): Unit {}\n'
+        source.write_text(beginning + 'const Assets: EmbeddedFileSystem = #embed("assets", exclude: ["link.txt"])\n', encoding='utf-8')
+        self.cli('check', app)
+        source.write_text(beginning + 'const Assets: EmbeddedFileSystem = #embed("assets")\n', encoding='utf-8')
+        self.assertIn('assets/link.txt', self.cli('check', app, ok=False).stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

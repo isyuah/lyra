@@ -125,6 +125,11 @@ bool linked(const fs::path& path, fs::file_status status) {
 #endif
 }
 
+bool nestedPackage(const fs::path& directory) {
+    auto manifest = fs::symlink_status(directory / "lyra.json");
+    return fs::is_regular_file(manifest) || fs::is_symlink(manifest);
+}
+
 struct Selection {
     const Source& source;
     const EmbedExpression& request;
@@ -140,7 +145,10 @@ struct Selection {
             auto entry = std::ranges::find_if(entries, [&](const auto& item) { return pathText(item.path().filename()) == part; });
             if (entry == fs::directory_iterator{}) error("找不到嵌入资源：" + request.path.text);
             current = entry->path();
-            if (linked(current, entry->symlink_status())) error("嵌入资源包含符号链接：" + pathText(current.lexically_relative(root)));
+            auto status = entry->symlink_status();
+            auto relative = pathText(current.lexically_relative(root));
+            if (linked(current, status)) error("嵌入资源包含符号链接：" + relative);
+            if (fs::is_directory(status) && nestedPackage(current)) error("嵌入资源位于另一个包中：" + relative);
         }
         return current;
     }
@@ -184,8 +192,14 @@ struct Selection {
             if (Filters::match(filters.exclude, parts)) { it.disable_recursion_pending(); continue; }
             auto kind = it->symlink_status();
             auto name = request.path.text + '/' + relative;
-            if (linked(path, kind)) error("嵌入资源包含符号链接：" + name);
-            if (!filters.all && !Filters::match(filters.include, parts)) continue;
+            auto selected = filters.all || Filters::match(filters.include, parts);
+            if (linked(path, kind)) {
+                it.disable_recursion_pending();
+                if (selected) error("嵌入资源包含符号链接：" + name);
+                continue;
+            }
+            if (fs::is_directory(kind) && nestedPackage(path)) { it.disable_recursion_pending(); continue; }
+            if (!selected) continue;
             if (fs::is_directory(kind)) add(name);
             else if (fs::is_regular_file(kind)) add(name, read(path));
             else error("嵌入目标必须是普通文件或目录：" + name);
