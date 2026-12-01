@@ -49,6 +49,8 @@ pub enum NetErrorKind {
     Handshake,
     /// The peer ended the underlying transport before the required protocol ending.
     Truncated,
+    /// The host or transport cannot provide this operation.
+    Unsupported,
 }
 
 fn netError(operation: String, status: Int): NetError {
@@ -56,6 +58,7 @@ fn netError(operation: String, status: Int): NetError {
         1 => NetErrorKind.Closed,
         2 => NetErrorKind.Busy,
         3 => NetErrorKind.Invalid,
+        4 => NetErrorKind.Unsupported,
         _ => NetErrorKind.Transport,
     }
     NetError(operation, lyraNetErrorText(status), Some(status), kind)

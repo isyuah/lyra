@@ -87,6 +87,7 @@ void validateForeign(const CheckedFunction& fn, const CheckedModule& program, co
         {"$std/net", "lyraNetResolveAsync", {Type::String, Type::Int}, Type::ManagedHandle, true},
         {"$std/net", "lyraNetOpenOptions", {Type::Bool, Type::Bool}, Type::ManagedHandle, false},
         {"$std/net", "lyraNetOpenAsync", {Type::Int, Type::String, Type::Int, Type::Int, Type::Int, Type::Bool, Type::ManagedHandle}, Type::ManagedHandle, true},
+        {"$std/net", "lyraNetOpenLocal", {Type::Bytes, Type::Bool, Type::Bool, Type::Int, Type::Bool}, Type::ManagedHandle, true},
         {"$std/net", "lyraNetControlAsync", {Type::Int, Type::ManagedHandle, Type::Bool}, Type::ManagedHandle, true},
         {"$std/net", "lyraNetAcceptScoped", {Type::ManagedHandle, Type::ManagedHandle}, Type::ManagedHandle, true},
         {"$std/net", "lyraNetTransferAsync", {Type::Int, Type::ManagedHandle, Type::ManagedHandle}, Type::ManagedHandle, true},

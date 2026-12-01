@@ -20,6 +20,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using lyraRuntime::BufferLease;
@@ -108,12 +118,13 @@ struct Result {
     bool truncated{}, uncertain{};
 };
 
-enum class Kind : int64_t { Dial, Listen, BindUdp, Accept, Read, Write, Shutdown, Close, Receive, Send, Option };
+enum class Kind : int64_t { Dial, Listen, BindUdp, Accept, Read, Write, Shutdown, Close, Receive, Send, Option, DialLocal, ListenLocal };
 enum class Option : int64_t { NoDelay, KeepAlive, Broadcast, MulticastLoop, MulticastTtl, Join, Leave, MulticastInterface };
 
 struct Operation {
     Endpoint* endpoint{};
     const LyraByteSlice* bytes{};
+    const void* localName{};
     LyraNativeAsync* task{};
     Result** boxed{};
     Socket* socket{};
@@ -145,6 +156,23 @@ struct Socket {
     Kind kind;
     uv_tcp_t tcp{};
     uv_udp_t udp{};
+    uv_pipe_t pipe{};
+#ifdef _WIN32
+    uv_async_t pipeReady{};
+    std::wstring pipeName;
+    HANDLE pendingPipe{INVALID_HANDLE_VALUE}, pipeEvent{}, pipeWait{};
+    OVERLAPPED pipeConnect{};
+    bool pendingConnect{};
+    int armPipe(bool first);
+    int takePipe(Socket& client);
+    void clearPipeWait();
+    void closePipeListener();
+#else
+    std::string socketName;
+    dev_t socketDevice{};
+    ino_t socketInode{};
+    void unlinkSocketName();
+#endif
     unsigned references{1};
     bool closing{}, closed{}, readEnd{}, writeEnd{}, acceptReady{};
     int acceptError{};
@@ -156,10 +184,15 @@ struct Socket {
     void (*onClosed)(void*){};
     void* closeData{};
 
+    bool local() const { return kind == Kind::DialLocal || kind == Kind::ListenLocal; }
     uv_handle_t* handle() {
-        return kind == Kind::BindUdp ? reinterpret_cast<uv_handle_t*>(&udp) : reinterpret_cast<uv_handle_t*>(&tcp);
+        if (kind == Kind::BindUdp) return reinterpret_cast<uv_handle_t*>(&udp);
+#ifdef _WIN32
+        if (kind == Kind::ListenLocal) return reinterpret_cast<uv_handle_t*>(&pipeReady);
+#endif
+        return reinterpret_cast<uv_handle_t*>(stream());
     }
-    uv_stream_t* stream() { return reinterpret_cast<uv_stream_t*>(&tcp); }
+    uv_stream_t* stream() { return local() ? reinterpret_cast<uv_stream_t*>(&pipe) : reinterpret_cast<uv_stream_t*>(&tcp); }
     void release() { if (--references == 0) delete this; }
     void close(Operation* waiter = nullptr);
     void deliverAccept();
@@ -242,6 +275,11 @@ void Socket::close(Operation* waiter) {
     }
     for (auto* waiter : accepts) waiter->finish(UV_EBADF);
     accepts.clear();
+#ifdef _WIN32
+    if (kind == Kind::ListenLocal) closePipeListener();
+#else
+    unlinkSocketName();
+#endif
     uv_close(handle(), [](uv_handle_t* handle) {
         GcCallbackScope gc;
         auto* socket = static_cast<Socket*>(handle->data);
@@ -256,7 +294,21 @@ void Socket::close(Operation* waiter) {
 
 Socket* openSocket(Reactor& reactor, Kind kind, int& status) {
     auto socket = std::unique_ptr<Socket>(new Socket{reactor, kind});
-    status = kind == Kind::BindUdp ? uv_udp_init(&reactor.loop, &socket->udp) : uv_tcp_init(&reactor.loop, &socket->tcp);
+    if (kind == Kind::BindUdp) status = uv_udp_init(&reactor.loop, &socket->udp);
+#ifdef _WIN32
+    else if (kind == Kind::ListenLocal) {
+        status = uv_async_init(&reactor.loop, &socket->pipeReady, [](uv_async_t* signal) {
+            GcCallbackScope gc;
+            auto& listener = *static_cast<Socket*>(signal->data);
+            if (!listener.closing) {
+                listener.acceptReady = true;
+                listener.deliverAccept();
+            }
+        });
+    }
+#endif
+    else if (socket->local()) status = uv_pipe_init(&reactor.loop, &socket->pipe, 0);
+    else status = uv_tcp_init(&reactor.loop, &socket->tcp);
     if (status) return nullptr;
     socket->handle()->data = socket.get();
     reactor.handles.insert(socket.get());
@@ -271,18 +323,20 @@ void failOpen(Socket& socket, Operation& operation, int status) {
 LyraTask* task(Kind kind, Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope, int64_t backlog,
     bool scoped = false, LyraTask* cleanupOwner = nullptr, bool dualStack = false, bool reuseAddress = false,
     Option option = {}, int64_t optionValue = 0, const void* group = nullptr, const void* interface = nullptr,
-    DialCandidates* candidates = nullptr, int64_t fallbackDelay = 250);
+    DialCandidates* candidates = nullptr, int64_t fallbackDelay = 250, const void* localName = nullptr, int localStatus = 0);
 
 void publishSocket(Socket& socket, Operation& operation) {
     Address local, peer;
-    int length = sizeof(local.storage);
-    auto status = socket.kind == Kind::BindUdp ? uv_udp_getsockname(&socket.udp, local.raw(), &length)
-                                               : uv_tcp_getsockname(&socket.tcp, local.raw(), &length);
-    if (!status && socket.kind == Kind::Dial) {
-        length = sizeof(peer.storage);
-        status = uv_tcp_getpeername(&socket.tcp, peer.raw(), &length);
+    if (!socket.local()) {
+        int length = sizeof(local.storage);
+        auto status = socket.kind == Kind::BindUdp ? uv_udp_getsockname(&socket.udp, local.raw(), &length)
+                                                   : uv_tcp_getsockname(&socket.tcp, local.raw(), &length);
+        if (!status && socket.kind == Kind::Dial) {
+            length = sizeof(peer.storage);
+            status = uv_tcp_getpeername(&socket.tcp, peer.raw(), &length);
+        }
+        if (status) { failOpen(socket, operation, status); return; }
     }
-    if (status) { failOpen(socket, operation, status); return; }
     auto* endpoint = ::new (lyraGcAllocAtomic(sizeof(Endpoint))) Endpoint{&socket, local, peer};
     GcNativeRoots roots(endpoint);
     ++socket.references;
@@ -413,14 +467,18 @@ struct DialRace {
 };
 
 void Socket::deliverAccept() {
-    if (accepts.empty() || (!acceptError && !acceptReady)) return;
+    if (closing || accepts.empty() || (!acceptError && !acceptReady)) return;
     auto* operation = accepts.front();
     accepts.pop_front();
     if (acceptError) { operation->finish(std::exchange(acceptError, 0)); return; }
     acceptReady = false;
     int status;
-    auto* client = openSocket(reactor, Kind::Dial, status);
+    auto* client = openSocket(reactor, local() ? Kind::DialLocal : Kind::Dial, status);
     if (!client) { operation->finish(status); return; }
+#ifdef _WIN32
+    if (local()) status = takePipe(*client);
+    else
+#endif
     status = uv_accept(stream(), client->stream());
     if (status) { failOpen(*client, *operation, status); return; }
     publishSocket(*client, *operation);
@@ -473,12 +531,175 @@ void onDatagram(uv_udp_t* handle, ssize_t count, const uv_buf_t*, const sockaddr
     deliverRead(socket, count < 0 ? static_cast<int>(count) : 0);
 }
 
+void onConnection(uv_stream_t* handle, int status) {
+    GcCallbackScope gc;
+    auto& socket = *static_cast<Socket*>(handle->data);
+    if (status) socket.acceptError = status;
+    else socket.acceptReady = true;
+    socket.deliverAccept();
+}
+
+#ifdef _WIN32
+std::wstring localPipeName(std::string_view name) {
+    auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), nullptr, 0);
+    std::wstring path = LR"(\\.\pipe\)";
+    if (length <= 0 || path.size() + length > 256) return {};
+    auto prefix = path.size();
+    path.resize(prefix + length);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), path.data() + prefix, length)) return {};
+    return path;
+}
+
+int openPipeStream(Socket& socket, HANDLE handle) {
+    auto fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) { CloseHandle(handle); return UV_EMFILE; }
+    auto status = uv_pipe_open(&socket.pipe, fd);
+    if (status) _close(fd);
+    else if (fd <= 2) _close(fd); // libuv duplicates standard descriptors.
+    return status;
+}
+
+void CALLBACK signalPipeReady(void* data, BOOLEAN) {
+    auto* socket = static_cast<Socket*>(data);
+    uv_async_send(&socket->pipeReady);
+}
+
+int Socket::armPipe(bool first) {
+    pendingPipe = CreateNamedPipeW(pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+        (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0), PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, nullptr);
+    if (pendingPipe == INVALID_HANDLE_VALUE) {
+        auto status = GetLastError();
+        return first && status == ERROR_ACCESS_DENIED ? UV_EADDRINUSE : uv_translate_sys_error(status);
+    }
+    ResetEvent(pipeEvent);
+    pipeConnect = {};
+    pipeConnect.hEvent = pipeEvent;
+    if (ConnectNamedPipe(pendingPipe, &pipeConnect)) return uv_async_send(&pipeReady);
+    auto status = GetLastError();
+    if (status == ERROR_PIPE_CONNECTED) return uv_async_send(&pipeReady);
+    if (status != ERROR_IO_PENDING) return uv_translate_sys_error(status);
+    pendingConnect = true;
+    if (!RegisterWaitForSingleObject(&pipeWait, pipeEvent, signalPipeReady, this, INFINITE, WT_EXECUTEONLYONCE))
+        return uv_translate_sys_error(GetLastError());
+    return 0;
+}
+
+void Socket::clearPipeWait() {
+    if (pipeWait) {
+        GcBlocking blocked;
+        UnregisterWaitEx(std::exchange(pipeWait, nullptr), INVALID_HANDLE_VALUE);
+    }
+}
+
+int Socket::takePipe(Socket& client) {
+    clearPipeWait();
+    int status = 0;
+    if (std::exchange(pendingConnect, false)) {
+        DWORD transferred;
+        if (!GetOverlappedResult(pendingPipe, &pipeConnect, &transferred, FALSE)) status = uv_translate_sys_error(GetLastError());
+    }
+    auto handle = std::exchange(pendingPipe, INVALID_HANDLE_VALUE);
+    // Keep an instance open across re-arming so another server cannot take its name.
+    auto next = armPipe(false);
+    if (next) close();
+    if (status) { CloseHandle(handle); return status; }
+    return openPipeStream(client, handle);
+}
+
+void Socket::closePipeListener() {
+    clearPipeWait();
+    if (pendingPipe != INVALID_HANDLE_VALUE) {
+        if (std::exchange(pendingConnect, false)) {
+            GcBlocking blocked;
+            CancelIoEx(pendingPipe, &pipeConnect);
+            DWORD transferred;
+            GetOverlappedResult(pendingPipe, &pipeConnect, &transferred, TRUE);
+        }
+        CloseHandle(std::exchange(pendingPipe, INVALID_HANDLE_VALUE));
+    }
+    if (pipeEvent) CloseHandle(std::exchange(pipeEvent, nullptr));
+}
+
+int openLocal(Socket& socket, Operation& operation) {
+    auto name = localPipeName(text(operation.localName));
+    if (name.empty()) return UV_EINVAL;
+    if (operation.kind == Kind::ListenLocal) {
+        socket.pipeName = std::move(name);
+        socket.pipeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!socket.pipeEvent) return uv_translate_sys_error(GetLastError());
+        return socket.armPipe(true);
+    }
+    auto handle = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        auto status = GetLastError();
+        return status == ERROR_PIPE_BUSY ? UV_EBUSY : uv_translate_sys_error(status);
+    }
+    return openPipeStream(socket, handle);
+}
+#else
+void Socket::unlinkSocketName() {
+    if (socketName.empty()) return;
+    struct stat info;
+    if (lstat(socketName.c_str(), &info) == 0 && S_ISSOCK(info.st_mode) &&
+        info.st_dev == socketDevice && info.st_ino == socketInode) unlink(socketName.c_str());
+    socketName.clear();
+}
+
+int bindLocal(Socket& socket, const std::string& name, int backlog) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, name.c_str(), name.size() + 1);
+    auto fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return uv_translate_sys_error(errno);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&address), offsetof(sockaddr_un, sun_path) + name.size() + 1) != 0) {
+        auto status = uv_translate_sys_error(errno);
+        ::close(fd);
+        return status;
+    }
+    struct stat info;
+    if (lstat(name.c_str(), &info) != 0 || !S_ISSOCK(info.st_mode)) {
+        ::close(fd);
+        return UV_EINVAL;
+    }
+    socket.socketName = name;
+    socket.socketDevice = info.st_dev;
+    socket.socketInode = info.st_ino;
+    auto status = uv_pipe_open(&socket.pipe, fd);
+    if (status) { ::close(fd); return status; }
+    return uv_listen(socket.stream(), backlog, onConnection);
+}
+
+void connectLocal(Socket& socket, Operation& operation) {
+    auto name = std::string(text(operation.localName));
+    operation.connect.data = &operation;
+    uv_pipe_connect(&operation.connect, &socket.pipe, name.c_str(), [](uv_connect_t* request, int status) {
+        GcCallbackScope gc;
+        auto& operation = *static_cast<Operation*>(request->data);
+        if (status) failOpen(*operation.socket, operation, status);
+        else publishSocket(*operation.socket, operation);
+    });
+}
+#endif
+
 void startOpen(Reactor& reactor, Operation& operation) {
     if (operation.candidates) { (new DialRace(reactor, operation))->start(); return; }
     int status;
     auto* socket = openSocket(reactor, operation.kind, status);
     if (!socket) { operation.finish(status); return; }
     operation.socket = socket;
+    if (socket->local()) {
+#ifdef _WIN32
+        status = openLocal(*socket, operation);
+#else
+        if (operation.kind == Kind::DialLocal) { connectLocal(*socket, operation); return; }
+        status = bindLocal(*socket, std::string(text(operation.localName)), operation.backlog);
+#endif
+        if (status) failOpen(*socket, operation, status);
+        else publishSocket(*socket, operation);
+        return;
+    }
     auto& address = operation.address;
     if (operation.kind == Kind::Dial) {
         operation.connect.data = &operation;
@@ -495,13 +716,7 @@ void startOpen(Reactor& reactor, Operation& operation) {
     const auto ipv6Only = address.v6() && !operation.dualStack;
     if (operation.kind == Kind::Listen) {
         status = uv_tcp_bind(&socket->tcp, address.raw(), ipv6Only ? UV_TCP_IPV6ONLY : 0);
-        if (!status) status = uv_listen(socket->stream(), operation.backlog, [](uv_stream_t* handle, int status) {
-            GcCallbackScope gc;
-            auto& socket = *static_cast<Socket*>(handle->data);
-            if (status) socket.acceptError = status;
-            else socket.acceptReady = true;
-            socket.deliverAccept();
-        });
+        if (!status) status = uv_listen(socket->stream(), operation.backlog, onConnection);
     } else {
         unsigned flags = (ipv6Only ? UV_UDP_IPV6ONLY : 0) | (operation.reuseAddress ? UV_UDP_REUSEADDR : 0);
         status = uv_udp_bind(&socket->udp, address.raw(), flags);
@@ -619,6 +834,9 @@ void Reactor::start(Operation& operation) {
         if (operation.kind == Kind::Write && !operation.bytes->size) { operation.finish(0); return; }
         startWrite(socket, operation);
     } else if (operation.kind == Kind::Shutdown) {
+#ifdef _WIN32
+        if (socket.local()) { operation.finish(UV_ENOTSUP); return; }
+#endif
         if (socket.shutting) { operation.finish(UV_EBUSY); return; }
         if (socket.writeEnd) { operation.finish(0); return; }
         socket.writeEnd = true;
@@ -638,6 +856,7 @@ void Reactor::start(Operation& operation) {
 void Reactor::cancel(Operation& operation) {
     if (!operation.task || operation.kind == Kind::Close) return;
     if (operation.race) { operation.race->cancel(); return; }
+    if (!operation.socket) { operation.finish(UV_ECANCELED); return; }
     auto& socket = *operation.socket;
     if (socket.read == &operation) {
         socket.read = nullptr;
@@ -724,19 +943,20 @@ void ResolveOperation::finish(int status, addrinfo* entries) {
 
 LyraTask* task(Kind kind, Endpoint* endpoint, const LyraByteSlice* bytes, const void* host, int64_t port, int64_t scope, int64_t backlog,
     bool scoped, LyraTask* cleanupOwner, bool dualStack, bool reuseAddress, Option option, int64_t optionValue,
-    const void* group, const void* interface, DialCandidates* candidates, int64_t fallbackDelay) {
-    GcNativeRoots roots(endpoint, bytes, host, cleanupOwner, group, interface, candidates);
+    const void* group, const void* interface, DialCandidates* candidates, int64_t fallbackDelay, const void* localName, int localStatus) {
+    GcNativeRoots roots(endpoint, bytes, host, cleanupOwner, group, interface, candidates, localName);
     auto* result = ::new (lyraGcAllocTyped<Result, offsetof(Result, endpoint)>()) Result{};
     GcNativeRoots keepResult(result);
     auto** boxed = lyraGcAllocRefs<Result*>();
     *boxed = result;
     GcNativeRoots keepBox(boxed);
-    auto* storage = lyraGcAllocTyped<Operation, offsetof(Operation, endpoint), offsetof(Operation, bytes),
+    auto* storage = lyraGcAllocTyped<Operation, offsetof(Operation, endpoint), offsetof(Operation, bytes), offsetof(Operation, localName),
         offsetof(Operation, task), offsetof(Operation, boxed), offsetof(Operation, cleanupOwner), offsetof(Operation, candidates)>();
-    auto* operation = ::new (storage) Operation{.endpoint = endpoint, .bytes = bytes, .boxed = boxed,
+    auto* operation = ::new (storage) Operation{.endpoint = endpoint, .bytes = bytes, .localName = localName, .boxed = boxed,
         .cleanupOwner = cleanupOwner, .candidates = candidates, .kind = kind, .scoped = scoped, .dualStack = dualStack, .reuseAddress = reuseAddress,
         .option = option, .optionValue = optionValue, .fallbackDelay = fallbackDelay};
     GcNativeRoots keepOperation(operation);
+    operation->status = localStatus;
     if (!candidates && host && !parse(host, port, scope, operation->address)) operation->status = UV_EINVAL;
     if (kind == Kind::Listen && (backlog <= 0 || backlog > INT32_MAX)) operation->status = UV_EINVAL;
     if (dualStack && !operation->address.v6()) operation->status = UV_EINVAL;
@@ -869,6 +1089,22 @@ extern "C" LyraTask* lyraNetOpenAsync(int64_t kind, const void* host, int64_t po
     return task(static_cast<Kind>(kind), nullptr, nullptr, host, port, scope, backlog, scoped, nullptr,
         options->dualStack, options->reuseAddress, {}, 0, nullptr, nullptr, options->candidates, options->fallbackDelay);
 }
+extern "C" LyraTask* lyraNetOpenLocal(const void* name, uint8_t namedPipe, uint8_t listen, int64_t backlog, uint8_t scoped) {
+    const auto spelling = text(name);
+    int status = 0;
+#ifdef _WIN32
+    if (!namedPipe) status = UV_ENOTSUP;
+    else if (spelling.empty() || spelling.size() > 1024 || spelling.find_first_of("\\/\0", 0, 3) != spelling.npos)
+        status = UV_EINVAL;
+#else
+    if (namedPipe) status = UV_ENOTSUP;
+    else if (spelling.size() < 2 || spelling.front() != '/' || spelling.size() >= sizeof(sockaddr_un{}.sun_path) ||
+             spelling.find('\0') != spelling.npos) status = UV_EINVAL;
+#endif
+    if (!status && listen && (backlog <= 0 || backlog > INT32_MAX)) status = UV_EINVAL;
+    return task(listen ? Kind::ListenLocal : Kind::DialLocal, nullptr, nullptr, nullptr, 0, 0, backlog,
+        scoped, nullptr, false, false, {}, 0, nullptr, nullptr, nullptr, 0, name, status);
+}
 extern "C" const SocketOpenOptions* lyraNetOpenOptions(uint8_t dualStack, uint8_t reuseAddress) {
     return ::new (lyraGcAllocAtomic(sizeof(SocketOpenOptions))) SocketOpenOptions{dualStack != 0, reuseAddress != 0, nullptr, 250};
 }
@@ -911,6 +1147,7 @@ extern "C" int64_t lyraNetErrorKind(int64_t status) {
         case UV_EBADF: case UV_ECANCELED: return 1;
         case UV_EBUSY: return 2;
         case UV_EINVAL: return 3;
+        case UV_ENOTSUP: return 4;
         default: return 0;
     }
 }

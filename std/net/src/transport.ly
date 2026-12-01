@@ -86,6 +86,28 @@ async fn closeSocket(socket: ManagedHandle): Unit {
     val _ = await lyraNetControlAsync(closeOp, socket, false)
 }
 
+async fn readSocket(socket: ManagedHandle, operation: String, destination: MutableByteView): ReadResult {
+    val result = await lyraNetTransferAsync(readOp, socket, destination.nativeHandle())
+    val status = lyraNetStatus(result)
+    val count = lyraNetCount(result)
+    if status == 0 { ReadResult.Data(count) }
+    else if lyraNetEof(status) { ReadResult.End(count) }
+    else { ReadResult.Failed(count, Error(netError(operation, status))) }
+}
+
+async fn writeSocket(socket: ManagedHandle, operation: String, source: ByteView): Result<Int, TransferFailure> {
+    val result = await lyraNetTransferAsync(writeOp, socket, source.nativeHandle())
+    val status = lyraNetStatus(result)
+    val count = lyraNetCount(result)
+    if status == 0 { Ok(count) }
+    else { Err(TransferFailure(count, Error(netError(operation, status)), uncertain: lyraNetUncertain(result))) }
+}
+
+async fn shutdownSocket(socket: ManagedHandle, operation: String): Result<Unit, NetError> {
+    val status = lyraNetStatus(await lyraNetControlAsync(shutdownOp, socket, false))
+    if status == 0 { Ok({}) } else { Err(netError(operation, status)) }
+}
+
 async fn socketOption(socket: ManagedHandle, name: String, option: Int, value: Int = 0,
     group: String = "", source: String = ""): Result<Unit, NetError> {
     val status = lyraNetStatus(await lyraNetOptionAsync(socket, option, value, group, source))
@@ -121,27 +143,17 @@ pub class TcpConnection {
 
     /// Wait for TCP bytes or a peer FIN. One read may be in flight.
     pub async fn readInto(destination: MutableByteView): ReadResult {
-        val result = await lyraNetTransferAsync(readOp, socket, destination.nativeHandle())
-        val status = lyraNetStatus(result)
-        if status == 0 { ReadResult.Data(lyraNetCount(result)) }
-        else if lyraNetEof(status) { ReadResult.End(lyraNetCount(result)) }
-        else { ReadResult.Failed(lyraNetCount(result), Error(netError("TCP read", status))) }
+        await readSocket(socket, "TCP read", destination)
     }
 
     /// Send a prefix of `source`. One write may be in flight.
     pub async fn writeSome(source: ByteView): Result<Int, TransferFailure> {
-        val result = await lyraNetTransferAsync(writeOp, socket, source.nativeHandle())
-        val status = lyraNetStatus(result)
-        val count = lyraNetCount(result)
-        if status == 0 { Ok(count) }
-        else { Err(TransferFailure(count, Error(netError("TCP write", status)), uncertain: lyraNetUncertain(result))) }
+        await writeSocket(socket, "TCP write", source)
     }
 
     /// Send FIN after accepted writes. The read half remains available.
     pub async fn shutdownWrite(): Result<Unit, NetError> {
-        val result = await lyraNetControlAsync(shutdownOp, socket, false)
-        val status = lyraNetStatus(result)
-        if status == 0 { Ok({}) } else { Err(netError("TCP shutdown", status)) }
+        await shutdownSocket(socket, "TCP shutdown")
     }
 
     /// Close both halves and wait for native socket cleanup.
