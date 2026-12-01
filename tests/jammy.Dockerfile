@@ -2,7 +2,9 @@ FROM ubuntu:22.04 AS apt-base
 RUN --mount=type=secret,id=apt-ca \
     if [ -f /run/secrets/apt-ca ]; then \
         install -D -m 0644 /run/secrets/apt-ca /etc/ssl/certs/ca-certificates.crt \
-        && sed -i 's|http://|https://|g' /etc/apt/sources.list; \
+        && sed -i -e 's|http://|https://|g' \
+            -e 's|https://archive.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g' \
+            -e 's|https://security.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list; \
     fi \
     && printf '%s\n' 'Acquire::Retries "3";' 'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/80-lyra-network
 
