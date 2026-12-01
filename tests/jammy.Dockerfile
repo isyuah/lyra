@@ -1,4 +1,12 @@
-FROM ubuntu:22.04 AS builder
+FROM ubuntu:22.04 AS apt-base
+RUN --mount=type=secret,id=apt-ca \
+    if [ -f /run/secrets/apt-ca ]; then \
+        install -D -m 0644 /run/secrets/apt-ca /etc/ssl/certs/ca-certificates.crt \
+        && sed -i 's|http://|https://|g' /etc/apt/sources.list; \
+    fi \
+    && printf '%s\n' 'Acquire::Retries "3";' 'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/80-lyra-network
+
+FROM apt-base AS builder
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && mkdir -p /etc/apt/keyrings \
@@ -23,7 +31,7 @@ COPY examples/jsonlines/ examples/jsonlines/
 RUN sh tests/jammy-smoke.sh build /out/apps \
     && cmake --install build/release --prefix /out/sdk
 
-FROM ubuntu:22.04 AS smoke-base
+FROM apt-base AS smoke-base
 RUN apt-get update && apt-get install -y --no-install-recommends openssl \
     && rm -rf /var/lib/apt/lists/*
 

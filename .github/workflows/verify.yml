@@ -22,7 +22,8 @@ jobs:
           RUN cmake --preset release -DLLVM_DIR="$(llvm-config-18 --cmakedir)" \
               && cmake --build --preset release --target lyra --parallel 4
           DOCKERFILE
-          docker build --progress plain -f "$dockerfile" -t lyra-http-diagnosis .
+          docker build --progress plain --secret id=apt-ca,src=/etc/ssl/certs/ca-certificates.crt \
+            -f "$dockerfile" -t lyra-http-diagnosis .
       - name: Exercise HTTP/2 on the same runtime as the release
         run: |
           docker run --rm lyra-http-diagnosis ctest --preset release --no-tests=error \
