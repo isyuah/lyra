@@ -370,6 +370,7 @@ async fn main(): Result<Unit, Error> {
                 val bytes = ByteBuffer(2)
                 await readExactAsync(secured, bytes.writable())?
                 #assert(bytes.view().snapshot()? == b"ok")
+                #assert(match await secured.readInto(bytes.writable()) { End(0) => true, _ => false })
                 Ok({})
             })
         })?)?
