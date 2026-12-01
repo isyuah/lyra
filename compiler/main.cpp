@@ -453,7 +453,7 @@ int run(std::vector<std::string_view> args) {
         reportDiagnostics(diagnostics.warnings, diagnostics.errors, json);
         return code;
     } catch (const Diagnostic& error) { failure(error); }
-    catch (const PackageError& error) { failure({error.code, error.message}); }
+    catch (const PackageError& error) { failure(error.diagnostic()); }
     catch (const fs::filesystem_error& error) { failure({"LYI0001", error.what()}); }
     return 1;
 }

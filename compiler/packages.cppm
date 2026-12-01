@@ -12,6 +12,7 @@ module;
 #include <iostream>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -42,6 +43,13 @@ struct PackageError {
     std::string code, message;
     std::optional<Span> span{};
     std::vector<std::filesystem::path> registryInputs{};
+    std::vector<DependencyStep> chain{};
+    std::string suggestion{};
+    std::optional<ProtocolDetail> protocolDetail{};
+
+    Diagnostic diagnostic() const {
+        return {code, message, {}, {}, {}, suggestion, {}, {}, {}, false, chain, protocolDetail};
+    }
 };
 struct NativePackage {
     std::vector<std::filesystem::path> sources, headers, includeDirs;
@@ -98,6 +106,9 @@ bool digit(char value) { return value >= '0' && value <= '9'; }
 bool word(char value) { return letter(value) || digit(value); }
 bool simpleName(string_view text) {
     return !text.empty() && letter(text.front()) && std::all_of(text.begin() + 1, text.end(), word);
+}
+bool dependencyAlias(string_view text) {
+    return simpleName(text) && text != "self" && text != "std";
 }
 Strings split(string_view text, char separator) {
     Strings parts;
@@ -389,7 +400,7 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
             auto alias = key.str(); auto location = where + ": dependencies." + alias;
             auto field = [&](string_view name, auto validate) { return validateField(sites, {"dependencies", alias, name}, validate); };
             validateField(sites, {"dependencies", alias}, [&] {
-                if (!simpleName(alias)) invalid(location + "：依赖简称须是标识符");
+                if (!dependencyAlias(alias)) invalid(location + "：依赖简称须是标识符，self 和 std 为保留根名");
                 const auto& dep = asObject(item, location);
                 auto name = field("name", [&] { auto value = required(dep, "name", location); packageName(value); return value; });
                 auto range = field("version", [&] { auto value = required(dep, "version", location); rangeOf(value); return value; });
@@ -767,11 +778,19 @@ Release releaseFrom(const json::Object& object, const string& name, const Record
     return release;
 }
 
-struct Request { string source, name, range; fs::path path; };
+struct Request { string source, name, range; fs::path path; string alias{}; };
 struct LocalInput { Manifest manifest; fs::path root; };
 struct Node { string name, version, source, hash; std::variant<LocalInput, Release> input; };
-struct Locked { string version, hash; };
-using LockedNodes = std::map<string, Locked>;
+struct LockedNode {
+    string source, name, version, hash;
+    Strings dependencies;
+    bool operator==(const LockedNode&) const = default;
+};
+struct LockGraph {
+    std::map<string, string> members;
+    std::map<string, LockedNode> packages;
+    bool operator==(const LockGraph&) const = default;
+};
 
 fs::path packageCache(const fs::path& workspace) {
     auto override = cacheOverride();
@@ -784,7 +803,7 @@ struct Store {
     RegistryClient registry;
     std::map<string, std::vector<Record>> summaries;
     std::map<string, Node> nodes;
-    LockedNodes locks;
+    LockGraph lock;
     std::set<fs::path> inputs;
 
     explicit Store(fs::path root, PackageOptions settings)
@@ -858,24 +877,25 @@ struct Store {
         return {std::move(manifest), std::move(root)};
     }
 
-    Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency) {
+    Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency, string_view alias = {}) {
         if (!dependency.path.empty()) {
             auto root = fs::weakly_canonical(directory / dependency.path);
-            if (!fs::is_regular_file(root / manifestFile)) io("本地依赖 " + dependency.name + " 缺少清单：" + pathText(root / manifestFile));
-            return {localSource(root, workspace), dependency.name, dependency.range, root};
+            if (!fs::is_regular_file(root / manifestFile))
+                fail("LYK0013", "本地依赖 " + dependency.name + " 缺少清单：" + pathText(root / manifestFile));
+            return {localSource(root, workspace), dependency.name, dependency.range, root, string(alias)};
         }
         string source;
         if (dependency.registry == "self") {
             if (ownerSource.starts_with("path:")) invalid(pathText(directory) + "：本地包使用 self 时须通过注册中心消费；请指定本地中心或 HTTP(S) URL");
             source = ownerSource;
         } else source = normalizeRegistry(dependency.registry, directory);
-        return {source, dependency.name, dependency.range, {}};
+        return {source, dependency.name, dependency.range, {}, string(alias)};
     }
 
     std::vector<Request> dependencies(const Node& node) {
         std::vector<Request> requests;
         if (const auto* local = std::get_if<LocalInput>(&node.input)) {
-            for (const auto& [alias, dep] : local->manifest.dependencies) requests.push_back(dependency(node.source, local->root, dep));
+            for (const auto& [alias, dep] : local->manifest.dependencies) requests.push_back(dependency(node.source, local->root, dep, alias));
         } else for (const auto& dep : std::get<Release>(node.input).dependencies) {
             requests.push_back({dep.registry == "self" ? node.source : dep.registry, dep.name, dep.range, {}});
         }
@@ -883,25 +903,30 @@ struct Store {
     }
 };
 
-struct Need { Request request; Strings path; Strings ids; };
-struct Conflict { string message; };
+struct Need { Request request; Strings path, ids; std::vector<DependencyStep> chain{}; };
+struct Conflict { string message; std::vector<DependencyStep> chain; string code = "LYK0002"; };
 struct State {
     std::map<string, const Node*> chosen;
-    std::map<string, Strings> paths;
+    std::map<string, Need> paths;
 };
 string joined(const Strings& path) {
     string result;
     for (const auto& step : path) { if (!result.empty()) result += " → "; result += step; }
     return result;
 }
-void expand(Store& store, const Node& node, const Strings& path, const Strings& ids, std::vector<Need>& pending) {
-    for (auto request : store.dependencies(node)) {
-        auto chain = path; chain.push_back(request.name + " " + request.range);
-        pending.push_back({std::move(request), std::move(chain), ids});
+void expand(Store& store, const Node& node, const Need& parent, std::vector<Need>& pending) {
+    auto requests = store.dependencies(node);
+    auto requester = identity(node.source, node.name) + "@" + node.version;
+    for (auto& request : std::views::reverse(requests)) {
+        auto path = parent.path;
+        path.push_back(request.name + " " + request.range);
+        auto chain = parent.chain;
+        chain.push_back({requester, request.alias, request.name, request.range, request.source, {}});
+        pending.push_back({std::move(request), std::move(path), parent.ids, std::move(chain)});
     }
 }
 
-const Record* pinnedRecord(const std::vector<Record>& records, const Request& request, const Locked& lock) {
+const Record* pinnedRecord(const std::vector<Record>& records, const Request& request, const LockedNode& lock) {
     auto found = std::ranges::find_if(records, [&](const Record& item) { return item.version.text == lock.version; });
     if (found == records.end()) return nullptr;
     if (found->hash != lock.hash) fail("digest_mismatch", request.name + "@" + lock.version + " 的发布摘要与锁不符");
@@ -912,69 +937,158 @@ string bannedMessage(const Request& request, const Record& record) {
     return request.name + "@" + record.version.text + " 已封禁：" + record.banReason;
 }
 
-std::variant<State, Conflict> solve(Store& store, State state, std::vector<Need> pending, std::size_t& attempts) {
-    if (pending.empty()) return state;
-    if (++attempts > 20000 || state.chosen.size() > 256 || pending.size() > 1024) invalid("依赖图超过当前解析器上限");
-    auto need = std::move(pending.back()); pending.pop_back();
-    auto& req = need.request; auto id = identity(req.source, req.name); auto range = rangeOf(req.range);
-    if (std::find(need.ids.begin(), need.ids.end(), id) != need.ids.end()) return Conflict{"包依赖环：" + joined(need.path)};
-    if (auto found = state.chosen.find(id); found != state.chosen.end()) {
-        if (!range.accepts(versionOf(found->second->version))) return Conflict{"没有共同版本：\n  " + joined(state.paths.at(id)) + "（已选 " + found->second->version + "）\n  " + joined(need.path)};
-        return solve(store, std::move(state), std::move(pending), attempts);
+struct SearchBudget {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point deadline = Clock::now() + std::chrono::seconds(5);
+    std::size_t attempts{};
+
+    void check(const Need& need) const {
+        checkAnalysisCancellation();
+        if (attempts > 10000 || Clock::now() >= deadline)
+            throw PackageError{"LYK0002", "依赖解析超出回溯预算：" + joined(need.path), {}, {}, need.chain,
+                "收窄版本范围，或更新造成冲突的依赖"};
     }
-    auto lock = store.locks.find(id);
-    bool pinned = lock != store.locks.end();
-    if (store.options.locked && !pinned) fail("LYK0003", "锁中缺少依赖：" + joined(need.path));
-    need.ids.push_back(id);
-    auto tryNode = [&](const Node& node) -> std::variant<State, Conflict> {
-        if (node.name != req.name) invalid("本地依赖包名不符：需要 " + req.name + "，实际为 " + node.name);
-        if (!range.accepts(versionOf(node.version))) return Conflict{"版本约束不满足：" + joined(need.path) + "，找到 " + node.version};
-        auto next = state; next.chosen.emplace(id, &node); next.paths.emplace(id, need.path);
-        auto work = pending; expand(store, node, need.path, need.ids, work);
-        return solve(store, std::move(next), std::move(work), attempts);
-    };
-    if (!req.path.empty()) return tryNode(store.local(req.path));
-    auto versions = [&] {
-        try { return store.records(req); }
-        catch (RegistryError& error) {
-            if (pinned && store.options.offline) error.message += "，锁定 " + req.name + "@" + lock->second.version + " sha256=" + lock->second.hash;
-            throw;
+
+    decltype(auto) load(auto&& reader) {
+        auto started = Clock::now();
+        decltype(auto) result = reader();
+        deadline += Clock::now() - started;
+        return result;
+    }
+};
+
+std::variant<State, Conflict> solve(Store& store, State state, std::vector<Need> pending, SearchBudget& budget) {
+    while (!pending.empty()) {
+        auto need = std::move(pending.back());
+        pending.pop_back();
+        budget.check(need);
+        auto& req = need.request;
+        auto id = identity(req.source, req.name);
+        auto range = rangeOf(req.range);
+        if (std::ranges::find(need.ids, id) != need.ids.end())
+            return Conflict{"包依赖环：" + joined(need.path), std::move(need.chain)};
+        if (auto found = state.chosen.find(id); found != state.chosen.end()) {
+            const auto& version = found->second->version;
+            if (range.accepts(versionOf(version))) continue;
+            const auto& original = state.paths.at(id);
+            auto chain = original.chain;
+            if (!need.chain.empty()) need.chain.back().selectedVersion = version;
+            chain.insert(chain.end(), need.chain.begin(), need.chain.end());
+            return Conflict{"没有共同版本：\n  " + joined(original.path) + "（已选 " + version + "）\n  " + joined(need.path), std::move(chain)};
         }
-    }();
-    const auto* previous = pinned ? pinnedRecord(versions, req, lock->second) : nullptr;
-    if (store.options.locked && !previous) return Conflict{"注册中心缺少锁定版本：" + joined(need.path) + "@" + lock->second.version};
-    if (previous && !store.options.update && range.accepts(previous->version)) {
-        if (previous->status == ReleaseStatus::Banned) fail("banned", bannedMessage(req, *previous));
-        auto first = static_cast<std::size_t>(previous - versions.data());
-        std::rotate(versions.begin(), versions.begin() + first, versions.begin() + first + 1);
+        const auto& locks = store.lock.packages;
+        auto lock = locks.find(id);
+        bool pinned = lock != locks.end();
+        if (store.options.locked && !pinned)
+            return Conflict{"锁中缺少依赖：" + joined(need.path), std::move(need.chain), "LYK0003"};
+        need.ids.push_back(id);
+        auto tryNode = [&](const Node& node) -> std::variant<State, Conflict> {
+            ++budget.attempts;
+            budget.check(need);
+            auto known = need;
+            if (!known.chain.empty()) known.chain.back().selectedVersion = node.version;
+            if (node.name != req.name) fail("LYK0013", "本地依赖包名不符：需要 " + req.name + "，实际为 " + node.name);
+            if (!range.accepts(versionOf(node.version)))
+                return Conflict{"版本范围不满足：" + joined(need.path) + "，找到 " + node.version, std::move(known.chain), "LYK0013"};
+            auto next = state;
+            next.chosen.emplace(id, &node);
+            next.paths.emplace(id, known);
+            auto work = pending;
+            expand(store, node, known, work);
+            return solve(store, std::move(next), std::move(work), budget);
+        };
+        if (!req.path.empty()) return tryNode(budget.load([&]() -> const Node& { return store.local(req.path); }));
+        auto versions = budget.load([&] {
+            try { return store.records(req); }
+            catch (RegistryError& error) {
+                if (pinned && store.options.offline) error.message += "，锁定 " + req.name + "@" + lock->second.version + " sha256=" + lock->second.hash;
+                throw;
+            }
+        });
+        auto* previous = pinned ? pinnedRecord(versions, req, lock->second) : nullptr;
+        if (store.options.locked && !previous)
+            return Conflict{"注册中心缺少锁定版本：" + joined(need.path) + "@" + lock->second.version, need.chain, "LYK0003"};
+        if (previous && !store.options.update && range.accepts(previous->version)) {
+            if (previous->status == ReleaseStatus::Banned) fail("LYK0016", bannedMessage(req, *previous));
+            auto first = static_cast<std::size_t>(previous - versions.data());
+            std::rotate(versions.begin(), versions.begin() + first, versions.begin() + first + 1);
+        }
+        Conflict conflict{"没有匹配的已发布版本：" + joined(need.path), need.chain};
+        const Record* banned = nullptr;
+        bool tried = false;
+        for (const auto& record : versions) {
+            auto samePin = pinned && record.version.text == lock->second.version;
+            if (!range.accepts(record.version) || (store.options.locked && !samePin)) continue;
+            if (record.status == ReleaseStatus::Banned) {
+                if (!range.caret) fail("LYK0016", bannedMessage(req, record));
+                if (!banned) banned = &record;
+                continue;
+            }
+            if (record.status == ReleaseStatus::Yanked && (!samePin || store.options.update)) continue;
+            tried = true;
+            auto answer = tryNode(budget.load([&]() -> const Node& { return store.released(req, record); }));
+            if (std::holds_alternative<State>(answer)) return answer;
+            conflict = std::move(std::get<Conflict>(answer));
+        }
+        if (!tried && banned) return Conflict{bannedMessage(req, *banned) + "\n  " + joined(need.path), need.chain, "LYK0016"};
+        return conflict;
     }
-    Conflict conflict{"没有匹配的已发布版本：" + joined(need.path)};
-    const Record* banned = nullptr;
-    bool tried = false;
-    for (const auto& record : versions) {
-        bool samePin = pinned && record.version.text == lock->second.version;
-        if (!range.accepts(record.version) || (store.options.locked && !samePin)) continue;
-        if (record.status == ReleaseStatus::Banned) { banned = &record; continue; }
-        if (record.status == ReleaseStatus::Yanked && (!samePin || store.options.update)) continue;
-        tried = true;
-        auto answer = tryNode(store.released(req, record));
-        if (std::holds_alternative<State>(answer)) return answer;
-        conflict = std::move(std::get<Conflict>(answer));
-    }
-    if (!tried && banned) conflict.message = bannedMessage(req, *banned) + "\n  " + joined(need.path);
-    return conflict;
+    return state;
 }
 
-LockedNodes readLock(const json::Object& obj, const string& where) {
-    if (obj.getInteger("format") != 2) invalid(where + "：不支持的锁文件版本，请重新生成 lyra.lock");
-    LockedNodes result;
-    for (const auto& item : arrayField(obj, "packages", where)) {
-        const auto& entry = asObject(item, where);
-        auto id = required(entry, "id", where); auto version = required(entry, "version", where); versionOf(version);
-        auto hash = required(entry, "sha256", where); validateHash(hash);
-        if (!result.emplace(id, Locked{std::move(version), std::move(hash)}).second) invalid(where + "：重复的包：" + id);
-    }
+LockGraph readLock(const json::Object& obj, const string& where) {
+    if (obj.getInteger("format") != 3)
+        fail("LYK0012", where + "：不支持的锁格式，请移开旧锁后运行 lyra lock");
+    LockGraph result;
+    try {
+        for (const auto& item : arrayField(obj, "packages", where)) {
+            const auto& entry = asObject(item, where);
+            auto id = required(entry, "id", where);
+            auto source = required(entry, "source", where);
+            auto name = required(entry, "name", where); packageName(name);
+            auto version = required(entry, "version", where); versionOf(version);
+            bool local = source.starts_with("path:");
+            auto hash = required(entry, local ? "manifestSha256" : "sha256", where); validateHash(hash);
+            if (entry.size() != 6 || id != identity(source, name) ||
+                (local ? source.size() <= 5 : !source.starts_with("registry:") &&
+                    (!isNetworkRegistry(source) || normalizeRemoteRegistry(source) != source)))
+                invalid(where + "：锁中的包身份或字段无效：" + id);
+            auto dependencies = stringList(entry, "dependencies", where);
+            std::ranges::sort(dependencies);
+            if (std::ranges::adjacent_find(dependencies) != dependencies.end()) invalid(where + "：重复的依赖边：" + id);
+            if (!result.packages.emplace(id, LockedNode{std::move(source), std::move(name), std::move(version),
+                    std::move(hash), std::move(dependencies)}).second)
+                invalid(where + "：重复的包：" + id);
+        }
+        for (const auto& item : arrayField(obj, "members", where)) {
+            const auto& entry = asObject(item, where);
+            auto path = required(entry, "path", where);
+            auto id = required(entry, "id", where);
+            auto node = result.packages.find(id);
+            if (entry.size() != 2 || (path != "." && !safeRelative(path)) || node == result.packages.end() ||
+                node->second.source != "path:" + path || !result.members.emplace(path, id).second)
+                invalid(where + "：锁中的 workspace 成员无效：" + path);
+        }
+        for (const auto& [id, node] : result.packages)
+            for (const auto& child : node.dependencies)
+                if (!result.packages.contains(child)) invalid(where + "：锁中缺少依赖节点：" + child);
+        if (obj.size() != 3 || result.members.empty()) invalid(where + "：锁字段或成员列表无效");
+    } catch (const PackageError& error) { fail("LYK0003", error.message); }
+    catch (const RegistryError& error) { fail("LYK0003", error.message); }
     return result;
+}
+
+json::Object lockDocument(const LockGraph& lock) {
+    json::Array members, packages;
+    for (const auto& [path, id] : lock.members) members.emplace_back(json::Object{{"path", path}, {"id", id}});
+    for (const auto& [id, node] : lock.packages) {
+        json::Array dependencies;
+        for (const auto& target : node.dependencies) dependencies.emplace_back(target);
+        packages.emplace_back(json::Object{{"id", id}, {"source", node.source}, {"name", node.name},
+            {"version", node.version}, {node.source.starts_with("path:") ? "manifestSha256" : "sha256", node.hash},
+            {"dependencies", std::move(dependencies)}});
+    }
+    return json::Object{{"format", 3}, {"members", std::move(members)}, {"packages", std::move(packages)}};
 }
 
 struct Layout { fs::path root, entry; std::vector<fs::path> members; };
@@ -995,7 +1109,9 @@ std::optional<std::vector<fs::path>> membersOfObject(const json::Object& obj, co
         members.push_back(std::move(resolved));
     });
     if (members.empty()) validateField(sites, {"workspace", "members"}, [&] { invalid("workspace 至少需要一个包"); });
-    std::sort(members.begin(), members.end());
+    std::ranges::sort(members, {}, [&](const fs::path& member) {
+        return pathText(member.lexically_relative(root));
+    });
     return members;
 }
 
@@ -1058,58 +1174,81 @@ struct Resolution {
     string entry;
     Strings members, warnings;
     std::map<string, const Node*> chosen;
-    std::optional<json::Object> changedLock;
+    LockGraph graphLock;
+    bool changedLock = false;
 
     Resolution(const fs::path& directory, PackageOptions options)
         : ws(layout(directory)), lockPath(ws.root / "lyra.lock"), store(ws.root, resolutionOptions(options)) {}
 
-    void resolve() {
+    void loadLock() {
         const auto& options = store.options;
-        if (options.locked && !fs::is_regular_file(lockPath)) fail("LYK0003", "锁定构建缺少 " + pathText(lockPath));
-        std::optional<json::Object> old;
-        if (fs::exists(lockPath)) {
-            old = objectFrom(readFile(lockPath), pathText(lockPath));
-            store.locks = readLock(*old, pathText(lockPath));
+        if (!fs::exists(lockPath)) {
+            if (options.locked) fail("LYK0003", "锁定构建缺少 " + pathText(lockPath));
+            return;
         }
+        const auto label = pathText(lockPath);
+        try { store.lock = readLock(objectFrom(readFile(lockPath), label), label); }
+        catch (PackageError& error) {
+            if (error.code == "LYK0001") error.code = "LYK0003";
+            throw;
+        }
+    }
+
+    void resolve() {
+        loadLock();
+        resolveGraph();
+    }
+
+    void resolveGraph() {
+        const auto& options = store.options;
         std::vector<Need> pending;
-        json::Array lockedMembers;
         for (const auto& member : ws.members) {
             const auto& node = store.local(member);
             auto id = identity(node.source, node.name);
+            graphLock.members.emplace(pathText(member.lexically_relative(ws.root)), id);
             members.push_back(id);
-            lockedMembers.emplace_back(pathText(member.lexically_relative(ws.root)));
             pending.push_back({{node.source, node.name, node.version, member}, {node.name + " " + node.version}, {}});
             if (member == ws.entry) entry = id;
+            if (options.locked) {
+                auto previous = store.lock.packages.find(id);
+                if (previous == store.lock.packages.end() || previous->second.hash != node.hash)
+                    fail("LYK0003", "清单与锁文件不符：" + pathText(member / manifestFile));
+            }
         }
-        std::size_t attempts = 0;
-        auto resolution = solve(store, {}, std::move(pending), attempts);
-        if (auto error = std::get_if<Conflict>(&resolution)) fail(options.locked ? "LYK0003" : "LYK0002", error->message);
+        if (options.locked && graphLock.members != store.lock.members)
+            fail("LYK0003", "workspace 成员与锁文件不符：" + pathText(lockPath));
+        std::ranges::reverse(pending);
+        SearchBudget budget;
+        auto resolution = solve(store, {}, std::move(pending), budget);
+        if (auto error = std::get_if<Conflict>(&resolution)) {
+            auto code = options.locked && error->code != "LYK0016" ? "LYK0003" : error->code;
+            throw PackageError{code, std::move(error->message), {}, {}, std::move(error->chain),
+                options.locked ? "运行 lyra lock 更新依赖图" : "检查依赖声明的版本范围和来源"};
+        }
         chosen = std::move(std::get<State>(resolution).chosen);
 
-        json::Array entries;
         std::map<string, std::set<string>> edges;
         for (const auto& [id, node] : chosen) {
             auto& targets = edges[id];
             for (const auto& req : store.dependencies(*node)) targets.insert(identity(req.source, req.name));
-            json::Array dependencies;
-            for (const auto& target : targets) dependencies.emplace_back(target);
-            entries.emplace_back(json::Object{{"id", id}, {"source", node->source}, {"name", node->name},
-                {"version", node->version}, {"sha256", node->hash}, {"dependencies", std::move(dependencies)}});
+            graphLock.packages.emplace(id, LockedNode{node->source, node->name, node->version, node->hash,
+                {targets.begin(), targets.end()}});
             if (const auto* release = std::get_if<Release>(&node->input); release && release->yanked)
                 warnings.push_back("沿用已撤回的锁定版本：" + node->name + "@" + node->version);
+            if (node->source.starts_with("path:") && fromUtf8(node->source.substr(5)).is_absolute())
+                warnings.push_back("锁中的绝对路径依赖无法移植：" + id);
         }
+        if (options.offline && std::ranges::any_of(chosen, [](const auto& item) { return isNetworkRegistry(item.second->source); }))
+            warnings.push_back("离线使用上次缓存的版本状态，联网后可重新检查撤回和封禁");
         std::set<string> done;
         Strings visiting;
         for (const auto& [id, targets] : edges) visitGraph(id, edges, done, visiting);
-        json::Object lock{{"format", 2}, {"members", std::move(lockedMembers)}, {"packages", std::move(entries)}};
-        if (!old || *old != lock) {
-            if (options.locked) fail("LYK0003", "清单与锁文件不符：" + pathText(lockPath));
-            changedLock = std::move(lock);
-        }
+        changedLock = graphLock != store.lock;
+        if (changedLock && options.locked) fail("LYK0003", "清单与锁文件不符：" + pathText(lockPath));
     }
 
     void saveLock() {
-        if (changedLock && !store.options.readOnly) replaceFile(lockPath, render(json::Value(std::move(*changedLock))));
+        if (changedLock && !store.options.readOnly) replaceFile(lockPath, render(json::Value(lockDocument(graphLock))));
     }
 
     PackageGraph materialize(bool readmes) {
@@ -1162,7 +1301,7 @@ PackageGraph indexPackages(const fs::path& directory) {
     Store store(workspace, {.offline = true, .readOnly = true});
     auto lock = workspace / "lyra.lock";
     if (fs::is_regular_file(lock)) {
-        try { store.locks = readLock(objectFrom(readFile(lock), pathText(lock)), pathText(lock)); }
+        try { store.lock = readLock(objectFrom(readFile(lock), pathText(lock)), pathText(lock)); }
         catch (const PackageError&) {}
     }
     PackageGraph graph{workspace, "$editor", {{"$editor", "", "", directory, {}, false}}, {}, {}, {}};
@@ -1180,8 +1319,8 @@ PackageGraph indexPackages(const fs::path& directory) {
                 const Node* child = nullptr;
                 if (!request.path.empty()) child = &store.local(request.path);
                 else {
-                    auto locked = store.locks.find(identity(request.source, request.name));
-                    if (locked != store.locks.end()) {
+                    auto locked = store.lock.packages.find(identity(request.source, request.name));
+                    if (locked != store.lock.packages.end()) {
                         auto* record = pinnedRecord(store.records(request), request, locked->second);
                         if (record && record->status != ReleaseStatus::Banned) child = &store.released(request, *record);
                     }

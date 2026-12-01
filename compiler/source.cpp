@@ -135,6 +135,20 @@ static llvm::json::Object jsonDiagnostic(const Diagnostic& error) {
     if (!error.expected.empty()) item["expected"] = error.expected;
     if (!error.actual.empty()) item["actual"] = error.actual;
     if (!error.hint.empty()) item["hint"] = error.hint;
+    if (!error.chain.empty()) {
+        llvm::json::Array chain;
+        for (const auto& step : error.chain) {
+            llvm::json::Object edge{{"requester", step.requester}, {"name", step.name},
+                {"range", step.range}, {"source", step.source}};
+            edge["alias"] = step.alias.empty() ? llvm::json::Value(nullptr) : llvm::json::Value(step.alias);
+            if (!step.selectedVersion.empty()) edge["selectedVersion"] = step.selectedVersion;
+            chain.push_back(std::move(edge));
+        }
+        item["chain"] = std::move(chain);
+        if (!error.hint.empty()) item["suggestion"] = error.hint;
+    }
+    if (error.protocolDetail) item["detail"] = llvm::json::Object{
+        {"code", error.protocolDetail->code}, {"status", error.protocolDetail->status}};
     if (error.generated) item["generated"] = llvm::json::Object{{"file", error.generated->file}, {"start", jsonPosition(error.generated->start)}, {"end", jsonPosition(error.generated->end)}, {"source", error.generated->lineText}};
     if (!error.notes.empty()) {
         llvm::json::Array notes;

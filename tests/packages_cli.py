@@ -355,6 +355,30 @@ class Packages(unittest.TestCase):
         self.assertIn('acme/cfg', error)
         self.assertIn('acme/app', error)
 
+    def test_format_three_is_deterministic_and_locked_checks_the_whole_graph(self):
+        app = self.pkg('app', 'acme/app')
+        lockfile = app / 'lyra.lock'
+        lockfile.write_text('{"format":2,"members":[],"packages":[]}')
+        self.assertIn('LYK0012', self.cli('lock', app, good=False).stderr)
+        self.assertEqual(json.loads(lockfile.read_bytes())['format'], 2)
+        lockfile.unlink()
+        self.cli('lock', app)
+        original = lockfile.read_bytes()
+        graph = json.loads(original)
+        self.assertEqual(graph['members'], [{'path': '.', 'id': 'path:.|acme/app'}])
+        self.assertEqual(graph['packages'][0]['manifestSha256'], hashlib.sha256((app / 'lyra.json').read_bytes()).hexdigest())
+        lockfile.unlink()
+        self.cli('lock', app)
+        self.assertEqual(lockfile.read_bytes(), original)
+        graph['packages'].append({**graph['packages'][0], 'source': 'path:other', 'id': 'path:other|acme/app'})
+        lockfile.write_text(json.dumps(graph))
+        self.assertIn('LYK0003', self.cli('lock', app, '--locked', good=False).stderr)
+        lockfile.write_bytes(original)
+        manifest = app / 'lyra.json'
+        manifest.write_bytes(manifest.read_bytes() + b'\n')
+        self.assertIn('LYK0003', self.cli('lock', app, '--locked', good=False).stderr)
+        self.assertEqual(lockfile.read_bytes(), original)
+
     def test_compatible_pin_update_and_explicit_prerelease(self):
         self.publish('acme/text', '0.2.3')
         app = self.pkg('app', 'acme/app', deps={'text': self.dep('acme/text', '^0.2.3')})
@@ -387,6 +411,11 @@ class Packages(unittest.TestCase):
         for text in ('LYK0002', 'acme/writer', 'acme/reader', 'acme/text 1.0.0', 'acme/text 2.0.0'):
             self.assertIn(text, error)
         self.assertEqual((app / 'lyra.lock').read_bytes(), previous)
+        errors = json.loads(self.cli('lock', app, '--diagnostics=json', good=False).stderr)
+        self.assertEqual(errors[0]['code'], 'LYK0002')
+        chain = errors[0]['chain']
+        self.assertEqual({edge['range'] for edge in chain if edge['name'] == 'acme/text'}, {'1.0.0', '2.0.0'})
+        self.assertIn('suggestion', errors[0])
 
     def test_mirror_is_a_distinct_source_even_for_identical_bytes(self):
         self.publish('acme/notes', '1.0.0')
