@@ -288,7 +288,7 @@ struct Layouts {
             }
             unsigned kind = type.kind == Type::Record ? (reference(type) ? 2u : 1u) : type.kind == Type::Enum ? 3u : 0u;
             auto initializer = llvm::ConstantStruct::get(descriptor, {
-                builder.getInt32(1), builder.getInt32(kind), cString(builder, typeName(type)),
+                builder.getInt32(1), builder.getInt32(kind), cString(builder, typeName(type.canonical())),
                 builder.getInt64(fields.size()), fieldArray
             });
             entry->second->setInitializer(initializer);

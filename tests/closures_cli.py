@@ -279,6 +279,22 @@ fn main(): Unit {}
         self.assertEqual(error['code'], 'LYN0002')
         self.assertEqual(error['range']['start']['line'], 3)
 
+    def test_receiver_spelling_does_not_change_dynamic_type_identity(self):
+        self.executable('''import std.reflect.{typeName}
+trait Provider { type Item; fn get(): Item }
+class CallbackSource(val block: Int.() -> Int) {
+    type Item = Int.() -> Int
+    fn get(): Int.() -> Int { block }
+}
+fn main(): Unit {
+    val block: Int.() -> Int = () => { this + 1 }
+    val provider = CallbackSource(block) as dyn Provider<Item=Int.() -> Int>
+    val boxed: Any = provider
+    print(typeName(boxed))
+    val plain = (boxed as? dyn Provider<Item=(Int) -> Int>).unwrap()
+    print(plain.get()(41))
+}''', ['dyn Provider<Item=(Int) -> Int>', '42'])
+
 
 if __name__ == '__main__':
     unittest.main()

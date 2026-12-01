@@ -1382,6 +1382,16 @@ private:
         return add(span, std::move(body));
     }
 
+    ExprId synchronousWorkerExpression() {
+        if (!completion) return expression();
+        auto loops = std::exchange(completion->loops, {});
+        auto asynchronous = std::exchange(completion->asynchronous, false);
+        auto value = expression();
+        completion->loops = std::move(loops);
+        completion->asynchronous = asynchronous;
+        return value;
+    }
+
     ExprId statement() {
         completeAt(CompletionPlace::Statement);
         auto start = token.span.begin;
@@ -1391,15 +1401,12 @@ private:
             require(":");
             auto annotation = type();
             require("=");
-            auto value = expression();
+            auto value = synchronousWorkerExpression();
             return add({start, nodes[value].span.end}, Binding{std::move(name), false, std::move(annotation), value, true});
         }
         if (is("defer")) {
             consume();
-            auto loops = completion ? std::exchange(completion->loops, {}) : std::vector<std::optional<Identifier>>{};
-            bool asynchronous = completion && std::exchange(completion->asynchronous, false);
-            auto body = expression();
-            if (completion) { completion->loops = std::move(loops); completion->asynchronous = asynchronous; }
+            auto body = synchronousWorkerExpression();
             return add({start, nodes[body].span.end}, Deferred{body});
         }
         if (is("val") || is("var")) {

@@ -98,13 +98,16 @@ fn numbers(configure: List<Int>.() -> Unit): List<Int> {
     items
 }
 
-val result = numbers outer@ {
-    add(1)
-    val children = numbers {
-        add(2)
-        this@outer.add(3)
+fn main(): Unit {
+    val result = numbers outer@ {
+        add(1)
+        val children = numbers {
+            add(2)
+            this@outer.add(3)
+        }
+        add(children[0])
     }
-    add(children[0])
+    for value in result { print(value) }
 }
 ```
 
