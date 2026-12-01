@@ -71,7 +71,8 @@ jobs:
           SDK_TAG: ${{ needs.prepare.outputs.tag }}
           SDK_PLATFORM: ${{ matrix.platform }}
         run: |
-          args=(--progress plain --platform "$SDK_PLATFORM" -f tests/jammy.Dockerfile)
+          args=(--progress plain --platform "$SDK_PLATFORM" -f tests/jammy.Dockerfile
+            --secret id=apt-ca,src=/etc/ssl/certs/ca-certificates.crt)
           if [[ -n "$SDK_TAG" ]]; then
             args+=(--target sdk-dist --build-arg "LYRA_RELEASE_TAG=$SDK_TAG"
               --output "type=local,dest=$RUNNER_TEMP/lyra-dist")
