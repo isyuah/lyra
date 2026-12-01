@@ -11,7 +11,7 @@
 - Windows 开发机可直接构建 Windows x64 程序。给 Linux 服务器构建时仍用 Linux 或 WSL；当前不做跨目标链接和 sysroot 管理。
 - Linux x86-64 和 AArch64 以 Ubuntu 22.04/glibc 2.35 为发布基线。整数、对象、标准 I/O、JSONL 和 HTTP 样例的 ELF `DT_NEEDED` 包含系统 `libc.so.6`，使用加载器符号的 AArch64 产物还可包含 `ld-linux-aarch64.so.1`。入站 HTTPS 使用静态 OpenSSL，出站 HTTP(S) 额外链接静态 libcurl。 [部署验收](../tests/jammy-smoke.sh)
 - Windows 使用 x64 C ABI，通过 LLVM-MinGW 的开放启动代码和导入库链接系统 UCRT。GC、libuv、Jansson、llhttp 和 tomlc17 静态链接进使用它们的应用。PE 默认只导入系统 DLL；通过外部导入库引入的 DLL 由应用另行部署。
-- 预编译 SDK 自带编译器、私有 LLD、链接库、注册中心传输程序和标准库。`new`、`check`、`test`、`build` 和 `run` 不需要另外安装 Clang、LLVM、VS Build Tools、VC Redistributable 或 C 开发库。`import-c` 加载 SDK 私有 Clang 前端；带 `native.sources` 的包用 SDK 自带 Clang、C 头文件和归档器编译，其他包不启动 C 编译器。未缓存的远程包经 SDK 自带下载程序获取；本地或冻结离线构建不访问网络。
+- 预编译 SDK 自带编译器、私有 LLD、链接库、注册中心传输程序和标准库。`new`、`check`、`test`、`build` 和 `run` 不需要另外安装 Clang、LLVM、VS Build Tools、VC Redistributable 或 C/C++ 开发库。`import-c` 加载 SDK 私有 Clang 前端。带 `native.sources` 的包用 SDK 自带的 Clang、C/C++ 头文件和归档器编译。未缓存的远程包经 SDK 自带下载程序获取；本地或冻结离线构建不访问网络。
 - 类 Go `scratch` 的零基础镜像/全静态交付是后续优化目标，不是首期门槛。不得以支持 scratch 为由让第一版构建链无法运行。
 
 程序包大小与常驻内存分别看待。目标是内置 Runtime/GC 但不用虚拟机、单程序易分发且能够在服务器上多进程运行；目前不设与 Go 对比的硬 MB 上限。建立可执行服务后，再以等价负载与 Go 对照报告多进程总内存、二进制大小、启动时间、吞吐和尾延迟。
@@ -79,7 +79,7 @@ for pid in "${pids[@]}"; do cat "/proc/$pid/smaps_rollup"; done |
    cmake --install build/windows-release --prefix build/sdk-windows
    ```
 
-   调试版改用 `windows-dev`。CMake 从 Developer PowerShell 的 `VCToolsRedistDir` 取应用本地运行库；自定义位置可传 `-DLYRA_WINDOWS_REDIST=<x64 CRT DLL 目录>`。SDK 不打包 Visual Studio/Windows SDK 的开发 `.lib`；C 编译用 `libexec/lyra/` 下的私有 Clang 和 LLVM-MinGW UCRT 头文件，不往全局 `PATH` 安装 `clang`。Windows C 静态库推荐用同一 LLVM-MinGW UCRT 目标构建；依赖 MSVC 私有 CRT 的库通过预编译 DLL 的 C 接口接入。
+   调试版改用 `windows-dev`。CMake 从 Developer PowerShell 的 `VCToolsRedistDir` 取应用本地运行库；自定义位置可传 `-DLYRA_WINDOWS_REDIST=<x64 CRT DLL 目录>`。包内 C/C++ 源码用 SDK 私有的 LLVM-MinGW Clang 编译，头文件来自配套的 UCRT 和 `libc++`。Windows 原生静态库推荐用同一 LLVM-MinGW UCRT 目标构建。依赖 MSVC 私有 CRT 或 MSVC C++ ABI 的库可通过预编译 DLL 的 C 接口接入。
 
 ### 打包与复验 SDK
 
@@ -205,7 +205,7 @@ lyra import-c include/api.h -I include -D API_VERSION=2 -o src/bindings.ly
 lyra build . --link /path/to/libapi.a
 ```
 
-命令使用 SDK 内的 Clang 按应用目标解析 C17 头文件。`-I` 和 `-D` 可重复；内建头文件和随 SDK 分发的目标 C 头文件直接可用，第三方头文件由调用方通过包含目录提供。导入只为所选头文件中的外部函数生成 `pub extern fn`，不会为间接包含的头文件生成绑定。整数位宽按目标确定，例如 Windows 的 `long` 是 32 位、Linux 是 64 位；C 指针（包括函数指针）映射为 `CPtr`，`_Bool` 映射为 `Bool`。不链接 C 库，也不在普通构建中自动运行。库可用 `--link` 手动接入，或[在包清单声明](../compiler/packages.md#随包分发-c-库)后自动链接。
+命令使用 SDK 内的 Clang 按应用目标解析 C17 头文件。`-I` 和 `-D` 可重复；内建头文件和随 SDK 分发的目标 C 头文件直接可用，第三方头文件由调用方通过包含目录提供。导入只为所选头文件中的外部函数生成 `pub extern fn`，不会为间接包含的头文件生成绑定。整数位宽按目标确定，例如 Windows 的 `long` 是 32 位、Linux 是 64 位；C 指针（包括函数指针）映射为 `CPtr`，`_Bool` 映射为 `Bool`。不链接 C 库，也不在普通构建中自动运行。库可用 `--link` 手动接入，或[在包清单声明](../compiler/packages.md#随包分发原生库)后自动链接。
 
 需要按值 Struct、全局变量、`static inline` 或可变参数时，显式生成 C 适配文件并将它声明为包的原生源码。
 

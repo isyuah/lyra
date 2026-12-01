@@ -181,7 +181,9 @@ fn main(): Unit { print(llabs(-12)) }
 
 声明 C 函数属于受信任的底层边界。作者必须对照 C 头文件保证 ABI、线程和生命周期相符；绑定需要原生指针或出参时，通常写一层薄 C 适配层。`unsafe` 块支持定宽指针读写和同步闭包回调；Lyra 异常不能未经明确适配越过 C 帧。
 
-`lyra import-c api.h -I include -o src/bindings.ly` 用 SDK 自带的 Clang 解析头文件并生成 `extern` 声明。`--link` 接受 Linux 的 `.o`、`.a`、`.so`，或 Windows x64 COFF 的 `.obj`、`.lib`、`.a`。包的 `native` 清单可以随包分发 C 源码和目标静态库，构建时自动编译并链接传递依赖。
+`lyra import-c api.h -I include -o src/bindings.ly` 用 SDK 自带的 Clang 解析 C 头文件并生成 `extern` 声明。`--link` 接受 Linux 的 `.o`、`.a`、`.so`，或 Windows x64 COFF 的 `.obj`、`.lib`、`.a`。
+
+包可在 `lyra.json` 的 `native.sources` 中同时声明 `.c`、`.cpp`、`.cc` 和 `.cxx`，用 `native.headers` 声明随包分发的头文件，用 `native.archives` 声明按目标选择的静态库。SDK 会编译 C17 和 C++23 源码，并自动链接传递依赖的原生库。C++ 封装用 `extern "C"` 导出接口，Lyra 用 `extern fn` 调用。对象可以通过 `CPtr` 句柄传递，由封装提供创建和销毁函数。
 
 ## 常见坑
 

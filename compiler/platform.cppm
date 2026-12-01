@@ -2,6 +2,7 @@ module;
 #include <cstdlib>
 #include <filesystem>
 #include <llvm/Support/FileSystem.h>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,7 +49,7 @@ export namespace lyra {
 #ifdef _WIN32
 inline constexpr bool windows = true;
 inline constexpr auto nativeTriple = "x86_64-pc-windows-msvc";
-inline constexpr auto nativeCTarget = "--target=x86_64-w64-windows-gnu";
+inline constexpr auto nativeClangTarget = "--target=x86_64-w64-windows-gnu";
 inline constexpr auto nativePackageTarget = "windows-x64";
 inline constexpr auto sdkReleaseSuffix = "windows-x64.zip";
 inline constexpr auto nativeEntry = "wmain";
@@ -58,13 +59,13 @@ inline constexpr bool windows = false;
 inline constexpr auto nativeEntry = "main";
 #if defined(__aarch64__)
 inline constexpr auto nativeTriple = "aarch64-unknown-linux-gnu";
-inline constexpr auto nativeCTarget = "--target=aarch64-linux-gnu";
+inline constexpr auto nativeClangTarget = "--target=aarch64-linux-gnu";
 inline constexpr auto nativePackageTarget = "linux-arm64";
 inline constexpr auto sdkReleaseSuffix = "ubuntu22.04-aarch64.tar.gz";
 inline constexpr auto targetCpu = "generic";
 #else
 inline constexpr auto nativeTriple = "x86_64-pc-linux-gnu";
-inline constexpr auto nativeCTarget = "--target=x86_64-pc-linux-gnu";
+inline constexpr auto nativeClangTarget = "--target=x86_64-pc-linux-gnu";
 inline constexpr auto nativePackageTarget = "linux-x64";
 inline constexpr auto sdkReleaseSuffix = "ubuntu22.04-x86_64.tar.gz";
 inline constexpr auto targetCpu = "x86-64";
@@ -103,10 +104,27 @@ const std::filesystem::path& sdkRoot() {
     return root;
 }
 
-std::vector<std::string> nativeCFlags() {
+enum class NativeSourceLanguage { C, Cxx };
+
+std::optional<NativeSourceLanguage> nativeSourceLanguage(const std::filesystem::path& file) {
+    auto extension = file.extension();
+    if (extension == ".c") return NativeSourceLanguage::C;
+    if (extension == ".cpp" || extension == ".cc" || extension == ".cxx") return NativeSourceLanguage::Cxx;
+    return std::nullopt;
+}
+
+std::vector<std::string> nativeCompilerFlags(NativeSourceLanguage language, const std::filesystem::path& clangHeaders) {
     const auto& sdk = sdkRoot();
-    auto targetHeaders = sdk / "lib/lyra/target/include";
-    std::vector<std::string> flags{"-x", "c", "-std=c17", nativeCTarget, "-nostdinc", "-isystem", pathText(sdk / "libexec/lyra/clang/include")};
+    auto target = sdk / "lib/lyra/target";
+    auto targetHeaders = target / "include";
+    bool cxx = language == NativeSourceLanguage::Cxx;
+    std::vector<std::string> flags{"-x", cxx ? "c++" : "c", cxx ? "-std=c++23" : "-std=c17", nativeClangTarget, "-nostdinc"};
+    if (cxx) {
+        auto headers = target / "cxx/include";
+        flags.insert(flags.end(), {"-isystem", pathText(headers)});
+        if constexpr (!windows) flags.insert(flags.end(), {"-isystem", pathText(target / "cxx/include-target"), "-isystem", pathText(headers / "backward")});
+    }
+    flags.insert(flags.end(), {"-isystem", pathText(clangHeaders)});
     if constexpr (!windows) flags.insert(flags.end(), {"-isystem", pathText(targetHeaders / linuxHeaderTriple)});
     flags.insert(flags.end(), {"-isystem", pathText(targetHeaders), "-isystem", pathText(sdk / "include")});
     return flags;

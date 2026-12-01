@@ -61,7 +61,7 @@ void verifyArchive(std::string_view bytes, const std::string& where) {
         const auto* object = llvm::dyn_cast<llvm::object::ObjectFile>(binary->get());
         const auto architecture = arm64 ? llvm::Triple::aarch64 : llvm::Triple::x86_64;
         if (!object || !(windows ? object->isCOFF() : object->isELF()) || !object->isRelocatableObject() || object->getArch() != architecture) {
-            invalid = "只接受 " + std::string(nativePackageTarget) + " 的可重定位 C 目标文件，不接受导入库和 LLVM bitcode";
+            invalid = "只接受 " + std::string(nativePackageTarget) + " 的可重定位目标文件，不接受导入库和 LLVM bitcode";
             break;
         }
     }
@@ -119,15 +119,15 @@ export NativeLibraries buildNativePackages(const PackageGraph& graph, std::strin
             std::ofstream stream(target, std::ios::binary);
             stream.write(data.data(), data.size());
             stream.close();
-            if (!stream) throw Diagnostic{"LYB0004", "无法写入 C 构建暂存文件：" + pathText(target)};
+            if (!stream) throw Diagnostic{"LYB0004", "无法写入原生构建暂存文件：" + pathText(target)};
         };
         if (!native.sources.empty()) {
             for (const auto& file : native.sources) copy(file, false);
             for (const auto& file : native.headers) copy(file, false);
-            auto flags = nativeCFlags();
-            flags.insert(flags.end(), {"--no-default-config", "-fno-autolink", "-fintegrated-as", "-fno-crash-diagnostics", "-fPIC", "-Werror=date-time", options.release ? "-O2" : "-O0",
+            auto clangHeaders = sdkRoot() / "libexec/lyra" / (windows ? "native-clang/include" : "clang/include");
+            std::vector<std::string> flags{"--no-default-config", "-fno-autolink", "-fintegrated-as", "-fno-crash-diagnostics", "-fPIC", "-Werror=date-time", options.release ? "-O2" : "-O0",
                 "-fdebug-compilation-dir=.",
-                "-ffile-prefix-map=" + pathText(root) + '=' + pathText(package.root), "-I", pathText(root / "native")});
+                "-ffile-prefix-map=" + pathText(root) + '=' + pathText(package.root), "-I", pathText(root / "native")};
             if (!options.release || options.debugInfo) {
                 flags.emplace_back("-g");
                 if constexpr (windows) flags.emplace_back("-gcodeview");
@@ -140,12 +140,15 @@ export NativeLibraries buildNativePackages(const PackageGraph& graph, std::strin
             for (std::size_t source = 0; source < native.sources.size(); ++source) {
                 auto object = root / ("source" + std::to_string(source) + (windows ? ".obj" : ".o"));
                 const auto& file = native.sources[source];
-                auto command = flags;
+                auto language = nativeSourceLanguage(file).value();
+                auto command = nativeCompilerFlags(language, clangHeaders);
+                command.insert(command.end(), flags.begin(), flags.end());
                 command.insert(command.end(), {"-c", pathText(root / file), "-o", pathText(object)});
-                runTool("lyra-clang", command, log, "C 编译失败：" + pathText(package.root / file));
+                auto failure = language == NativeSourceLanguage::C ? "C 编译失败：" : "C++ 编译失败：";
+                runTool("lyra-clang", command, log, failure + pathText(package.root / file));
                 archived.push_back(pathText(object));
             }
-            runTool("llvm-ar", archived, log, "归档 C 目标文件失败：" + package.name);
+            runTool("llvm-ar", archived, log, "归档原生目标文件失败：" + package.name);
             result.libraries.push_back(root / "libnative.a");
         }
         if (archive != native.archives.end()) {

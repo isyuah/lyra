@@ -66,6 +66,31 @@ function(lyra_stage_windows_sdk)
     endforeach()
 endfunction()
 
+function(lyra_stage_windows_clang)
+    # Compile native packages with the driver that matches the bundled LLVM-MinGW libc++ headers.
+    file(REAL_PATH "${LYRA_WINDOWS_SYSROOT}/bin" bin)
+    execute_process(COMMAND "${bin}/x86_64-w64-mingw32-clang.exe" -print-resource-dir
+        OUTPUT_VARIABLE resource OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    get_filename_component(version "${resource}" NAME)
+    set(driver "${bin}/clang-${version}.exe")
+    lyra_stage_linker("${driver}" lyra-clang.exe)
+    file(COPY "${resource}/include" DESTINATION "${CMAKE_BINARY_DIR}/libexec/lyra/native-clang")
+    lyra_install_sdk_headers("${CMAKE_BINARY_DIR}/libexec/lyra/native-clang/include" libexec/lyra/native-clang/include native-clang-resource-headers)
+
+    set(manifest "${CMAKE_BINARY_DIR}/lyra-windows-clang-dependencies.cmake")
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-DDRIVER=${driver}" "-DOBJDUMP=${LLVM_TOOLS_BINARY_DIR}/llvm-objdump.exe" "-DOUTPUT=${manifest}"
+        -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/LyraWindowsHost.cmake" COMMAND_ERROR_IS_FATAL ANY)
+    include("${manifest}")
+    foreach(dependency IN LISTS dependencies)
+        cmake_path(IS_PREFIX bin "${dependency}" NORMALIZE vendored)
+        if(NOT vendored)
+            message(FATAL_ERROR "LLVM-MinGW Clang dependency is outside its toolchain: ${dependency}")
+        endif()
+        get_filename_component(name "${dependency}" NAME)
+        lyra_stage_sdk_input("${dependency}" "libexec/lyra/${name}")
+    endforeach()
+endfunction()
+
 function(lyra_relocate_llvm_dia)
     if(NOT TARGET LLVMDebugInfoPDB)
         return()
