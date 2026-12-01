@@ -10,4 +10,6 @@
 - `TransactionOptions` 可以请求指定隔离级别或只读事务。驱动通过 `beginTransaction` 应用选项。`Database.stats()` 提供连接池当前的占用及等待计数。
 - 驱动实现 `Driver`、`DriverConnection`、`DriverRows` 和 `DriverStatement`。阻塞驱动在取得原生资源的 `blocking` 块内调用 `Acquisition.publish`，作用域负责回收。
 
-[SQL 契约](../../rfc/standard-library.md#sql-公共接口) · [独立查询包和驱动验收](../../tests/sql_cli.py)
+驱动包可以调用 `checkDriver(DriverAcceptanceFixture(...))` 运行公共契约测试。夹具提供驱动、初始化空测试表的回调，以及使用当前方言占位符的插入和查询语句。插入绑定整数键和文本值，查询按键返回单列文本。测试数据需要在重连后可见，夹具负责回收。可选 `loseCommit` 在事务写入后注入下一次 COMMIT 回执丢失，用于检查未知结果、连接淘汰和重连后查询。
+
+[SQL 契约](../../rfc/standard-library.md#sql-公共接口) · [独立查询包和驱动验收示例](../../tests/sql_cli.py)

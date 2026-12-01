@@ -30,9 +30,10 @@ pub async fn findUser(db: dyn Executor, id: Int): Result<User?, SqlError> {
 
 CONTRACTS = r'''
 import lookup.{findUser}
+import std.collections.{HashMap, intMap}
 import std.decimal.{Decimal}
-import std.sql.{Acquisition, Column, CommitPermit, CommitResult, Connection, ConnectionDisposition, Database, Driver, DriverConnection}
-import std.sql.{DriverRows, DriverStatement, ExecResult, Executor, IsolationLevel, PoolOptions, Query, Row, Rows, SqlError, SqlErrorKind, Transaction, TransactionOptions, TransactionOutcome, TransactionReceipt, TypeId, Value, sqlInt, sqlNullable, sqlNumeric, sqlText, withDatabase, withRows}
+import std.sql.{Acquisition, Column, CommitPermit, CommitResult, Connection, ConnectionDisposition, Database, Driver, DriverAcceptanceFixture, DriverConnection}
+import std.sql.{DriverRows, DriverStatement, ExecResult, Executor, IsolationLevel, PoolOptions, Query, Row, Rows, SqlError, SqlErrorKind, Transaction, TransactionOptions, TransactionOutcome, TransactionReceipt, TypeId, Value, checkDriver, sqlInt, sqlNullable, sqlNumeric, sqlText, withDatabase, withRows}
 import std.sync.{AtomicInt}
 import std.task.{ResourceScope, withResources, withTimeout}
 import std.time.{Instant, LocalDateTime, TimeOfDay}
@@ -48,18 +49,19 @@ class Counters {
     val executing: AtomicInt = AtomicInt()
     val started: Channel<Unit> = Channel<Unit>(0)
     val reply: Channel<Unit> = Channel<Unit>(0)
+    val records: HashMap<Int, String> = intMap<String>()
     var forceCommitLoss: Bool = true
     var waitCommit: Bool = false
     init() {}
 }
 
-class FixtureRows(pub val metadata: FrozenList<Column>, val value: FrozenList<Value>) {
+class FixtureRows(pub val metadata: FrozenList<Column>, val value: FrozenList<Value>?) {
     var done: Bool = false
     pub fn columns(): FrozenList<Column> { metadata }
     pub async fn next(): Result<Option<FrozenList<Value>>, SqlError> {
         if done { return Ok(None) }
         done = true
-        Ok(Some(value))
+        Ok(value)
     }
     pub async fn close(): Unit { done = true }
 }
@@ -83,12 +85,12 @@ class TwoResults {
     pub async fn close(): Unit {}
 }
 
-class FixtureStatement(val owner: FixtureConnection) {
+class FixtureStatement(val owner: FixtureConnection, val text: String) {
     pub async fn execute(parameters: FrozenList<Value>): Result<ExecResult, SqlError> {
-        await owner.execute(Query("prepared", parameters))
+        await owner.execute(Query(text, parameters))
     }
     pub async fn query(parameters: FrozenList<Value>, acquired: Acquisition<dyn DriverRows>): Result<Unit, SqlError> {
-        await owner.query(Query("prepared", parameters), acquired)
+        await owner.query(Query(text, parameters), acquired)
     }
     pub async fn close(): Unit {
         #assert(owner.counters.executing.load() == 0)
@@ -96,7 +98,12 @@ class FixtureStatement(val owner: FixtureConnection) {
     }
 }
 
+struct FixtureRecord(val key: Int, val label: String)
+
 class FixtureConnection(pub val counters: Counters) {
+    var pending: List<FixtureRecord> = []
+    var transactionOpen: Bool = false
+
     pub async fn execute(query: Query): Result<ExecResult, SqlError> {
         val attempt = counters.executions.fetchAdd(1)
         if query.text == "hold" {
@@ -107,6 +114,12 @@ class FixtureConnection(pub val counters: Counters) {
         }
         if query.text == "retry" && attempt == 0 { return Err(problem(ConnectionDisposition.NotSent)) }
         if query.text == "sent" { return Err(problem(ConnectionDisposition.Discard)) }
+        if query.text == "INSERT fixture VALUES (?, ?)" {
+            val key = match query.parameters[0] { Integer(value) => value, _ => throw Exception("expected bound key") }
+            val label = match query.parameters[1] { Text(value) => value, _ => throw Exception("expected bound text") }
+            if transactionOpen { pending.add(FixtureRecord(key, label)) }
+            else { val _ = counters.records.put(key, label) }
+        }
         Ok(ExecResult(Some(1)))
     }
     pub async fn query(query: Query, acquired: Acquisition<dyn DriverRows>): Result<Unit, SqlError> {
@@ -117,19 +130,22 @@ class FixtureConnection(pub val counters: Counters) {
         val rows = if query.text == "typed" {
             val decimal = Decimal.parse("123456789012345678901234567890.0100").unwrap()
             FixtureRows(FrozenList([Column("n", Some(TypeId("numeric")), Some(35), Some(4)), Column("n")]),
-                FrozenList([Value.Numeric(decimal), Value.Null(Some(TypeId("uuid", "test")))]))
+                Some(FrozenList([Value.Numeric(decimal), Value.Null(Some(TypeId("uuid", "test")))])))
+        } else if query.text == "SELECT label FROM fixture WHERE id = ?" {
+            val key = match query.parameters[0] { Integer(value) => value, _ => throw Exception("expected bound key") }
+            FixtureRows(FrozenList([Column("label")]), counters.records.get(key).map { FrozenList([Value.Text(it)]) })
         } else {
-            FixtureRows(FrozenList([Column("name")]), FrozenList([Value.Text("Ada")]))
+            FixtureRows(FrozenList([Column("name")]), Some(FrozenList([Value.Text("Ada")])))
         }
         acquired.publish(rows as dyn DriverRows)
         Ok({})
     }
     pub async fn prepare(text: String, acquired: Acquisition<dyn DriverStatement>): Result<Unit, SqlError> {
         val _ = counters.prepares.fetchAdd(1)
-        acquired.publish(FixtureStatement(this) as dyn DriverStatement)
+        acquired.publish(FixtureStatement(this, text) as dyn DriverStatement)
         Ok({})
     }
-    pub async fn begin(): Result<Unit, SqlError> { Ok({}) }
+    pub async fn begin(): Result<Unit, SqlError> { transactionOpen = true; Ok({}) }
     pub async fn commit(permit: CommitPermit): CommitResult {
         if permit.cancelled() { return CommitResult.NotCommitted(problem(ConnectionDisposition.Reusable)) }
         val _ = counters.commits.fetchAdd(1)
@@ -137,10 +153,18 @@ class FixtureConnection(pub val counters: Counters) {
             await counters.started.send({})
             val _ = await counters.reply.receive()
         }
+        for row in pending { val _ = counters.records.put(row.key, row.label) }
+        pending = []
+        transactionOpen = false
         if counters.forceCommitLoss { CommitResult.Unknown(problem(ConnectionDisposition.Discard)) }
         else { CommitResult.Committed }
     }
-    pub async fn rollback(): Result<Unit, SqlError> { val _ = counters.rollbacks.fetchAdd(1); Ok({}) }
+    pub async fn rollback(): Result<Unit, SqlError> {
+        pending = []
+        transactionOpen = false
+        val _ = counters.rollbacks.fetchAdd(1)
+        Ok({})
+    }
     pub async fn reset(): Result<Unit, SqlError> { Ok({}) }
     pub async fn close(): Unit { val _ = counters.closed.fetchAdd(1) }
 }
@@ -283,6 +307,19 @@ async fn fixture(counters: Counters, db: Database): Result<Unit, SqlError> {
 }
 
 async fn main(): Result<Unit, Error> {
+    for inject in [false, true] {
+        val driver = Counters()
+        driver.forceCommitLoss = false
+        val loseCommit: (() -> Task<Result<Unit, SqlError>>)? = if inject {
+            Some(async (): Result<Unit, SqlError> => { driver.forceCommitLoss = true; Ok({}) })
+        } else { None }
+        await checkDriver(DriverAcceptanceFixture(Fixture(driver) as dyn Driver, async (executor: dyn Executor): Result<Unit, SqlError> => {
+            val _ = await executor.execute(Query("CREATE fixture"))?
+            Ok({})
+        }, "INSERT fixture VALUES (?, ?)", "SELECT label FROM fixture WHERE id = ?", loseCommit))?
+        #assert(driver.rollbacks.load() == 1 && driver.opened.load() == driver.closed.load())
+        #assert(driver.opened.load() == (if inject { 2 } else { 1 }))
+    }
     val counters = Counters()
     (await withDatabase<Unit>(Fixture(counters) as dyn Driver,
         (db: Database) => { fixture(counters, db) }, options: PoolOptions(capacity: 1)))?
