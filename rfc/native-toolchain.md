@@ -1,16 +1,16 @@
 # Lyra RFC：原生工具链、GC 与 C ABI
 
-**状态：LLVM AOT 支持 Windows x64 与 Linux x86-64/glibc 原生构建。发布 SDK 默认使用 BDWGC，源码构建可选择实验性精确分代 GC。**
+**状态：LLVM AOT 支持 Windows x64 及 Linux x86-64、AArch64/glibc 原生构建。发布 SDK 默认使用 BDWGC，源码构建可选择实验性精确分代 GC。**
 
-**范围：** 原生编译与运行、发布目标、现成 GC 方向、SQLite C ABI 首个用例及错误诊断目标。
+**范围：** 原生编译与运行、发布目标、GC 和 C ABI。
 
 ## Native 编译和发布
 
 - 编译模型为 LLVM 后端的 AOT 原生编译。
 - 用户程序不得依赖 JVM、CLR 或 Lyra 托管虚拟机；程序可以携带语言 Runtime。应用与 Runtime 的代码被本机 linker 链接。
 - Windows 开发机可直接构建 Windows x64 程序。给 Linux 服务器构建时仍用 Linux 或 WSL；当前不做跨目标链接和 sysroot 管理。
-- Linux x86-64 以 Ubuntu 22.04/glibc 2.35 为发布基线。[部署验收](../tests/jammy-smoke.sh)检查 ELF 的动态依赖：整数、对象、标准 I/O 和 JSONL 样例只需系统 `libc.so.6`；SQLite 与 HTTP/SQLite 样例静态链接 SQLite，另用系统 `libm.so.6`。入站 HTTPS 只在使用 `std.httpTls` 时链接静态 OpenSSL，出站 HTTP(S) 额外链接静态 libcurl；部署不需要 TLS 动态库。
-- Windows 使用 x64 C ABI，通过 LLVM-MinGW 的开放启动代码和导入库链接系统 UCRT。GC、libuv、Jansson、llhttp、tomlc17 和 SQLite 静态链接进使用它们的应用。PE 默认只导入系统 DLL；通过外部导入库引入的 DLL 由应用另行部署。
+- Linux x86-64 和 AArch64 以 Ubuntu 22.04/glibc 2.35 为发布基线。整数、对象、标准 I/O、JSONL 和 HTTP 样例的 ELF `DT_NEEDED` 包含系统 `libc.so.6`，使用加载器符号的 AArch64 产物还可包含 `ld-linux-aarch64.so.1`。入站 HTTPS 使用静态 OpenSSL，出站 HTTP(S) 额外链接静态 libcurl。 [部署验收](../tests/jammy-smoke.sh)
+- Windows 使用 x64 C ABI，通过 LLVM-MinGW 的开放启动代码和导入库链接系统 UCRT。GC、libuv、Jansson、llhttp 和 tomlc17 静态链接进使用它们的应用。PE 默认只导入系统 DLL；通过外部导入库引入的 DLL 由应用另行部署。
 - 预编译 SDK 自带编译器、私有 LLD、链接库、注册中心传输程序和标准库。`new`、`check`、`test`、`build` 和 `run` 不需要另外安装 Clang、LLVM、VS Build Tools、VC Redistributable 或 C 开发库。`import-c` 加载 SDK 私有 Clang 前端；带 `native.sources` 的包用 SDK 自带 Clang、C 头文件和归档器编译，其他包不启动 C 编译器。未缓存的远程包经 SDK 自带下载程序获取；本地或冻结离线构建不访问网络。
 - 类 Go `scratch` 的零基础镜像/全静态交付是后续优化目标，不是首期门槛。不得以支持 scratch 为由让第一版构建链无法运行。
 
@@ -89,7 +89,7 @@ for pid in "${pids[@]}"; do cat "/proc/$pid/smaps_rollup"; done |
 python tools/package_sdk.py build/windows-release
 ```
 
-在 Ubuntu 22.04 x86-64 构建机上用 `release` 安装树打包：
+在 Ubuntu 22.04 x86-64 或 AArch64 构建机上用 `release` 安装树打包：
 
 ```sh
 python3 tools/package_sdk.py build/release
@@ -112,6 +112,8 @@ Windows 的解包验收可加 `--deployment-bundle build/dist/windows-apps`，�
    sudo apt update
    sudo apt install build-essential clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 cmake ninja-build python3 libgc-dev libuv1-dev libjansson-dev zlib1g-dev libssl-dev openssl curl
    ```
+
+   AArch64 构建还需要安装 `libclang-rt-18-dev`，SDK 会携带其中的 compiler-rt 静态库。
 
 3. 在同一 Ubuntu 终端做一次冒烟检查。`LLVMConfig.cmake` 应可读；IR 编译链接出的程序应返回 `42`：
 

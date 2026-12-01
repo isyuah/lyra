@@ -51,7 +51,16 @@ jobs:
 
   ubuntu:
     needs: prepare
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux/amd64
+            architecture: x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            architecture: aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -60,8 +69,9 @@ jobs:
       - name: Test on Ubuntu 22.04 and verify the relocated SDK
         env:
           SDK_TAG: ${{ needs.prepare.outputs.tag }}
+          SDK_PLATFORM: ${{ matrix.platform }}
         run: |
-          args=(--progress plain --platform linux/amd64 -f tests/jammy.Dockerfile)
+          args=(--progress plain --platform "$SDK_PLATFORM" -f tests/jammy.Dockerfile)
           if [[ -n "$SDK_TAG" ]]; then
             args+=(--target sdk-dist --build-arg "LYRA_RELEASE_TAG=$SDK_TAG"
               --output "type=local,dest=$RUNNER_TEMP/lyra-dist")
@@ -73,8 +83,10 @@ jobs:
         if: needs.prepare.outputs.tag != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sdk-ubuntu22.04-x86_64
-          path: ${{ runner.temp }}/lyra-dist/*
+          name: sdk-ubuntu22.04-${{ matrix.architecture }}
+          path: |
+            ${{ runner.temp }}/lyra-dist/*.tar.gz
+            ${{ matrix.architecture == 'x86_64' && format('{0}/lyra-dist/lyra-install.sh', runner.temp) || '' }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -155,15 +167,17 @@ jobs:
           version=${SDK_TAG#v}
           windows="lyra-$version-windows-x64.zip"
           ubuntu="lyra-$version-ubuntu22.04-x86_64.tar.gz"
+          arm="lyra-$version-ubuntu22.04-aarch64.tar.gz"
           test -s "$windows"
           test -s "$ubuntu"
+          test -s "$arm"
           test -s lyra-install.ps1
           test -s lyra-install.sh
-          sha256sum "$windows" "$ubuntu" lyra-install.ps1 lyra-install.sh > SHA256SUMS
+          sha256sum "$windows" "$ubuntu" "$arm" lyra-install.ps1 lyra-install.sh > SHA256SUMS
           if [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$SDK_TAG" --jq '.sha')" != "$SDK_COMMIT" ]]; then
             echo 'The tag no longer points at the verified commit.' >&2
             exit 1
           fi
           flags=(--verify-tag --generate-notes --title "Lyra $version")
           if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$SDK_TAG" "$windows" "$ubuntu" lyra-install.ps1 lyra-install.sh SHA256SUMS "${flags[@]}"
+          gh release create "$SDK_TAG" "$windows" "$ubuntu" "$arm" lyra-install.ps1 lyra-install.sh SHA256SUMS "${flags[@]}"

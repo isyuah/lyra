@@ -8,8 +8,13 @@ if(NOT LYRA_VERSION MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)(-[0-9A-Za-z-]+(\\.[0-9A
 endif()
 project(Lyra VERSION "${CMAKE_MATCH_1}" LANGUAGES C CXX)
 
-if(CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-    message(FATAL_ERROR "Lyra builds natively on x86-64 Linux and Windows.")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
+    set(LYRA_ARCHITECTURE x86_64)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(LYRA_ARCHITECTURE aarch64)
+endif()
+if(CMAKE_CROSSCOMPILING OR NOT LYRA_ARCHITECTURE)
+    message(FATAL_ERROR "Lyra builds natively on x86-64 Linux and Windows, and AArch64 Linux.")
 endif()
 
 if(NOT CMAKE_GENERATOR STREQUAL "Ninja" OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR

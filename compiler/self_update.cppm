@@ -96,8 +96,7 @@ std::optional<SemVer> latestRelease(const Installer& installer, const SemVer& cu
             if (!candidate || candidate->compare(current) <= 0 || (latest && candidate->compare(*latest) <= 0)) continue;
             if (!prerelease && (!candidate->pre.empty() || release->getBoolean("prerelease").value_or(false))) continue;
             auto assets = release->getArray("assets");
-            auto platform = windows ? "windows-x64.zip" : "ubuntu22.04-x86_64.tar.gz";
-            if (assets && hasAsset(*assets, "SHA256SUMS") && hasAsset(*assets, "lyra-" + candidate->text + '-' + platform))
+            if (assets && hasAsset(*assets, "SHA256SUMS") && hasAsset(*assets, "lyra-" + candidate->text + '-' + sdkReleaseSuffix))
                 latest = std::move(candidate);
         }
         if (releases->size() < pageSize) return latest;

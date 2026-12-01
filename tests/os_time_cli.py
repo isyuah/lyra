@@ -1,6 +1,7 @@
 import ctypes
 import os
 from pathlib import Path
+from platform import machine
 import signal
 import struct
 import subprocess
@@ -520,7 +521,7 @@ async fn main(): Unit {
 import std.os.{{Platform, Signal, SignalError, architecture, platform, waitSignal}}
 
 async fn main(): Unit {{
-    #assert(platform() == Platform.{platform} && architecture == "x86_64")
+    #assert(platform() == Platform.{platform} && architecture == "{'x86_64' if WINDOWS else machine()}")
     #assert(match await waitSignal(Signal.{unsupported}) {{ Err(SignalError.Unsupported) => true, _ => false }})
     val pending = spawn waitSignal(Signal.Interrupt)
     await sleepMs(10)

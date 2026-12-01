@@ -1,5 +1,6 @@
 import contextlib
 import os
+import platform
 import queue
 import re
 import subprocess
@@ -44,7 +45,10 @@ def assert_linkage(test, program, *linux_libraries):
         test.assertEqual({name for name in libraries - system_libraries if not name.startswith('api-ms-win-crt-')}, set())
     else:
         output = subprocess.check_output(['readelf', '-dW', program], text=True)
-        test.assertEqual(set(re.findall(r'\(NEEDED\).*?\[(.*?)\]', output)), {'libc.so.6', *linux_libraries})
+        libraries = set(re.findall(r'\(NEEDED\).*?\[(.*?)\]', output))
+        if platform.machine() in {'aarch64', 'arm64'}:
+            libraries.discard('ld-linux-aarch64.so.1')
+        test.assertEqual(libraries, {'libc.so.6', *linux_libraries})
 
 
 class ProcessLines:

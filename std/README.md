@@ -25,7 +25,7 @@ JSON 与 TOML 都使用显式 `#derive(Json)` / `#derive(Toml)` 生成静态编�
 
 ## 宿主平台
 
-SDK 的目标为 Windows x64 和 Linux x86-64。共享流和文件系统接口在两端使用相同的字节计数、资源生命周期和错误类型。宿主路径、文件权限、信号、进程组和时区数据保留平台语义。Linux 文件系统可包含非 UTF-8 路径及 POSIX 所有者和权限。Windows 使用宽字符路径、Win32 文件属性和 Job Object，符号链接创建受系统权限约束。Linux 上受根目录约束的读写依赖 5.6 及以上内核的 `openat2`。 [文件系统](fs/README.md) · [系统接口](os/README.md) · [时区](time/README.md)
+SDK 的目标为 Windows x64 及 Linux x86-64、AArch64。共享流和文件系统接口在两端使用相同的字节计数、资源生命周期和错误类型。宿主路径、文件权限、信号、进程组和时区数据保留平台语义。Linux 文件系统可包含非 UTF-8 路径及 POSIX 所有者和权限。Windows 使用宽字符路径、Win32 文件属性和 Job Object，符号链接创建受系统权限约束。Linux 上受根目录约束的读写依赖 5.6 及以上内核的 `openat2`。 [文件系统](fs/README.md) · [系统接口](os/README.md) · [时区](time/README.md)
 
 ## 从 0.1.0-alpha.2 迁移
 

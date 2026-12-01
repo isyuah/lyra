@@ -1,8 +1,8 @@
 # Lyra
 
-Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检查的源码编译成 Windows x64 的 PE 或 Linux x86-64 的 ELF 可执行文件，部署应用不需要 Lyra 或 LLVM。语言设计和验收契约见 [RFC 索引](rfc/README.md)，当前可以运行的语法见下文。
+Lyra 是一门使用 LLVM AOT 的编译型语言。编译器把通过静态检查的源码编译成 Windows x64 的 PE 或 Linux x86-64、AArch64 的 ELF 可执行文件，部署应用不需要 Lyra 或 LLVM。语言设计和验收契约见 [RFC 索引](rfc/README.md)，当前可以运行的语法见下文。
 
-**0.1 Alpha 的使用范围：** Windows x64 和 Linux x86-64 上的单机 CLI、可发布的源码库，和小型 HTTP/HTTPS 服务。语言和包格式仍处于开发期。
+**0.1 Alpha 的使用范围：** Windows x64 和 Linux x86-64、AArch64 上的单机 CLI、可发布的源码库和小型 HTTP/HTTPS 服务。语言和包格式仍处于开发期。
 
 教程源码在 [`docs/`](docs/)（Astro Starlight）；本地构建和内容约定见 [`docs/README.md`](docs/README.md)。
 
@@ -84,7 +84,7 @@ $lyra = Resolve-Path 'build/windows-release/bin/lyra.exe'
 
 完整 HTTPS 测试需要开发机上的 `openssl` 命令来生成临时证书。若该命令不在 `PATH`，在运行 `ctest --preset windows-dev` 或 `ctest --preset windows-release` 前，把 `LYRA_TEST_OPENSSL` 设为实际路径，例如 Git for Windows 安装目录下的 `usr/bin/openssl.exe`。不需要信任测试证书或修改系统证书库。
 
-**Linux x86-64：** 在 Linux 的仓库根目录执行；在 Windows 上给 Linux 服务器构建应用时使用 WSL 2。源码构建使用 C++23 命名模块，需要 Clang/LLVM 18.1、配套的 `clang-scan-deps-18`、`libclang-18-dev`、`lld-18`、CMake 3.28+、Ninja 1.11+ 和 Python 3（测试）。
+**Linux x86-64 或 AArch64：** 在对应架构的 Linux 仓库根目录执行。在 Windows 上可用同架构的 WSL 2 构建 Linux 应用。源码构建使用 C++23 命名模块，需要 Clang/LLVM 18.1、配套的 `clang-scan-deps-18`、`libclang-18-dev`、`lld-18`、CMake 3.28+、Ninja 1.11+ 和 Python 3（测试）。AArch64 源码构建还需要 `libclang-rt-18-dev`，用于将 compiler-rt 的静态 builtins 随 SDK 交付。
 
 ```sh
 cmake --preset dev
@@ -124,7 +124,7 @@ git tag -a v0.1.0-alpha.2 -m "Lyra 0.1.0-alpha.2"
 git push origin v0.1.0-alpha.2
 ```
 
-GitHub Actions 校验 tag 和该提交的 `VERSION` 一致，在 Windows x64 与 Ubuntu 22.04 x86-64 分别验收 Debug、Release 和可搬迁 SDK，并测试两端的安装与覆盖升级；全部通过后才将安装脚本、Windows ZIP、Ubuntu TAR.GZ 和 `SHA256SUMS` 发到同一 GitHub Release。带预发布后缀的版本标记为 Pre-release。分支和 PR 只跑验收；在 Actions 手动选择 `package_sdk` 可验证出包并下载临时制品，不会发布。
+GitHub Actions 校验 tag 和该提交的 `VERSION` 一致，在 Windows x64 及 Ubuntu 22.04 x86-64、AArch64 验收 Debug、Release、可搬迁 SDK、安装与覆盖升级。通过后将安装脚本、各平台的 SDK 和 `SHA256SUMS` 发布到同一 GitHub Release。带预发布后缀的版本标记为 Pre-release。分支和 PR 只跑验收；在 Actions 手动选择 `package_sdk` 可验证出包并下载临时制品，不会发布。
 
 Windows CI 固定使用 Clang 23.1.6 构建 Lyra，避免依赖 Runner 自带的 Clang；SDK 内仍使用 LLVM 18.1.8。
 
@@ -189,4 +189,4 @@ lyra fmt [--check] <文件.ly>...
 
 ## 验证 Ubuntu 22.04 部署
 
-在仓库根目录运行 `docker build --platform linux/amd64 -f tests/jammy.Dockerfile --target verify .`。构建阶段在 Ubuntu 22.04 上编译 Debug、Release 并运行 CTest；一个精简镜像用搬迁后的 SDK 编译和运行应用，另一个只运行独立产物，两者的 `openssl` 命令仅作为测试探针。应用验收覆盖 JSONL 标准输入和文件、TOML 配置和 CLI 覆盖、HTTPS 新增和查询记录，以及校验证书的出站 HTTPS。`readelf -dW` 检查示例只动态依赖 `libc.so.6`。
+在仓库根目录运行 `docker build --platform linux/amd64 -f tests/jammy.Dockerfile --target verify .`，AArch64 构建机使用 `--platform linux/arm64`。构建阶段在 Ubuntu 22.04 上编译 Debug、Release 并运行 CTest；一个精简镜像用搬迁后的 SDK 编译和运行应用，另一个只运行独立产物，两者的 `openssl` 命令仅作为测试探针。应用验收覆盖 JSONL 标准输入和文件、TOML 配置和 CLI 覆盖、HTTPS 新增和查询记录，以及校验证书的出站 HTTPS。`readelf -dW` 检查示例的 `DT_NEEDED` 包含系统 `libc.so.6`，使用加载器符号的 AArch64 产物还可包含 `ld-linux-aarch64.so.1`。

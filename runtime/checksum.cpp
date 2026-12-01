@@ -41,7 +41,10 @@ constexpr std::uint64_t prime5 = UINT64_C(2870177450012600261);
 template<class Word> Word little(const char* data) {
     Word word;
     std::memcpy(&word, data, sizeof(word));
-    if constexpr (std::endian::native == std::endian::big) return std::byteswap(word);
+    if constexpr (std::endian::native == std::endian::big) {
+        if constexpr (sizeof(Word) == sizeof(std::uint32_t)) return __builtin_bswap32(word);
+        else return __builtin_bswap64(word);
+    }
     return word;
 }
 

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == 'nt'
 BINARY = 'lyra.exe' if WINDOWS else 'lyra'
 INSTALLER = 'install.ps1' if WINDOWS else 'install.sh'
-PLATFORM = 'windows-x64' if WINDOWS else 'ubuntu22.04-x86_64'
+PLATFORM = 'windows-x64' if WINDOWS else f'ubuntu22.04-{platform.machine()}'
 EXTENSION = '.zip' if WINDOWS else '.tar.gz'
 MANIFEST = Path('share/lyra/sdk-sha256.txt')
 

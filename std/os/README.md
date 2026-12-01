@@ -3,7 +3,7 @@
 - `args(): Result<List<String>, IoError>` 返回独立的参数列表，不含程序名。空参数和参数边界原样保留；不能解码的参数返回 `InvalidUtf8`。
 - `env(name): Result<String?, IoError>` 区分未设置 `Ok(None)`、已设置为空 `Ok(Some(""))` 和读取失败。名称不能是空字符串或含 `=`／NUL。错误不包含环境变量的值。
 - 使用 `fn main(): Int` 或 `async fn main(): Int` 返回 `0..255`。先执行 `defer`，异步入口还会等待结构化子任务收尾；范围外的结果打印诊断并退出 `1`。
-- `platform()` 返回 `Platform.Windows` 或 `Platform.Linux`；编译期常量 `architecture` 当前为 `"x86_64"`。
+- `platform()` 返回 `Platform.Windows` 或 `Platform.Linux`。编译期常量 `architecture` 随 SDK 目标设置，值为 `"x86_64"` 或 `"aarch64"`。
 - `executablePath()`、`homeDir()` 和 `tempDir()` 查询宿主路径，并提供对应的 `Bytes` 入口以保留 Linux 非 UTF-8 路径。`hostname()`、`processId()` 和 `parentProcessId()` 查询宿主及进程信息。
 - `waitSignal(signal)` 是一次性冷 Task。Linux 支持 `Interrupt`（SIGINT）、`Terminate`（SIGTERM）；Windows 控制台支持 `Interrupt`（Ctrl+C）、`Break`（Ctrl+Break）。其他组合返回 `Err(Unsupported)`。任务激活后才订阅；收到信号或取消时先移除监听再完成任务。Windows 强制结束进程不会发送可捕获的信号。
 

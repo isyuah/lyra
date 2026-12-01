@@ -190,7 +190,8 @@ std::span<const ManifestField> manifestFields(ManifestScope scope) {
         {"sources", "native/ 下的 C 源文件", "[]"}, {"headers", "随包分发的 C 头文件", "[]"},
         {"includeDirs", "native/ 内的附加头文件目录", "[]"}, {"archives", "按目标选择的静态库", "{}", Archives},
     };
-    static constexpr ManifestField archives[] = {{"windows-x64", "x64 COFF 静态库", "[]"}, {"linux-x64", "x86-64 ELF 静态库", "[]"}};
+    static constexpr ManifestField archives[] = {{"windows-x64", "x64 COFF 静态库", "[]"},
+        {"linux-x64", "x86-64 ELF 静态库", "[]"}, {"linux-arm64", "AArch64 ELF 静态库", "[]"}};
     switch (scope) {
         case Root: return root;
         case Workspace: return workspace;
@@ -468,7 +469,7 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
             const auto& targets = validateField(sites, {"native", "archives"}, [&]() -> const json::Object& { return asObject(*archives, where + ": native.archives"); });
             for (const auto& [key, field] : targets) {
                 auto target = key.str();
-                if (target != "windows-x64" && target != "linux-x64")
+                if (target != "windows-x64" && target != "linux-x64" && target != "linux-arm64")
                     validateField(sites, {"native", "archives", target}, [&] { invalid(where + "：未知的静态库目标：" + target); });
                 paths(targets, target, manifest.native.archives[target], [&](const auto& path) {
                     return path.extension() == ".a" || (target == "windows-x64" && path.extension() == ".lib");

@@ -2,7 +2,12 @@
 set -eu
 export LC_ALL=C
 . /etc/os-release
-test "$ID:$VERSION_ID:$(uname -m)" = 'ubuntu:22.04:x86_64'
+test "$ID:$VERSION_ID" = 'ubuntu:22.04'
+case "$(uname -m)" in
+    x86_64) optional_loader= ;;
+    aarch64) optional_loader=ld-linux-aarch64.so.1 ;;
+    *) exit 1 ;;
+esac
 
 mode=${1:?expected build, verify, or verify-sdk}
 apps=${2:?expected an absolute application directory}
@@ -131,7 +136,7 @@ case "$mode" in
                 dynamic=$(readelf -dW "$app")
                 needed=$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p')
                 printf '%s DT_NEEDED: %s\n' "$app" "$needed"
-                test "$needed" = libc.so.6
+                test "$(printf '%s\n' "$needed" | awk -v loader="$optional_loader" '$0 != loader')" = libc.so.6
             done
         done
         ;;

@@ -59,8 +59,9 @@ void verifyArchive(std::string_view bytes, const std::string& where) {
         auto binary = member.getAsBinary();
         if (!binary) { invalid = llvm::toString(binary.takeError()); break; }
         const auto* object = llvm::dyn_cast<llvm::object::ObjectFile>(binary->get());
-        if (!object || !(windows ? object->isCOFF() : object->isELF()) || !object->isRelocatableObject() || object->getArch() != llvm::Triple::x86_64) {
-            invalid = "只接受当前目标的 x64 可重定位 C 目标文件，不接受导入库和 LLVM bitcode";
+        const auto architecture = arm64 ? llvm::Triple::aarch64 : llvm::Triple::x86_64;
+        if (!object || !(windows ? object->isCOFF() : object->isELF()) || !object->isRelocatableObject() || object->getArch() != architecture) {
+            invalid = "只接受 " + std::string(nativePackageTarget) + " 的可重定位 C 目标文件，不接受导入库和 LLVM bitcode";
             break;
         }
     }

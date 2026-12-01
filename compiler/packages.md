@@ -83,13 +83,14 @@ lyra registry yank acme/config@0.1.0
     "includeDirs": ["native/include"],
     "archives": {
       "linux-x64": ["native/linux/libcodec.a"],
+      "linux-arm64": ["native/linux-arm64/libcodec.a"],
       "windows-x64": ["native/windows/codec.lib"]
     }
   }
 }
 ```
 
-四项都可省略；只用 C 源码时无需 `archives`。一旦声明目标静态库，构建只选择当前目标对应的列表，不会拿另一平台的库凑用。Linux 归档须包含 x86-64 ELF 目标文件，Windows 须包含 x64 COFF 目标文件；不接受依赖归档外文件的 thin archive、导入库和 LLVM bitcode。
+四项都可省略；只用 C 源码时无需 `archives`。一旦声明目标静态库，构建只选择当前目标对应的列表。Linux 归档须包含当前架构的 ELF 目标文件，Windows 须包含 x64 COFF 目标文件。支持包含实际目标文件的普通归档。
 
 `build`、`run`、`test` 使用 SDK 内置 Clang、C 头文件和归档器编译声明的 `.c`，自动链接传递依赖的原生库。编译器默认搜索包自己的 `native/` 和显式声明的头目录。C 代码及静态库是受信任的原生依赖；它们不享有 Lyra 安全代码的内存检查。构建不运行包提供的脚本，不读取宿主 Clang 配置。`--link` 仍可用来接入包外已经构建好的库。
 

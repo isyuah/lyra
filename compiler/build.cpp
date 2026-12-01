@@ -51,8 +51,6 @@ void linkNative(const fs::path& sdk, const std::vector<std::string>& options, co
     }
 }
 
-constexpr auto targetCpu = "x86-64";
-
 std::unique_ptr<llvm::TargetMachine> nativeMachine(bool release) {
     static const auto& target = []() -> const llvm::Target& {
         if (llvm::InitializeNativeTarget() || llvm::InitializeNativeTargetAsmPrinter())
@@ -191,7 +189,7 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
         }
         append(target, {"crt2u.o", "crtbegin.o"});
     } else {
-        link = {"-m", "elf_x86_64", "-pie", "--eh-frame-hdr", "--build-id", "-z", "relro", "--hash-style=gnu",
+        link = {"-m", linuxLinkEmulation, "-pie", "--eh-frame-hdr", "--build-id", "-z", "relro", "--hash-style=gnu",
             "--dynamic-linker", std::string(linuxLoader), "--as-needed", "-o", pathText(executable)};
         append(target, {"Scrt1.o", "crti.o", "crtbeginS.o"});
     }
@@ -235,7 +233,12 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
             "libclang_rt.builtins.a", "libws2_32.a", "libiphlpapi.a", "libuserenv.a", "libpsapi.a", "libadvapi32.a",
             "libuser32.a", "libdbghelp.a", "libole32.a", "libshell32.a", "libkernel32.a", "crtend.o"});
     } else {
-        append(target, {"libstdc++.a", "libgcc.a", "libgcc_eh.a", "libm.so.6", "libc.so.6", "libc_nonshared.a", "crtendS.o", "crtn.o"});
+        append(target, {"libstdc++.a", "libgcc.a", "libgcc_eh.a"});
+        if constexpr (arm64) append(target, {"libclang_rt.builtins.a"});
+        append(target, {"libm.so.6", "libc.so.6", "libc_nonshared.a"});
+        // The AArch64 glibc linker script also supplies the loader's __stack_chk_guard.
+        if constexpr (arm64) append(target, {"ld-linux-aarch64.so.1"});
+        append(target, {"crtendS.o", "crtn.o"});
     }
     linkNative(sdk, link, log);
     if (cacheMiss) storeObject(cacheObject, cacheKey, objectText);

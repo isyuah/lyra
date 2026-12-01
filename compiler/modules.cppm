@@ -1454,7 +1454,7 @@ const char* testDirectory(TestSuite suite) {
         case TestSuite::Benchmarks: return "benchmarks";
         case TestSuite::Fuzz: return "fuzz";
     }
-    std::unreachable();
+    __builtin_unreachable();
 }
 
 bool isTestEntry(const fs::path& root, const fs::path& path) {

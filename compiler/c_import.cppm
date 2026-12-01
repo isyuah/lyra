@@ -459,7 +459,8 @@ struct Importer {
             return skip("C 符号不能直接映射为 Lyra 标识符");
         auto signature = api.clang_getCanonicalType(api.clang_getCursorType(cursor));
         auto convention = api.clang_getFunctionTypeCallingConv(signature);
-        if (signature.kind != CXType_FunctionProto || (convention != CXCallingConv_C && convention != (windows ? CXCallingConv_Win64 : CXCallingConv_X86_64SysV)))
+        const auto nativeConvention = windows ? CXCallingConv_Win64 : (arm64 ? CXCallingConv_AAPCS : CXCallingConv_X86_64SysV);
+        if (signature.kind != CXType_FunctionProto || (convention != CXCallingConv_C && convention != nativeConvention))
             return skip("需要完整原型和目标平台的默认 C 调用约定");
         const bool variadic = api.clang_isFunctionTypeVariadic(signature);
         if (variadic && std::ranges::none_of(variadics, [&](const auto& shape) { return shape.symbol == name; }))

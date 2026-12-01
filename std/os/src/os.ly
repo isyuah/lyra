@@ -21,8 +21,6 @@ pub enum Platform {
     /// Linux 宿主。
     Linux,
 }
-/// 目标 CPU 架构的编译期常量，当前为 `x86_64`。
-pub const architecture: String = "x86_64"
 /// 返回当前运行程序的宿主操作系统。
 pub fn platform(): Platform { if lyraOsWindows() { Platform.Windows } else { Platform.Linux } }
 

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -342,7 +343,7 @@ int32_t nativeCount(int32_t amount) { return abs(amount) + ADDEND; }
         self.assertEqual(ran.stdout.splitlines(), ['12'])
 
     def test_native_archive_requires_a_valid_archive_for_this_target(self):
-        current = 'windows-x64' if WINDOWS else 'linux-x64'
+        current = 'windows-x64' if WINDOWS else ('linux-arm64' if platform.machine() == 'aarch64' else 'linux-x64')
         other = 'linux-x64' if WINDOWS else 'windows-x64'
         native = self.root / 'native'
         native.mkdir()

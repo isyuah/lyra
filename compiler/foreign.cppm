@@ -14,6 +14,7 @@ import lyra.closures;
 import lyra.exceptions;
 import lyra.gc_layout;
 import lyra.numbers;
+import lyra.platform;
 
 export namespace lyra {
 bool callbackAbiType(Type type);
@@ -44,6 +45,7 @@ llvm::Type* cType(Type type, llvm::IRBuilder<>& builder) {
 }
 
 llvm::Attribute::AttrKind extension(Type type) {
+    if constexpr (arm64) return llvm::Attribute::None;
     if (type == Type::Bool || (type.kind == Type::UInt && numberWidth(type) < 32)) return llvm::Attribute::ZExt;
     if (type.kind == Type::Int && numberWidth(type) < 32) return llvm::Attribute::SExt;
     return llvm::Attribute::None;

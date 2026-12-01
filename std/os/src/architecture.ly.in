@@ -1,0 +1,2 @@
+/// SDK target CPU architecture, available in compile-time expressions.
+pub const architecture: String = "@LYRA_ARCHITECTURE@"

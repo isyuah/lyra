@@ -81,7 +81,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$(uname -s)" in Linux) ;; *) fail 'the Linux SDK installer only supports Linux.' ;; esac
-case "$(uname -m)" in x86_64|amd64) ;; *) fail 'the Linux SDK installer requires x86-64.' ;; esac
+case "$(uname -m)" in
+    x86_64|amd64) sdk_arch=x86_64 ;;
+    aarch64|arm64) sdk_arch=aarch64 ;;
+    *) fail 'the Linux SDK installer requires x86-64 or AArch64.' ;;
+esac
 printf '%s\n' "$repository" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || fail "invalid GitHub repository: $repository"
 if [ -z "$archive_path" ]; then command -v curl >/dev/null 2>&1 || fail 'curl is required.'; fi
 if [ -n "$release_page" ] || [ -n "$release_output" ]; then
@@ -120,7 +124,7 @@ printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A
 version=${tag#v}
 case "$version" in *[!0-9A-Za-z.-]*|'') fail "invalid release version: $version" ;; esac
 
-asset_name="lyra-$version-ubuntu22.04-x86_64.tar.gz"
+asset_name="lyra-$version-ubuntu22.04-$sdk_arch.tar.gz"
 if [ -z "$install_dir" ]; then
     existing=$(command -v lyra 2>/dev/null || true)
     if [ -n "$existing" ]; then
@@ -181,7 +185,7 @@ case "$expected_sha256" in *[!0-9A-Fa-f]*|'') fail 'invalid SHA-256 hash.' ;; es
 [ "${#expected_sha256}" -eq 64 ] || fail 'invalid SHA-256 hash.'
 printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum -c --status || fail 'the SDK archive failed its SHA-256 check.'
 
-expected_root="lyra-$version-ubuntu22.04-x86_64"
+expected_root=${asset_name%.tar.gz}
 tar -tzf "$archive_path" > "$work/archive-files" || fail 'the SDK archive is invalid.'
 awk -v root="$expected_root/" '
     index($0, root) != 1 || /(^|\/)\.\.?(\/|$)|[\\[:cntrl:]]/ || seen[$0]++ { exit 1 }

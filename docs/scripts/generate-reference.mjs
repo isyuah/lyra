@@ -73,8 +73,9 @@ function link(from, target, label, hash = "") {
 
 function sourceLink(source) {
   const revision = process.env.GITHUB_SHA || "main";
-  const location = [source.package.slice(4), ...source.file.split("/")].map(encodeURIComponent).join("/");
-  return `${repository}/blob/${encodeURIComponent(revision)}/std/${location}#L${source.line}`;
+  const location = [source.package.slice(4), ...source.file.split("/")];
+  if (existsSync(join(repo, "std", ...location) + ".in")) location[location.length - 1] += ".in";
+  return `${repository}/blob/${encodeURIComponent(revision)}/std/${location.map(encodeURIComponent).join("/")}#L${source.line}`;
 }
 
 const builtinTypes = new Set(["type", "typeAlias", "enum", "exception", "trait"]);

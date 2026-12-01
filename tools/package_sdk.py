@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import tarfile
@@ -16,10 +17,13 @@ WINDOWS = os.name == "nt"
 def platform_tag():
     if WINDOWS:
         return "windows-x64"
+    arch = platform.machine()
+    if arch not in ('x86_64', 'aarch64'):
+        raise ValueError(f"Unsupported Linux SDK architecture: {arch}")
     release = Path("/etc/os-release").read_text(encoding="utf-8")
     if re.search(r"^ID=ubuntu$", release, re.MULTILINE) and 'VERSION_ID="22.04"' in release:
-        return "ubuntu22.04-x86_64"
-    return "linux-x86_64"
+        return f"ubuntu22.04-{arch}"
+    return f"linux-{arch}"
 
 
 def sha256(path):
@@ -56,7 +60,9 @@ def pack(build, output, tag=None):
         if installed != set(files) or any((stage / path).is_symlink() for path in files):
             raise ValueError("Installed SDK differs from the CMake install manifest")
         std = Path("share/lyra/std")
-        expected_std = {std / path.relative_to(ROOT / "std") for path in (ROOT / "std").rglob("*.ly")}
+        std_source = ROOT / "std"
+        expected_std = {std / path.relative_to(std_source) for path in std_source.rglob("*.ly")}
+        expected_std.update(std / path.relative_to(std_source).with_suffix("") for path in std_source.rglob("*.ly.in"))
         if expected_std != {path for path in files if path.is_relative_to(std)}:
             raise ValueError("The SDK standard library differs from the checkout")
         if binary not in installed or not (stage / "share/lyra/licenses/third-party.md").is_file():
