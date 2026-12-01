@@ -143,12 +143,12 @@ fn main(): Unit { print(result()) }
         self.env['LYRA_CACHE'] = str(consumer / 'cache')
         self.cli('fetch', consumer)
         self.assertEqual(json.loads(self.cli('cache', 'verify', '--json').stdout), {'checked': 1, 'invalid': []})
-        cached_input, = (consumer / 'cache/sources').glob('*/.verified')
-        self.assertEqual(cached_input.read_bytes(), b'published input')
         origin = document_request(2, source, 'lyraGenerationOrigin', position=position_at(client, client.index('generatedValue()')))
         result = next(item['result'] for item in run_server([(source, client)], [origin]) if item.get('id') == 2)
         self.assertEqual(result['location']['path'], 'inputs/schema.txt')
         self.assertTrue(result['location']['uri'].endswith('/inputs/schema.txt'))
+        published = next(item for item in result['inputs'] if item['path'] == '.verified')
+        self.assertTrue(published['uri'].endswith('/.verified'))
 
     def test_tasks_follow_dependencies(self):
         task = self.manifest['generate']['api']

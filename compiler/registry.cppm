@@ -92,7 +92,7 @@ struct RegistryPart { std::string name, contentType; std::string_view bytes; std
 
 class RegistryClient {
 public:
-    explicit RegistryClient(std::filesystem::path cache, bool offline = false, bool readOnly = false);
+    explicit RegistryClient(bool offline = false, bool readOnly = false);
     const RegistryDiscovery& discover(const std::string& source);
     std::filesystem::path discoveryPath(const std::string& source) const;
     RegistryResource summary(const std::string& source, const std::string& name);
@@ -110,11 +110,12 @@ public:
 
 private:
     struct DiscoveryEntry { RegistryDiscovery document; std::filesystem::path path; };
-    std::filesystem::path cache;
+    mutable std::filesystem::path cache;
     bool offline, readOnly;
     std::map<std::string, DiscoveryEntry> discoveries;
     std::map<std::string, std::string> tokens;
 
+    const std::filesystem::path& cachePath() const;
     std::filesystem::path cacheRoot(const std::string& source, std::string_view token, bool create) const;
     std::filesystem::path scratch() const;
     const std::string& tokenFor(const std::string& source);
@@ -928,12 +929,17 @@ fs::path dependencyCachePath() {
 #endif
 }
 
-RegistryClient::RegistryClient(fs::path cache, bool offline, bool readOnly)
-    : cache(fs::absolute(cache)), offline(offline || readOnly), readOnly(readOnly) {}
+RegistryClient::RegistryClient(bool offline, bool readOnly)
+    : offline(offline || readOnly), readOnly(readOnly) {}
+
+const fs::path& RegistryClient::cachePath() const {
+    if (cache.empty()) cache = dependencyCachePath();
+    return cache;
+}
 
 fs::path RegistryClient::cacheRoot(const string& source, string_view token, bool create) const {
-    if (token.empty()) return cache;
-    auto base = cache / "restricted";
+    if (token.empty()) return cachePath();
+    auto base = cachePath() / "restricted";
     privateDirectory(base, create);
     auto scope = base / cacheKey(source, token, {});
     privateDirectory(scope, create);
@@ -941,7 +947,7 @@ fs::path RegistryClient::cacheRoot(const string& source, string_view token, bool
 }
 
 fs::path RegistryClient::scratch() const {
-    auto path = cache / "tmp";
+    auto path = cachePath() / "tmp";
     privateDirectory(path, true);
     return path;
 }
@@ -960,11 +966,12 @@ RegistryResource RegistryClient::readResource(const string& source, const string
         if (token.empty()) authenticationRequired(source, label);
     }
     limit = std::min(limit, wire::maxBodyBytes);
+    auto local = network ? fs::path{} : localRegistryDirectory(source) / fromUtf8(relative);
+    if (readOnly && !network && fs::is_regular_file(local)) return {readBounded(local, limit, label), {}, {}, std::move(local)};
     auto metadata = cacheRoot(source, token, !readOnly) / "metadata";
     privateDirectory(metadata, !readOnly);
     auto partition = token.empty() ? metadata / digest(source) : metadata;
     auto cached = partition / kind / (digest(key) + ".cache");
-    auto local = network ? fs::path{} : localRegistryDirectory(source) / fromUtf8(relative);
     auto lockPath = cached; lockPath += ".lock";
     // Writers serialize revalidation with publication so an older reply cannot overwrite a newer state.
     std::shared_ptr<FileLock> access;
@@ -1013,7 +1020,7 @@ const RegistryDiscovery& RegistryClient::discover(const string& source) {
 fs::path RegistryClient::discoveryPath(const string& source) const {
     if (auto found = discoveries.find(source); found != discoveries.end()) return found->second.path;
     if (!isNetworkRegistry(source)) return localRegistryDirectory(source) / fromUtf8(discoveryFile);
-    return cache / "metadata" / digest(source) / "discovery" / (digest({}) + ".cache");
+    return cachePath() / "metadata" / digest(source) / "discovery" / (digest({}) + ".cache");
 }
 
 RegistryResource RegistryClient::summary(const string& source, const string& name) {

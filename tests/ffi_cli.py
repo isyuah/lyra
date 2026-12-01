@@ -382,9 +382,10 @@ extern "C" int32_t nativeCount(int32_t amount) noexcept {
         app = package('测试 应用', 'native/app', 'import bridge.{count}\nfn main(): Unit { print(count(-39)); print(count(0)) }', dependencies={
             'bridge': {'name': 'native/bridge', 'version': '1.0.0', 'registry': str(registry)},
         })
+        cached_environment = {**environment, 'LYRA_CACHE': str(self.root / 'cache')}
         for options in ((), ('--release',)):
             with self.subTest(options=options):
-                ran = self.command('run', app, '--offline', *options, compiler=compiler, environment=environment)
+                ran = self.command('run', app, '--offline', *options, compiler=compiler, environment=cached_environment)
                 self.assertEqual(ran.stdout.splitlines(), ['44', '-1'])
 
     def test_native_archive_requires_a_valid_archive_for_this_target(self):

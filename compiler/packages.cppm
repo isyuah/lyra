@@ -1072,7 +1072,7 @@ struct Store {
     std::vector<std::shared_ptr<FileLock>> leases;
 
     explicit Store(fs::path root, PackageOptions settings)
-        : workspace(std::move(root)), options(settings), registry(dependencyCachePath(), options.offline, options.readOnly) {}
+        : workspace(std::move(root)), options(settings), registry(options.offline, options.readOnly) {}
 
     const std::vector<Record>& records(const Request& request) {
         auto id = identity(request.source, request.name);
@@ -2036,7 +2036,7 @@ void packPackage(const fs::path& directory, const fs::path& output, const string
     if (isNetworkRegistry(source)) invalid("pack --registry 需要本地目录，远程中心请使用 lyra publish");
     auto center = localRegistryDirectory(source);
     PublishLock guard(center);
-    RegistryClient client(dependencyCachePath(), true, true);
+    RegistryClient client(true, true);
     auto discoveryFile = client.discoveryPath(source);
     if (!fs::exists(discoveryFile)) replaceFile(discoveryFile, render(localDiscovery()));
     const auto& discovery = client.discover(source);
@@ -2238,7 +2238,7 @@ void registryCommand(std::span<const string_view> args) {
         if (args.empty() || std::ranges::find(actions, args.front()) == actions.end()) invalid(usage);
     }
     auto command = args.front();
-    RegistryClient client(dependencyCachePath());
+    RegistryClient client;
     if (command == "login" || command == "logout") {
         if (args.size() > 2 || (args.size() == 2 && args[1].starts_with('-'))) invalid(usage);
         auto source = args.size() == 2 ? normalizeRemoteRegistry(args[1]) : configuredSource();
