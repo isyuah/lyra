@@ -47,6 +47,7 @@ import lyra.macros;
 import lyra.modules;
 import lyra.packages;
 import lyra.platform;
+import lyra.registry;
 import lyra.resources;
 import lyra.syntax;
 
@@ -798,8 +799,7 @@ bool macroKind(EditorKind kind) { return kind == EditorKind::Macro || kind == Ed
 
 std::set<fs::path> workspaceFiles(const std::set<fs::path>& folders, const Documents& documents, std::set<fs::path>& roots) {
     auto standard = fromUtf8(pathKey(sdkRoot() / "share" / "lyra" / "std"));
-    fs::path localCache;
-    if (auto path = cacheOverride(); !path.empty()) localCache = fromUtf8(pathKey(path));
+    auto localCache = fromUtf8(pathKey(dependencyCachePath()));
     auto excluded = [&](const fs::path& path) {
         return path == standard || inside(standard, path) || (!localCache.empty() && (path == localCache || inside(localCache, path)));
     };

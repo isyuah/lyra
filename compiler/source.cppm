@@ -64,6 +64,10 @@ struct Source {
 enum class MissingNameKind { Value, Call, Type, Constraint };
 struct MissingName { MissingNameKind kind; std::string name; };
 struct DiagnosticNote { Site site; std::string message; };
+struct DependencyStep {
+    std::string requester, alias, name, range, source, selectedVersion;
+};
+struct ProtocolDetail { std::string code; unsigned status{}; };
 struct Diagnostic {
     std::string code, message;
     std::optional<Site> site = {};
@@ -72,6 +76,8 @@ struct Diagnostic {
     std::optional<MissingName> missingName{};
     std::vector<DiagnosticNote> notes{};
     bool removeTailSemicolon{};
+    std::vector<DependencyStep> chain{};
+    std::optional<ProtocolDetail> protocolDetail{};
 };
 
 struct AnalysisDiagnostics {

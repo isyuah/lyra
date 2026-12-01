@@ -507,7 +507,7 @@ int documentReference(std::span<const std::string_view> args, std::string_view v
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
         protectOutput(output, graph.workspace / "lyra.lock");
         for (const auto& pkg : graph.packages) protectOutput(output, pkg.root / manifestFile);
-        for (const auto& warning : graph.warnings) diagnostics.warnings.push_back({"LYK0007", warning});
+        diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
         auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
         for (const auto& id : entries) {
             ReferenceCatalog catalog;

@@ -106,10 +106,13 @@ fn main(): Unit { print(result()) }
             'dependencies': {'lib': {'name': 'test/generation', 'version': '1.0.0', 'registry': str(registry)}}}), encoding='utf-8')
         (app / 'src/main.ly').write_text('import lib.{result}\nfn main(): Unit { print(result()) }\n', encoding='utf-8')
         self.assertEqual(self.cli('run', app).stdout.strip(), 'onceonce')
+        self.assertEqual(self.cli('run', app, '--locked', '--offline').stdout.strip(), 'onceonce')
 
     def test_generation_source_maps_editor_and_published_inputs(self):
         task = self.manifest['generate']['api']
-        task['publishInputs'] = ['inputs/schema.txt']
+        task['inputs'].append('.verified')
+        task['publishInputs'] = task['inputs'].copy()
+        (self.package / '.verified').write_bytes(b'published input')
         task['toolDigests'] = {
             'windows-x64': hashlib.sha256(PAYLOAD.read_bytes()).hexdigest(),
             'linux-x64': hashlib.sha256(PAYLOAD.read_bytes()).hexdigest(),
@@ -139,6 +142,9 @@ fn main(): Unit { print(result()) }
         source.write_text(client, encoding='utf-8')
         self.env['LYRA_CACHE'] = str(consumer / 'cache')
         self.cli('fetch', consumer)
+        self.assertEqual(json.loads(self.cli('cache', 'verify', '--json').stdout), {'checked': 1, 'invalid': []})
+        cached_input, = (consumer / 'cache/sources').glob('*/.verified')
+        self.assertEqual(cached_input.read_bytes(), b'published input')
         origin = document_request(2, source, 'lyraGenerationOrigin', position=position_at(client, client.index('generatedValue()')))
         result = next(item['result'] for item in run_server([(source, client)], [origin]) if item.get('id') == 2)
         self.assertEqual(result['location']['path'], 'inputs/schema.txt')

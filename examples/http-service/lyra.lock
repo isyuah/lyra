@@ -1,14 +1,17 @@
 {
-  "format": 2,
+  "format": 3,
   "members": [
-    "."
+    {
+      "id": "path:.|example/http-service",
+      "path": "."
+    }
   ],
   "packages": [
     {
       "dependencies": [],
       "id": "path:.|example/http-service",
+      "manifestSha256": "552acb2408b7c2b475d6d8f158d80a01c5b94320eaf58bb246c7b6969786c5c9",
       "name": "example/http-service",
-      "sha256": "552acb2408b7c2b475d6d8f158d80a01c5b94320eaf58bb246c7b6969786c5c9",
       "source": "path:.",
       "version": "0.1.0"
     }

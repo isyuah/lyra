@@ -101,9 +101,9 @@ lyra lock demo/app
 
 `lyra lock` 读取清单和注册中心元数据，在 workspace 根生成 `lyra.lock`，记录整张依赖图、来源、确切版本和内容摘要。准备离线构建时，先运行 `lyra fetch demo/app --locked` 下载并校验制品。将锁文件提交到版本控制。
 
-从 `0.1.0-alpha.1` 迁移时，把 workspace 和各成员的 `lyra.json5` 转成 `lyra.json`。字段名和字符串使用双引号，移除注释和尾逗号。将旧 `lyra.lock` 移出 workspace 后，用 `lyra lock` 生成 v2 锁文件并核对依赖解析结果。
+旧锁报 `LYK0012` 时，把它移出 workspace，再运行 `lyra lock` 生成格式 3 的锁。若清单仍是 `lyra.json5`，先转换为严格 JSON，文件名改为 `lyra.json`。
 
-`--locked` 要求锁与清单一致。`--offline` 使用本地路径和缓存，包括最后获取的撤回和封禁状态。两者可以一起用。
+`--locked` 校验完整的锁定图。路径包的锁摘要覆盖清单的完整字节，改依赖简称也要重锁。`--offline` 使用本地路径、静态中心和用户级缓存，包括最后获取的撤回和封禁状态。
 
 ```bash
 lyra run demo/app --release --locked --offline
@@ -140,7 +140,7 @@ lyra config set registry https://registry.example
 lyra search config --sort recent --limit 20
 ```
 
-搜索支持按关键词、许可证和发布者筛选。清单的 `registry` 字段记录依赖来源，`lyra lock` 固定解析结果。发布源码包时，先用 `lyra login` 登录，再运行 `lyra publish demo/config`。发布前应把本地 `path` 依赖换成注册中心来源。[完整包管理命令和发布元数据](https://github.com/isyuah/lyra/blob/main/compiler/packages.md)
+搜索支持按关键词、许可证和发布者筛选。在包目录用 `lyra add scope/name` 写入依赖并下载整张图，`lyra update` 在清单范围内更新，`lyra remove <简称>` 移除直接依赖。`lyra tree` 显示解析图，`lyra why scope/name` 列出引入路径，`lyra outdated` 检查新版本。`lyra cache path` 显示依赖缓存位置。发布源码包时，先用 `lyra login` 登录，再运行 `lyra publish demo/config`。发布前应把本地 `path` 依赖换成注册中心来源。[完整包管理命令和发布元数据](https://github.com/isyuah/lyra/blob/main/compiler/packages.md)
 
 ## 测试
 
