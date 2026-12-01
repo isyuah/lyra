@@ -54,7 +54,9 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra test <包目录> [--coverage <LCOV 报告路径>]\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
                        "lyra build|run|test <包目录> [--rebuild]\n"
-                       "lyra lock|fetch <目录> [--locked] [--offline] | lock <目录> --update\n"
+                       "lyra lock|fetch [目录] [--locked] [--offline] | lock [目录] --update\n"
+                       "lyra add <包名>|--path <目录> [--version <范围>|--exact] [--registry <URL>] [--as <简称>] [--no-fetch]\n"
+                       "lyra remove <简称或包名> [--offline] | update [简称或包名] [--no-fetch]\n"
                        "lyra pack <目录> [-o <源码包>|--registry <本地目录>]\n"
                        "lyra config set registry <URL> | config get|unset registry\n"
                        "lyra login|logout [<注册中心 URL>]\n"
@@ -224,7 +226,7 @@ void publishCoverage(const CoverageFiles& files, const fs::path& destination) {
     publishExecutable(staged, output);
 }
 
-int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& diagnostics) {
+int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
     if (!fs::is_regular_file(opts.directory / manifestFile)) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json"};
     std::vector<TestEntry> entries;
     auto append = [&](const fs::path& workspace, const fs::path& root, const std::string& name, const std::string& packageId) {
@@ -240,7 +242,7 @@ int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& dia
         for (const auto& package : local.packages) append(local.workspace, package.root, package.name, {});
     } else {
         graph = resolvePackages(opts.directory, opts.packages);
-        if (!jsonDiagnostics) for (const auto& warning : graph.warnings) std::cerr << "warning: " << warning << '\n';
+        diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
         auto ids = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
         for (const auto& id : ids) {
@@ -355,8 +357,8 @@ int runTests(const Options& opts, bool jsonDiagnostics, AnalysisDiagnostics& dia
     return !diagnostics.errors.empty();
 }
 
-int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
-    if (opts.command == "test") return runTests(opts, json, diagnostics);
+int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
+    if (opts.command == "test") return runTests(opts, diagnostics);
     auto analyze = [&](bool library, auto&& load) {
         AnalysisDiagnostics current;
         try {
@@ -380,7 +382,7 @@ int project(const Options& opts, bool json, AnalysisDiagnostics& diagnostics) {
         return opts.command == "build" ? 0 : execute(output, opts.arguments);
     }
     auto graph = resolvePackages(opts.directory, opts.packages);
-    if (!json) for (const auto& warning : graph.warnings) std::cerr << "warning: " << warning << '\n';
+    diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
     if (graph.entry.empty() && opts.command != "check") throw Diagnostic{"LYC0002", "请指定要运行的 workspace 成员目录"};
     if (opts.output && fs::exists(*opts.output)) {
@@ -447,13 +449,15 @@ int run(std::vector<std::string_view> args) {
             code = documentReference(std::span(args).subspan(1), LYRA_TOOLCHAIN_VERSION, diagnostics);
         } else if (isPackageCommand(args[0])) {
             if (forwards) throw Diagnostic{"LYC0001", usage};
-            code = packageCommand(args);
-        } else code = project(options(args, arguments, forwards), json, diagnostics);
+            code = packageCommand(args, diagnostics);
+        } else code = project(options(args, arguments, forwards), diagnostics);
         diagnostics.sort();
         reportDiagnostics(diagnostics.warnings, diagnostics.errors, json);
         return code;
-    } catch (const Diagnostic& error) { failure(error); }
-    catch (const PackageError& error) { failure(error.diagnostic()); }
+    } catch (const Diagnostic& error) {
+        failure(error);
+        return error.code == "LYC0001" ? 2 : 1;
+    } catch (const PackageError& error) { failure(error.diagnostic()); }
     catch (const fs::filesystem_error& error) { failure({"LYI0001", error.what()}); }
     return 1;
 }

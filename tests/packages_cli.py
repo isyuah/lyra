@@ -204,9 +204,9 @@ class Packages(unittest.TestCase):
         self.env.update(LOCALAPPDATA=str(self.root / 'appdata'), XDG_CACHE_HOME=str(self.root / 'private-cache'),
                         XDG_CONFIG_HOME=str(self.root / 'private-config'))
 
-    def cli(self, *args, good=True, env=None, stdin=None):
+    def cli(self, *args, good=True, env=None, stdin=None, cwd=None):
         result = subprocess.run([COMPILER, *args], capture_output=True, text=True, env=env or self.env,
-                                timeout=45, cwd=self.root, input=stdin)
+                                timeout=45, cwd=cwd or self.root, input=stdin)
         if good:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -381,6 +381,96 @@ class Packages(unittest.TestCase):
         manifest.write_bytes(manifest.read_bytes() + b'\n')
         self.assertIn('LYK0003', self.cli('lock', app, '--locked', good=False).stderr)
         self.assertEqual(lockfile.read_bytes(), original)
+
+    def test_add_and_remove_workspace_member_with_alias_collisions(self):
+        self.publish('other/my-tool', '1.0.0')
+        self.publish('acme/my-tool', '1.2.0')
+        self.publish('acme/my-tool', '2.0.0-rc.1')
+        self.publish('zed/my-tool', '1.0.0')
+        _, base = self.serve()
+        self.cli('config', 'set', 'registry', base)
+        app = self.pkg('workspace/app', 'acme/app',
+                       deps={'my_tool': self.dep('other/my-tool', '1.0.0', base),
+                             'acme_my_tool': self.dep('zed/my-tool', '1.0.0', base)})
+        library = self.pkg('local-lib', 'acme/config', '0.2.1')
+        self.pkg('workspace/other', 'acme/other')
+        ws = app.parent
+        (ws / 'lyra.json').write_text('{"workspace":{"members":["other","app"]}}')
+        manifest = app / 'lyra.json'
+        original = manifest.read_bytes()
+        error = self.cli('add', 'acme/my-tool', '--package', 'app', cwd=ws, good=False)
+        self.assertIn('LYK0008', error.stderr)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertFalse((ws / 'lyra.lock').exists())
+        added = self.cli('add', 'acme/my-tool', '--package', 'app', '--as', 'tool', '--json',
+                         '--diagnostics=json', cwd=ws)
+        self.assertEqual(json.loads(added.stdout)['import'], 'import tool')
+        declarations = json.loads(manifest.read_bytes())['dependencies']
+        self.assertEqual(declarations['tool'], self.dep('acme/my-tool', '^1.2.0', base))
+        self.cli('check', app, '--locked', '--offline')
+        self.cli('remove', 'acme_my_tool', cwd=app)
+        added = self.cli('add', 'acme/my-tool', '--exact', cwd=app)
+        self.assertIn('as tool', added.stdout)
+        self.assertEqual(json.loads(manifest.read_bytes())['dependencies']['tool']['version'], '1.2.0')
+        self.cli('add', 'acme/my-tool', '--as', 'alternative', '--no-fetch', cwd=app)
+        self.assertIn('LYK0008', self.cli('remove', 'acme/my-tool', cwd=app, good=False).stderr)
+        self.cli('remove', 'alternative', '--offline', cwd=app)
+        self.cli('add', '--path', library, '--as', 'cfg', '--no-fetch', cwd=app)
+        self.assertEqual(json.loads(manifest.read_bytes())['dependencies']['cfg']['path'], '../../local-lib')
+        self.cli('remove', 'cfg', cwd=app)
+        self.assertFalse(any(node['name'] == 'acme/config' for node in json.loads((ws / 'lyra.lock').read_bytes())['packages']))
+        self.assertEqual(self.cli('add', 'acme/my-tool', '--offline', cwd=app, good=False).returncode, 2)
+
+    def test_download_failure_after_add_preserves_the_resolved_pair(self):
+        self.publish('acme/notes', '1.0.0')
+        _, base = self.serve()
+        app = self.pkg('app', 'acme/app')
+        artifact, = (self.registry / 'artifacts').glob('*.lypkg')
+        contents = artifact.read_bytes()
+        artifact.unlink()
+        result = self.cli('add', 'acme/notes', '--registry', base, cwd=app, good=False)
+        self.assertIn('lyra fetch', result.stderr)
+        before = (app / 'lyra.lock').read_bytes()
+        self.assertEqual(json.loads((app / 'lyra.json').read_bytes())['dependencies']['notes']['version'], '^1.0.0')
+        self.cli('lock', '--locked', cwd=app)
+        artifact.write_bytes(contents)
+        self.cli('fetch', cwd=app)
+        self.assertEqual((app / 'lyra.lock').read_bytes(), before)
+        self.cli('build', app, '--locked', '--offline')
+
+    def test_recover_interrupted_manifest_and_lock_write(self):
+        app = self.pkg('app', 'acme/app')
+        self.cli('lock', app)
+        lock, manifest = app / 'lyra.lock', app / 'lyra.json'
+        old_lock, old_manifest = lock.read_bytes(), manifest.read_bytes()
+        attempted = old_manifest + b'\n'
+        journal = app / '.lyra/dependency-transaction.json'
+        journal.write_text(json.dumps(dict(member='.', oldManifest=old_manifest.decode(), oldLock=old_lock.decode(),
+                                           newManifestSha256=hashlib.sha256(attempted).hexdigest(),
+                                           newLockSha256=hashlib.sha256(b'new lock bytes').hexdigest())))
+        manifest.write_bytes(attempted)
+        self.assertIn('lyra lock', self.cli('lock', app, '--locked', good=False).stderr)
+        self.cli('lock', app)
+        self.assertEqual((manifest.read_bytes(), lock.read_bytes()), (old_manifest, old_lock))
+        self.assertFalse(journal.exists())
+
+    def test_targeted_update_moves_shared_transitive_dependencies_and_keeps_other_direct_pins(self):
+        self.publish('acme/core', '1.0.0')
+        self.publish('acme/tool', '1.0.0', {'core': self.dep('acme/core', '1.0.0', 'self')})
+        self.publish('acme/other', '1.0.0', {'core': self.dep('acme/core', '^1.0.0', 'self')})
+        app = self.pkg('app', 'acme/app', deps={'tool': self.dep('acme/tool', '^1.0.0'),
+                                                'alpha': self.dep('acme/other', '^1.0.0')})
+        self.cli('lock', app)
+        before = (app / 'lyra.json').read_bytes()
+        self.publish('acme/core', '1.1.0')
+        self.publish('acme/tool', '1.1.0', {'core': self.dep('acme/core', '1.1.0', 'self')})
+        self.publish('acme/other', '1.1.0')
+        self.cli('update', 'tool', '--no-fetch', cwd=app)
+        self.assertEqual([self.locked(app, name)['version'] for name in ('acme/tool', 'acme/core', 'acme/other')],
+                         ['1.1.0', '1.1.0', '1.0.0'])
+        self.assertEqual((app / 'lyra.json').read_bytes(), before)
+        self.cli('update', '--no-fetch', cwd=app)
+        self.assertEqual(self.locked(app, 'acme/other')['version'], '1.1.0')
 
     def test_compatible_pin_update_and_explicit_prerelease(self):
         self.publish('acme/text', '0.2.3')
