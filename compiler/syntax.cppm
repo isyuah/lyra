@@ -128,15 +128,15 @@ struct Pattern {
     std::variant<std::monostate, PatternName, SumTag, IntegerLiteral, PatternIntegerRange, PatternAlternatives, PatternList, bool, StringLiteral, CharLiteral> node;
     std::vector<Pattern> parts{};
 };
-struct While { ExprId condition, body; std::optional<Pattern> pattern{}; };
-struct For { Pattern item; ExprId input, body; std::optional<Span> awaitSite{}; };
+struct While { ExprId condition, body; std::optional<Pattern> pattern{}; std::optional<Identifier> label{}; };
+struct For { Pattern item; ExprId input, body; std::optional<Span> awaitSite{}; std::optional<Identifier> label{}; };
 struct PatternBinding { Pattern pattern; std::optional<Identifier> annotation; ExprId value; };
 struct MatchArm { Pattern pattern; ExprId value; std::optional<ExprId> guard{}; };
 enum class OptionalForm { None, Access, Default };
 struct Match { ExprId subject; std::vector<MatchArm> arms; OptionalForm optional{}; Span operation{}; };
 struct SelectArm { std::optional<Identifier> binding; ExprId operation, value; };
 struct Select { Span site; std::vector<SelectArm> arms; };
-enum class Jump { Break, Continue };
+struct Jump { enum Kind { Break, Continue }; Kind kind; std::optional<Identifier> label{}; };
 
 struct Expr {
     Span span;

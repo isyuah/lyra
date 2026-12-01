@@ -128,7 +128,8 @@ val name: String? = absent()
 
 ## 5. 控制流与清理
 
-- 值位置的 `if` 必须有 `else`；各正常完成的分支须能得到目标类型。语句位置允许 `if id == null { return Response.status(400) }`。条件要求 `Bool`，不按数字或对象的“真假”转换。普通循环结果为 `Unit`；`while`、`for item in items` 支持不带值的 `break` / `continue`，只针对当前函数内最近的循环。
+- 值位置的 `if` 必须有 `else`；各正常完成的分支须能得到目标类型。语句位置允许 `if id == null { return Response.status(400) }`。条件要求 `Bool`，不按数字或对象的“真假”转换。循环结果为 `Unit`。裸 `break` 和 `continue` 指向当前执行体内最近的循环。
+- `while`、`while let`、`for` 和 `for await` 可在同行前置 `name@`。`break@name` 退出当前执行体内包围该语句的最近同名循环，`continue@name` 执行目标循环的下一轮。跳转时，离开的块按注册的逆序执行 `defer`。函数、lambda、异步块、`blocking`、`taskGroup`、`parallel` 和 `defer` 体各有自己的循环标签作用域。
 - `for item in items` 只求值一次输入，每轮建立新的只读绑定。对 `List<T>` 记录开始时的长度；随后追加的元素不延长遍历，修改尚未遍历的下标会在读取时可见。
 - `for Point(x: x, y: y) in points` 可在每轮绑定必匹配的解构模式。可能匹配失败的模式在 `for` 头部报错；`while let Some(item) = cursor.next() { ... }` 则每轮重新求值，在首个不匹配值处退出。两种循环产生的绑定只在本轮循环体中可见。
 - `start..<end` 和 `start..end` 是不可变的 `Range<Int>` 值，可以保存、传参、返回及参与编译期求值；两个端点从左到右各求值一次。区间公开只读的 `start`、`end` 和 `inclusive`，按这三个值比较、哈希。`for i in range` 按步长 `1` 迭代，闭区间包含终点；起点大于终点时不迭代，闭区间到达 `Int` 最大值后直接结束。
@@ -141,4 +142,4 @@ val name: String? = absent()
 
 ## 评审边界
 
-[调用与解析正反例](0002-syntax-cases.md)列出首版验收用例。循环标签暂缓。HTTP 的 path/query/body 通过 [`std.http`](../std/http/README.md) 的 `Request` API 读取；Web 包可以用普通声明宏生成 Router 使用的处理函数。
+[调用与解析正反例](0002-syntax-cases.md)列出验收用例。HTTP 的 path/query/body 通过 [`std.http`](../std/http/README.md) 的 `Request` API 读取；Web 包可以用普通声明宏生成 Router 使用的处理函数。

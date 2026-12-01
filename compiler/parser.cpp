@@ -320,9 +320,8 @@ struct CompletionScope {
     SyntaxCompletion& result;
     std::vector<std::size_t> blocks{};
     std::map<std::string, EditorSymbol> names{};
-    std::vector<Identifier> receiverLabels{};
     bool asynchronous{}, receiver{};
-    unsigned loops{};
+    std::vector<std::optional<Identifier>> loops{}, receiverLabels{};
 
     bool contains(std::size_t block) const { return std::ranges::find(blocks, block) != blocks.end(); }
 
@@ -1397,7 +1396,10 @@ private:
         }
         if (is("defer")) {
             consume();
+            auto loops = completion ? std::exchange(completion->loops, {}) : std::vector<std::optional<Identifier>>{};
+            bool asynchronous = completion && std::exchange(completion->asynchronous, false);
             auto body = expression();
+            if (completion) { completion->loops = std::move(loops); completion->asynchronous = asynchronous; }
             return add({start, nodes[body].span.end}, Deferred{body});
         }
         if (is("val") || is("var")) {
@@ -1426,7 +1428,18 @@ private:
         }
         if (is("break") || is("continue")) {
             auto item = consume();
-            return add(item.span, text(item) == "break" ? Jump::Break : Jump::Continue);
+            auto label = labelReference(item.span, &CompletionScope::loops);
+            return add({start, label ? label->span.end : item.span.end}, Jump{text(item) == "break" ? Jump::Break : Jump::Continue, std::move(label)});
+        }
+        std::optional<Identifier> label;
+        if (labelPrefix()) {
+            Parser look(*this, Lookahead{});
+            look.consume();
+            look.consume();
+            if (look.is("while") || look.is("for")) {
+                label = takeLabel();
+                if (token.newlineBefore) throw at(source, token.span, "LYP0001", "循环与标签需要在同一行");
+            }
         }
         if (is("while")) {
             consume();
@@ -1438,11 +1451,11 @@ private:
             }
             auto condition = expression(false, 1, false);
             if (matched && completingBlock()) completion->add(*matched);
-            if (completingBlock()) ++completion->loops;
+            if (completingBlock()) completion->loops.push_back(label);
             auto body = block();
-            return add({start, nodes[body].span.end}, While{condition, body, std::move(matched)});
+            return add({start, nodes[body].span.end}, While{condition, body, std::move(matched), std::move(label)});
         }
-        if (is("for")) return forLoop();
+        if (is("for")) return forLoop(start, std::move(label));
         return expression();
     }
 
@@ -1450,8 +1463,8 @@ private:
         return {"$" + std::string(role) + std::to_string(site.begin), site};
     }
 
-    ExprId forLoop() {
-        auto site = consume().span;
+    ExprId forLoop(std::size_t start, std::optional<Identifier> label) {
+        consume();
         std::optional<Span> awaitSite;
         if (is("await")) awaitSite = consume().span;
         auto item = pattern();
@@ -1459,9 +1472,9 @@ private:
         require("in");
         auto input = expression(false, 1, false);
         if (completingBlock()) completion->add(item);
-        if (completingBlock()) ++completion->loops;
+        if (completingBlock()) completion->loops.push_back(label);
         auto body = block();
-        return add({site.begin, nodes[body].span.end}, For{std::move(item), input, body, awaitSite});
+        return add({start, nodes[body].span.end}, For{std::move(item), input, body, awaitSite, std::move(label)});
     }
 
     ExprId optional(ExprId subject, Identifier payload, ExprId present, ExprId absent, Span site, Span span, OptionalForm form) {
@@ -1720,18 +1733,21 @@ private:
         return name;
     }
 
-    std::optional<Identifier> receiverLabelReference(Span keyword) {
+    std::optional<Identifier> labelReference(Span keyword, std::vector<std::optional<Identifier>> CompletionScope::*scopes) {
         if (!is("@") || token.span.begin != keyword.end) return {};
         auto marker = consume().span;
+        if (token.span.begin != marker.end) throw at(source, token.span, "LYP0001", "@ 后需要紧接标签名");
         if (completion && token.kind == Kind::Hole) {
             std::set<std::string> names;
-            for (auto label = completion->receiverLabels.rbegin(); label != completion->receiverLabels.rend(); ++label) {
-                if (names.insert(label->text).second)
-                    completion->result.suggestions.push_back({std::string(source.text.substr(label->span.begin, label->span.end - label->span.begin)), EditorKind::Label, label->span});
+            const auto& labels = completion->*scopes;
+            for (auto current = labels.rbegin(); current != labels.rend(); ++current) {
+                if (!*current) continue;
+                const auto& label = **current;
+                if (names.insert(label.text).second)
+                    completion->result.suggestions.push_back({std::string(source.text.substr(label.span.begin, label.span.end - label.span.begin)), EditorKind::Label, label.span});
             }
             completeAt(CompletionPlace::Label);
         }
-        if (token.span.begin != marker.end) throw at(source, token.span, "LYP0001", "@ 后需要紧接标签名");
         return identifier();
     }
 
@@ -1771,8 +1787,8 @@ private:
         if (completion && completion->contains(open.begin)) {
             for (const auto& parameter : literal.parameters) completion->add(parameter.name, EditorKind::Parameter);
             completion->asynchronous = async;
-            completion->loops = 0;
-            if (literal.label) completion->receiverLabels.push_back(*literal.label);
+            completion->loops.clear();
+            if (literal.label) completion->receiverLabels.push_back(literal.label);
         }
         literal.body = blockContents(open.begin);
         auto end = nodes[literal.body].span.end;
@@ -1816,8 +1832,8 @@ private:
         if (completingBlock()) {
             for (const auto& parameter : literal.parameters) completion->add(parameter.name, EditorKind::Parameter);
             completion->asynchronous = async.has_value();
-            completion->loops = 0;
-            if (literal.label) completion->receiverLabels.push_back(*literal.label);
+            completion->loops.clear();
+            if (literal.label) completion->receiverLabels.push_back(literal.label);
         }
         literal.body = block();
         auto end = nodes[literal.body].span.end;
@@ -1968,7 +1984,7 @@ private:
             auto site = consume().span;
             if (token.newlineBefore || (!is("{") && !is("("))) throw at(source, site, "LYP0001", "异步表达式需要同行的块或 lambda");
             if (is("(")) return lambda(site);
-            if (completingBlock()) { completion->asynchronous = true; completion->loops = 0; }
+            if (completingBlock()) { completion->asynchronous = true; completion->loops.clear(); }
             auto body = block();
             return add({start, nodes[body].span.end}, AsyncBlock{AsyncBlock::Cold, body, site});
         }
@@ -2002,7 +2018,7 @@ private:
         if (is("null") || is(Contextual::None)) return add(consume().span, EmptyOption{});
         if (is("this")) {
             auto site = consume().span;
-            auto label = receiverLabelReference(site);
+            auto label = labelReference(site, &CompletionScope::receiverLabels);
             if (label) site.end = label->span.end;
             return add(site, This{std::move(label)});
         }
@@ -2083,7 +2099,7 @@ private:
         }
         if (trailingBlock && is(Contextual::Blocking) && text(next) == "{" && !next.newlineBefore) {
             consume();
-            if (completingBlock()) { completion->asynchronous = false; completion->loops = 0; }
+            if (completingBlock()) { completion->asynchronous = false; completion->loops.clear(); }
             auto body = block();
             return add({start, nodes[body].span.end}, Blocking{body});
         }
@@ -2095,7 +2111,7 @@ private:
         if (trailingBlock && (is(Contextual::TaskGroup) || is(Contextual::Parallel)) && text(next) == "{" && !next.newlineBefore) {
             auto kind = is(Contextual::Parallel) ? AsyncBlock::Parallel : AsyncBlock::Group;
             auto site = consume().span;
-            if (completingBlock()) { completion->asynchronous = true; completion->loops = 0; }
+            if (completingBlock()) { completion->asynchronous = true; completion->loops.clear(); }
             auto body = block();
             return add({start, nodes[body].span.end}, AsyncBlock{kind, body, site});
         }
@@ -2242,7 +2258,7 @@ SyntaxCompletion completeSyntax(const Source& source, std::size_t offset) {
         case AfterExpression: offer({"as", "is"}); break;
         case Statement:
             offer({"val", "var", "const", "defer", "return", "for", "while"});
-            if (scope.loops) offer({"break", "continue"});
+            if (!scope.loops.empty()) offer({"break", "continue"});
             [[fallthrough]];
         case Expression:
             offer({"if", "match", "async", "true", "false", "null", "throw", "try", "blocking", "unsafe"});

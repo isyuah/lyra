@@ -81,13 +81,19 @@ struct SyntaxArena {
             } else if constexpr (std::is_same_v<Node, Conditional>) {
                 child(node.condition); child(node.yes); optional(node.no); return "if";
             } else if constexpr (std::is_same_v<Node, While>) {
+                if (node.label) named("label", *node.label);
                 if (node.pattern) children.push_back(input("pattern", node.pattern->span));
                 child(node.condition); child(node.body); return "while";
             } else if constexpr (std::is_same_v<Node, For>) {
+                if (node.label) named("label", *node.label);
                 const auto* name = std::get_if<PatternName>(&node.item.node);
                 if (name && !name->owner && !name->labels) named("name", name->name);
                 else children.push_back(input("pattern", node.item.span));
                 child(node.input); child(node.body); return node.awaitSite ? "forAwait" : "for";
+            } else if constexpr (std::is_same_v<Node, Jump>) {
+                if (!node.label) return "expression";
+                named("label", *node.label);
+                return node.kind == Jump::Break ? "break" : "continue";
             } else if constexpr (std::is_same_v<Node, Member>) {
                 child(node.receiver); named("name", node.name); return "member";
             } else if constexpr (std::is_same_v<Node, QualifiedMember>) {

@@ -2031,7 +2031,8 @@ struct Checker {
     Symbols& symbols;
     std::vector<Names> scopes;
     std::span<const Type> variables{};
-    unsigned loops = 0;
+    struct LoopScope { ExprId id; const Identifier* label; };
+    std::vector<LoopScope> loops{};
     struct WorkerScope { ExprId id; std::size_t firstLocal; std::optional<Type> result; ValueJoin* returns{}; bool compileTime{}; };
     std::vector<WorkerScope> workers{};
     std::vector<std::optional<ExprId>> catchOwners{};
@@ -3355,7 +3356,7 @@ struct Checker {
         workers.push_back({id, fn.locals.size(), result});
         scopes.emplace_back();
         auto entry = present;
-        auto previous = std::exchange(loops, 0U);
+        auto previous = std::exchange(loops, {});
         std::vector<Type> parameters;
         if (context.receiver) {
             auto slot = fn.locals.size();
@@ -3384,7 +3385,7 @@ struct Checker {
         scopes.pop_back();
         workers.pop_back();
         present = std::move(entry);
-        loops = previous;
+        loops = std::move(previous);
         return symbols.closure(std::move(parameters), lambda.isAsync ? symbols.task(*result) : *result, context.receiver);
     }
 
@@ -3394,14 +3395,14 @@ struct Checker {
         if (binding.constant) {
             auto type = annotation.value();
             workers.push_back({id, fn.locals.size(), type, {}, true});
-            auto previous = std::exchange(loops, 0U);
+            auto previous = std::exchange(loops, {});
             auto entry = std::move(present);
             present.clear();
             scopes.emplace_back();
             visit(binding.value, type);
             scopes.pop_back();
             present = std::move(entry);
-            loops = previous;
+            loops = std::move(previous);
             workers.pop_back();
             auto slot = fn.locals.size();
             auto& local = fn.locals.emplace_back(type, false, currentWorker());
@@ -4707,14 +4708,14 @@ struct Checker {
 
     Type taskBlock(ExprId id, ExprId bodyId, std::optional<Type> hint) {
         workers.push_back({id, fn.locals.size(), hint});
-        unsigned previous = std::exchange(loops, 0);
+        auto previous = std::exchange(loops, {});
         auto entry = present;
         if (!hint) hint = probeJoin(bodyId, true).value_or(Type::Never);
         workers.back().result = hint;
         visit(bodyId, hint);
         workers.pop_back();
         present = std::move(entry);
-        loops = previous;
+        loops = std::move(previous);
         return *hint;
     }
 
@@ -4734,11 +4735,11 @@ struct Checker {
         auto owner = currentWorker();
         if (std::ranges::find(fn.cleanupOwners, owner) == fn.cleanupOwners.end()) fn.cleanupOwners.push_back(owner);
         workers.push_back({id, fn.locals.size(), Type{Type::Unit}});
-        unsigned previous = std::exchange(loops, 0);
+        auto previous = std::exchange(loops, {});
         auto entry = present;
         visit(cleanup.body, {}, true);
         present = std::move(entry);
-        loops = previous;
+        loops = std::move(previous);
         workers.pop_back();
         return Type::Unit;
     }
@@ -5093,6 +5094,13 @@ struct Checker {
         return Type::Never;
     }
 
+    void checkLoopBody(ExprId id, ExprId body, const std::optional<Identifier>& label) {
+        if (label) refer(*label, fn.syntax.file, label->span, EditorKind::Label);
+        loops.push_back({id, label ? &*label : nullptr});
+        visit(body, {}, true);
+        loops.pop_back();
+    }
+
     Type infer(ExprId id, const While& loop, auto, bool) {
         auto condition = loop.pattern ? (optionPattern(*loop.pattern) ? inspectOption(loop.condition) : visit(loop.condition)) : visit(loop.condition, Type::Bool);
         if (condition == Type::Never) return condition;
@@ -5106,9 +5114,7 @@ struct Checker {
                 if (some != matchesTag(pattern, SumTag::None)) present[*local] = some ? std::optional(module.sumTypes[condition.shape].success) : std::nullopt;
             }
         } else present.merge(conditionFacts(loop.condition, true));
-        ++loops;
-        visit(loop.body, {}, true);
-        --loops;
+        checkLoopBody(id, loop.body, loop.label);
         present = std::move(entry);
         scopes.pop_back();
         return Type::Unit;
@@ -5180,16 +5186,21 @@ struct Checker {
         const CheckedPattern* pattern = &fn.expressions[id].patterns.emplace_back(checkPattern(loop.item, element));
         checkExhaustiveness(element, loop.item.span, {&pattern, 1}, PatternUse::Loop);
         auto entry = present;
-        ++loops;
-        visit(loop.body, {}, true);
-        --loops;
+        checkLoopBody(id, loop.body, loop.label);
         present = std::move(entry);
         scopes.pop_back();
         return Type::Unit;
     }
 
-    Type infer(ExprId id, Jump, auto, bool) {
-        if (!loops) throw at(source, fn.syntax.expressions[id].span, "LYT0005", "break 和 continue 只可用于循环体");
+    Type infer(ExprId id, const Jump& jump, auto, bool) {
+        auto loop = loops.rbegin();
+        if (jump.label) {
+            auto key = localKey(*jump.label);
+            loop = std::find_if(loops.rbegin(), loops.rend(), [&](const auto& scope) { return scope.label && localKey(*scope.label) == key; });
+            if (loop == loops.rend()) throw at(source, jump.label->span, "LYT0005", "当前执行体中没有包围此处的循环标签：" + jump.label->text);
+            refer(*jump.label, fn.syntax.file, loop->label->span, EditorKind::Label);
+        } else if (loop == loops.rend()) throw at(source, fn.syntax.expressions[id].span, "LYT0005", "break 和 continue 只可用于循环体");
+        fn.expressions[id].target = loop->id;
         return Type::Never;
     }
 };

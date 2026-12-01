@@ -163,6 +163,18 @@ fn main(): Unit {
             with self.subTest(source=source):
                 self.reject(source, code, span)
 
+    def test_labeled_loop_jumps_require_an_enclosing_loop_in_the_same_body(self):
+        for body in (
+            'break@missing',
+            'loop@ while false {}; continue@missing',
+            'missing@ while true { val worker = () => { break@missing }; worker() }',
+            'missing@ for item in [1] { val _ = async { continue@missing } }',
+            'missing@ while true { defer { break@missing } }',
+        ):
+            with self.subTest(body=body):
+                text = 'fn main(): Unit { ' + body + ' }'
+                self.reject(text, 'LYT0005', 'missing')
+
     def test_control_flow_blocks_do_not_bind_as_trailing_lambdas(self):
         self.native('''
 fn ready(): Bool { true }

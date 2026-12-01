@@ -104,8 +104,16 @@
           }
         },
         {
-          "match": "([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)(@)(?=[ \\t]*(?:async[ \\t]+)?[({])",
+          "match": "([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)(@)(?=[ \\t]*(?:while\\b|for\\b|(?:async[ \\t]+)?[({]))",
           "captures": { "1": { "name": "entity.name.label.lyra" }, "2": { "name": "punctuation.separator.lyra" } }
+        },
+        {
+          "match": "\\b(break|continue)(@)([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)",
+          "captures": {
+            "1": { "name": "keyword.control.lyra" },
+            "2": { "name": "punctuation.separator.lyra" },
+            "3": { "name": "entity.name.label.lyra" }
+          }
         },
         { "name": "entity.name.function.decorator.lyra", "match": "@[A-Za-z_][A-Za-z0-9_]*|@`[A-Za-z_][A-Za-z0-9_]*`" },
         { "name": "variable.other.escaped.lyra", "match": "`[A-Za-z_][A-Za-z0-9_]*`" }

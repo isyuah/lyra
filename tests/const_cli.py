@@ -130,6 +130,26 @@ fn main(): Unit {}
 ''')
         self.diagnose(self.app, 'LYCT0004', '步数')
 
+    def test_labeled_loop_targets_match_in_const_and_native(self):
+        self.write('app/src/main.ly', '''const fn walk(): Int {
+    var count = 0
+    rows@ for i in 1..4 {
+        repeat@ for j in [1, 2] {
+            repeat@ while true { count += i; break@repeat }
+            if j == 1 { continue@repeat }
+            if i == 3 { break@rows }
+            continue@rows
+        }
+        count += 100
+    }
+    count
+}
+const count: Int = walk()
+fn main(): Unit { print(count); print(walk()) }
+''')
+        result = self.cli('run', self.app, '--release')
+        self.assertEqual((result.returncode, result.stdout), (0, '12\n12\n'), result.stderr)
+
     def test_bitwise_and_pattern_loops_have_native_ctfe_parity(self):
         self.write('app/src/main.ly', '''struct Pair(val value: Int8)
 const fn bits(): Int8 {

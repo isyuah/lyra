@@ -681,6 +681,34 @@ fn main(): Unit {
             self.assertEqual({item['label'] for item in result[3]['items']}, {'app', 'section'})
             self.assertEqual(result[4][0]['range']['start'], position_at(text, text.index('app@')))
 
+    def test_loop_label_completion_obeys_worker_boundaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'src/main.ly'
+            source.parent.mkdir()
+            text = '''fn main(): Unit {
+    rows@ for row in [1, 2] {
+        columns@ while true {
+            continue@rows
+        }
+        defer {
+            work@ while true { break@work }
+        }
+    }
+}
+'''
+            source.write_text(text, encoding='utf-8')
+            points = [
+                ('completion', text.index('continue@') + len('continue@')),
+                ('definition', text.index('continue@') + len('continue@r')),
+                ('completion', text.index('break@') + len('break@')),
+            ]
+            output = run_server([(source, text)], [document_request(index, source, method, position=position_at(text, point))
+                                                    for index, (method, point) in enumerate(points, 2)])
+            result = {item['id']: item['result'] for item in output if 'id' in item}
+            self.assertEqual({item['label'] for item in result[2]['items']}, {'rows', 'columns'})
+            self.assertEqual(result[3][0]['range']['start'], position_at(text, text.index('rows@')))
+            self.assertEqual({item['label'] for item in result[4]['items']}, {'work'})
+
     def test_latest_edit_wins_during_rapid_changes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

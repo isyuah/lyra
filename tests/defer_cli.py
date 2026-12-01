@@ -66,6 +66,26 @@ fn main(): Unit {
 }
 ''', "8\n3\n1\n8\n6\n4\n31\n30\nbad\n1\n20\n2\n3\n90\n")
 
+    def test_labeled_jumps_unwind_nested_blocks_to_the_target_loop(self):
+        self.run_source('''fn main(): Unit {
+    rows@ for row in 1..4 {
+        defer print(100 + row)
+        var current: Int? = Some(row)
+        values@ while let Some(value) = current {
+            defer print(200 + value)
+            current = None
+            try {
+                defer print(300 + value)
+                if value == 1 { continue@rows }
+                if value == 3 { break@rows }
+                continue@values
+            } catch { print(0) }
+        }
+        print(400 + row)
+    }
+    print(999)
+}''', "301\n201\n101\n302\n202\n402\n102\n303\n203\n103\n999\n")
+
     def test_worker_cleanup_and_async_resource_scope(self):
         self.run_source('''import std.task.{ResourceScope, withResources}
 class Label(val text: String)

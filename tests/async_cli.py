@@ -153,6 +153,25 @@ async fn main(): Unit {
     print(await channel.receive() == None)
 }''', 'open\n1\n3\ntrue\n42\ntrue\n')
 
+    def test_labeled_jumps_advance_the_target_async_iterator_and_run_cleanup(self):
+        self.run_source('''async fn main(): Unit {
+    val channel = Channel<Int>(3)
+    await channel.send(1)
+    await channel.send(2)
+    await channel.send(3)
+    rows@ for await row in channel {
+        defer print(row)
+        while true {
+            if row == 1 { continue@rows }
+            break@rows
+        }
+    }
+    print((await channel.receive()).unwrap())
+    await channel.send(4)
+    print((await channel.receive()).unwrap())
+    channel.close()
+}''', '1\n2\n3\n4\n')
+
     def test_await_outcome_observes_failure_and_cancelled_cleanup_snapshots(self):
         self.run_source('''async fn work(started: Channel<Int>, gate: Channel<Int>): Int {
     defer { throw Exception("second cleanup") }

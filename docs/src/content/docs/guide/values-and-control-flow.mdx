@@ -206,6 +206,22 @@ fn main(): Unit {
 
 `for` 可以直接遍历列表、字符串和字节串，也可以遍历提供 `iterator()` / `next()` 的自定义集合；整数范围用 `..<` 或 `..`。`for` 的循环变量每次迭代都是新的绑定，闭包捕获它时不会共享同一个槽位。
 
+用 `rows@` 标记外层循环后，`continue@rows` 进入下一行，`break@rows` 结束整组遍历。跳转会先执行离开的块中的 `defer`。标签限于当前函数、lambda 或其他独立执行体中包围当前位置的循环。
+
+```lyra
+fn sumRows(matrix: List<List<Int>>): Int {
+    var total = 0
+    rows@ for row in matrix {
+        for value in row {
+            if value < 0 { continue@rows }
+            if value == 0 { break@rows }
+            total += value
+        }
+    }
+    total
+}
+```
+
 块本身也是表达式。块正常结束时，末尾表达式的值就是块值；末尾加分号则丢弃结果，块值变成 `Unit`。
 
 ```lyra
