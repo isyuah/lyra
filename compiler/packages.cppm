@@ -11,6 +11,7 @@ module;
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -69,6 +70,7 @@ struct PackageGraph {
     std::vector<ResolvedPackage> packages;
     std::vector<std::string> warnings, missingOutputs, members;
     std::vector<std::filesystem::path> registryInputs{};
+    std::vector<std::shared_ptr<FileLock>> cacheLeases{};
 };
 struct LocalPackage { std::filesystem::path root; std::string name; };
 struct LocalPackageLayout { std::filesystem::path workspace; std::vector<LocalPackage> packages; };
@@ -381,7 +383,7 @@ std::set<fs::path> nativeFilePaths(const NativePackage& native) {
 
 void validateNativeFile(const fs::path& root, const fs::path& relative) {
     for (auto path = relative; !path.empty(); path = path.parent_path())
-        if (fs::is_symlink(fs::symlink_status(root / path))) invalid("原生输入不能沿符号链接读取：" + pathText(root / path));
+        if (linkLike(root / path)) invalid("原生输入不能沿符号链接读取：" + pathText(root / path));
     if (!fs::is_regular_file(root / relative)) io("找不到已声明的原生输入：" + pathText(root / relative));
 }
 
@@ -500,22 +502,22 @@ Files collect(const fs::path& root) {
     auto include = [&](const fs::path& path) {
         auto name = pathText(path.lexically_relative(root));
         if (files.contains(name)) return;
-        if (fs::is_symlink(path) || !safeRelative(name) || !fs::is_regular_file(path)) invalid("源码包包含非普通文件或无效路径：" + pathText(path));
+        if (linkLike(path) || !safeRelative(name) || !fs::is_regular_file(path)) invalid("源码包包含非普通文件或无效路径：" + pathText(path));
         if (fs::file_size(path) + size > maxBytes || files.size() >= maxFiles) invalid("源码包超过大小或文件数限制：" + pathText(root));
         auto bytes = readFile(path);
         size += bytes.size();
         files.emplace(std::move(name), std::move(bytes));
     };
     include(root / manifestFile);
-    if (!fs::is_directory(root / "src") || fs::is_symlink(root / "src")) invalid("缺少普通 src 目录：" + pathText(root));
+    if (!fs::is_directory(root / "src") || linkLike(root / "src")) invalid("缺少普通 src 目录：" + pathText(root));
     for (const auto& entry : fs::recursive_directory_iterator(root / "src")) {
-        if (entry.is_symlink() || !entry.is_directory()) include(entry.path());
+        if (linkLike(entry.path()) || !entry.is_directory()) include(entry.path());
     }
     auto manifest = manifestFrom(files.at(manifestFile), pathText(root / manifestFile));
     for (const auto& [macro, inputs] : manifest.macroInputs) for (const auto& [key, path] : inputs) {
         auto name = pathText(path);
         if (!name.starts_with("src/") && !name.starts_with("inputs/")) invalid("可发布的宏输入须放在 src/ 或 inputs/：" + name);
-        for (auto parent = path.parent_path(); !parent.empty(); parent = parent.parent_path()) if (fs::is_symlink(root / parent)) invalid("宏输入目录不能是符号链接：" + pathText(parent));
+        for (auto parent = path.parent_path(); !parent.empty(); parent = parent.parent_path()) if (linkLike(root / parent)) invalid("宏输入目录不能是符号链接：" + pathText(parent));
         include(root / path);
     }
     for (const auto& path : nativeFilePaths(manifest.native)) { validateNativeFile(root, path); include(root / path); }
@@ -792,9 +794,74 @@ struct LockGraph {
     bool operator==(const LockGraph&) const = default;
 };
 
-fs::path packageCache(const fs::path& workspace) {
-    auto override = cacheOverride();
-    return override.empty() ? workspace / ".lyra" / "cache" : fs::absolute(override);
+constexpr auto writePermissions = fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write;
+
+void makeReadOnly(const fs::path& root) {
+    for (const auto& entry : fs::recursive_directory_iterator(root))
+        fs::permissions(entry.path(), fs::perms::owner_read | (entry.is_directory() ? fs::perms::owner_exec : fs::perms::none));
+    fs::permissions(root, fs::perms::owner_read | fs::perms::owner_exec);
+}
+
+void removeCachedTree(const fs::path& root) {
+    if (linkLike(root)) { fs::remove(root); return; }
+    if (fs::is_directory(root)) {
+        fs::permissions(root, fs::perms::owner_write, fs::perm_options::add);
+        for (auto entry = fs::recursive_directory_iterator(root); entry != fs::recursive_directory_iterator(); ++entry) {
+            if (linkLike(entry->path())) { entry.disable_recursion_pending(); continue; }
+            fs::permissions(entry->path(), fs::perms::owner_write, fs::perm_options::add);
+        }
+    }
+    fs::remove_all(root);
+}
+
+bool expandedMatches(const fs::path& root, const Files& files, const string& hash) {
+    if (linkLike(root) || !fs::is_directory(root)) return false;
+    auto marker = root / ".verified";
+    if (linkLike(marker) || !fs::is_regular_file(marker) || fs::file_size(marker) != 130 ||
+        readFile(marker) != hash + "\n" + hashOf(files.at(manifestFile)) + "\n") return false;
+    if ((fs::status(root).permissions() & writePermissions) != fs::perms::none) return false;
+    std::size_t count = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (linkLike(entry.path()) || (entry.status().permissions() & writePermissions) != fs::perms::none) return false;
+        if (entry.is_directory() || entry.path() == marker) continue;
+        auto file = files.find(pathText(entry.path().lexically_relative(root)));
+        if (file == files.end() || !entry.is_regular_file() || entry.file_size() != file->second.size() ||
+            readFile(entry.path()) != file->second) return false;
+        ++count;
+    }
+    return count == files.size();
+}
+
+void publishArtifact(const fs::path& destination, string_view bytes) {
+    StagingDirectory staging(destination.parent_path());
+    auto file = staging.path / "artifact";
+    writeFile(file, bytes);
+    if constexpr (!windows) fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+    publishExecutable(file, destination);
+}
+
+string dependencyErrorCode(const RegistryError& error) {
+    if (error.retryExhausted) return "LYK0014";
+    if (error.code == "offline_missing") return "LYK0009";
+    if (error.code == "cache_corrupt") return "LYK0011";
+    if (error.code == "package_not_found" || error.code == "version_not_found") return "LYK0002";
+    if (error.code == "digest_mismatch" || error.code == "metadata_mismatch" ||
+        error.code == "invalid_signature" || error.code == "signature_required") return "LYK0005";
+    if (error.code == "registry_invalid" || error.code == "invalid_metadata" || error.code == "protocol_unsupported") return "LYK0015";
+    if (error.httpStatus == 401 || error.httpStatus == 403 || error.code == "unavailable" || error.code == "authentication_required") return "LYK0010";
+    if (error.code.starts_with("LYK")) return error.code;
+    return "LYK0006";
+}
+
+PackageError dependencyError(const RegistryError& error) {
+    return {dependencyErrorCode(error), error.message, {}, {}, {}, {}, ProtocolDetail{error.code, error.httpStatus}};
+}
+
+void mapDependencyError(PackageError& error) {
+    if (!error.code.starts_with("LYK")) {
+        error.protocolDetail = ProtocolDetail{error.code};
+        error.code = dependencyErrorCode({error.code, error.message});
+    }
 }
 
 struct Store {
@@ -805,9 +872,10 @@ struct Store {
     std::map<string, Node> nodes;
     LockGraph lock;
     std::set<fs::path> inputs;
+    std::vector<std::shared_ptr<FileLock>> leases;
 
     explicit Store(fs::path root, PackageOptions settings)
-        : workspace(std::move(root)), options(settings), registry(packageCache(workspace), options.offline, options.readOnly) {}
+        : workspace(std::move(root)), options(settings), registry(dependencyCachePath(), options.offline, options.readOnly) {}
 
     const std::vector<Record>& records(const Request& request) {
         auto id = identity(request.source, request.name);
@@ -840,13 +908,21 @@ struct Store {
         return nodes.emplace(key, Node{request.name, record.version.text, request.source, record.hash, std::move(release)}).first->second;
     }
 
-    LocalInput materialize(const Node& node, bool readmes) {
+    LocalInput materialize(const Node& node, bool readmes, bool repair = false) {
         if (const auto* local = std::get_if<LocalInput>(&node.input)) return *local;
         const auto& release = std::get<Release>(node.input);
-        auto label = node.name + "@" + node.version;
-        auto artifact = registry.artifact(node.source, node.name, node.version, node.hash);
-        if (hashOf(artifact.bytes) != node.hash) fail("digest_mismatch", label + " 的源码包 SHA-256 不匹配：" + node.hash);
-        auto files = unpack(artifact.bytes, label);
+        auto label = identity(node.source, node.name) + "@" + node.version;
+        auto paths = registry.contentPaths(node.source, node.hash, !options.readOnly);
+        inputs.insert(paths.sources / ".verified");
+        inputs.insert(paths.artifact);
+        std::optional<FileLock> writer;
+        if (!options.readOnly) writer.emplace(paths.writer, FileLockMode::Exclusive);
+        auto lease = std::make_shared<FileLock>(paths.lease, FileLockMode::Shared, !options.readOnly);
+        if (options.readOnly && (!lease->acquired() || !fs::is_directory(paths.sources)))
+            throw RegistryError{"offline_missing", "缺少已展开的依赖，请运行 lyra fetch：" + label + " sha256=" + node.hash, paths.sources};
+        auto artifact = registry.artifact(node.source, node.name, node.version, node.hash, paths, repair);
+        if (hashOf(artifact) != node.hash) fail("digest_mismatch", label + " 的源码包 SHA-256 不匹配：" + node.hash);
+        auto files = unpack(artifact, label);
         auto manifest = manifestFrom(files.at(manifestFile), label);
         if (manifest.name != node.name || manifest.version != node.version || manifest.library != release.library)
             metadataMismatch(label, "归档清单的包名、版本或 kind 与版本文档不一致");
@@ -858,22 +934,35 @@ struct Store {
                 metadataMismatch(label, "README 的编码、字节数或摘要与版本文档不一致");
             registry.verified(readme);
         }
-        auto root = registry.expanded(node.source, node.hash);
-        if (!fs::exists(root)) {
-            if (options.readOnly) {
-                inputs.insert(root);
-                io("编辑器缺少已展开的依赖：" + label + "，请先运行 lyra fetch");
-            }
+        auto& root = paths.sources;
+        bool hasSource = fs::exists(root) || linkLike(root);
+        if (!hasSource || !expandedMatches(root, files, node.hash)) {
+            if (hasSource && !repair) fail("LYK0011", label + " 的展开源码缓存损坏，请运行 lyra fetch：" + pathText(root));
             StagingDirectory scratch(root.parent_path());
             auto staged = scratch.path / "srcpkg";
             fs::create_directories(staged / "src");
             for (const auto& [file, body] : files) writeFile(staged / fromUtf8(file), body);
             if constexpr (windows) if (collect(staged) != files) invalid(label + "：源码包路径在 Windows 上重名");
-            std::error_code error; fs::rename(staged, root, error);
-            if (error && !fs::is_directory(root)) io("安装源码包失败：" + error.message());
+            writeFile(staged / ".verified", node.hash + "\n" + hashOf(files.at(manifestFile)) + "\n");
+            std::optional<FileLock> exclusive;
+            if (hasSource) {
+                lease.reset();
+                exclusive.emplace(paths.lease, FileLockMode::Exclusive, true, false);
+                if (!exclusive->acquired()) io(label + " 的展开源码正在使用，请稍后重试 lyra fetch");
+                removeCachedTree(root);
+            }
+            try {
+                makeReadOnly(staged);
+                fs::rename(staged, root);
+            } catch (...) { removeCachedTree(staged); throw; }
+            exclusive.reset();
+            if (!lease) lease = std::make_shared<FileLock>(paths.lease, FileLockMode::Shared);
         }
-        if (fs::is_symlink(root) || collect(root) != files) fail("digest_mismatch", label + " 的展开源码缓存被修改：" + pathText(root));
-        registry.verified(artifact);
+        if (!options.readOnly && (!fs::is_regular_file(paths.artifact) || fs::file_size(paths.artifact) != artifact.size() ||
+                hashOf(readFile(paths.artifact)) != node.hash))
+            publishArtifact(paths.artifact, artifact);
+        if (!options.readOnly) fs::last_write_time(paths.writer, fs::file_time_type::clock::now());
+        leases.push_back(std::move(lease));
         return {std::move(manifest), std::move(root)};
     }
 
@@ -1251,10 +1340,18 @@ struct Resolution {
         if (changedLock && !store.options.readOnly) replaceFile(lockPath, render(json::Value(lockDocument(graphLock))));
     }
 
-    PackageGraph materialize(bool readmes) {
+    PackageGraph materialize(bool readmes, bool wholeGraph = false, bool repair = false) {
         PackageGraph graph{ws.root, entry, {}, warnings, {}, members};
+        std::set<string> needed;
+        if (!wholeGraph && !store.options.readOnly && !entry.empty()) {
+            auto visit = [&](auto&& walk, const string& id) -> void {
+                if (needed.insert(id).second) for (const auto& child : graphLock.packages.at(id).dependencies) walk(walk, child);
+            };
+            visit(visit, entry);
+        }
         for (const auto& [id, node] : chosen) {
-            auto [manifest, root] = store.materialize(*node, readmes);
+            if (!needed.empty() && !needed.contains(id)) continue;
+            auto [manifest, root] = store.materialize(*node, readmes, repair);
             ResolvedPackage package{id, node->name, node->version, root, {}, manifest.library,
                 std::move(manifest.macroInputs), std::move(manifest.native)};
             for (const auto& [alias, dep] : manifest.dependencies) {
@@ -1269,6 +1366,7 @@ struct Resolution {
             graph.packages.push_back(std::move(package));
         }
         graph.registryInputs.assign(store.inputs.begin(), store.inputs.end());
+        graph.cacheLeases = std::move(store.leases);
         return graph;
     }
 };
@@ -1282,11 +1380,17 @@ PackageGraph resolvePackages(const fs::path& directory, PackageOptions options) 
         resolution.saveLock();
         return graph;
     } catch (const RegistryError& error) {
-        if (!options.readOnly) fail(error.code, error.message);
-        auto& paths = resolution.store.inputs;
-        if (!error.resource.empty()) paths.insert(error.resource);
-        throw PackageError{error.code, error.message, {}, {paths.begin(), paths.end()}};
+        auto diagnostic = dependencyError(error);
+        if (options.readOnly) {
+            auto& paths = resolution.store.inputs;
+            if (!error.resource.empty()) paths.insert(error.resource);
+            diagnostic.registryInputs.assign(paths.begin(), paths.end());
+            if (diagnostic.code == "LYK0009" && !diagnostic.message.contains("lyra fetch"))
+                diagnostic.message += "，请运行 lyra fetch";
+        }
+        throw diagnostic;
     } catch (PackageError& error) {
+        mapDependencyError(error);
         if (options.readOnly) error.registryInputs.assign(resolution.store.inputs.begin(), resolution.store.inputs.end());
         throw;
     }
@@ -1343,6 +1447,7 @@ PackageGraph indexPackages(const fs::path& directory) {
         for (auto& [id, package] : packages) graph.packages.push_back(std::move(package));
     } catch (const PackageError&) {}
     graph.registryInputs.assign(store.inputs.begin(), store.inputs.end());
+    graph.cacheLeases = std::move(store.leases);
     return graph;
 }
 
@@ -1475,7 +1580,7 @@ void packPackage(const fs::path& directory, const fs::path& output, const string
     if (isNetworkRegistry(source)) invalid("pack --registry 需要本地目录，远程中心请使用 lyra publish");
     auto center = localRegistryDirectory(source);
     PublishLock guard(center);
-    RegistryClient client(packageCache(package.root), true, true);
+    RegistryClient client(dependencyCachePath(), true, true);
     auto discoveryFile = client.discoveryPath(source);
     if (!fs::exists(discoveryFile)) replaceFile(discoveryFile, render(localDiscovery()));
     const auto& discovery = client.discover(source);
@@ -1677,7 +1782,7 @@ void registryCommand(std::span<const string_view> args) {
         if (args.empty() || std::ranges::find(actions, args.front()) == actions.end()) invalid(usage);
     }
     auto command = args.front();
-    RegistryClient client(packageCache(fs::current_path()));
+    RegistryClient client(dependencyCachePath());
     if (command == "login" || command == "logout") {
         if (args.size() > 2 || (args.size() == 2 && args[1].starts_with('-'))) invalid(usage);
         auto source = args.size() == 2 ? normalizeRemoteRegistry(args[1]) : configuredSource();
@@ -1754,7 +1859,7 @@ void localPackageCommand(const std::vector<string_view>& args) {
         resolution.resolve();
         auto warnings = resolution.warnings;
         if (command == "fetch") {
-            warnings = resolution.materialize(true).warnings;
+            warnings = resolution.materialize(true, true, true).warnings;
             for (const auto& [id, node] : resolution.chosen) if (auto release = std::get_if<Release>(&node->input)) {
                 std::cout << node->name << '@' << node->version << (release->signatureVerified ? "：签名已验证\n" : "：未签名\n");
             }
@@ -1781,7 +1886,13 @@ int packageCommand(const std::vector<string_view>& args) {
         if (localCommand(args.front())) localPackageCommand(args);
         else if (args.front() == "config") configCommand(args);
         else registryCommand(args);
-    } catch (const RegistryError& error) { fail(error.code, error.message); }
+    } catch (const RegistryError& error) {
+        if (args.front() == "lock" || args.front() == "fetch") throw dependencyError(error);
+        throw PackageError{error.code, error.message, {}, {}, {}, {}, ProtocolDetail{error.code, error.httpStatus}};
+    } catch (PackageError& error) {
+        if (args.front() == "lock" || args.front() == "fetch") mapDependencyError(error);
+        throw;
+    }
     return 0;
 }
 

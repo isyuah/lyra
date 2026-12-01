@@ -13,6 +13,11 @@ module;
 #include <memory>
 #include <new>
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 export module lyra.platform;
@@ -143,6 +148,102 @@ void publishExecutable(const std::filesystem::path& staged, const std::filesyste
     std::filesystem::rename(staged, output);
 #endif
 }
+
+#ifdef _WIN32
+std::wstring longWindowsPath(const std::filesystem::path& path) {
+    auto name = std::filesystem::absolute(path).lexically_normal().make_preferred().native();
+    if (name.size() < MAX_PATH - 12 || name.starts_with(L"\\\\?\\")) return name;
+    if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
+    return L"\\\\?\\" + name;
+}
+#endif
+
+bool linkLike(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(longWindowsPath(path).c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    return std::filesystem::is_symlink(path);
+#endif
+}
+
+enum class FileLockMode { Shared, Exclusive };
+
+class FileLock {
+public:
+    FileLock(const std::filesystem::path& path, FileLockMode mode, bool create = true, bool wait = true) {
+        if (create) std::filesystem::create_directories(path.parent_path());
+        auto shared = mode == FileLockMode::Shared;
+#ifdef _WIN32
+        file = CreateFileW(longWindowsPath(path).c_str(), GENERIC_READ | (create || !shared ? GENERIC_WRITE : 0),
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, create ? OPEN_ALWAYS : OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            auto error = GetLastError();
+            if (!create && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)) return;
+            fail(path, error);
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        auto flags = (shared ? 0 : LOCKFILE_EXCLUSIVE_LOCK) | (wait ? 0 : LOCKFILE_FAIL_IMMEDIATELY);
+        OVERLAPPED region{};
+        if (GetFileInformationByHandle(file, &info) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (LockFileEx(file, flags, 0, 1, 0, &region)) return;
+            auto error = GetLastError();
+            close();
+            if (!wait && error == ERROR_LOCK_VIOLATION) return;
+            fail(path, error);
+        }
+        close();
+        fail(path, ERROR_ACCESS_DENIED);
+#else
+        file = ::open(path.c_str(), (create ? O_CREAT : 0) | (create || !shared ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (file < 0) {
+            if (!create && errno == ENOENT) return;
+            fail(path, errno);
+        }
+        auto operation = (shared ? LOCK_SH : LOCK_EX) | (wait ? 0 : LOCK_NB);
+        for (;;) {
+            if (::flock(file, operation) == 0) return;
+            auto error = errno;
+            if (error == EINTR) continue;
+            close();
+            if (!wait && error == EWOULDBLOCK) return;
+            fail(path, error);
+        }
+#endif
+    }
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    ~FileLock() { close(); }
+
+    bool acquired() const {
+#ifdef _WIN32
+        return file != INVALID_HANDLE_VALUE;
+#else
+        return file >= 0;
+#endif
+    }
+
+private:
+    [[noreturn]] static void fail(const std::filesystem::path& path, int error) {
+        throw std::filesystem::filesystem_error("获取文件锁", path, std::error_code(error, std::system_category()));
+    }
+    void close() {
+        if (!acquired()) return;
+#ifdef _WIN32
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+#else
+        ::close(file);
+        file = -1;
+#endif
+    }
+#ifdef _WIN32
+    HANDLE file = INVALID_HANDLE_VALUE;
+#else
+    int file = -1;
+#endif
+};
 
 class StagingDirectory {
 public:

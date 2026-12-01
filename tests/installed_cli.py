@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -113,7 +114,7 @@ class Installed(unittest.TestCase):
             run(compiler, 'fetch', app, '--locked')
             online_requests = resolution_requests + [discovery, summary, f'/artifacts/{digest}.lypkg']
             self.assertEqual(server.requests, online_requests)
-            source, = cache.glob('registry-v1/expanded/*')
+            source, = cache.glob('sources/*')
             for relative, content in files.items():
                 self.assertEqual((source / relative).read_text(encoding='utf-8'), content)
             self.assertFalse((source / 'inputs/unlisted.txt').exists())
@@ -205,6 +206,9 @@ async fn main(): Unit { #assert(label() == "relocated: 打包时的标题:v1", "
                 self.assertEqual((isolated.returncode, isolated.stdout.splitlines(), isolated.stderr),
                                  (0, ['trace: banner', 'relocated: 打包时的标题:v1', '42'], ''))
             self.assertEqual(lock.read_bytes(), frozen)
+            for entry in sorted((cache / 'sources').rglob('*')):
+                entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
+            (cache / 'sources' / digest).chmod(stat.S_IRWXU)
             shutil.rmtree(cache)
             error = run(compiler, 'fetch', app, *frozen_args, good=False)
             self.assertIn(digest, error.stderr)

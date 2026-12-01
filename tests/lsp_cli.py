@@ -177,11 +177,11 @@ class LanguageServer(unittest.TestCase):
                     return {item['label'] for item in reply['result']['items']}
 
                 self.assertIn('lyra fetch', diagnostics()[0]['message'])
-                self.assertTrue(any('expanded/' in watch['pattern'] for watch in watches))
+                self.assertTrue(any('sources/' in watch['pattern'] for watch in watches))
                 self.assertNotIn('answer', completions(2))
                 cli('fetch', app, '--locked', '--offline')
                 self.assertEqual((app / 'lyra.lock').read_bytes(), previous_lock)
-                cached, = (root / 'cache/registry-v1/expanded').iterdir()
+                cached, = (root / 'cache/sources').glob('*/.verified')
                 send({'method': 'workspace/didChangeWatchedFiles', 'params': {'changes': [{'uri': uri(cached), 'type': 1}]}})
                 self.assertEqual(diagnostics(), [])
                 self.assertIn('answer', completions(3))

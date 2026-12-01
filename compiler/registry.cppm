@@ -20,6 +20,8 @@ module;
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -34,6 +36,11 @@ module;
 #include <wincred.h>
 #else
 #include <arpa/inet.h>
+#include <csignal>
+#include <fcntl.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -44,7 +51,9 @@ import lyra.platform;
 
 export namespace lyra {
 
-struct RegistryError { std::string code, message; std::filesystem::path resource{}; };
+struct RegistryError { std::string code, message; std::filesystem::path resource{}; unsigned httpStatus{}; bool retryExhausted{}; };
+
+std::filesystem::path dependencyCachePath();
 
 std::string normalizeRegistry(std::string_view input, const std::filesystem::path& directory);
 std::string normalizeRemoteRegistry(std::string_view url);
@@ -71,6 +80,12 @@ struct RegistryResource {
     std::string bytes, etag;
     std::filesystem::path cachePath, path;
     bool needsCache = false;
+    std::string cacheControl{};
+    std::shared_ptr<FileLock> writeLock{};
+};
+
+struct ContentPaths {
+    std::filesystem::path artifact, sources, lease, writer;
 };
 
 struct RegistryPart { std::string name, contentType; std::string_view bytes; std::string filename; };
@@ -82,9 +97,10 @@ public:
     std::filesystem::path discoveryPath(const std::string& source) const;
     RegistryResource summary(const std::string& source, const std::string& name);
     RegistryResource version(const std::string& source, const std::string& name, const std::string& version, const std::string& hash);
-    RegistryResource artifact(const std::string& source, const std::string& name, const std::string& version, const std::string& hash);
+    ContentPaths contentPaths(const std::string& source, const std::string& hash, bool create);
+    std::string artifact(const std::string& source, const std::string& name, const std::string& version, const std::string& hash,
+        const ContentPaths& paths, bool repair);
     RegistryResource readme(const std::string& source, const std::string& name, const std::string& version, const std::string& hash);
-    std::filesystem::path expanded(const std::string& source, const std::string& hash);
     void verified(const RegistryResource& resource) const;
 
     std::string apiRequest(const std::string& source, std::string_view capability, std::string_view method,
@@ -99,7 +115,8 @@ private:
     std::map<std::string, DiscoveryEntry> discoveries;
     std::map<std::string, std::string> tokens;
 
-    std::filesystem::path cacheRoot(std::string_view token, bool create) const;
+    std::filesystem::path cacheRoot(const std::string& source, std::string_view token, bool create) const;
+    std::filesystem::path scratch() const;
     const std::string& tokenFor(const std::string& source);
     RegistryResource readResource(const std::string& source, const std::string& relative, std::string_view kind, std::string_view key,
         const std::string& label, std::size_t limit, bool mutableResource, std::string_view missing, bool discovery = false);
@@ -120,7 +137,7 @@ using std::size_t;
 
 constexpr string_view discoveryFile = ".well-known/lyra-registry.json";
 constexpr string_view localPrefix = "registry:";
-constexpr string_view cacheMagic = "LYRA-REGISTRY-CACHE-1\n";
+constexpr string_view cacheMagic = "LYRA-REGISTRY-CACHE-2\n";
 constexpr size_t maxTokenBytes = 2560;
 
 [[noreturn]] void registryFailure(string code, string message) {
@@ -380,7 +397,8 @@ fs::path userDirectory([[maybe_unused]] bool config) {
 void privateDirectory(const fs::path& path, bool create) {
     if (create) fs::create_directories(path.parent_path());
 #ifdef _WIN32
-    if (create && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    auto directory = longWindowsPath(path);
+    if (create && GetFileAttributesW(directory.c_str()) == INVALID_FILE_ATTRIBUTES) {
         wchar_t* user = nullptr;
         if (!ConvertSidToStringSidW(currentUserSid(), &user)) storageFailure("无法构造 Lyra 私有目录权限");
         std::unique_ptr<void, decltype(&LocalFree)> userMemory(user, LocalFree);
@@ -390,17 +408,17 @@ void privateDirectory(const fs::path& path, bool create) {
             storageFailure("无法构造 Lyra 私有目录权限");
         std::unique_ptr<void, decltype(&LocalFree)> descriptorMemory(descriptor, LocalFree);
         SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-        if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS)
+        if (!CreateDirectoryW(directory.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS)
             storageFailure("无法创建 Lyra 私有目录：" + pathText(path));
     }
-    auto attributes = GetFileAttributesW(path.c_str());
+    auto attributes = GetFileAttributesW(directory.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES && !create &&
         (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) return;
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
         storageFailure("无效的 Lyra 私有目录：" + pathText(path));
     PACL acl = nullptr;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS)
+    if (GetNamedSecurityInfoW(directory.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS)
         storageFailure("无法读取 Lyra 私有目录权限：" + pathText(path));
     std::unique_ptr<void, decltype(&LocalFree)> descriptorMemory(descriptor, LocalFree);
     void* ace = nullptr;
@@ -418,12 +436,6 @@ void privateDirectory(const fs::path& path, bool create) {
     if (!S_ISDIR(details.st_mode) || details.st_uid != ::geteuid() || (details.st_mode & 077) != 0)
         storageFailure("Lyra 私有目录必须仅允许当前用户访问：" + pathText(path));
 #endif
-}
-
-fs::path privateCache(bool create) {
-    auto path = userDirectory(false) / "registry-private-v1";
-    privateDirectory(path, create);
-    return path;
 }
 
 bool validToken(string_view token) {
@@ -567,17 +579,116 @@ std::string registryHelper() {
 }
 
 struct Response {
-    std::uint32_t status;
-    string bytes, etag, mediaType, retryAfter;
+    std::uint32_t status{};
+    string bytes, etag, mediaType, retryAfter, cacheControl;
+    bool exhausted{};
 };
+
+#ifdef _WIN32
+struct Handle {
+    HANDLE value = INVALID_HANDLE_VALUE;
+    ~Handle() { close(); }
+    void close() { if (value != INVALID_HANDLE_VALUE) CloseHandle(std::exchange(value, INVALID_HANDLE_VALUE)); }
+};
+#else
+struct Descriptor {
+    int value = -1;
+    ~Descriptor() { close(); }
+    void close() { if (value >= 0) ::close(std::exchange(value, -1)); }
+};
+#endif
+
+bool runRequestHelper(const fs::path& output, const fs::path& body, string_view input) {
+    auto program = fromUtf8(registryHelper());
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES inherited{sizeof(inherited), nullptr, TRUE};
+    Handle reader, writer;
+    if (!CreatePipe(&reader.value, &writer.value, &inherited, 0) ||
+        !SetHandleInformation(writer.value, HANDLE_FLAG_INHERIT, 0)) return false;
+    Handle response{CreateFileW(output.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherited, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    Handle errors{CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherited, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (response.value == INVALID_HANDLE_VALUE || errors.value == INVALID_HANDLE_VALUE) return false;
+    STARTUPINFOW start{};
+    start.cb = sizeof(start);
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdInput = reader.value;
+    start.hStdOutput = response.value;
+    start.hStdError = errors.value;
+    auto command = L"\"" + program.native() + L"\" request \"" + body.native() + L"\"";
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &child)) return false;
+    Handle process{child.hProcess}, thread{child.hThread};
+    reader.close();
+    response.close();
+    auto write = std::jthread([&writer, input] {
+        auto remaining = input;
+        while (!remaining.empty()) {
+            DWORD sent = 0;
+            if (!WriteFile(writer.value, remaining.data(), static_cast<DWORD>(std::min<size_t>(remaining.size(), 65536)), &sent, nullptr) || !sent) break;
+            remaining.remove_prefix(sent);
+        }
+        writer.close();
+    });
+    if (WaitForSingleObject(process.value, 35000) != WAIT_OBJECT_0) {
+        TerminateProcess(process.value, 1);
+        WaitForSingleObject(process.value, INFINITE);
+        return false;
+    }
+    DWORD status = 1;
+    return GetExitCodeProcess(process.value, &status) && status == 0;
+#else
+    int ends[2];
+    if (::pipe2(ends, O_CLOEXEC) != 0) return false;
+    Descriptor reader{ends[0]}, writer{ends[1]};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) return false;
+    struct Actions {
+        posix_spawn_file_actions_t& value;
+        ~Actions() { posix_spawn_file_actions_destroy(&value); }
+    } cleanup{actions};
+    if (posix_spawn_file_actions_adddup2(&actions, reader.value, STDIN_FILENO) != 0 ||
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600) != 0) return false;
+    auto name = program.native(), destination = body.native();
+    char requestArgument[] = "request";
+    char* args[]{name.data(), requestArgument, destination.data(), nullptr};
+    pid_t child;
+    if (posix_spawn(&child, name.c_str(), &actions, nullptr, args, environ) != 0) return false;
+    reader.close();
+    auto write = std::jthread([&writer, input] {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+        auto remaining = input;
+        while (!remaining.empty()) {
+            auto sent = ::write(writer.value, remaining.data(), std::min<size_t>(remaining.size(), 65536));
+            if (sent < 0 && errno == EINTR) continue;
+            if (sent <= 0) break;
+            remaining.remove_prefix(static_cast<size_t>(sent));
+        }
+        writer.close();
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(35);
+    int status;
+    for (;;) {
+        auto result = waitpid(child, &status, WNOHANG);
+        if (result == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (result < 0 && errno != EINTR) return false;
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    kill(child, SIGKILL);
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return false;
+#endif
+}
 
 Response exchange(const fs::path& scratchParent, string_view method, const string& url, string_view token,
     string_view etag, size_t limit, string_view body, std::span<const RegistryPart> parts, const string& label) {
     StagingDirectory staging(scratchParent);
-    auto requestPath = staging.path / "request";
     auto responsePath = staging.path / "response";
     auto bodyPath = staging.path / "body";
-    std::ofstream request(requestPath, std::ios::binary);
+    std::ostringstream request;
     wire::writeField(request, method);
     wire::writeField(request, url);
     wire::writeField(request, token);
@@ -591,13 +702,7 @@ Response exchange(const fs::path& scratchParent, string_view method, const strin
         wire::writeField(request, part.filename);
         wire::writeField(request, part.bytes);
     }
-    request.close();
-    if (!request) storageFailure("无法暂存注册中心请求：" + label);
-    auto program = registryHelper();
-    auto input = pathText(requestPath), output = pathText(responsePath), data = pathText(bodyPath);
-    llvm::StringRef args[] = {program, "request", data};
-    std::optional<llvm::StringRef> redirects[] = {llvm::StringRef(input), llvm::StringRef(output), std::nullopt};
-    if (llvm::sys::ExecuteAndWait(program, args, std::nullopt, redirects, 35) != 0)
+    if (!runRequestHelper(responsePath, bodyPath, request.view()))
         registryFailure("unavailable", "注册中心请求失败：" + label);
     std::ifstream metadata(responsePath, std::ios::binary);
     Response response;
@@ -605,7 +710,7 @@ Response exchange(const fs::path& scratchParent, string_view method, const strin
     std::uint32_t tooLarge;
     if (!wire::readNumber(metadata, response.status) || !wire::readNumber(metadata, tooLarge) ||
         !wire::readField(metadata, response.etag) || !wire::readField(metadata, response.mediaType) ||
-        !wire::readField(metadata, response.retryAfter) || !wire::readField(metadata, error))
+        !wire::readField(metadata, response.retryAfter) || !wire::readField(metadata, response.cacheControl) || !wire::readField(metadata, error))
         storageFailure("注册中心传输响应无效：" + label);
     if (tooLarge) registryFailure("payload_too_large", label + " 超过大小限制");
     if (!response.status) registryFailure("unavailable", "注册中心请求失败：" + label + " (" + error + ")");
@@ -622,7 +727,9 @@ Response request(const fs::path& scratchParent, string_view method, const string
     if (url.size() > wire::maxFieldBytes) invalidRegistry("注册中心请求 URL 过长：" + label);
     for (unsigned attempt = 0;; ++attempt) {
         auto response = exchange(scratchParent, method, url, token, etag, limit, body, parts, label);
-        if (!retriable(response.status) || attempt == 2) return response;
+        if (!retriable(response.status)) return response;
+        response.exhausted = true;
+        if (attempt == 2) return response;
         if (!response.retryAfter.empty()) {
             unsigned seconds;
             auto end = response.retryAfter.data() + response.retryAfter.size();
@@ -635,7 +742,10 @@ Response request(const fs::path& scratchParent, string_view method, const string
 
 [[noreturn]] void responseError(const Response& response, const string& source, const string& label,
     string_view token, string_view missing) {
-    if (response.status == 401) authenticationRequired(source, label);
+    if (response.status == 401) {
+        try { authenticationRequired(source, label); }
+        catch (RegistryError& error) { error.httpStatus = 401; throw; }
+    }
     string code = response.status == 403 ? "forbidden" : response.status == 404 ? string(missing) :
         response.status == 409 ? "version_exists" : response.status == 413 ? "payload_too_large" :
         response.status == 415 ? "unsupported_media_type" : response.status == 422 ? "invalid_metadata" :
@@ -662,7 +772,7 @@ Response request(const fs::path& scratchParent, string_view method, const string
     auto reason = label + " (HTTP " + std::to_string(response.status) + ")";
     if (!detail.empty()) reason += "：" + detail;
     if (response.status == 429 && !response.retryAfter.empty()) reason += "，请在 " + response.retryAfter + " 秒后重试";
-    registryFailure(std::move(code), std::move(reason));
+    throw RegistryError{std::move(code), std::move(reason), {}, response.status, response.exhausted};
 }
 
 bool validETag(string_view etag) {
@@ -672,7 +782,7 @@ bool validETag(string_view etag) {
 }
 
 optional<RegistryResource> cachedResource(const fs::path& file, size_t limit, const string& label) {
-    if (!fs::is_regular_file(file)) return {};
+    if (linkLike(file) || !fs::is_regular_file(file)) return {};
     std::ifstream input(file, std::ios::binary | std::ios::ate);
     if (!input) storageFailure("无法读取注册中心缓存：" + label);
     auto total = input.tellg();
@@ -680,7 +790,9 @@ optional<RegistryResource> cachedResource(const fs::path& file, size_t limit, co
     RegistryResource result{{}, {}, file, file, false};
     std::array<char, cacheMagic.size()> magic;
     if (!input.read(magic.data(), magic.size()) || string_view(magic.data(), magic.size()) != cacheMagic ||
-        !wire::readField(input, result.etag)) return {};
+        !wire::readField(input, result.etag) || !wire::readField(input, result.cacheControl)) return {};
+    string obtained;
+    if (!wire::readField(input, obtained)) return {};
     auto remaining = total - input.tellg();
     if (remaining < 0 || static_cast<std::uint64_t>(remaining) > limit) return {};
     if (!validETag(result.etag)) result.etag.clear();
@@ -799,11 +911,39 @@ bool verifyRegistrySignature(string_view key, string_view signature, string_view
     return code == 0;
 }
 
+fs::path dependencyCachePath() {
+    if (auto override = cacheOverride(); !override.empty()) return fs::absolute(override).lexically_normal();
+#ifdef _WIN32
+    return userDirectory(false) / "cache";
+#else
+    const auto home = fromUtf8(environment("HOME"));
+#ifdef __APPLE__
+    if (home.is_absolute()) return home / "Library/Caches/Lyra";
+#else
+    auto xdg = fromUtf8(environment("XDG_CACHE_HOME"));
+    if (xdg.is_absolute()) return xdg / "lyra";
+    if (home.is_absolute()) return home / ".cache/lyra";
+#endif
+    storageFailure("找不到当前用户的 Lyra 缓存目录");
+#endif
+}
+
 RegistryClient::RegistryClient(fs::path cache, bool offline, bool readOnly)
     : cache(fs::absolute(cache)), offline(offline || readOnly), readOnly(readOnly) {}
 
-fs::path RegistryClient::cacheRoot(string_view token, bool create) const {
-    return token.empty() ? cache / "registry-v1" : privateCache(create);
+fs::path RegistryClient::cacheRoot(const string& source, string_view token, bool create) const {
+    if (token.empty()) return cache;
+    auto base = cache / "restricted";
+    privateDirectory(base, create);
+    auto scope = base / cacheKey(source, token, {});
+    privateDirectory(scope, create);
+    return scope;
+}
+
+fs::path RegistryClient::scratch() const {
+    auto path = cache / "tmp";
+    privateDirectory(path, true);
+    return path;
 }
 
 const string& RegistryClient::tokenFor(const string& source) {
@@ -812,7 +952,7 @@ const string& RegistryClient::tokenFor(const string& source) {
 }
 
 RegistryResource RegistryClient::readResource(const string& source, const string& relative, string_view kind, string_view key,
-    const string& label, size_t limit, bool mutableResource, string_view missing, bool discovery) {
+    const string& label, size_t limit, bool mutableResource, std::string_view missing, bool discovery) {
     const bool network = isNetworkRegistry(source);
     string_view token;
     if (!discovery && discover(source).restricted) {
@@ -820,30 +960,40 @@ RegistryResource RegistryClient::readResource(const string& source, const string
         if (token.empty()) authenticationRequired(source, label);
     }
     limit = std::min(limit, wire::maxBodyBytes);
-    auto cached = cacheRoot(token, false) / kind / (cacheKey(source, token, key) + ".cache");
+    auto metadata = cacheRoot(source, token, !readOnly) / "metadata";
+    privateDirectory(metadata, !readOnly);
+    auto partition = token.empty() ? metadata / digest(source) : metadata;
+    auto cached = partition / kind / (digest(key) + ".cache");
     auto local = network ? fs::path{} : localRegistryDirectory(source) / fromUtf8(relative);
+    auto lockPath = cached; lockPath += ".lock";
+    // Writers serialize revalidation with publication so an older reply cannot overwrite a newer state.
+    std::shared_ptr<FileLock> access;
+    if (!readOnly) access = std::make_shared<FileLock>(lockPath, FileLockMode::Exclusive);
     if (!network) {
-        if (fs::is_regular_file(local)) return {readBounded(local, limit, label), {}, cached, local, true};
+        if (fs::is_regular_file(local)) return {readBounded(local, limit, label), {}, cached, local, true, {}, std::move(access)};
         if (!offline) registryFailure(string(missing), "缺少注册中心资源：" + label);
     }
     auto previous = cachedResource(cached, limit, label);
     if (offline) {
         if (previous) return std::move(*previous);
-        throw RegistryError{discovery ? "registry_invalid" : "offline_missing", "离线缺少 " + label, network ? cached : local};
+        throw RegistryError{"offline_missing", "离线缺少 " + label, network ? cached : local};
     }
     if (!mutableResource && previous) return std::move(*previous);
-    auto parent = token.empty() ? cache : privateCache(true);
-    auto response = request(parent, "GET", source + '/' + relative, token,
+    auto response = request(scratch(), "GET", source + '/' + relative, token,
         previous ? string_view(previous->etag) : string_view{}, limit, {}, {}, label);
     if (response.status == 304) {
         if (!previous || previous->etag.empty()) invalidRegistry("未发送缓存摘要时收到 304：" + label);
+        if (!response.etag.empty() && validETag(response.etag)) previous->etag = std::move(response.etag);
+        if (!response.cacheControl.empty()) previous->cacheControl = std::move(response.cacheControl);
+        previous->needsCache = true;
+        previous->writeLock = std::move(access);
         return std::move(*previous);
     }
     if (discovery && response.status != 200 && !retriable(response.status))
-        invalidRegistry("发现文档必须可匿名读取：" + source + " (HTTP " + std::to_string(response.status) + ")");
+        throw RegistryError{"registry_invalid", "发现文档必须可匿名读取：" + source, {}, response.status};
     if (response.status != 200) responseError(response, source, label, token, missing);
     if (!validETag(response.etag)) response.etag.clear();
-    return {std::move(response.bytes), std::move(response.etag), cached, cached, true};
+    return {std::move(response.bytes), std::move(response.etag), cached, cached, true, std::move(response.cacheControl), std::move(access)};
 }
 
 const RegistryDiscovery& RegistryClient::discover(const string& source) {
@@ -858,7 +1008,7 @@ const RegistryDiscovery& RegistryClient::discover(const string& source) {
 fs::path RegistryClient::discoveryPath(const string& source) const {
     if (auto found = discoveries.find(source); found != discoveries.end()) return found->second.path;
     if (!isNetworkRegistry(source)) return localRegistryDirectory(source) / fromUtf8(discoveryFile);
-    return cacheRoot({}, false) / "discovery" / (cacheKey(source, {}, {}) + ".cache");
+    return cache / "metadata" / digest(source) / "discovery" / (digest({}) + ".cache");
 }
 
 RegistryResource RegistryClient::summary(const string& source, const string& name) {
@@ -874,10 +1024,41 @@ RegistryResource RegistryClient::version(const string& source, const string& nam
         "版本文档 " + name + '@' + version + " sha256=" + hash + " (" + source + ")", wire::maxBodyBytes, false, "version_not_found");
 }
 
-RegistryResource RegistryClient::artifact(const string& source, const string& name, const string& version, const string& hash) {
+ContentPaths RegistryClient::contentPaths(const string& source, const string& hash, bool create) {
     const auto& discovery = discover(source);
-    return readResource(source, discovery.artifacts + hash + ".lypkg", "artifacts", name + '/' + hash,
-        "制品 " + name + '@' + version + " sha256=" + hash + " (" + source + ")", discovery.artifactBytes, false, "artifact_not_found");
+    auto token = discovery.restricted ? string_view(tokenFor(source)) : string_view{};
+    if (discovery.restricted && token.empty()) authenticationRequired(source, "制品 sha256=" + hash);
+    auto root = cacheRoot(source, token, create);
+    auto artifacts = root / "artifacts", sources = root / "sources", locks = root / "locks";
+    for (const auto& directory : {artifacts, sources, locks}) privateDirectory(directory, create);
+    return {artifacts / (hash + ".lypkg"), sources / hash, locks / (hash + ".lease"), locks / (hash + ".write")};
+}
+
+string RegistryClient::artifact(const string& source, const string& name, const string& version, const string& hash,
+    const ContentPaths& paths, bool repair) {
+    const auto& discovery = discover(source);
+    auto label = "制品 " + name + '@' + version + " sha256=" + hash + " (" + source + ")";
+    auto limit = std::min(discovery.artifactBytes, wire::maxBodyBytes);
+    if (linkLike(paths.artifact)) registryFailure("cache_corrupt", "制品缓存不可为链接：" + pathText(paths.artifact));
+    if (fs::exists(paths.artifact)) {
+        if (fs::is_regular_file(paths.artifact) && fs::file_size(paths.artifact) <= limit) {
+            auto bytes = readBounded(paths.artifact, limit, label);
+            if (digest(bytes) == hash) return bytes;
+        }
+        if (!repair || (offline && isNetworkRegistry(source)))
+            registryFailure("cache_corrupt", "制品缓存损坏，请运行 lyra fetch：" + label);
+    }
+    const auto relative = discovery.artifacts + hash + ".lypkg";
+    if (!isNetworkRegistry(source) && !readOnly) {
+        auto local = localRegistryDirectory(source) / fromUtf8(relative);
+        if (fs::is_regular_file(local)) return readBounded(local, limit, label);
+        if (!offline) registryFailure("artifact_not_found", "缺少注册中心资源：" + label);
+    }
+    if (offline) throw RegistryError{"offline_missing", "离线缺少 " + label, paths.artifact};
+    auto token = discovery.restricted ? string_view(tokenFor(source)) : string_view{};
+    auto response = request(scratch(), "GET", source + '/' + relative, token, {}, limit, {}, {}, label);
+    if (response.status != 200) responseError(response, source, label, token, "artifact_not_found");
+    return std::move(response.bytes);
 }
 
 RegistryResource RegistryClient::readme(const string& source, const string& name, const string& version, const string& hash) {
@@ -887,24 +1068,27 @@ RegistryResource RegistryClient::readme(const string& source, const string& name
         "README " + name + '@' + version + " sha256=" + hash + " (" + source + ")", discovery.readmeBytes, false, "version_not_found");
 }
 
-fs::path RegistryClient::expanded(const string& source, const string& hash) {
-    const auto& discovery = discover(source);
-    auto token = discovery.restricted ? string_view(tokenFor(source)) : string_view{};
-    if (discovery.restricted && token.empty()) authenticationRequired(source, "展开的制品 sha256=" + hash);
-    return cacheRoot(token, !readOnly) / "expanded" / cacheKey(source, token, hash);
-}
-
 void RegistryClient::verified(const RegistryResource& resource) const {
     if (readOnly || !resource.needsCache) return;
+    auto policy = lowercase(resource.cacheControl);
+    llvm::SmallVector<llvm::StringRef, 8> directives;
+    llvm::StringRef(policy).split(directives, ',');
+    if (std::ranges::any_of(directives, [](llvm::StringRef directive) { return directive.trim() == "no-store"; })) {
+        fs::remove(resource.cachePath);
+        return;
+    }
     StagingDirectory staging(resource.cachePath.parent_path());
     auto file = staging.path / "cache";
     std::ofstream output(file, std::ios::binary);
     output.write(cacheMagic.data(), cacheMagic.size());
     wire::writeField(output, resource.etag);
+    wire::writeField(output, resource.cacheControl);
+    wire::writeField(output, std::to_string(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())));
     output.write(resource.bytes.data(), resource.bytes.size());
     output.close();
     if (!output) storageFailure("无法写入注册中心缓存：" + pathText(resource.cachePath));
-    fs::rename(file, resource.cachePath);
+    if constexpr (!windows) fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+    publishExecutable(file, resource.cachePath);
 }
 
 string RegistryClient::apiRequest(const string& source, string_view capability, string_view method,
@@ -927,7 +1111,7 @@ string RegistryClient::apiRequest(const string& source, string_view capability, 
         if (part.name == "readme" && part.bytes.size() > std::min(wire::maxBodyBytes, discovery.readmeBytes))
             registryFailure("readme_too_large", "README 超过注册中心大小限制");
     }
-    auto response = request(token.empty() ? cache : privateCache(true), method, api + string(relativePath), token,
+    auto response = request(scratch(), method, api + string(relativePath), token,
         {}, wire::maxBodyBytes, body, parts, "注册中心 API " + string(capability) + " (" + source + ")");
     if (response.status < 200 || response.status >= 300) responseError(response, source, "注册中心 API " + string(capability), token, "version_not_found");
     return std::move(response.bytes);
@@ -942,7 +1126,7 @@ string RegistryClient::login(const string& source, const string& token) {
     string identity;
     if (discovery.api) {
         auto api = requireApi(source, discovery, {}, true);
-        auto response = request(privateCache(true), "GET", api + "/me", token, {}, wire::maxBodyBytes,
+        auto response = request(scratch(), "GET", api + "/me", token, {}, wire::maxBodyBytes,
             {}, {}, "验证注册中心凭据 " + source);
         if (response.status != 200) responseError(response, source, "验证注册中心凭据", token, "registry_invalid");
         auto document = parseJsonObject(response.bytes);

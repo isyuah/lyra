@@ -54,7 +54,7 @@ bool readRequest(Request& request) {
 struct Transfer {
     std::ofstream output;
     std::size_t remaining;
-    string etag, contentType, retryAfter;
+    string etag, contentType, retryAfter, cacheControl;
     bool tooLarge = false;
 };
 
@@ -79,6 +79,7 @@ std::size_t readHeader(char* data, std::size_t width, std::size_t count, void* o
         transfer.etag.clear();
         transfer.contentType.clear();
         transfer.retryAfter.clear();
+        transfer.cacheControl.clear();
         return size;
     }
     auto separator = line.find(':');
@@ -92,6 +93,10 @@ std::size_t readHeader(char* data, std::size_t width, std::size_t count, void* o
     if (name == "etag") transfer.etag = value;
     else if (name == "content-type") transfer.contentType = value;
     else if (name == "retry-after") transfer.retryAfter = value;
+    else if (name == "cache-control") {
+        if (!transfer.cacheControl.empty()) transfer.cacheControl += ',';
+        transfer.cacheControl += value;
+    }
     return size;
 }
 
@@ -116,7 +121,7 @@ int request(const fs::path& bodyPath, const fs::path& caPath) {
 
     // Keep room for problem responses even if the requested resource has a smaller limit.
     auto maximum = std::max<std::size_t>(request.limit, 1024 * 1024);
-    Transfer transfer{std::ofstream(bodyPath, std::ios::binary | std::ios::trunc), maximum, {}, {}, {}};
+    Transfer transfer{std::ofstream(bodyPath, std::ios::binary | std::ios::trunc), maximum, {}, {}, {}, {}};
     if (!transfer.output) return 1;
     auto status = CURLE_OK;
     auto set = [&](CURLoption option, auto value) {
@@ -202,6 +207,7 @@ int request(const fs::path& bodyPath, const fs::path& caPath) {
     wire::writeField(std::cout, transfer.etag);
     wire::writeField(std::cout, transfer.contentType);
     wire::writeField(std::cout, retrySeconds > 0 || transfer.retryAfter == "0" ? std::to_string(retrySeconds) : "");
+    wire::writeField(std::cout, transfer.cacheControl);
     wire::writeField(std::cout, status == CURLE_OK ? "" : curl_easy_strerror(status));
     return std::cout.flush() ? 0 : 1;
 }
