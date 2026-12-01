@@ -35,7 +35,7 @@ lyra pack demo/config -o config.lypkg
 lyra pack demo/config --registry ./center
 ```
 
-第一条输出可按 SHA-256 校验的确定性归档，包含清单、`src/` 下的普通文件（包括 `.macros/`、`.typedMacros/`、`.decorators/`、`.expressions/` 中的实现）、`inputs/` 下由 `macroInputs` 明确声明的只读宏输入，以及 `native/` 下明确声明的 C 源码、头文件和静态库。打包拒绝符号链接。第二条写入 v1 发现文档、包摘要、版本文档和制品。重复打包相同内容会沿用该版本，修改制品内容后需更新版本号。发布依赖指向同一个中心时写 `"registry": "self"`，跨中心时写明确的 HTTP(S) 基地址。[宏输入说明](../std/meta/README.md)
+第一条输出可按 SHA-256 校验的确定性归档，包含清单、`src/` 下的普通文件（包括 `.macros/`、`.typedMacros/`、`.decorators/`、`.expressions/` 中的实现）、`inputs/` 下由 `macroInputs` 明确声明的只读宏输入，以及 `native/` 下明确声明的 C/C++ 源码、头文件和静态库。打包拒绝符号链接。第二条写入 v1 发现文档、包摘要、版本文档和制品。重复打包相同内容会沿用该版本，修改制品内容后需更新版本号。发布依赖指向同一个中心时写 `"registry": "self"`，跨中心时写明确的 HTTP(S) 基地址。[宏输入说明](../std/meta/README.md)
 
 在上例把 `cfg` 的 `path` 换成 `"registry": "../../center"`，用 `lyra lock demo` 锁定发布版本，再用 `lyra fetch demo --locked` 下载制品。将同一个目录树交给静态 HTTP(S) 服务后，可以将 `registry` 改为服务基地址并重新生成锁。协议布局见[注册中心 RFC](../rfc/registry-protocol.md)。
 
@@ -68,18 +68,18 @@ lyra registry yank acme/config@0.1.0
 
 `build`、`run` 和 `test` 在包解析后校验源码、宏输入、SDK 与原生目标文件、静态库的内容指纹。现有可执行文件及其 PDB 也匹配时，直接复用构建结果和警告，跳过解析、类型检查、LLVM lowering 和链接。每次直接校验项目输入与产物内容；未变化的 SDK 文件用文件身份、大小和系统变更时间复用其摘要。构建记录使用 `LYRA_CACHE/compiler/builds/`，未设置时写入输出目录的 `.lyra-cache/builds/`。删除或修改产物、输入变化、损坏或缺失记录会触发构建；`--rebuild` 可跳过构建结果和 SDK 摘要的复用。
 
-含 C 源码的依赖、GNU linker script 和 thin archive 可引用额外文件。在能完整记录这些依赖前，涉及这些输入的构建不复用整个产物。
+含 C/C++ 源码的依赖、GNU linker script 和 thin archive 可引用额外文件。在能完整记录这些依赖前，涉及这些输入的构建不复用整个产物。
 
 原生目标文件缓存仍使用同一缓存根下的 `objects/`，键包含精确 LLVM IR、目标三元组、CPU、LLVM 版本及代码生成选项。前端重跑后若 LLVM IR 未变，仍可命中目标文件缓存。构建记录只用于同一输出路径，不把其他目录里的可执行文件或 PDB 恢复到这里。
 
-## 随包分发 C 库
+## 随包分发原生库
 
 ```json
 {
   "name": "acme/image", "version": "0.1.0", "kind": "lib",
   "native": {
-    "sources": ["native/resize.c"],
-    "headers": ["native/include/resize.h"],
+    "sources": ["native/resize.c", "native/codec_adapter.cpp"],
+    "headers": ["native/include/resize.h", "native/include/codec_adapter.hpp"],
     "includeDirs": ["native/include"],
     "archives": {
       "linux-x64": ["native/linux/libcodec.a"],
@@ -90,9 +90,13 @@ lyra registry yank acme/config@0.1.0
 }
 ```
 
-四项都可省略；只用 C 源码时无需 `archives`。一旦声明目标静态库，构建只选择当前目标对应的列表。Linux 归档须包含当前架构的 ELF 目标文件，Windows 须包含 x64 COFF 目标文件。支持包含实际目标文件的普通归档。
+四项都可省略。仅随包编译源码时可省去 `archives`。声明目标静态库时，构建选择当前目标对应的列表。Linux 归档须包含当前架构的 ELF 目标文件，Windows 须包含 x64 COFF 目标文件。预编译 C++ 库需匹配 SDK 的目标 ABI 和标准库。Windows x64 使用 LLVM-MinGW UCRT 与 `libc++`，Linux x64 和 ARM64 使用 `libstdc++`。
 
-`build`、`run`、`test` 使用 SDK 内置 Clang、C 头文件和归档器编译声明的 `.c`，自动链接传递依赖的原生库。编译器默认搜索包自己的 `native/` 和显式声明的头目录。C 代码及静态库是受信任的原生依赖；它们不享有 Lyra 安全代码的内存检查。构建不运行包提供的脚本，不读取宿主 Clang 配置。`--link` 仍可用来接入包外已经构建好的库。
+`build`、`run`、`test` 使用 SDK 自带的 Clang、目标头文件和归档器。`.c` 按 C17 编译，`.cpp`、`.cc` 和 `.cxx` 按 C++20 编译。同一个包可以混用两类源码。编译器默认搜索包自己的 `native/` 和显式声明的头目录，下游构建会自动链接传递依赖的原生库。
+
+要从 Lyra 调用 C++，在封装里用 `extern "C"` 导出函数，再用 Lyra 的 `extern fn` 绑定。可以用 `CPtr` 传递对象句柄，由 C++ 封装创建和销毁对象，并把 C++ 异常转换成错误返回值。
+
+C/C++ 代码和静态库以原生代码运行，由包作者负责内存安全。构建直接编译声明的文件，不运行包提供的脚本，也不读取宿主 Clang 配置。`--link` 可接入包外已经构建好的库。
 
 ## 构建脚本
 

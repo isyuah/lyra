@@ -177,7 +177,7 @@ std::span<const ManifestField> manifestFields(ManifestScope scope) {
         {"name", "小写 scope/name 形式的包名", "\"\""}, {"version", "SemVer 版本", "\"0.1.0\""},
         {"kind", "app 可执行包（默认）；lib 库", "\"app\"", Kind}, {"dependencies", "按简称组织的依赖", "{}", Dependencies},
         {"scripts", "显式运行的本地脚本和产物声明", "{}", Scripts}, {"macroInputs", "按宏名授权的包内只读输入", "{}", Macros},
-        {"native", "随包编译的 C 源码或按目标选择的静态库", "{}", Native},
+        {"native", "随包编译的 C/C++ 源码或按目标选择的静态库", "{}", Native},
         {"workspace", "由多个本地包组成的工作区", "{ \"members\": [] }", Workspace},
     };
     static constexpr ManifestField workspace[] = {{"members", "工作区内的包目录", "[]"}};
@@ -187,7 +187,7 @@ std::span<const ManifestField> manifestFields(ManifestScope scope) {
     };
     static constexpr ManifestField script[] = {{"command", "显式执行的本地命令", "\"\""}, {"outputs", "包内产物路径列表", "[]"}};
     static constexpr ManifestField native[] = {
-        {"sources", "native/ 下的 C 源文件", "[]"}, {"headers", "随包分发的 C 头文件", "[]"},
+        {"sources", "native/ 下的 .c、.cpp、.cc 或 .cxx 源文件", "[]"}, {"headers", "随包分发的 C/C++ 头文件", "[]"},
         {"includeDirs", "native/ 内的附加头文件目录", "[]"}, {"archives", "按目标选择的静态库", "{}", Archives},
     };
     static constexpr ManifestField archives[] = {{"windows-x64", "x64 COFF 静态库", "[]"},
@@ -462,7 +462,7 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
         for (const auto& [key, field] : native) if (std::ranges::find(nativeFields, key.str(), &ManifestField::name) == nativeFields.end())
             validateField(sites, {"native", key.str()}, [&] { invalid(where + "：未知的原生清单字段：" + key.str()); });
         auto any = [](const fs::path&) { return true; };
-        paths(native, "sources", manifest.native.sources, [](const auto& path) { return path.extension() == ".c"; }, {"native", "sources"});
+        paths(native, "sources", manifest.native.sources, [](const auto& path) { return nativeSourceLanguage(path).has_value(); }, {"native", "sources"});
         paths(native, "headers", manifest.native.headers, any, {"native", "headers"});
         paths(native, "includeDirs", manifest.native.includeDirs, any, {"native", "includeDirs"});
         if (auto archives = native.get("archives")) {

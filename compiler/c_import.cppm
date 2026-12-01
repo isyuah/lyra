@@ -552,7 +552,7 @@ export int importC(const std::vector<std::string_view>& args, bool json) {
     auto headers = tools / "clang/include";
     if (!fs::is_directory(headers)) throw Diagnostic{"LYF0003", "SDK 缺少 Clang 内建头文件：" + pathText(headers)};
     auto api = loadClang(tools);
-    auto flags = nativeCFlags();
+    auto flags = nativeCompilerFlags(NativeSourceLanguage::C, headers);
     flags.insert(flags.end(), opts.flags.begin(), opts.flags.end());
     std::vector<const char*> arguments;
     for (const auto& flag : flags) arguments.push_back(flag.c_str());

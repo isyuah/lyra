@@ -315,19 +315,56 @@ size_t measure(const int32_t *values, size_t count) { return values ? count : 0;
             (root / 'lyra.json').write_text(json.dumps(dict(name=name, version='1.0.0', **manifest)), encoding='utf-8')
             return root
 
-        leaf = package('C 原生层', 'native/leaf', 'pub fn marker(): Int { 1 }', kind='lib', native={
-            'sources': ['native/count.c'], 'headers': ['native/include/helper.h'], 'includeDirs': ['native/include'],
+        leaf = package('原生层', 'native/leaf', 'pub fn marker(): Int { 1 }', kind='lib', native={
+            'sources': ['native/count.c', 'native/bridge.cpp', 'native/text.cc', 'native/size.cxx'],
+            'headers': ['native/include/count.h', 'native/include/text.hpp'],
+            'includeDirs': ['native/include'],
         })
         (leaf / 'native/include').mkdir(parents=True)
-        (leaf / 'native/include/helper.h').write_text('#define ADDEND 5\n', encoding='utf-8')
-        (leaf / 'native/count.c').write_text('''#include <helper.h>
-#include <stdlib.h>
+        (leaf / 'native/include/count.h').write_text('''#pragma once
 #include <stdint.h>
-int32_t nativeCount(int32_t amount) { return abs(amount) + ADDEND; }
+#ifdef __cplusplus
+extern "C"
+#endif
+int32_t adjustedCount(int32_t amount);
+''', encoding='utf-8')
+        (leaf / 'native/include/text.hpp').write_text('''#pragma once
+#include <count.h>
+#include <span>
+#include <string>
+
+std::string makeText(int32_t amount);
+int32_t textSize(std::span<const char> text);
+''', encoding='utf-8')
+        (leaf / 'native/count.c').write_text('''#include <count.h>
+#include <stdlib.h>
+#ifdef __cplusplus
+#error The C source must be compiled as C.
+#endif
+int32_t adjustedCount(int32_t amount) { return abs(amount) + 5; }
+''', encoding='utf-8')
+        (leaf / 'native/text.cc').write_text('''#include <text.hpp>
+std::string makeText(int32_t amount) { return std::string(adjustedCount(amount), 'L'); }
+''', encoding='utf-8')
+        (leaf / 'native/size.cxx').write_text('''#include <text.hpp>
+int32_t textSize(std::span<const char> text) { return static_cast<int32_t>(text.size()); }
+''', encoding='utf-8')
+        (leaf / 'native/bridge.cpp').write_text('''#include <text.hpp>
+#include <stdexcept>
+
+extern "C" int32_t nativeCount(int32_t amount) noexcept {
+    try {
+        if (amount == 0) throw std::invalid_argument("empty input");
+        const auto text = makeText(amount);
+        return textSize(std::span<const char>(text.data(), text.size()));
+    } catch (const std::exception&) {
+        return -1;
+    }
+}
 ''', encoding='utf-8')
         first, second = self.root / 'first.lypkg', self.root / 'second.lypkg'
         self.command('pack', leaf, '-o', first, compiler=compiler, environment=environment)
-        (leaf / 'native/unused.c').write_text('#error unused native input\n')
+        (leaf / 'native/unused.cpp').write_text('#error unused native input\n')
         self.command('pack', leaf, '-o', second, compiler=compiler, environment=environment)
         self.assertEqual(first.read_bytes(), second.read_bytes())
         self.command('pack', leaf, '--registry', registry, compiler=compiler, environment=environment)
@@ -336,11 +373,13 @@ int32_t nativeCount(int32_t amount) { return abs(amount) + ADDEND; }
                              'leaf': {'name': 'native/leaf', 'version': '1.0.0', 'registry': 'self'},
                          })
         self.command('pack', bridge, '--registry', registry, compiler=compiler, environment=environment)
-        app = package('测试 应用', 'native/app', 'import bridge.{count}\nfn main(): Unit { print(count(-7)) }', dependencies={
+        app = package('测试 应用', 'native/app', 'import bridge.{count}\nfn main(): Unit { print(count(-39)); print(count(0)) }', dependencies={
             'bridge': {'name': 'native/bridge', 'version': '1.0.0', 'registry': str(registry)},
         })
-        ran = self.command('run', app, '--offline', '--release', compiler=compiler, environment=environment)
-        self.assertEqual(ran.stdout.splitlines(), ['12'])
+        for options in ((), ('--release',)):
+            with self.subTest(options=options):
+                ran = self.command('run', app, '--offline', *options, compiler=compiler, environment=environment)
+                self.assertEqual(ran.stdout.splitlines(), ['44', '-1'])
 
     def test_native_archive_requires_a_valid_archive_for_this_target(self):
         current = 'windows-x64' if WINDOWS else ('linux-arm64' if platform.machine() == 'aarch64' else 'linux-x64')
