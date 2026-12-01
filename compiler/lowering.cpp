@@ -289,7 +289,7 @@ struct Layouts {
             }
             unsigned kind = type.kind == Type::Record ? (reference(type) ? 2u : 1u) : type.kind == Type::Enum ? 3u : 0u;
             auto initializer = llvm::ConstantStruct::get(descriptor, {
-                builder.getInt32(1), builder.getInt32(kind), cString(builder, typeName(type)),
+                builder.getInt32(1), builder.getInt32(kind), cString(builder, typeName(type.canonical())),
                 builder.getInt64(fields.size()), fieldArray
             });
             entry->second->setInitializer(initializer);
@@ -847,7 +847,7 @@ struct Emitter {
     Builder builder{module.getContext()};
     llvm::DISubprogram* debugScope{};
     std::vector<Value> locals{};
-    struct Loop { Label test, done; Value cleanups; std::size_t handlers; };
+    struct Loop { ExprId id; Label next, done; Value cleanups; std::size_t handlers; };
     std::vector<Loop> loops{};
     std::optional<ExprId> worker{};
     llvm::AllocaInst* cleanupHead{};
@@ -2421,7 +2421,7 @@ struct Emitter {
                 return unit();
             case Callee::ExtensionProperty: llvm_unreachable("extension property getter is not a Call expression");
             case Callee::Constructor: {
-                auto storage = layouts.objects[info.target];
+                auto storage = layouts.objects[rawType(id).id];
                 if (destination) {
                     for (unsigned slot = 0; slot < args.size(); ++slot) builder.CreateStore(args[slot], builder.CreateStructGEP(storage, destination, slot));
                     return nullptr;
@@ -2666,17 +2666,17 @@ struct Emitter {
         return value;
     }
 
-    void loopBody(ExprId body, Label next, Label done) {
-        loops.push_back({next, done, cleanupMark(), handlers.size()});
+    void loopBody(ExprId id, ExprId body, Label next, Label done) {
+        loops.push_back({id, next, done, cleanupMark(), handlers.size()});
         emit(body);
         loops.pop_back();
         if (live()) builder.CreateBr(next);
     }
 
-    void repeatBody(ExprId body, Label test, Label done) {
-        if (!layouts.cooperative || deferred()) { loopBody(body, test, done); return; }
+    void repeatBody(ExprId id, ExprId body, Label test, Label done) {
+        if (!layouts.cooperative || deferred()) { loopBody(id, body, test, done); return; }
         auto* back = label("loop.back");
-        loopBody(body, back, done);
+        loopBody(id, body, back, done);
         builder.SetInsertPoint(back);
         pollCancellation();
         builder.CreateBr(test);
@@ -2695,7 +2695,7 @@ struct Emitter {
             builder.CreateCondBr(condition, body, done);
             builder.SetInsertPoint(body);
         }
-        repeatBody(loop.body, test, done);
+        repeatBody(id, loop.body, test, done);
         builder.SetInsertPoint(done);
         return unit();
     }
@@ -2711,7 +2711,7 @@ struct Emitter {
     }
 
     template<class Element, class Advance>
-    Value countedLoop(const For& loop, const CheckedPattern& pattern, Value first, Value last, Value inclusive, Element element, Advance advance) {
+    Value countedLoop(ExprId id, const For& loop, const CheckedPattern& pattern, Value first, Value last, Value inclusive, Element element, Advance advance) {
         auto entry = builder.GetInsertBlock();
         auto test = label("for.test"), body = label("for.body"), step = label("for.step"), done = label("for.end");
         builder.CreateBr(test);
@@ -2724,7 +2724,7 @@ struct Emitter {
         builder.SetInsertPoint(body);
         auto current = element(index);
         bindIrrefutable(pattern, current, loop.item.span);
-        loopBody(loop.body, step, done);
+        loopBody(id, loop.body, step, done);
         builder.SetInsertPoint(step);
         if (inclusive) {
             auto increment = label("for.increment");
@@ -2739,8 +2739,8 @@ struct Emitter {
     }
 
     template<class Element>
-    Value countedLoop(const For& loop, const CheckedPattern& pattern, Value first, Value last, Value inclusive, Element element) {
-        return countedLoop(loop, pattern, first, last, inclusive, element, [&](Value index, Value) { return builder.CreateAdd(index, builder.getInt64(1)); });
+    Value countedLoop(ExprId id, const For& loop, const CheckedPattern& pattern, Value first, Value last, Value inclusive, Element element) {
+        return countedLoop(id, loop, pattern, first, last, inclusive, element, [&](Value index, Value) { return builder.CreateAdd(index, builder.getInt64(1)); });
     }
 
     Value emitNode(ExprId id, const For& loop) {
@@ -2750,7 +2750,7 @@ struct Emitter {
         const auto& pattern = fn.expressions[id].patterns.front();
         auto owner = fn.expressions[loop.input].type;
         if (owner == Type::IntRange)
-            return countedLoop(loop, pattern, builder.CreateExtractValue(input, 0), builder.CreateExtractValue(input, 1),
+            return countedLoop(id, loop, pattern, builder.CreateExtractValue(input, 0), builder.CreateExtractValue(input, 1),
                 builder.CreateExtractValue(input, 2), [](Value index) { return index; });
         auto site = fn.syntax.expressions[loop.input].span;
         if (const auto& plan = iteration.methods) {
@@ -2763,7 +2763,7 @@ struct Emitter {
             builder.CreateCondBr(builder.CreateExtractValue(next, 0), body, done);
             builder.SetInsertPoint(body);
             bindIrrefutable(pattern, builder.CreateExtractValue(next, 1), loop.item.span);
-            repeatBody(loop.body, test, done);
+            repeatBody(id, loop.body, test, done);
             builder.SetInsertPoint(done);
             return unit();
         }
@@ -2772,7 +2772,7 @@ struct Emitter {
             auto size = builder.CreateCall(module.getOrInsertFunction("lyraStringLength", integer, pointer), {input});
             auto element = layouts.native(builder, iteration.element);
             auto get = module.getOrInsertFunction(owner == Type::String ? "lyraStringAtByte" : "lyraBytesAtByte", element, pointer, integer);
-            return countedLoop(loop, pattern, builder.getInt64(0), size, nullptr, [&](Value index) {
+            return countedLoop(id, loop, pattern, builder.getInt64(0), size, nullptr, [&](Value index) {
                 return builder.CreateCall(get, {input, index});
             }, [&](Value index, Value value) {
                 if (owner == Type::Bytes) return builder.CreateAdd(index, builder.getInt64(1));
@@ -2782,7 +2782,7 @@ struct Emitter {
         }
         NativeLists lists{builder};
         auto type = layouts.native(builder, iteration.element);
-        return countedLoop(loop, pattern, builder.getInt64(0), lists.size(input), nullptr, [&](Value index) {
+        return countedLoop(id, loop, pattern, builder.getInt64(0), lists.size(input), nullptr, [&](Value index) {
             return builder.CreateLoad(type, listItem(input, index, site, owner.kind == Type::FrozenList));
         });
     }
@@ -2852,11 +2852,11 @@ struct Emitter {
         return result;
     }
 
-    Value emitNode(ExprId, Jump jump) {
-        auto [test, done, mark, depth] = loops.back();
-        exitHandlers(depth);
-        unwind(mark, depth);
-        builder.CreateBr(jump == Jump::Break ? done : test);
+    Value emitNode(ExprId id, const Jump& jump) {
+        const auto& target = *std::ranges::find(loops, fn.expressions[id].target, &Loop::id);
+        exitHandlers(target.handlers);
+        unwind(target.cleanups, target.handlers);
+        builder.CreateBr(jump.kind == Jump::Break ? target.done : target.next);
         end();
         return unit();
     }

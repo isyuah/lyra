@@ -106,6 +106,8 @@ fn lookup<Key, Value>(key: Key): Value? { null }
 | S2-045 | `val range: Range<Int> = 1 + 1..<2 * 3`；`items.slice(range)` | 构造从 `2` 到 `6` 的半开区间，支持直接传参和 `for`；切片复制下标 `2` 到 `5` 的元素。`0..1..2` 不可连写。 |
 | S2-044 | `match values { [] => ..., [first] => ..., [first, ..rest] => ... }` | 空、精确长度和末尾 rest 均按列表长度匹配；rest 是独立浅拷贝。`[]` 与 `[first, ..rest]` 穷尽任意 `List<T>`；只写 `[first]` 不穷尽。 |
 | S2-045 | `const Timeout: Int = 3`；分别匹配 `Timeout` 与 `` `Timeout` `` | 前者按常量值匹配；后者创建局部绑定，可在该分支中读取。 |
+| S2-046 | `rows@ for row in rows { for item in row { continue@rows } }` | 跳到外层循环的下一轮，离开的内外层块按逆序执行 `defer`。 |
+| S2-047 | `rows@ for row in rows { val later = () => { break@rows } }` | 在 `rows` 引用处报 `LYT0005`，lambda 有独立的循环标签作用域。 |
 
 **S2-025 · 提前返回只退出当前 lambda。** `readInt()` 总返回 `Err`，`note` 记录字符串。下面的 `probe()` 须返回 `9`，并依次记录 `second, first, after`。把 `Ok(readInt()?)` 换成 `return Ok(3)` 后，同样记录三项并返回 `3`。外层声明返回 `Int`，并不是 `?` 或 `return Ok(3)` 要匹配的返回类型。
 

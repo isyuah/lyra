@@ -6,6 +6,7 @@ module;
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <lyra/utf8.hpp>
 #include <map>
 #include <memory>
@@ -41,30 +42,30 @@ std::optional<Type> hiddenType(const CheckedModule& module, Type type) {
     };
     switch (type.kind) {
         case Type::Record: {
-            const auto& record = module.aggregates[type.id];
+            const auto& record = module.aggregates[type.shape];
             return record.syntax.isPublic ? arguments(record.arguments) : std::optional(type);
         }
         case Type::Enum: {
-            const auto& item = module.enums[type.id];
+            const auto& item = module.enums[type.shape];
             return item.syntax.isPublic ? arguments(item.arguments) : std::optional(type);
         }
-        case Type::List: case Type::FrozenList: return hiddenType(module, module.listElements[type.id]);
-        case Type::Task: return hiddenType(module, module.taskResults[type.id]);
-        case Type::TaskLocal: return hiddenType(module, module.taskLocalValues[type.id]);
-        case Type::Channel: return hiddenType(module, module.channelElements[type.id]);
-        case Type::Option: return hiddenType(module, module.sumTypes[type.id].success);
+        case Type::List: case Type::FrozenList: return hiddenType(module, module.listElements[type.shape]);
+        case Type::Task: return hiddenType(module, module.taskResults[type.shape]);
+        case Type::TaskLocal: return hiddenType(module, module.taskLocalValues[type.shape]);
+        case Type::Channel: return hiddenType(module, module.channelElements[type.shape]);
+        case Type::Option: return hiddenType(module, module.sumTypes[type.shape].success);
         case Type::Result: {
-            const auto& sum = module.sumTypes[type.id];
+            const auto& sum = module.sumTypes[type.shape];
             if (auto hidden = hiddenType(module, sum.success)) return hidden;
             return hiddenType(module, sum.failure);
         }
         case Type::Dyn: {
-            const auto& shape = module.dynamicTypes[type.id];
+            const auto& shape = module.dynamicTypes[type.shape];
             return module.traits[shape.trait].isPublic ? arguments(shape.bindings) : std::optional(type);
         }
         case Type::Exception: return type.id < firstDeclaredException || module.exceptions[type.id - firstDeclaredException].isPublic ? std::nullopt : std::optional(type);
         case Type::Closure: {
-            const auto& shape = module.signatures[type.id];
+            const auto& shape = module.signatures[type.shape];
             if (auto hidden = arguments(shape.parameters)) return hidden;
             return hiddenType(module, shape.result);
         }
@@ -134,7 +135,7 @@ std::string typeName(const CheckedModule& module, Type type, bool canonical) {
         case Type::Any: return "Any";
         case Type::Error: return "Error";
         case Type::Dyn: {
-            const auto& shape = module.dynamicTypes[type.id];
+            const auto& shape = module.dynamicTypes[type.shape];
             const auto& trait = module.traits[shape.trait];
             const auto& full = trait.name.text;
             auto separator = full.rfind("::");
@@ -152,8 +153,8 @@ std::string typeName(const CheckedModule& module, Type type, bool canonical) {
             return text + '>';
         }
         case Type::Record: case Type::Enum: {
-            const auto& full = type.kind == Type::Record ? module.aggregates[type.id].syntax.name.text : module.enums[type.id].syntax.name.text;
-            const auto& arguments = type.kind == Type::Record ? module.aggregates[type.id].arguments : module.enums[type.id].arguments;
+            const auto& full = type.kind == Type::Record ? module.aggregates[type.shape].syntax.name.text : module.enums[type.shape].syntax.name.text;
+            const auto& arguments = type.kind == Type::Record ? module.aggregates[type.shape].arguments : module.enums[type.shape].arguments;
             auto separator = full.rfind("::");
             auto text = canonical || separator == full.npos ? full : full.substr(separator + 2);
             if (arguments.empty()) return text;
@@ -169,19 +170,26 @@ std::string typeName(const CheckedModule& module, Type type, bool canonical) {
             const auto& projection = module.projections[type.id];
             return canonical ? "$assoc:" + projection.member + '<' + name(projection.owner) + '>' : name(projection.owner) + '.' + projection.member;
         }
-        case Type::Task: return "Task<" + name(module.taskResults[type.id]) + ">";
-        case Type::TaskLocal: return "TaskLocal<" + name(module.taskLocalValues[type.id]) + ">";
-        case Type::Channel: return "Channel<" + name(module.channelElements[type.id]) + ">";
-        case Type::List: return "List<" + name(module.listElements[type.id]) + ">";
-        case Type::FrozenList: return "FrozenList<" + name(module.listElements[type.id]) + ">";
+        case Type::Task: return "Task<" + name(module.taskResults[type.shape]) + ">";
+        case Type::TaskLocal: return "TaskLocal<" + name(module.taskLocalValues[type.shape]) + ">";
+        case Type::Channel: return "Channel<" + name(module.channelElements[type.shape]) + ">";
+        case Type::List: return "List<" + name(module.listElements[type.shape]) + ">";
+        case Type::FrozenList: return "FrozenList<" + name(module.listElements[type.shape]) + ">";
         case Type::IntRange: return "Range<Int>";
-        case Type::Option: return "Option<" + name(module.sumTypes[type.id].success) + ">";
-        case Type::Result: return "Result<" + name(module.sumTypes[type.id].success) + "," + name(module.sumTypes[type.id].failure) + ">";
+        case Type::Option: return "Option<" + name(module.sumTypes[type.shape].success) + ">";
+        case Type::Result: return "Result<" + name(module.sumTypes[type.shape].success) + "," + name(module.sumTypes[type.shape].failure) + ">";
         case Type::Closure: {
-            const auto& shape = module.signatures[type.id];
-            std::string out = canonical ? "$fn<" : "(";
-            for (std::size_t slot = 0; slot < shape.parameters.size(); ++slot) {
-                if (slot) out += canonical ? "," : ", ";
+            const auto& shape = module.signatures[type.shape];
+            auto first = !canonical && shape.receiver ? 1u : 0u;
+            std::string out = canonical ? (shape.receiver ? "$receiverFn<" : "$fn<") : "(";
+            if (first) {
+                auto receiver = shape.parameters.front();
+                auto spelling = name(receiver);
+                if (receiver.kind == Type::Closure) spelling = '(' + spelling + ')';
+                out = spelling + ".(";
+            }
+            for (std::size_t slot = first; slot < shape.parameters.size(); ++slot) {
+                if (slot != first) out += canonical ? "," : ", ";
                 out += name(shape.parameters[slot]);
             }
             if (canonical) return out + (shape.parameters.empty() ? "" : ",") + name(shape.result) + ">";
@@ -415,6 +423,7 @@ OverloadKey overloadKey(const Function& syntax, const auto& expand) {
         auto normalized = mapTypeNames(expand(parameter.type), [&](const std::string& name) {
             if (auto slot = genericParameter(syntax, name)) return "$" + std::to_string(*slot);
             if (auto type = numberType(name)) return numberName(*type);
+            if (functionTypeForm(name)) return std::string("$fn");
             return name;
         });
         key.parameters.emplace_back(std::move(normalized), parameter.variadic, parameter.passing);
@@ -539,8 +548,8 @@ struct Symbols {
     std::vector<Names> extensionProperties{};
     std::vector<std::size_t> functionCallables{};
     std::vector<std::vector<std::size_t>> visibleExtensions{};
-    std::map<std::pair<std::size_t, std::vector<Type>>, Type> recordInstances{};
-    std::map<std::pair<std::size_t, std::vector<Type>>, Type> enumInstances{};
+    using NominalKey = std::pair<std::size_t, std::vector<decltype(Type{}.shapeKey())>>;
+    std::map<NominalKey, Type> recordInstances{}, enumInstances{};
     std::vector<std::pair<bool, std::size_t>> activeNominals{};
     unsigned expandingNominal{};
     struct NominalCheck { Type type; const Source* source; Span site; };
@@ -564,10 +573,10 @@ struct Symbols {
             if (syntax.name.span.begin == syntax.name.span.end) return {};
             return SourceAnchor{syntax.file, syntax.name.span};
         };
-        if (type.kind == Type::Record) return anchor(module.aggregates[type.id].syntax);
-        if (type.kind == Type::Enum) return anchor(module.enums[type.id].syntax);
+        if (type.kind == Type::Record) return anchor(module.aggregates[type.shape].syntax);
+        if (type.kind == Type::Enum) return anchor(module.enums[type.shape].syntax);
         if (type.kind == Type::Exception && type.id >= firstDeclaredException) return anchor(module.exceptions[type.id - firstDeclaredException]);
-        if (type.kind == Type::Dyn) return anchor(module.traits[module.dynamicTypes[type.id].trait]);
+        if (type.kind == Type::Dyn) return anchor(module.traits[module.dynamicTypes[type.shape].trait]);
         return {};
     }
 
@@ -608,11 +617,11 @@ struct Symbols {
         ~TypeTrial() {
             if (committed) return;
             if (symbols.module.aggregates.size() != aggregates) {
-                std::erase_if(symbols.recordInstances, [&](const auto& entry) { return entry.second.id >= aggregates; });
+                std::erase_if(symbols.recordInstances, [&](const auto& entry) { return entry.second.shape >= aggregates; });
                 symbols.module.aggregates.resize(aggregates);
             }
             if (symbols.module.enums.size() != enums) {
-                std::erase_if(symbols.enumInstances, [&](const auto& entry) { return entry.second.id >= enums; });
+                std::erase_if(symbols.enumInstances, [&](const auto& entry) { return entry.second.shape >= enums; });
                 symbols.module.enums.resize(enums);
             }
             symbols.expandingNominal = expanding;
@@ -717,16 +726,16 @@ struct Symbols {
     }
 
     const Overloads& instanceMethods(Type owner) const {
-        return owner.kind == Type::Enum ? enumMethods[module.enums[owner.id].declaration] : methods[module.aggregates[owner.id].declaration];
+        return owner.kind == Type::Enum ? enumMethods[module.enums[owner.shape].declaration] : methods[module.aggregates[owner.shape].declaration];
     }
 
     const std::vector<Type>& instanceArguments(Type owner) const {
-        return owner.kind == Type::Enum ? module.enums[owner.id].arguments : module.aggregates[owner.id].arguments;
+        return owner.kind == Type::Enum ? module.enums[owner.shape].arguments : module.aggregates[owner.shape].arguments;
     }
 
     const std::string* operatorModule(Type type) const {
-        if (type.kind == Type::Record) return &sources[module.aggregates[type.id].syntax.file].moduleId;
-        if (type.kind == Type::Enum) return &sources[module.enums[type.id].syntax.file].moduleId;
+        if (type.kind == Type::Record) return &sources[module.aggregates[type.shape].syntax.file].moduleId;
+        if (type.kind == Type::Enum) return &sources[module.enums[type.shape].syntax.file].moduleId;
         return nullptr;
     }
 
@@ -746,7 +755,7 @@ struct Symbols {
         }
         if (operation == Operator::IndexSet) {
             auto result = resolve(syntax, syntax.result, callable.variables);
-            auto reference = receiver.kind == Type::Record && module.aggregates[receiver.id].syntax.reference;
+            auto reference = receiver.kind == Type::Record && module.aggregates[receiver.shape].syntax.reference;
             auto expected = reference ? Type{Type::Unit} : receiver;
             if (result != expected)
                 throw at(source, syntax.result.span, "LYT0019", "索引写入运算符必须返回 " + typeName(module, expected));
@@ -838,7 +847,7 @@ struct Symbols {
 
     std::optional<std::size_t> valueOverride(Type type, ValueOperation operation) {
         if (type.kind != Type::Enum && (type.kind != Type::Record ||
-                (operation != ValueOperation::Compare && module.aggregates[type.id].syntax.reference))) return {};
+                (operation != ValueOperation::Compare && module.aggregates[type.shape].syntax.reference))) return {};
         const auto& arguments = instanceArguments(type);
         const auto& members = instanceMethods(type);
         auto candidates = members.find(std::string(valueMethodName(operation)));
@@ -898,7 +907,7 @@ struct Symbols {
                     })) return true;
                     break;
                 case Type::Record: {
-                    const auto& record = module.aggregates[type.id];
+                    const auto& record = module.aggregates[type.shape];
                     if (record.syntax.reference) {
                         if (ordered) return reject(typeName(module, type) + " 需要 compareTo 才能满足 Ord");
                         return equality || reject(typeName(module, type) + " 按身份比较，但没有默认 Hash；请使用显式哈希回调");
@@ -909,7 +918,7 @@ struct Symbols {
                     return true;
                 }
                 case Type::Enum: {
-                    const auto& item = module.enums[type.id];
+                    const auto& item = module.enums[type.shape];
                     for (std::size_t variant = 0; variant < item.payloads.size(); ++variant) {
                         const auto& entry = item.syntax.cases[variant];
                         for (std::size_t slot = 0; slot < item.payloads[variant].size(); ++slot) {
@@ -920,10 +929,10 @@ struct Symbols {
                     }
                     return true;
                 }
-                case Type::FrozenList: return child(module.listElements[type.id], "FrozenList 元素");
-                case Type::Option: return child(module.sumTypes[type.id].success, "Some");
+                case Type::FrozenList: return child(module.listElements[type.shape], "FrozenList 元素");
+                case Type::Option: return child(module.sumTypes[type.shape].success, "Some");
                 case Type::Result:
-                    return child(module.sumTypes[type.id].success, "Ok") && child(module.sumTypes[type.id].failure, "Err");
+                    return child(module.sumTypes[type.shape].success, "Ok") && child(module.sumTypes[type.shape].failure, "Err");
                 case Type::Task: case Type::List: case Type::CPtr: case Type::ManagedHandle:
                 case Type::TaskLocal: case Type::Exception: case Type::Channel:
                     if (equality) return true;
@@ -949,14 +958,14 @@ struct Symbols {
                 if (equality != hashing) return typeName(module, type) + " 的 equals 与 hashCode 必须同时提供，才能用于要求 Eq + Hash 的键";
                 if (!equality) {
                     auto append = [&](const auto& fields) { pending.insert(pending.end(), fields.begin(), fields.end()); };
-                    if (type.kind == Type::Record) append(module.aggregates[type.id].fields);
-                    else for (const auto& fields : module.enums[type.id].payloads) append(fields);
+                    if (type.kind == Type::Record) append(module.aggregates[type.shape].fields);
+                    else for (const auto& fields : module.enums[type.shape].payloads) append(fields);
                 }
             } else if (type.kind == Type::Option || type.kind == Type::Result) {
-                const auto& shape = module.sumTypes[type.id];
+                const auto& shape = module.sumTypes[type.shape];
                 pending.push_back(shape.success);
                 if (type.kind == Type::Result) pending.push_back(shape.failure);
-            } else if (type.kind == Type::FrozenList) pending.push_back(module.listElements[type.id]);
+            } else if (type.kind == Type::FrozenList) pending.push_back(module.listElements[type.shape]);
         }
         return {};
     }
@@ -983,7 +992,7 @@ struct Symbols {
         auto matches = [&](std::string_view name) { return filter.empty() || name == filter; };
         builtinProperties(type, "size", [&](auto name, Type result, auto, auto docs) { emit(name, Callee::Size, result, docs); });
         if (type.kind == Type::List) {
-            auto element = module.listElements[type.id];
+            auto element = module.listElements[type.shape];
             emit("add", Callee::ListAdd, Type::Unit, "把一个值追加到列表末尾，原列表及其别名都会看到变化。", {"value"}, {element});
             emit("removeAt", Callee::ListRemoveAt, element, "移除零基下标处的元素并返回它，后续项前移；越界抛出 `BoundsError`。", {"index"}, {Type::Int});
         }
@@ -992,14 +1001,14 @@ struct Symbols {
                 "按 `..` 闭区间或 `..<` 半开区间取独立的浅拷贝；越界或倒序抛出 `BoundsError`。" :
                 "按 `..` 或 `..<` 取只读浅切片；越界或倒序抛出 `BoundsError`。", {"range"}, {Type::IntRange});
             if (matches("getOrNone") || matches("firstOrNone") || matches("lastOrNone")) {
-                auto optional = sum(Type::Option, module.listElements[type.id]);
+                auto optional = sum(Type::Option, module.listElements[type.shape]);
                 emit("getOrNone", Callee::ListGetOrNone, optional, "按零基下标读取；负数或越界返回 `None`，读取到空的可选元素返回 `Some(None)`。", {"index"}, {Type::Int});
                 emit("firstOrNone", Callee::ListFirstOrNone, optional, "返回首项，空列表返回 `None`。");
                 emit("lastOrNone", Callee::ListLastOrNone, optional, "返回末项，空列表返回 `None`。");
             }
         }
         if (type.kind == Type::Channel) {
-            auto element = module.channelElements[type.id];
+            auto element = module.channelElements[type.shape];
             if (matches("send")) emit("send", Callee::ChannelSend, task(Type::Unit),
                 "构造发送冷任务；无可用空间或接收者时等待，通道关闭则抛出 `ChannelClosed`。", {"value"}, {element});
             if (matches("receive") || matches("next")) {
@@ -1028,10 +1037,10 @@ struct Symbols {
             if (type == Type::Bytes) emit("toString", Callee::DecodeUtf8, sum(Type::Option, Type::String),
                 "按 UTF-8 解码完整字节串；无效序列返回 `None`，不插入替换字符。");
         }
-        if (type.kind == Type::TaskLocal && matches("get")) emit("get", Callee::LocalGet, sum(Type::Option, module.taskLocalValues[type.id]),
+        if (type.kind == Type::TaskLocal && matches("get")) emit("get", Callee::LocalGet, sum(Type::Option, module.taskLocalValues[type.shape]),
             "读取当前作用域为该键绑定的值，未绑定返回 `None`。");
         if (type.kind == Type::Option || type.kind == Type::Result) {
-            auto success = module.sumTypes[type.id].success;
+            auto success = module.sumTypes[type.shape].success;
             auto optional = type.kind == Type::Option;
             emit(optional ? "isSome" : "isOk", Callee::SumPresent, Type::Bool,
                 optional ? "判断是否为 `Some`。" : "判断是否为 `Ok`。");
@@ -1258,7 +1267,7 @@ struct Symbols {
     std::optional<Type> builtinOperatorResult(Operator operation, Type owner, std::span<const Type> parameters) const {
         if (operation == Operator::Invoke) {
             if (owner.kind != Type::Closure) return {};
-            const auto& shape = module.signatures[owner.id];
+            const auto& shape = module.signatures[owner.shape];
             if (std::ranges::equal(shape.parameters, parameters)) return shape.result;
             return {};
         }
@@ -1269,8 +1278,8 @@ struct Symbols {
         if (operation == Operator::Index || operation == Operator::IndexSet) {
             if (right != Type::Int) return {};
             if (operation == Operator::IndexSet)
-                return owner.kind == Type::List && module.listElements[owner.id] == parameters[1] ? std::optional(Type{Type::Unit}) : std::nullopt;
-            if (owner.kind == Type::List || owner.kind == Type::FrozenList) return module.listElements[owner.id];
+                return owner.kind == Type::List && module.listElements[owner.shape] == parameters[1] ? std::optional(Type{Type::Unit}) : std::nullopt;
+            if (owner.kind == Type::List || owner.kind == Type::FrozenList) return module.listElements[owner.shape];
             if (owner == Type::String) return Type::Char;
             if (owner == Type::Bytes) return number(Type::UInt, 8);
             return {};
@@ -1407,7 +1416,7 @@ struct Symbols {
         return {};
     }
 
-    const Trait& interfaceTrait(Type owner) const { return module.traits[module.dynamicTypes[owner.id].trait]; }
+    const Trait& interfaceTrait(Type owner) const { return module.traits[module.dynamicTypes[owner.shape].trait]; }
 
     const TraitMethod* interfaceMethod(Type owner, const Trait& required, const TraitMethod& method, const Source& use, Span site) {
         const auto& trait = interfaceTrait(owner);
@@ -1505,7 +1514,7 @@ struct Symbols {
                 if (actual.kind == Type::Variable) {
                     if (std::ranges::any_of(contracts.constraints(actual), [&](const auto& available) { return !valueConstraint(available) && candidate(contracts.declaration(available)); })) continue;
                 } else if (actual.kind == Type::Dyn) {
-                    if (candidate(module.traits[module.dynamicTypes[actual.id].trait])) continue;
+                    if (candidate(module.traits[module.dynamicTypes[actual.shape].trait])) continue;
                 } else {
                     if (method.operation) {
                         if (matchOperator(actual, trait, method, traitMethodVariables(trait, method), expected, use, site) ||
@@ -1537,16 +1546,36 @@ struct Symbols {
             auto validate = [&](const auto& instance) {
                 requireBounds(instance.syntax.bounds, instance.syntax.file, instance.arguments, *pending.source, pending.site, instance.syntax.typeParameters);
             };
-            if (pending.type.kind == Type::Record) validate(module.aggregates[pending.type.id]);
-            else validate(module.enums[pending.type.id]);
+            if (pending.type.kind == Type::Record) validate(module.aggregates[pending.type.shape]);
+            else validate(module.enums[pending.type.shape]);
         }
     }
 
+    static bool contextual(Type type) { return type.shape != type.id; }
+
+    static bool sameShapes(std::span<const Type> left, std::span<const Type> right) {
+        return std::ranges::equal(left, right, {}, &Type::shapeKey, &Type::shapeKey);
+    }
+
+    static std::vector<Type> canonicalTypes(std::span<const Type> types) {
+        std::vector<Type> result;
+        result.reserve(types.size());
+        std::ranges::transform(types, std::back_inserter(result), &Type::canonical);
+        return result;
+    }
+
+    template<class Shapes, class Shape, class Matches>
+    static std::size_t internShape(Shapes& shapes, Shape shape, const Matches& matches) {
+        auto found = std::ranges::find_if(shapes, [&](const auto& other) { return matches(shape, other); });
+        auto index = static_cast<std::size_t>(found - shapes.begin());
+        if (found == shapes.end()) shapes.push_back(std::move(shape));
+        return index;
+    }
+
     Type unaryType(Type::Kind kind, std::vector<Type>& types, Type result) const {
-        auto found = std::find(types.begin(), types.end(), result);
-        auto index = static_cast<std::size_t>(found - types.begin());
-        if (found == types.end()) types.push_back(result);
-        return {kind, index};
+        auto intern = [&](Type item) { return internShape(types, item, [](Type a, Type b) { return a.shapeKey() == b.shapeKey(); }); };
+        auto identity = intern(result.canonical());
+        return {kind, identity, contextual(result) ? intern(result) : identity};
     }
 
     Type task(Type result) const { return unaryType(Type::Task, module.taskResults, result); }
@@ -1569,29 +1598,36 @@ struct Symbols {
     }
 
     Type dynamicType(std::size_t trait, std::vector<Type> bindings) const {
-        DynamicType shape{trait, std::move(bindings)};
-        auto found = std::ranges::find(module.dynamicTypes, shape);
-        auto index = static_cast<std::size_t>(found - module.dynamicTypes.begin());
-        if (found == module.dynamicTypes.end()) module.dynamicTypes.push_back(std::move(shape));
-        return {Type::Dyn, index};
+        auto intern = [&](std::vector<Type> types) {
+            return internShape(module.dynamicTypes, DynamicType{trait, std::move(types)}, [](const auto& a, const auto& b) {
+                return a.trait == b.trait && sameShapes(a.bindings, b.bindings);
+            });
+        };
+        if (!std::ranges::any_of(bindings, contextual)) return {Type::Dyn, intern(std::move(bindings))};
+        auto identity = intern(canonicalTypes(bindings));
+        return {Type::Dyn, identity, intern(std::move(bindings))};
     }
 
-    Type closure(std::vector<Type> parameters, Type result) const {
-        FunctionShape shape{std::move(parameters), result};
-        auto& types = module.signatures;
-        auto found = std::ranges::find(types, shape);
-        auto index = static_cast<std::size_t>(found - types.begin());
-        if (found == types.end()) types.push_back(std::move(shape));
-        return {Type::Closure, index};
+    Type closure(std::vector<Type> parameters, Type result, bool receiver = false) const {
+        auto intern = [&](FunctionShape shape) {
+            return internShape(module.signatures, std::move(shape), [](const auto& a, const auto& b) {
+                return a.receiver == b.receiver && a.result.shapeKey() == b.result.shapeKey() && sameShapes(a.parameters, b.parameters);
+            });
+        };
+        if (!receiver && !contextual(result) && !std::ranges::any_of(parameters, contextual))
+            return {Type::Closure, intern({std::move(parameters), result})};
+        auto identity = intern({canonicalTypes(parameters), result.canonical()});
+        return {Type::Closure, identity, intern({std::move(parameters), result, receiver})};
     }
 
     Type sum(Type::Kind kind, Type success, Type failure = Type::Unit) const {
-        auto& types = module.sumTypes;
-        SumTypes fields{success, failure};
-        auto found = std::find(types.begin(), types.end(), fields);
-        auto index = static_cast<std::size_t>(found - types.begin());
-        if (found == types.end()) types.push_back(fields);
-        return {kind, index};
+        auto intern = [&](Type good, Type bad) {
+            return internShape(module.sumTypes, SumTypes{good, bad}, [](const auto& a, const auto& b) {
+                return a.success.shapeKey() == b.success.shapeKey() && a.failure.shapeKey() == b.failure.shapeKey();
+            });
+        };
+        auto identity = intern(success.canonical(), failure.canonical());
+        return {kind, identity, contextual(success) || contextual(failure) ? intern(success, failure) : identity};
     }
 
     std::optional<Type> project(Type value, const std::string& name, std::size_t slot) const {
@@ -1599,10 +1635,10 @@ struct Symbols {
             if (instance.syntax.name.text == name && slot < instance.arguments.size()) return instance.arguments[slot];
             return {};
         };
-        if (value.kind == Type::Record) return argument(module.aggregates[value.id]);
-        if (value.kind == Type::Enum) return argument(module.enums[value.id]);
+        if (value.kind == Type::Record) return argument(module.aggregates[value.shape]);
+        if (value.kind == Type::Enum) return argument(module.enums[value.shape]);
         if (value.kind == Type::Dyn && name.starts_with("$dyn:") && slot == 0) {
-            const auto& shape = module.dynamicTypes[value.id];
+            const auto& shape = module.dynamicTypes[value.shape];
             const auto& trait = module.traits[shape.trait];
             auto equal = name.find('=');
             if (equal != name.npos && std::string_view(name).substr(5, equal - 5) == trait.name.text) {
@@ -1610,19 +1646,19 @@ struct Symbols {
                 if (member != trait.associated.end()) return shape.bindings[member - trait.associated.begin()];
             }
         }
-        if (name == "$fn" && value.kind == Type::Closure) {
-            const auto& shape = module.signatures[value.id];
+        if (functionTypeForm(name) && value.kind == Type::Closure) {
+            const auto& shape = module.signatures[value.shape];
             if (slot < shape.parameters.size()) return shape.parameters[slot];
             if (slot == shape.parameters.size()) return shape.result;
         }
-        if (name == "Task" && value.kind == Type::Task && slot == 0) return module.taskResults[value.id];
-        if (name == "TaskLocal" && value.kind == Type::TaskLocal && slot == 0) return module.taskLocalValues[value.id];
-        if (name == "Channel" && value.kind == Type::Channel && slot == 0) return module.channelElements[value.id];
-        if (name == "List" && value.kind == Type::List && slot == 0) return module.listElements[value.id];
-        if (name == "FrozenList" && value.kind == Type::FrozenList && slot == 0) return module.listElements[value.id];
+        if (name == "Task" && value.kind == Type::Task && slot == 0) return module.taskResults[value.shape];
+        if (name == "TaskLocal" && value.kind == Type::TaskLocal && slot == 0) return module.taskLocalValues[value.shape];
+        if (name == "Channel" && value.kind == Type::Channel && slot == 0) return module.channelElements[value.shape];
+        if (name == "List" && value.kind == Type::List && slot == 0) return module.listElements[value.shape];
+        if (name == "FrozenList" && value.kind == Type::FrozenList && slot == 0) return module.listElements[value.shape];
         if (name == "Range" && value == Type::IntRange && slot == 0) return Type::Int;
-        if (name == "Option" && value.kind == Type::Option && slot == 0) return module.sumTypes[value.id].success;
-        if (name == "Result" && value.kind == Type::Result && slot < 2) return slot ? module.sumTypes[value.id].failure : module.sumTypes[value.id].success;
+        if (name == "Option" && value.kind == Type::Option && slot == 0) return module.sumTypes[value.shape].success;
+        if (name == "Result" && value.kind == Type::Result && slot < 2) return slot ? module.sumTypes[value.shape].failure : module.sumTypes[value.shape].success;
         return std::nullopt;
     }
 
@@ -1637,7 +1673,7 @@ struct Symbols {
                 if (!result) result = actual;
                 return *result == actual;
             }
-            if (form.name == "$fn" && (actual.kind != Type::Closure || form.arguments.size() != module.signatures[actual.id].parameters.size() + 1)) return false;
+            if (functionTypeForm(form.name) && (actual.kind != Type::Closure || form.arguments.size() != module.signatures[actual.shape].parameters.size() + 1)) return false;
             for (std::size_t slot = 0; slot < form.arguments.size(); ++slot) {
                 auto argument = project(actual, form.name, slot);
                 if (!argument || !self(self, form.arguments[slot], *argument)) return false;
@@ -1653,17 +1689,17 @@ struct Symbols {
     bool abstract(Type type) const {
         switch (type.kind) {
             case Type::Variable: case Type::Projection: return true;
-            case Type::Record: return module.aggregates[type.id].abstract;
-            case Type::Enum: return module.enums[type.id].abstract;
-            case Type::Task: return abstract(module.taskResults[type.id]);
-            case Type::TaskLocal: return abstract(module.taskLocalValues[type.id]);
-            case Type::Channel: return abstract(module.channelElements[type.id]);
-            case Type::List: case Type::FrozenList: return abstract(module.listElements[type.id]);
-            case Type::Option: return abstract(module.sumTypes[type.id].success);
-            case Type::Result: return abstract(module.sumTypes[type.id].success) || abstract(module.sumTypes[type.id].failure);
-            case Type::Dyn: return std::ranges::any_of(module.dynamicTypes[type.id].bindings, [&](Type binding) { return abstract(binding); });
+            case Type::Record: return module.aggregates[type.shape].abstract;
+            case Type::Enum: return module.enums[type.shape].abstract;
+            case Type::Task: return abstract(module.taskResults[type.shape]);
+            case Type::TaskLocal: return abstract(module.taskLocalValues[type.shape]);
+            case Type::Channel: return abstract(module.channelElements[type.shape]);
+            case Type::List: case Type::FrozenList: return abstract(module.listElements[type.shape]);
+            case Type::Option: return abstract(module.sumTypes[type.shape].success);
+            case Type::Result: return abstract(module.sumTypes[type.shape].success) || abstract(module.sumTypes[type.shape].failure);
+            case Type::Dyn: return std::ranges::any_of(module.dynamicTypes[type.shape].bindings, [&](Type binding) { return abstract(binding); });
             case Type::Closure: {
-                const auto& shape = module.signatures[type.id];
+                const auto& shape = module.signatures[type.shape];
                 return abstract(shape.result) || std::ranges::any_of(shape.parameters, [&](Type parameter) { return abstract(parameter); });
             }
             default: return false;
@@ -1671,7 +1707,7 @@ struct Symbols {
     }
 
     std::optional<Type> associatedType(Type owner, const std::string& member, const Source& source, Span site) {
-        if (member == "Item" && (owner.kind == Type::List || owner.kind == Type::FrozenList)) return module.listElements[owner.id];
+        if (member == "Item" && (owner.kind == Type::List || owner.kind == Type::FrozenList)) return module.listElements[owner.shape];
         auto makeKey = [&] { return std::pair(owner, member); };
         auto enter = [&](const auto& key) {
             if (std::ranges::find(resolvingAssociated, key) != resolvingAssociated.end())
@@ -1681,7 +1717,7 @@ struct Symbols {
         };
         struct PopAssociation { decltype(resolvingAssociated)& stack; ~PopAssociation() { stack.pop_back(); } };
         if (owner.kind == Type::Dyn) {
-            const auto& shape = module.dynamicTypes[owner.id];
+            const auto& shape = module.dynamicTypes[owner.shape];
             const auto& associated = module.traits[shape.trait].associated;
             auto found = std::ranges::find(associated, member, &Identifier::text);
             return found == associated.end() ? std::nullopt : std::optional(shape.bindings[found - associated.begin()]);
@@ -1714,7 +1750,7 @@ struct Symbols {
             return {};
         }
         if (owner.kind != Type::Record) return {};
-        const auto& record = module.aggregates[owner.id];
+        const auto& record = module.aggregates[owner.shape];
         const auto& definition = sources[record.syntax.file];
         auto found = std::ranges::find_if(record.syntax.associated, [&](const auto& entry) { return entry.name.text == member; });
         if (found == record.syntax.associated.end() || (!found->isPublic && source.moduleId != definition.moduleId)) return {};
@@ -1729,19 +1765,33 @@ struct Symbols {
         throw at(source, site, "LYG0007", typeName(module, owner) + " 没有可见关联类型 " + member);
     }
 
+    static NominalKey nominalKey(std::size_t declaration, std::span<const Type> arguments) {
+        NominalKey key{declaration, {}};
+        key.second.reserve(arguments.size());
+        std::ranges::transform(arguments, std::back_inserter(key.second), &Type::shapeKey);
+        return key;
+    }
+
     Type recordType(std::size_t declaration, std::vector<Type> arguments, const Source& source, Span span) {
         editorBodyEffect |= !arguments.empty();
         const auto& syntax = recordDeclarations[declaration];
         if (arguments.size() != syntax.typeParameters.size())
             throw at(source, span, "LYG0001", syntax.name.text + " 需要 " + std::to_string(syntax.typeParameters.size()) + " 个类型实参");
-        if (auto found = recordInstances.find({declaration, arguments}); found != recordInstances.end()) return found->second;
-        if (std::ranges::find(activeNominals, std::pair{false, declaration}) != activeNominals.end())
+        auto key = nominalKey(declaration, arguments);
+        if (auto found = recordInstances.find(key); found != recordInstances.end()) return found->second;
+        std::optional<Type> canonical;
+        if (std::ranges::any_of(arguments, contextual)) {
+            canonical = recordType(declaration, canonicalTypes(arguments), source, span);
+            if (auto found = recordInstances.find(key); found != recordInstances.end()) return found->second;
+        }
+        if (!canonical && std::ranges::find(activeNominals, std::pair{false, declaration}) != activeNominals.end())
             throw at(source, span, "LYG0004", "递归类型在展开时改变了类型实参：" + syntax.name.text);
         if (expandingNominal >= 128 || recordInstances.size() >= 4096)
             throw at(source, span, "LYG0004", "记录类型实例展开过深或超出编译单元实例预算：" + syntax.name.text);
-        Type type{Type::Record, module.aggregates.size()};
+        auto shape = module.aggregates.size();
+        Type type{Type::Record, canonical ? canonical->id : shape, shape};
         bool symbolic = std::ranges::any_of(arguments, [&](Type argument) { return abstract(argument); });
-        recordInstances.emplace(std::pair{declaration, arguments}, type);
+        recordInstances.emplace(std::move(key), type);
         auto& record = module.aggregates.emplace_back(syntax, std::vector<Type>{}, declaration, std::move(arguments), symbolic);
         activeNominals.emplace_back(false, declaration);
         struct Pop { std::vector<std::pair<bool, std::size_t>>& stack; ~Pop() { stack.pop_back(); } } restore{activeNominals};
@@ -1791,14 +1841,21 @@ struct Symbols {
         const auto& syntax = enumDeclarations[declaration];
         if (arguments.size() != syntax.typeParameters.size())
             throw at(source, span, "LYG0001", syntax.name.text + " 需要 " + std::to_string(syntax.typeParameters.size()) + " 个类型实参");
-        if (auto found = enumInstances.find({declaration, arguments}); found != enumInstances.end()) return found->second;
-        if (std::ranges::find(activeNominals, std::pair{true, declaration}) != activeNominals.end())
+        auto key = nominalKey(declaration, arguments);
+        if (auto found = enumInstances.find(key); found != enumInstances.end()) return found->second;
+        std::optional<Type> canonical;
+        if (std::ranges::any_of(arguments, contextual)) {
+            canonical = enumType(declaration, canonicalTypes(arguments), source, span);
+            if (auto found = enumInstances.find(key); found != enumInstances.end()) return found->second;
+        }
+        if (!canonical && std::ranges::find(activeNominals, std::pair{true, declaration}) != activeNominals.end())
             throw at(source, span, "LYG0004", "递归枚举在展开时改变了类型实参：" + syntax.name.text);
         if (expandingNominal >= 128 || enumInstances.size() >= 4096)
             throw at(source, span, "LYG0004", "枚举类型实例展开过深或超出编译单元实例预算：" + syntax.name.text);
-        Type type{Type::Enum, module.enums.size()};
+        auto shape = module.enums.size();
+        Type type{Type::Enum, canonical ? canonical->id : shape, shape};
         bool symbolic = std::ranges::any_of(arguments, [&](Type argument) { return abstract(argument); });
-        enumInstances.emplace(std::pair{declaration, arguments}, type);
+        enumInstances.emplace(std::move(key), type);
         auto& instance = module.enums.emplace_back(syntax, std::vector<std::vector<Type>>{}, declaration, std::move(arguments), symbolic);
         activeNominals.emplace_back(true, declaration);
         struct Pop { std::vector<std::pair<bool, std::size_t>>& stack; ~Pop() { stack.pop_back(); } } restore{activeNominals};
@@ -1863,10 +1920,10 @@ struct Symbols {
         }
         if (alias != aliases.end()) return resolveAlias(aliasDeclarations[alias->second], arguments, source, span);
         if (form.name.starts_with("$assoc:")) return projectionType(arguments.front(), form.name.substr(7), source, span);
-        if (form.name == "$fn") {
+        if (functionTypeForm(form.name)) {
             auto result = arguments.back();
             arguments.pop_back();
-            return closure(std::move(arguments), result);
+            return closure(std::move(arguments), result, form.name == "$receiverFn");
         }
         auto builtin = std::ranges::find(builtinGenerics, form.name, &BuiltinGeneric::name);
         if (builtin != std::end(builtinGenerics) && arguments.size() == (builtin->parameters.back().empty() ? 1u : 2u))
@@ -1938,7 +1995,7 @@ struct Symbols {
 
     void bindFieldDefaults(Type type, std::span<const std::size_t> slots, const Source& source, Span site) {
         editorBodyEffect = true;
-        auto& record = module.aggregates[type.id];
+        auto& record = module.aggregates[type.shape];
         record.defaultFunctions.resize(record.fields.size());
         for (auto slot : slots) {
             if (record.defaultFunctions[slot]) continue;
@@ -1975,12 +2032,15 @@ struct Checker {
     Symbols& symbols;
     std::vector<Names> scopes;
     std::span<const Type> variables{};
-    unsigned loops = 0;
+    struct LoopScope { ExprId id; const Identifier* label; };
+    std::vector<LoopScope> loops{};
     struct WorkerScope { ExprId id; std::size_t firstLocal; std::optional<Type> result; ValueJoin* returns{}; bool compileTime{}; };
     std::vector<WorkerScope> workers{};
     std::vector<std::optional<ExprId>> catchOwners{};
-    std::map<ExprId, std::vector<std::optional<Type>>> lambdaHints{};
-    std::optional<std::size_t> receiverSlot{};
+    struct LambdaHints { std::vector<std::optional<Type>> types; bool receiver{}; };
+    std::map<ExprId, LambdaHints> lambdaHints{};
+    struct Receiver { std::size_t slot; const Identifier* label{}; bool lambda{}; };
+    std::vector<Receiver> receivers{};
     std::vector<std::optional<ExprId>> implicitReceivers{};
     bool probing{};
     ValueJoin* inferredReturn{};
@@ -2023,7 +2083,7 @@ struct Checker {
 
     Checker trial(CheckedFunction& body) const {
         Checker trial{body, source, module, symbols, scopes, variables, loops, workers,
-            catchOwners, lambdaHints, receiverSlot, implicitReceivers, true, inferredReturn,
+            catchOwners, lambdaHints, receivers, implicitReceivers, true, inferredReturn,
             present, unsafeDepth, collectingTail, reachable};
         if (editor && editor->probe) trial.editor = editor;
         trial.assignmentExpressions = assignmentExpressions;
@@ -2173,29 +2233,52 @@ struct Checker {
         if (binary->op == Op::Eq || binary->op == Op::Ne) {
             auto empty = [&](ExprId expr) { return std::holds_alternative<EmptyOption>(fn.syntax.expressions[expr].node); };
             auto slot = empty(binary->left) ? stableLocal(binary->right, Type::Option) : empty(binary->right) ? stableLocal(binary->left, Type::Option) : std::nullopt;
-            if (slot) return {{*slot, outcome == (binary->op == Op::Ne) ? std::optional(module.sumTypes[fn.locals[*slot].type.id].success) : std::nullopt}};
+            if (slot) return {{*slot, outcome == (binary->op == Op::Ne) ? std::optional(module.sumTypes[fn.locals[*slot].type.shape].success) : std::nullopt}};
         }
         return {};
     }
 
-    bool implicitMember(const Identifier& name) const {
-        if (!receiverSlot || name.moduleMember || source.hygieneAt(name.span)) return false;
-        auto receiver = fn.locals[*receiverSlot].type;
-        if (receiver.kind == Type::Enum) return symbols.instanceMethods(receiver).contains(name.text);
-        if (receiver.kind != Type::Record) return false;
-        auto owner = module.aggregates[receiver.id].declaration;
-        return symbols.fields[owner].contains(name.text) || symbols.methods[owner].contains(name.text) || symbols.properties[owner].contains(name.text);
+    bool implicitMember(const Identifier& name, bool call = false) const {
+        if (receivers.empty() || name.moduleMember || source.hygieneAt(name.span)) return false;
+        auto receiver = fn.locals[receivers.back().slot].type;
+        if ((receiver.kind == Type::Enum || receiver.kind == Type::Record) && symbols.instanceMethods(receiver).contains(name.text)) return true;
+        if (receiver.kind == Type::Record) {
+            auto owner = module.aggregates[receiver.shape].declaration;
+            if (symbols.fields[owner].contains(name.text) || symbols.properties[owner].contains(name.text)) return true;
+        }
+        if (!receivers.back().lambda) return false;
+        if (call) {
+            if (symbols.builtinMember(receiver, name.text, true)) return true;
+            auto traitMember = [&](const Trait& trait) {
+                return std::ranges::find(trait.methods, name.text, [](const auto& method) { return method.name.text; }) != trait.methods.end();
+            };
+            if (receiver.kind == Type::Dyn && traitMember(symbols.interfaceTrait(receiver))) return true;
+            for (const auto& bound : symbols.contracts.constraints(receiver))
+                if (!valueConstraint(bound) && traitMember(symbols.contracts.declaration(bound))) return true;
+            for (auto operation : {ValueOperation::Equal, ValueOperation::Hash, ValueOperation::Compare})
+                if (name.text == valueMethodName(operation) && !symbols.valueSupport(receiver, operation).missing) return true;
+        } else {
+            bool property = false;
+            symbols.builtinProperties(receiver, name.text, [&](auto&&...) { property = true; });
+            if (property) return true;
+        }
+        for (auto extension : symbols.visibleExtensions[fn.syntax.file]) {
+            auto named = call ? symbols.extensionMethods[extension].contains(name.text) : symbols.extensionProperties[extension].contains(name.text);
+            if (named && symbols.extensionTypes(extension, receiver)) return true;
+        }
+        return false;
     }
 
     void prepareReceivers() {
-        if (!receiverSlot) return;
+        auto hasLambda = std::ranges::any_of(fn.syntax.expressions, [](const auto& expression) { return std::holds_alternative<Lambda>(expression.node); });
+        if (receivers.empty() && !hasLambda) return;
         implicitReceivers.resize(fn.syntax.expressions.size());
         for (ExprId id = 0; id < implicitReceivers.size(); ++id) {
             const auto& node = fn.syntax.expressions[id].node;
             const auto* name = std::get_if<Identifier>(&node);
             const auto* call = std::get_if<Call>(&node);
             if (call && !call->receiver && !call->function && !call->typeOwner) name = &call->name;
-            if (name && implicitMember(*name)) {
+            if (name && (hasLambda ? !name->moduleMember && !source.hygieneAt(name->span) : implicitMember(*name, call != nullptr))) {
                 auto site = name->span;
                 implicitReceivers[id] = fn.syntax.expressions.size();
                 fn.syntax.expressions.push_back({site, This{}});
@@ -2283,8 +2366,9 @@ struct Checker {
         auto& node = fn.syntax.expressions[id].node;
         if (id < implicitReceivers.size() && implicitReceivers[id]) {
             auto receiver = *implicitReceivers[id];
-            if (auto* name = std::get_if<Identifier>(&node); name && !lookupLocal(*name)) node = Member{receiver, *name};
-            else if (auto* call = std::get_if<Call>(&node); call && !call->typeOwner && !lookupLocal(call->name)) call->receiver = receiver;
+            if (auto* name = std::get_if<Identifier>(&node); name && !lookupLocal(*name) && implicitMember(*name)) node = Member{receiver, *name};
+            else if (auto* call = std::get_if<Call>(&node); call && !call->receiver && !call->function && !call->typeOwner &&
+                !lookupLocal(call->name) && implicitMember(call->name, true)) call->receiver = receiver;
         }
         if (auto* call = std::get_if<Call>(&node)) {
             if (call->typeOwner) resolveQualifier(*call->typeOwner);
@@ -2312,9 +2396,9 @@ struct Checker {
         scopes.emplace_back();
         for (std::size_t index = fn.syntax.hasReceiver; index < fn.syntax.parameters.size(); ++index) declare(fn.syntax.parameters[index].name, index, true);
         if (fn.syntax.foreignSymbol) return;
-        if (fn.syntax.hasReceiver) receiverSlot = 0;
+        if (fn.syntax.hasReceiver) receivers.push_back({0});
         if (fn.syntax.initializer) {
-            receiverSlot = fn.locals.size();
+            receivers.push_back({fn.locals.size()});
             fn.locals.push_back({fn.result, false});
         }
         prepareOperatorExpressions();
@@ -2326,7 +2410,7 @@ struct Checker {
         if (fn.syntax.foreignSymbol) return;
         if (fn.syntax.initializer) {
             visit(fn.syntax.body, {}, true);
-            checkInitialization(fn, module.aggregates[fn.result.id], source);
+            checkInitialization(fn, module.aggregates[fn.result.shape], source);
         } else visit(fn.syntax.body, fn.result);
         indexReferences();
     }
@@ -2401,11 +2485,17 @@ struct Checker {
 
     std::optional<Type> joinType(const ValueJoin& values) {
         std::optional<Type> result;
-        for (auto [type, site] : values.types) if (type.kind == Type::Option && (!result || module.sumTypes[type.id].success == *result)) result = type;
+        for (auto [type, site] : values.types) if (type.kind == Type::Option && (!result || module.sumTypes[type.shape].success == *result)) result = type;
         for (auto [type, site] : values.types) {
             if (!result) result = type;
-            else if (*result != type) {
-                if (result->kind == Type::Option && module.sumTypes[result->id].success == type) continue;
+            else if (*result == type) {
+                if (result->shape != type.shape) result = type.canonical();
+            }
+            else {
+                if (result->kind == Type::Option && module.sumTypes[result->shape].success == type) {
+                    if (module.sumTypes[result->shape].success.shape != type.shape) result = result->canonical();
+                    continue;
+                }
                 if (auto common = commonInteger(*result, type)) result = *common;
                 else if (result->kind == Type::Real && type.kind == Type::Real) result = number(Type::Real, std::max(numberWidth(*result), numberWidth(type)));
                 else if (result->kind == Type::Exception && type.kind == Type::Exception) result = Type::Exception;
@@ -2416,7 +2506,7 @@ struct Checker {
             auto real = std::ranges::any_of(values.numbers, [&](auto id) { return std::holds_alternative<RealLiteral>(fn.syntax.expressions[id].node); });
             Type fallback = real ? Type::Real : Type::Int;
             if (!result) result = fallback;
-            auto target = result->kind == Type::Option ? module.sumTypes[result->id].success : *result;
+            auto target = result->kind == Type::Option ? module.sumTypes[result->shape].success : *result;
             auto fits = [&](Type candidate) {
                 return std::ranges::all_of(values.numbers, [&](auto id) {
                     const auto& node = fn.syntax.expressions[id].node;
@@ -2506,18 +2596,18 @@ struct Checker {
             auto site = fn.syntax.expressions[id].span;
             auto exceptionUpcast = type.kind == Type::Exception && *expected == Type::Exception;
             if (*expected == Type::Error) info.errorPromotion = displayError(type, site, true);
-            else if (*expected != Type::Any && !exceptionUpcast && !losslessNumber(type, *expected) && (expected->kind != Type::Option || module.sumTypes[expected->id].success != type)) {
+            else if (*expected != Type::Any && !exceptionUpcast && !losslessNumber(type, *expected) && (expected->kind != Type::Option || module.sumTypes[expected->shape].success != type)) {
                 info.conversion = directConversion(symbols.conversions, module, symbols.sources, type, *expected, source, site, !probing);
                 if (!info.conversion) throw mismatch(module, source, site, *expected, type);
             }
             info.sourceType = type;
-            type = *expected;
         }
+        if (expected && type != Type::Never) type = *expected;
         return info.type = type;
     }
 
     Type fitArgument(ExprId id, Type actual, std::optional<Type> expected, bool spread) {
-        if (spread && expected && actual != *expected && actual.kind == Type::List && module.listElements[expected->id] == Type::Any) {
+        if (spread && expected && actual != *expected && actual.kind == Type::List && module.listElements[expected->shape] == Type::Any) {
             fn.expressions[id].boxedSpread = true;
             return actual;
         }
@@ -2532,7 +2622,7 @@ struct Checker {
         if (operation.op == TypeOperator::InterfaceCast) {
             if (target.kind != Type::Dyn) throw at(source, operation.type.span, "LYT0021", "as dyn 需要一个非可空的接口类型");
             if (actual == target) return target;
-            const auto shape = module.dynamicTypes[target.id];
+            const auto shape = module.dynamicTypes[target.shape];
             const auto& trait = module.traits[shape.trait];
             for (std::size_t slot = 0; slot < shape.bindings.size(); ++slot) {
                 const auto& member = trait.associated[slot].text;
@@ -2556,7 +2646,7 @@ struct Checker {
     }
 
     std::optional<Type> numericHint(std::optional<Type> type) const {
-        if (type && type->kind == Type::Option) type = module.sumTypes[type->id].success;
+        if (type && type->kind == Type::Option) type = module.sumTypes[type->shape].success;
         return type && numericType(*type) ? type : std::nullopt;
     }
 
@@ -2617,7 +2707,7 @@ struct Checker {
         if (type.kind == Type::Variable) {
             if (auto method = symbols.boundMember(type, "toString", source, fn.syntax.expressions[id].span); method && method->shape.parameters.empty() && !method->shape.asynchronous && method->shape.result == Type::String) return Type::String;
         } else if (type.kind == Type::Record) {
-            const auto& record = module.aggregates[type.id];
+            const auto& record = module.aggregates[type.shape];
             if (auto found = symbols.shapedMethod(type, "toString", source, [](const auto& shape) {
                 return shape.parameters.empty() && !shape.asynchronous && shape.result == Type::String;
             })) {
@@ -2687,9 +2777,9 @@ struct Checker {
     }
 
     Type infer(ExprId id, const ListLiteral& literal, std::optional<Type> expected, bool) {
-        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
         std::optional<Type> element;
-        if (expected && expected->kind == Type::List) element = module.listElements[expected->id];
+        if (expected && expected->kind == Type::List) element = module.listElements[expected->shape];
         if (!element && !literal.elements.empty()) {
             element = probeValues(fn.syntax.expressions[id].span, [&](Checker& probe, ValueJoin& values) {
                 for (auto item : literal.elements) if (probe.yield(item, {}, false, &values) == Type::Never) break;
@@ -2718,7 +2808,7 @@ struct Checker {
         if (owner == Type::String) return Type::Char;
         if (owner == Type::Bytes) return number(Type::UInt, 8);
         if (owner.kind != Type::List && owner.kind != Type::FrozenList) throw at(source, index.site, "LYT0014", "下标需要 List、FrozenList、String 或 Bytes，实际是 " + typeName(module, owner));
-        return module.listElements[owner.id];
+        return module.listElements[owner.shape];
     }
 
     Type infer(ExprId id, const EmptyOption&, std::optional<Type> expected, bool) {
@@ -2736,13 +2826,13 @@ struct Checker {
             auto group = std::get_if<AsyncBlock>(&node);
             throw at(source, propagation.site, "LYT0013", group && group->kind == AsyncBlock::Group ? "请给 taskGroup 块明确的 Option 或 Result 目标类型以使用 ?" : "请给任务块明确的 Task<Option<T>> 或 Task<Result<T,E>> 目标类型以使用 ?");
         }
-        if (expected && (target->kind == Type::Option || target->kind == Type::Result)) hint = symbols.sum(target->kind, *expected, module.sumTypes[target->id].failure);
+        if (expected && (target->kind == Type::Option || target->kind == Type::Result)) hint = symbols.sum(target->kind, *expected, module.sumTypes[target->shape].failure);
         auto operand = inspectOption(propagation.operand, hint);
         if (operand == Type::Never) return operand;
         if (operand.kind != Type::Option && operand.kind != Type::Result) throw at(source, propagation.site, "LYT0013", "? 需要 Option 或 Result，实际是 " + typeName(module, operand));
         if (operand.kind == Type::Result && target->kind == Type::Result) {
-            const auto& from = module.sumTypes[operand.id];
-            auto to = module.sumTypes[target->id].failure;
+            const auto& from = module.sumTypes[operand.shape];
+            auto to = module.sumTypes[target->shape].failure;
             if (from.failure == to) return from.success;
             auto& info = fn.expressions[id];
             auto input = from.failure, success = from.success;
@@ -2756,10 +2846,10 @@ struct Checker {
                 return success;
             }
         }
-        if (target->kind != operand.kind || (operand.kind == Type::Result && module.sumTypes[target->id].failure != module.sumTypes[operand.id].failure)) {
+        if (target->kind != operand.kind || (operand.kind == Type::Result && module.sumTypes[target->shape].failure != module.sumTypes[operand.shape].failure)) {
             throw at(source, propagation.site, "LYT0013", "? 无法将 " + typeName(module, operand) + " 的失败传播到 " + typeName(module, *target));
         }
-        return module.sumTypes[operand.id].success;
+        return module.sumTypes[operand.shape].success;
     }
 
     bool untypedOption(ExprId id) const {
@@ -2787,16 +2877,16 @@ struct Checker {
         if (subject.kind != (optionTag(tag) ? Type::Option : Type::Result))
             throw at(source, pattern.span, "LYT0011", std::string(tagName(tag)) + " 不能匹配 " + typeName(module, subject));
         if (tag == SumTag::None) return {PatternConstructor(tag)};
-        const auto& fields = module.sumTypes[subject.id];
+        const auto& fields = module.sumTypes[subject.shape];
         auto payload = successTag(tag) ? fields.success : fields.failure;
         return {PatternConstructor(tag), {checkPattern(pattern.parts.front(), payload)}};
     }
 
     CheckedPattern variantPattern(const Pattern& pattern, Type subject, const PatternName& name, std::size_t index) {
-        const auto& syntax = module.enums[subject.id].syntax;
+        const auto& syntax = module.enums[subject.shape].syntax;
         refer(name.name, syntax.file, syntax.cases[index].name.span);
         if (name.owner) refer(*name.owner, syntax.file, syntax.name.span);
-        const auto& item = module.enums[subject.id];
+        const auto& item = module.enums[subject.shape];
         const auto& entry = item.syntax.cases[index];
         const auto& fields = item.payloads[index];
         if (pattern.parts.size() != fields.size()) throw at(source, pattern.span, "LYT0011", name.name.text + " 模式需要 " + std::to_string(fields.size()) + " 个载荷模式");
@@ -2826,13 +2916,13 @@ struct Checker {
         if (named.owner) {
             auto owner = symbols.enums.find(linkedName(*named.owner));
             if (owner == symbols.enums.end()) throw at(source, named.owner->span, "LYT0011", "分支模式需要可见的 enum：" + named.owner->text);
-            if (subject.kind != Type::Enum || module.enums[subject.id].declaration != owner->second)
+            if (subject.kind != Type::Enum || module.enums[subject.shape].declaration != owner->second)
                 throw at(source, named.owner->span, "LYT0011", named.owner->text + " 不能匹配 " + typeName(module, subject));
             return variantPattern(pattern, subject, named, variantIndex(owner->second, name));
         }
         if (!named.module && (!named.escaped || named.labels)) {
             if (subject.kind == Type::Enum) {
-                const auto& variants = symbols.variants[module.enums[subject.id].declaration];
+                const auto& variants = symbols.variants[module.enums[subject.shape].declaration];
                 if (auto found = variants.find(name.text); found != variants.end()) return variantPattern(pattern, subject, named, found->second);
             }
             if (!named.escaped) if (auto tag = sumTag(name.text)) {
@@ -2846,9 +2936,9 @@ struct Checker {
             auto found = symbols.records.find(linkedName(name));
             if (found == symbols.records.end())
                 throw at(source, name.span, "LYT0011", "此模式需要可见的 struct、class 或匹配类型的枚举分支：" + name.text);
-            if (subject.kind != Type::Record || module.aggregates[subject.id].declaration != found->second)
+            if (subject.kind != Type::Record || module.aggregates[subject.shape].declaration != found->second)
                 throw at(source, name.span, "LYT0011", name.text + " 不能匹配 " + typeName(module, subject));
-            const auto& owner = module.aggregates[subject.id];
+            const auto& owner = module.aggregates[subject.shape];
             refer(name, owner.syntax.file, owner.syntax.name.span);
             auto constructor = owner.syntax.reference ? PatternConstructor(PatternClass{subject.id}) : PatternConstructor(PatternProduct{});
             CheckedPattern result{std::move(constructor), std::vector<CheckedPattern>(owner.fields.size())};
@@ -2899,7 +2989,7 @@ struct Checker {
                 if (written.size() < candidate.size()) std::swap(written, candidate);
                 return written.substr(1) == candidate;
             };
-            const auto& variants = module.enums[subject.id].syntax.cases;
+            const auto& variants = module.enums[subject.shape].syntax.cases;
             if (auto nearby = std::ranges::find_if(variants, [&](const auto& variant) { return closeTo(variant.name.text); }); nearby != variants.end()) {
                 auto warning = at(source, name.span, "LYW0003", name.text + " 会绑定任意值；你是否想匹配分支 " + nearby->name.text + "？");
                 warning.hint = "如果有意绑定，可写成 `" + name.text + "`。";
@@ -2971,7 +3061,7 @@ struct Checker {
         if (std::holds_alternative<PatternAlternatives>(node)) return alternativesPattern(pattern, subject);
         if (const auto* list = std::get_if<PatternList>(&node)) {
             if (subject.kind != Type::List) throw at(source, pattern.span, "LYT0011", "列表模式不能匹配 " + typeName(module, subject));
-            auto element = module.listElements[subject.id];
+            auto element = module.listElements[subject.shape];
             CheckedPattern tail;
             if (list->rest) {
                 auto slot = fn.locals.size();
@@ -3074,7 +3164,7 @@ struct Checker {
         auto remaining = std::optional(entry);
         std::optional<Facts> exits;
         auto local = subject.kind == Type::Option ? stableLocal(match.subject, Type::Option) : std::nullopt;
-        const auto payload = local ? std::optional(module.sumTypes[subject.id].success) : std::nullopt;
+        const auto payload = local ? std::optional(module.sumTypes[subject.shape].success) : std::nullopt;
         for (const auto& arm : match.arms) {
             present = remaining.value_or(entry);
             scopes.emplace_back();
@@ -3136,10 +3226,17 @@ struct Checker {
         return slot;
     }
 
-    Type infer(ExprId id, This, auto, bool) {
-        if (!receiverSlot) throw at(source, fn.syntax.expressions[id].span, "LYT0018", "this 只能用于实例方法或 init");
-        fn.expressions[id].target = captureSlot(*receiverSlot, fn.syntax.expressions[id].span);
-        return fn.locals[*receiverSlot].type;
+    Type infer(ExprId id, const This& self, auto, bool) {
+        auto site = fn.syntax.expressions[id].span;
+        auto receiver = receivers.rbegin();
+        if (self.label) {
+            auto key = localKey(*self.label);
+            receiver = std::find_if(receivers.rbegin(), receivers.rend(), [&](const auto& scope) { return scope.label && localKey(*scope.label) == key; });
+            if (receiver == receivers.rend()) throw at(source, self.label->span, "LYT0018", "找不到可见的接收者标签：" + self.label->text);
+            refer(*self.label, fn.syntax.file, receiver->label->span, EditorKind::Label);
+        } else if (receiver == receivers.rend()) throw at(source, site, "LYT0018", "this 只能用于实例方法、init 或带接收者的 lambda");
+        fn.expressions[id].target = captureSlot(receiver->slot, site);
+        return fn.locals[receiver->slot].type;
     }
 
     std::pair<Type, std::vector<Type>> functionValue(std::size_t index, const Identifier& name, std::optional<Type> expected,
@@ -3151,19 +3248,19 @@ struct Checker {
             std::vector<Type> types(ownerTypes.begin(), ownerTypes.end());
             if (types.size() != item.generic->typeParameters.size()) {
                 if (!expected || expected->kind != Type::Closure) throw at(source, name.span, "LYG0002", "泛型函数值需要明确的函数类型：" + name.text);
-                const auto& shape = module.signatures[expected->id];
+                const auto& shape = module.signatures[expected->shape];
                 if (shape.parameters.size() + skip != item.generic->parameters.size()) throw at(source, name.span, "LYT0015", "函数值的形参数量与目标类型不符");
                 std::vector<GenericArgument<Type>> inputs;
                 for (std::size_t slot = 0; slot < shape.parameters.size(); ++slot) {
                     auto type = shape.parameters[slot];
                     if (item.generic->parameters[slot + skip].variadic) {
                         if (type.kind != Type::List) throw at(source, name.span, "LYT0015", "变长函数作为函数值时，最后一个形参接收 List");
-                        type = module.listElements[type.id];
+                        type = module.listElements[type.shape];
                     }
                     inputs.push_back({slot + skip, type, name.span});
                 }
                 auto wanted = std::optional(shape.result);
-                if (item.generic->isAsync) wanted = shape.result.kind == Type::Task ? std::optional(module.taskResults[shape.result.id]) : std::nullopt;
+                if (item.generic->isAsync) wanted = shape.result.kind == Type::Task ? std::optional(module.taskResults[shape.result.shape]) : std::nullopt;
                 types = inferGenericArguments<Type>(*item.generic, Call{name, {}}, name.span, ownerTypes, inputs, wanted, source, [&](Type value) { return typeName(module, value); },
                         [&](Type value, const std::string& key, std::size_t slot) { return symbols.project(value, key, slot); }, [](Type, Type) -> std::optional<Type> { return std::nullopt; },
                         [&](const Identifier& annotation) { return symbols.expandAliases(annotation, symbols.sources[item.generic->file]); });
@@ -3213,7 +3310,7 @@ struct Checker {
         if (name.moduleAlias) throw at(source, name.span, "LYN0003", "模块不是运行时值；请用点号访问公开声明：" + name.text);
         auto candidates = symbols.visibleFunctions(source, name);
         if (candidates.empty()) throw missingName(source, name.span, "LYN0001", "找不到绑定：" + name.text, MissingNameKind::Value, name.text);
-        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
         auto index = candidates.size() == 1 ? candidates.front() : selectFunctionValue(name, candidates, expected);
         const auto& item = symbols.callables[index];
         const auto& syntax = symbols.declaration(item);
@@ -3234,7 +3331,7 @@ struct Checker {
         if (found == methods.end()) return {};
         auto candidates = symbols.visibleCandidates(found->second, source);
         if (candidates.empty()) throw at(source, name.span, "LYN0003", "实例方法不可见：" + name.text);
-        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
         auto index = candidates.size() == 1 ? candidates.front() : selectFunctionValue(name, candidates, expected, ownerTypes, 1);
         const auto& item = symbols.callables[index];
         const auto& syntax = symbols.declaration(item);
@@ -3249,28 +3346,46 @@ struct Checker {
     }
 
     Type infer(ExprId id, const Lambda& lambda, std::optional<Type> expected, bool) {
-        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
-        std::vector<std::optional<Type>> hints;
+        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
+        LambdaHints context;
+        auto& hints = context.types;
         if (expected && expected->kind == Type::Closure) {
-            const auto& shape = module.signatures[expected->id];
+            const auto& shape = module.signatures[expected->shape];
             for (auto param : shape.parameters) hints.push_back(param);
             hints.push_back(shape.result);
-        } else if (auto found = lambdaHints.find(id); found != lambdaHints.end()) hints = found->second;
+            context.receiver = shape.receiver;
+        } else if (auto found = lambdaHints.find(id); found != lambdaHints.end()) context = found->second;
         auto errorSite = fn.syntax.expressions[id].span;
-        if (lambda.implicit && (hints.empty() || hints.size() > 2)) throw at(source, {errorSite.begin, errorSite.begin + 1}, "LYT0015", "尾部块需要零参或单参函数；多个参数请写显式 lambda");
-        auto count = lambda.implicit ? hints.size() - 1 : lambda.parameters.size();
-        if (!hints.empty() && count + 1 != hints.size()) throw at(source, errorSite, "LYT0015", "lambda 的形参数量与目标函数类型不符");
+        auto receiver = static_cast<std::size_t>(context.receiver);
+        if (lambda.label && !context.receiver) throw at(source, lambda.label->span, "LYT0018", "只有接收者 lambda 可以声明 this 标签；请提供带接收者的函数类型");
+        if (context.receiver && !hints.front()) {
+            auto error = at(source, errorSite, "LYT0015", "无法推断 lambda 接收者类型");
+            error.hint = "标注接收者函数类型，或为调用写出类型实参。";
+            throw error;
+        }
+        if (lambda.implicit && (hints.empty() || hints.size() > receiver + 2)) throw at(source, {errorSite.begin, errorSite.begin + 1}, "LYT0015", "尾部块需要零个或一个普通形参；多个参数请写显式 lambda");
+        auto count = lambda.implicit ? hints.size() - receiver - 1 : lambda.parameters.size();
+        if (!hints.empty() && count + receiver + 1 != hints.size()) throw at(source, errorSite, "LYT0015", "lambda 的形参数量与目标函数类型不符");
         std::optional<Type> result = hints.empty() ? std::nullopt : hints.back();
-        if (lambda.isAsync && result) result = result->kind == Type::Task ? std::optional(module.taskResults[result->id]) : std::nullopt;
+        if (lambda.isAsync && result) result = result->kind == Type::Task ? std::optional(module.taskResults[result->shape]) : std::nullopt;
         if (lambda.result) result = symbols.resolve(fn.syntax, *lambda.result, variables);
         workers.push_back({id, fn.locals.size(), result});
         scopes.emplace_back();
         auto entry = present;
-        auto previous = std::exchange(loops, 0U);
+        auto previous = std::exchange(loops, {});
         std::vector<Type> parameters;
+        if (context.receiver) {
+            auto slot = fn.locals.size();
+            auto type = hints.front().value();
+            fn.locals.push_back({type, false, id});
+            fn.expressions[id].argumentSlots.push_back(slot);
+            parameters.push_back(type);
+            receivers.push_back({slot, lambda.label ? &*lambda.label : nullptr, true});
+            if (lambda.label) refer(*lambda.label, fn.syntax.file, lambda.label->span, EditorKind::Label);
+        }
         for (std::size_t index = 0; index < count; ++index) {
             auto name = lambda.implicit ? Identifier{"it", {errorSite.begin, errorSite.begin + 1}} : lambda.parameters[index].name;
-            auto type = hints.empty() ? std::nullopt : hints[index];
+            auto type = hints.empty() ? std::nullopt : hints[receiver + index];
             if (!lambda.implicit && lambda.parameters[index].type) type = symbols.resolve(fn.syntax, *lambda.parameters[index].type, variables);
             if (!type) throw at(source, name.span, "LYT0015", "无法推断 lambda 形参类型：" + name.text);
             parameters.push_back(*type);
@@ -3282,11 +3397,12 @@ struct Checker {
         if (!result) result = probeJoin(lambda.body, true).value_or(Type::Never);
         workers.back().result = result;
         visit(lambda.body, result);
+        if (context.receiver) receivers.pop_back();
         scopes.pop_back();
         workers.pop_back();
         present = std::move(entry);
-        loops = previous;
-        return symbols.closure(std::move(parameters), lambda.isAsync ? symbols.task(*result) : *result);
+        loops = std::move(previous);
+        return symbols.closure(std::move(parameters), lambda.isAsync ? symbols.task(*result) : *result, context.receiver);
     }
 
     Type infer(ExprId id, const Binding& binding, auto, bool) {
@@ -3295,14 +3411,14 @@ struct Checker {
         if (binding.constant) {
             auto type = annotation.value();
             workers.push_back({id, fn.locals.size(), type, {}, true});
-            auto previous = std::exchange(loops, 0U);
+            auto previous = std::exchange(loops, {});
             auto entry = std::move(present);
             present.clear();
             scopes.emplace_back();
             visit(binding.value, type);
             scopes.pop_back();
             present = std::move(entry);
-            loops = previous;
+            loops = std::move(previous);
             workers.pop_back();
             auto slot = fn.locals.size();
             auto& local = fn.locals.emplace_back(type, false, currentWorker());
@@ -3410,7 +3526,7 @@ struct Checker {
             for (const auto& annotation : call.typeArguments) known.push_back(symbols.resolve(fn.syntax, annotation, variables));
             if (known.size() > target.typeParameters.size()) return;
             auto shapes = argumentShapes(preceding, !parameters.empty() && !parameters.back().variadic &&
-                symbols.expandAliases(target.parameters.back().type, symbols.sources[target.file]).name == "$fn");
+                functionTypeForm(symbols.expandAliases(target.parameters.back().type, symbols.sources[target.file]).name));
             auto binding = editorBinding(call, cursor, parameters, std::move(shapes));
             auto& slots = body.expressions[id].argumentSlots;
             slots.clear();
@@ -3493,7 +3609,7 @@ struct Checker {
             parameters.push_back({parameter.name.text, defaulted, parameter.variadic});
         }
         auto arguments = argumentShapes(call, !call.arguments.empty() && call.arguments.back().trailing && !parameters.empty() && !parameters.back().variadic &&
-            symbols.expandAliases(target.parameters.back().type, symbols.sources[target.file]).name == "$fn");
+            functionTypeForm(symbols.expandAliases(target.parameters.back().type, symbols.sources[target.file]).name));
         auto plan = bindArguments(parameters, arguments, source, call.name.span, call.name.text);
         auto& info = fn.expressions[id];
         for (auto slot : plan.defaults) info.omittedDefaults.push_back(slot + skip);
@@ -3519,7 +3635,7 @@ struct Checker {
             std::optional<Type> type = getType(selected.index + skip, index, checked);
             if (type && selected.mode == ArgumentMode::Spread) type = symbols.list(*type);
             auto inferred = argument.passing == Passing::Value ? inspect(expr, type) : referenceArgument(argument);
-            if (selected.mode == ArgumentMode::Item && type && *type != Type::Any && inferred.kind == Type::List && module.listElements[inferred.id] == *type) {
+            if (selected.mode == ArgumentMode::Item && type && *type != Type::Any && inferred.kind == Type::List && module.listElements[inferred.shape] == *type) {
                 auto error = mismatch(module, source, arguments[index].site, *type, inferred);
                 error.hint = "若要逐项传入列表，请在实参前写 ...。";
                 throw error;
@@ -3543,7 +3659,7 @@ struct Checker {
 
     std::size_t memberIndex(Type owner, const Identifier& name, const std::vector<Names>& tables) const {
         if (owner.kind == Type::Record) {
-            const auto& names = tables[module.aggregates[owner.id].declaration];
+            const auto& names = tables[module.aggregates[owner.shape].declaration];
             if (auto found = names.find(name.text); found != names.end()) return found->second;
         }
         throw at(source, name.span, "LYN0001", typeName(module, owner) + " 没有成员：" + name.text);
@@ -3640,7 +3756,7 @@ struct Checker {
             if (owner.kind == Type::Record || owner.kind == Type::Enum) {
                 auto& arguments = symbols.instanceArguments(owner);
                 if (owner.kind == Type::Record) {
-                    const auto& record = module.aggregates[owner.id];
+                    const auto& record = module.aggregates[owner.shape];
                     for (std::size_t slot = 0; slot < record.fields.size(); ++slot) {
                         const auto& field = record.syntax.fields[slot];
                         fields.insert(field.name.text);
@@ -3670,7 +3786,7 @@ struct Checker {
                     add(required.name.text, EditorKind::Method, std::move(description.label), std::move(description.documentation));
                 }
             };
-            if (owner.kind == Type::Dyn) traitMembers(module.traits[module.dynamicTypes[owner.id].trait]);
+            if (owner.kind == Type::Dyn) traitMembers(module.traits[module.dynamicTypes[owner.shape].trait]);
             for (const auto& bound : symbols.contracts.constraints(owner)) if (!valueConstraint(bound)) traitMembers(symbols.contracts.declaration(bound));
             for (auto extension : symbols.visibleExtensions[fn.syntax.file]) {
                 Symbols::TypeTrial transaction{symbols};
@@ -3705,7 +3821,7 @@ struct Checker {
             editorCallable(id, construction, signature, {}, *cursor);
             throw EditorProbeFinished{};
         }
-        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+        if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
         auto [types, exits] = bindGeneric(id, construction, signature, expected);
         auto& info = fn.expressions[id];
         info.callee = Callee::Variant;
@@ -3755,10 +3871,10 @@ struct Checker {
             if (member.name.text == "suppressed") return slot(ErrorMember::Suppressed, symbols.list(Type::Error));
         }
         if (owner.kind == Type::Record) {
-            auto declaration = module.aggregates[owner.id].declaration;
+            auto declaration = module.aggregates[owner.shape].declaration;
             if (auto field = symbols.fields[declaration].find(member.name.text); field != symbols.fields[declaration].end()) {
                 fn.expressions[id].target = field->second;
-                const auto& record = module.aggregates[owner.id];
+                const auto& record = module.aggregates[owner.shape];
                 visible(record.syntax.file, record.syntax.fields[field->second].isPublic, member.name);
                 refer(member.name, record.syntax.file, record.syntax.fields[field->second].name.span);
                 return record.fields[field->second];
@@ -3816,7 +3932,7 @@ struct Checker {
         for (std::size_t prior = 0; prior < checked.size(); ++prior) if (checked[prior]) {
             auto type = fn.expressions[call.arguments[prior].value].type;
             if (type == Type::Never) continue;
-            if (call.arguments[prior].spread) type = fn.expressions[call.arguments[prior].value].boxedSpread ? Type{Type::Any} : module.listElements[type.id];
+            if (call.arguments[prior].spread) type = fn.expressions[call.arguments[prior].value].boxedSpread ? Type{Type::Any} : module.listElements[type.shape];
             learn(learn, symbols.expandAliases(target.parameters[fn.expressions[id].argumentSlots[prior] + skip].type, symbols.sources[target.file]), type, true);
         }
         if (expected && !target.result.text.empty()) learn(learn, symbols.expandAliases(target.result, symbols.sources[target.file]), *expected, false);
@@ -3831,7 +3947,7 @@ struct Checker {
         std::vector<Type> explicitTypes(ownerTypes.begin(), ownerTypes.end());
         for (const auto& type : call.typeArguments) explicitTypes.push_back(symbols.resolve(fn.syntax, type, variables));
         auto skip = static_cast<std::size_t>(call.receiver.has_value());
-        if (target.isAsync && expected) expected = expected->kind == Type::Task ? std::optional(module.taskResults[expected->id]) : std::nullopt;
+        if (target.isAsync && expected) expected = expected->kind == Type::Task ? std::optional(module.taskResults[expected->shape]) : std::nullopt;
         bool exits = functionArguments(id, call, target, [&](std::size_t slot, std::size_t index, const std::vector<bool>& checked) -> std::optional<Type> {
                     const auto& annotation = target.parameters[slot].type;
                     auto form = typeForm(annotation.text);
@@ -3843,9 +3959,12 @@ struct Checker {
                         auto known = argumentHints(id, call, target, checked, explicitTypes, expected);
                         auto hint = [&](const TypeForm& item) { return symbols.resolveWith(item, symbols.sources[target.file], annotation.span, target.typeParameters, [&](std::size_t param) { return known[param]; }); };
                         const auto structural = symbols.expandAliases(annotation, symbols.sources[target.file]);
-                        if (std::holds_alternative<Lambda>(fn.syntax.expressions[expr].node) && structural.name == "$fn") {
+                        const auto& function = structural.name == "Option" && structural.arguments.size() == 1 ? structural.arguments.front() : structural;
+                        if (std::holds_alternative<Lambda>(fn.syntax.expressions[expr].node) && functionTypeForm(function.name)) {
                             auto& hints = lambdaHints[expr];
-                            for (const auto& part : structural.arguments) hints.push_back(hint(part));
+                            hints.receiver = function.name == "$receiverFn";
+                            hints.types.clear();
+                            for (const auto& part : function.arguments) hints.types.push_back(hint(part));
                         } else resolved = hint(form);
                     }
                     return resolved;
@@ -3855,7 +3974,7 @@ struct Checker {
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
             auto expr = call.arguments[index].value;
             auto type = fn.expressions[expr].type;
-            if (call.arguments[index].spread && type != Type::Never) type = fn.expressions[expr].boxedSpread ? Type{Type::Any} : module.listElements[type.id];
+            if (call.arguments[index].spread && type != Type::Never) type = fn.expressions[expr].boxedSpread ? Type{Type::Any} : module.listElements[type.shape];
             actuals.push_back({info.argumentSlots[index] + skip, type, fn.syntax.expressions[expr].span});
         }
         auto types = inferGenericArguments<Type>(target, call, fn.syntax.expressions[id].span, explicitTypes, actuals, expected, source, [&](Type type) { return typeName(module, type); },
@@ -3901,7 +4020,7 @@ struct Checker {
         const auto& target = module.functions[candidate.target];
         bool exits = functionArguments(id, call, target.syntax, [&](auto slot, auto, const auto&) {
             auto type = target.locals[slot].type;
-            return target.syntax.parameters[slot].variadic ? module.listElements[type.id] : type;
+            return target.syntax.parameters[slot].variadic ? module.listElements[type.shape] : type;
         });
         if (onlyArguments) return Type::Never;
         auto result = syntax.result.text.empty() ? symbols.resolve(syntax, symbols.resultAnnotation(candidate, source, call.name.span), {}) : target.result;
@@ -4220,7 +4339,7 @@ struct Checker {
             if (type == Type::Never) return type;
             if (type.kind != Type::Closure) throw at(source, call.name.span, "LYT0015", "此值不能调用，实际是 " + typeName(module, type));
             noTypeArgs();
-            const auto& shape = module.signatures[type.id];
+            const auto& shape = module.signatures[type.shape];
             info.callableType = type;
             for (const auto& argument : call.arguments) if (argument.label) throw at(source, argument.label->span, "LYT0002", "函数类型没有形参名，请按位置传参");
             return arguments(id, call, shape.parameters.size(), [](auto) { return ""; }, [&](auto slot) { return shape.parameters[slot]; }) ? Type{Type::Never} : shape.result;
@@ -4272,7 +4391,7 @@ struct Checker {
                 if (callback == Type::Never) return callback;
                 const auto site = fn.syntax.expressions[call.arguments.front().value].span;
                 if (callback.kind != Type::Closure) throw at(source, site, "LYF0002", "C 回调需要同步函数值");
-                const auto& shape = module.signatures[callback.id];
+                const auto& shape = module.signatures[callback.shape];
                 if (!std::ranges::all_of(shape.parameters, callbackAbiType) || (shape.result != Type::Unit && !callbackAbiType(shape.result)))
                     throw at(source, site, "LYF0002", "C 回调仅支持同步函数、数值、Bool、CPtr 和 Unit 返回值");
                 if (call.arguments.size() != (shape.result == Type::Unit ? 1u : 2u))
@@ -4306,7 +4425,7 @@ struct Checker {
                 std::vector<Type> arguments;
                 for (const auto& type : qualifier.arguments) arguments.push_back(symbols.resolve(fn.syntax, type, variables));
                 auto record = symbols.recordType(owner, std::move(arguments), source, qualifier.name.span);
-                ownerTypes = module.aggregates[record.id].arguments;
+                ownerTypes = module.aggregates[record.shape].arguments;
             } else if (!call.typeArguments.empty() && !symbols.recordDeclarations[owner].typeParameters.empty()) {
                 throw at(source, call.name.span, "LYG0001", "显式指定静态方法的类型实参时，先指定所属类型的类型实参，例如 Box<Int>.make<String>(...)");
             }
@@ -4330,14 +4449,14 @@ struct Checker {
                     throw at(source, call.name.span, "LYT0008", "Task.cancel() 只能在异步执行体中调用，不能在同步 lambda、blocking 或 defer 中调用");
                 info.callee = builtin->callee;
                 if (info.callee == Callee::FailureInfo || (info.callee == Callee::SumUnwrap && owner.kind == Type::Result))
-                    info.errorDisplay = displayError(module.sumTypes[owner.id].failure, call.name.span, false, info.callee == Callee::FailureInfo);
+                    info.errorDisplay = displayError(module.sumTypes[owner.shape].failure, call.name.span, false, info.callee == Callee::FailureInfo);
                 const auto& shape = builtin->shape;
                 return arguments(id, call, shape.parameters.size(), [&](auto slot) -> std::string_view { return shape.labels[slot]; },
                     [&](auto slot) { return shape.parameters[slot]; }) ? Type{Type::Never} : shape.result;
             }
             if (source.moduleId == coreModule && owner.kind == Type::Result && (key == "carryFailure" || key == "remapFailure")) {
                 if (call.typeArguments.size() != 1) throw at(source, call.name.span, "LYG0001", "此调用需要一个类型实参");
-                auto input = module.sumTypes[owner.id];
+                auto input = module.sumTypes[owner.shape];
                 auto replacement = symbols.resolve(fn.syntax, call.typeArguments.front(), variables);
                 bool remap = key == "remapFailure";
                 info.callee = remap ? Callee::RemapFailure : Callee::CarryFailure;
@@ -4379,7 +4498,7 @@ struct Checker {
             if (owner.kind == Type::Record || owner.kind == Type::Enum) {
                 ownerTypes = symbols.instanceArguments(owner);
                 if (owner.kind == Type::Record) {
-                    const auto& decl = module.aggregates[owner.id];
+                    const auto& decl = module.aggregates[owner.shape];
                     const auto& fields = symbols.fields[decl.declaration];
                     if (auto field = fields.find(call.name.text); field != fields.end()) {
                         visible(decl.syntax.file, decl.syntax.fields[field->second].isPublic, call.name);
@@ -4408,11 +4527,11 @@ struct Checker {
             noTypeArgs();
             if (call.arguments.size() != 1 || call.arguments[0].label || call.arguments[0].spread) throw at(source, call.name.span, "LYT0002", call.name.text + " 需要一个位置实参");
             auto kind = optionTag(*tag) ? Type::Option : Type::Result;
-            if (expected && expected->kind == Type::Option && kind == Type::Result) expected = module.sumTypes[expected->id].success;
+            if (expected && expected->kind == Type::Option && kind == Type::Result) expected = module.sumTypes[expected->shape].success;
             if (expected && expected->kind != kind) expected.reset();
             if (!expected && kind == Type::Result) throw at(source, call.name.span, "LYT0010", call.name.text + " 需要明确的 Result 目标类型");
             std::optional<Type> payload;
-            if (expected) payload = successTag(*tag) ? module.sumTypes[expected->id].success : module.sumTypes[expected->id].failure;
+            if (expected) payload = successTag(*tag) ? module.sumTypes[expected->shape].success : module.sumTypes[expected->shape].failure;
             auto value = visit(call.arguments[0].value, payload);
             info.callee = Callee::Sum;
             info.target = static_cast<std::size_t>(*tag);
@@ -4423,7 +4542,7 @@ struct Checker {
             std::optional<Type> type;
             if (call.typeArguments.size() == 1) type = symbols.channel(symbols.resolve(fn.syntax, call.typeArguments.front(), variables));
             else if (call.typeArguments.empty()) {
-                if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+                if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
                 if (expected && expected->kind == Type::Channel) type = expected;
             }
             if (!type) throw at(source, call.name.span, "LYG0001", "Channel 需要一个类型实参或明确的 Channel<T> 目标类型");
@@ -4436,7 +4555,7 @@ struct Checker {
             info.callee = Callee::LocalKey;
             if (call.typeArguments.size() == 1) return symbols.taskLocal(symbols.resolve(fn.syntax, call.typeArguments.front(), variables));
             if (call.typeArguments.empty()) {
-                if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+                if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
                 if (expected && expected->kind == Type::TaskLocal) return *expected;
             }
             throw at(source, call.name.span, "LYG0001", "TaskLocal 需要一个类型实参或明确的 TaskLocal<T> 目标类型");
@@ -4447,7 +4566,7 @@ struct Checker {
             auto key = visit(call.arguments[0].value);
             if (key == Type::Never) return key;
             if (key.kind != Type::TaskLocal) throw at(source, fn.syntax.expressions[call.arguments[0].value].span, "LYT0008", "withLocal 的第一个实参需要 TaskLocal<T>");
-            auto value = visit(call.arguments[1].value, module.taskLocalValues[key.id]);
+            auto value = visit(call.arguments[1].value, module.taskLocalValues[key.shape]);
             auto task = visit(call.arguments[2].value, expected && expected->kind == Type::Task ? expected : std::nullopt);
             if (task != Type::Never && task.kind != Type::Task) throw at(source, fn.syntax.expressions[call.arguments[2].value].span, "LYT0008", "withLocal 的第三个实参需要冷 Task 或已启动的 Task");
             info.callee = Callee::WithLocal;
@@ -4484,35 +4603,35 @@ struct Checker {
             return exits ? Type{Type::Never} : builtinType(rule->result);
         } else if (rule && rule->callee == Callee::FreezeList) {
             if (call.typeArguments.size() > 1) throw at(source, call.name.span, "LYG0001", "FrozenList 只接受一个类型实参");
-            if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+            if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
             std::optional<Type> element;
             if (!call.typeArguments.empty()) element = symbols.resolve(fn.syntax, call.typeArguments.front(), variables);
-            else if (expected && expected->kind == Type::FrozenList) element = module.listElements[expected->id];
+            else if (expected && expected->kind == Type::FrozenList) element = module.listElements[expected->shape];
             info.callee = Callee::FreezeList;
             if (builtinArguments(*rule, [&](auto) -> std::optional<Type> { return element ? std::optional(symbols.list(*element)) : std::nullopt; }))
                 return Type::Never;
             auto value = call.arguments.front().value;
             auto items = fn.expressions[value].type;
             if (items.kind != Type::List) throw at(source, fn.syntax.expressions[value].span, "LYT0014", "FrozenList 需要 List，实际是 " + typeName(module, items));
-            return symbols.frozenList(module.listElements[items.id]);
+            return symbols.frozenList(module.listElements[items.shape]);
         } else if (rule && rule->callee == Callee::AwaitOutcome) {
             noTypeArgs();
             if (!inAsync()) throw at(source, call.name.span, "LYT0008", "awaitOutcome 只能在异步执行体中调用");
             std::optional<Type> hint;
-            if (expected && expected->kind == Type::Enum && module.enums[expected->id].syntax.name.text == "TaskOutcome")
-                hint = symbols.task(module.enums[expected->id].arguments.front());
+            if (expected && expected->kind == Type::Enum && module.enums[expected->shape].syntax.name.text == "TaskOutcome")
+                hint = symbols.task(module.enums[expected->shape].arguments.front());
             info.callee = Callee::AwaitOutcome;
             if (builtinArguments(*rule, [&](auto) { return hint; })) return Type::Never;
             auto value = call.arguments.front().value;
             auto task = fn.expressions[value].type;
             if (task.kind != Type::Task) throw at(source, fn.syntax.expressions[value].span, "LYT0008", "awaitOutcome 需要 Task，实际是 " + typeName(module, task));
-            return symbols.enumType(symbols.enums.at("TaskOutcome"), {module.taskResults[task.id]}, source, call.name.span);
+            return symbols.enumType(symbols.enums.at("TaskOutcome"), {module.taskResults[task.shape]}, source, call.name.span);
         } else if (rule && rule->callee == Callee::Collect) {
             return fixedBuiltin(*rule);
         } else if (auto record = symbols.records.find(key); record != symbols.records.end()) {
             const auto& decl = symbols.recordDeclarations[record->second];
             refer(call.name, decl.file, decl.name.span);
-            if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->id].success;
+            if (expected && expected->kind == Type::Option) expected = module.sumTypes[expected->shape].success;
             if (auto initializer = symbols.initializers[record->second]) {
                 declaration = *initializer;
                 const auto& ctor = symbols.declaration(symbols.callables[declaration]);
@@ -4533,13 +4652,13 @@ struct Checker {
                 } else {
                     noTypeArgs();
                     type = symbols.recordType(record->second, {}, source, call.name.span);
-                    exits = functionArguments(id, call, signature, [&](auto slot, auto, const auto&) { return module.aggregates[type.id].fields[slot]; }, false, decl.fields);
+                    exits = functionArguments(id, call, signature, [&](auto slot, auto, const auto&) { return module.aggregates[type.shape].fields[slot]; }, false, decl.fields);
                 }
                 for (std::size_t index = 0; index < call.arguments.size(); ++index) {
                     const auto& field = decl.fields[info.argumentSlots[index]];
                     visible(decl.file, field.isPublic, call.arguments[index].label.value_or(call.name));
                 }
-                info.target = type.id;
+                info.target = type.shape;
                 if (materializing() && !info.omittedDefaults.empty()) symbols.bindFieldDefaults(type, info.omittedDefaults, source, call.name.span);
                 return exits ? Type{Type::Never} : type;
             }
@@ -4561,7 +4680,7 @@ struct Checker {
         auto operand = inspect(op.operand, op.spawn || !expected ? expected : std::optional(symbols.task(*expected)));
         if (operand.kind == Type::Never) return operand;
         if (operand.kind != Type::Task) throw at(source, fn.syntax.expressions[op.operand].span, "LYT0008", "此处需要 Task，实际是 " + typeName(module, operand));
-        return op.spawn ? operand : module.taskResults[operand.id];
+        return op.spawn ? operand : module.taskResults[operand.shape];
     }
 
     Type infer(ExprId id, const Select& selection, std::optional<Type> expected, bool discard) {
@@ -4575,7 +4694,7 @@ struct Checker {
                     (callee != Callee::ChannelReceive || operation->name.text != "receive")))
                 throw at(source, fn.syntax.expressions[arm.operation].span, "LYT0008", "select 分支必须直接调用 Channel.send、Channel.receive 或 sleepMs");
             if (task == Type::Never) return task;
-            outcomes.push_back(module.taskResults[task.id]);
+            outcomes.push_back(module.taskResults[task.shape]);
         }
         auto entry = present;
         auto& slots = fn.expressions[id].selectSlots;
@@ -4605,26 +4724,26 @@ struct Checker {
 
     Type taskBlock(ExprId id, ExprId bodyId, std::optional<Type> hint) {
         workers.push_back({id, fn.locals.size(), hint});
-        unsigned previous = std::exchange(loops, 0);
+        auto previous = std::exchange(loops, {});
         auto entry = present;
         if (!hint) hint = probeJoin(bodyId, true).value_or(Type::Never);
         workers.back().result = hint;
         visit(bodyId, hint);
         workers.pop_back();
         present = std::move(entry);
-        loops = previous;
+        loops = std::move(previous);
         return *hint;
     }
 
     Type infer(ExprId id, const Blocking& worker, std::optional<Type> expected, bool) {
-        auto hint = expected && expected->kind == Type::Task ? std::optional(module.taskResults[expected->id]) : std::nullopt;
+        auto hint = expected && expected->kind == Type::Task ? std::optional(module.taskResults[expected->shape]) : std::nullopt;
         return symbols.task(taskBlock(id, worker.body, hint));
     }
 
     Type infer(ExprId id, const AsyncBlock& block, std::optional<Type> expected, bool discard) {
         if (block.kind != AsyncBlock::Cold && !inAsync()) throw at(source, block.site, "LYT0008", "taskGroup 和 parallel 只能在异步执行体中使用");
         if (block.kind == AsyncBlock::Group) return taskBlock(id, block.body, discard ? std::nullopt : expected);
-        auto hint = expected && expected->kind == Type::Task ? std::optional(module.taskResults[expected->id]) : std::nullopt;
+        auto hint = expected && expected->kind == Type::Task ? std::optional(module.taskResults[expected->shape]) : std::nullopt;
         return symbols.task(taskBlock(id, block.body, hint));
     }
 
@@ -4632,11 +4751,11 @@ struct Checker {
         auto owner = currentWorker();
         if (std::ranges::find(fn.cleanupOwners, owner) == fn.cleanupOwners.end()) fn.cleanupOwners.push_back(owner);
         workers.push_back({id, fn.locals.size(), Type{Type::Unit}});
-        unsigned previous = std::exchange(loops, 0);
+        auto previous = std::exchange(loops, {});
         auto entry = present;
         visit(cleanup.body, {}, true);
         present = std::move(entry);
-        loops = previous;
+        loops = std::move(previous);
         workers.pop_back();
         return Type::Unit;
     }
@@ -4680,7 +4799,7 @@ struct Checker {
             if (fn.expressions[id].callee == Callee::ExtensionProperty || fn.expressions[id].callee == Callee::BoundMethod) return false;
             auto type = fn.expressions[member->receiver].type;
             if (type.kind != Type::Record) return false;
-            const auto& owner = module.aggregates[type.id].syntax;
+            const auto& owner = module.aggregates[type.shape].syntax;
             return owner.fields[fn.expressions[id].target].writable && (owner.reference || writable(member->receiver));
         }
         return false;
@@ -4742,7 +4861,7 @@ struct Checker {
 
     Type assignIndex(ExprId id, const Binary& binary, const Index& index, const AssignmentExpressions& slots) {
         auto owner = visit(index.receiver);
-        auto reference = owner.kind == Type::List || (owner.kind == Type::Record && module.aggregates[owner.id].syntax.reference);
+        auto reference = owner.kind == Type::List || (owner.kind == Type::Record && module.aggregates[owner.shape].syntax.reference);
         if (owner.kind == Type::Variable) {
             const auto setter = symbols.boundMember(owner, operatorName(Operator::IndexSet), source, binary.site);
             if (setter->shape.result != owner && setter->shape.result != Type::Unit)
@@ -4991,6 +5110,13 @@ struct Checker {
         return Type::Never;
     }
 
+    void checkLoopBody(ExprId id, ExprId body, const std::optional<Identifier>& label) {
+        if (label) refer(*label, fn.syntax.file, label->span, EditorKind::Label);
+        loops.push_back({id, label ? &*label : nullptr});
+        visit(body, {}, true);
+        loops.pop_back();
+    }
+
     Type infer(ExprId id, const While& loop, auto, bool) {
         auto condition = loop.pattern ? (optionPattern(*loop.pattern) ? inspectOption(loop.condition) : visit(loop.condition)) : visit(loop.condition, Type::Bool);
         if (condition == Type::Never) return condition;
@@ -5001,12 +5127,10 @@ struct Checker {
             auto& pattern = fn.expressions[id].patterns.emplace_back(checkPattern(*loop.pattern, condition));
             if (local) {
                 auto some = matchesTag(pattern, SumTag::Some);
-                if (some != matchesTag(pattern, SumTag::None)) present[*local] = some ? std::optional(module.sumTypes[condition.id].success) : std::nullopt;
+                if (some != matchesTag(pattern, SumTag::None)) present[*local] = some ? std::optional(module.sumTypes[condition.shape].success) : std::nullopt;
             }
         } else present.merge(conditionFacts(loop.condition, true));
-        ++loops;
-        visit(loop.body, {}, true);
-        --loops;
+        checkLoopBody(id, loop.body, loop.label);
         present = std::move(entry);
         scopes.pop_back();
         return Type::Unit;
@@ -5051,15 +5175,15 @@ struct Checker {
             auto site = fn.syntax.expressions[loop.input].span;
             auto iterator = iterationMethod(input, "asyncIterator", site, true, true);
             auto next = iterationMethod(iterator.result, "next", site, true, false);
-            auto option = module.taskResults[next.result.id];
+            auto option = module.taskResults[next.result.shape];
             if (option.kind != Type::Option)
                 throw at(source, site, "LYT0014", "for await ... in 的 next() 必须返回 Task<Option<T>>，实际是 " + typeName(module, next.result));
-            element = module.sumTypes[option.id].success;
+            element = module.sumTypes[option.shape].success;
             if (iterator.function && next.function) methods = IteratorPlan{*iterator.function, *next.function, option};
         } else if (input == Type::IntRange) {
             element = Type::Int;
         } else if (input.kind == Type::List || input.kind == Type::FrozenList) {
-            element = module.listElements[input.id];
+            element = module.listElements[input.shape];
         } else if (input == Type::String) {
             element = Type::Char;
         } else if (input == Type::Bytes) {
@@ -5070,7 +5194,7 @@ struct Checker {
             auto next = iterationMethod(iterator.result, "next", site, false, false);
             if (next.result.kind != Type::Option)
                 throw at(source, site, "LYT0014", "for ... in 的 next() 必须返回 Option<T>，实际是 " + typeName(module, next.result));
-            element = module.sumTypes[next.result.id].success;
+            element = module.sumTypes[next.result.shape].success;
             if (iterator.function && next.function) methods = IteratorPlan{*iterator.function, *next.function};
         }
         scopes.emplace_back();
@@ -5078,16 +5202,21 @@ struct Checker {
         const CheckedPattern* pattern = &fn.expressions[id].patterns.emplace_back(checkPattern(loop.item, element));
         checkExhaustiveness(element, loop.item.span, {&pattern, 1}, PatternUse::Loop);
         auto entry = present;
-        ++loops;
-        visit(loop.body, {}, true);
-        --loops;
+        checkLoopBody(id, loop.body, loop.label);
         present = std::move(entry);
         scopes.pop_back();
         return Type::Unit;
     }
 
-    Type infer(ExprId id, Jump, auto, bool) {
-        if (!loops) throw at(source, fn.syntax.expressions[id].span, "LYT0005", "break 和 continue 只可用于循环体");
+    Type infer(ExprId id, const Jump& jump, auto, bool) {
+        auto loop = loops.rbegin();
+        if (jump.label) {
+            auto key = localKey(*jump.label);
+            loop = std::find_if(loops.rbegin(), loops.rend(), [&](const auto& scope) { return scope.label && localKey(*scope.label) == key; });
+            if (loop == loops.rend()) throw at(source, jump.label->span, "LYT0005", "当前执行体中没有包围此处的循环标签：" + jump.label->text);
+            refer(*jump.label, fn.syntax.file, loop->label->span, EditorKind::Label);
+        } else if (loop == loops.rend()) throw at(source, fn.syntax.expressions[id].span, "LYT0005", "break 和 continue 只可用于循环体");
+        fn.expressions[id].target = loop->id;
         return Type::Never;
     }
 };
@@ -5296,7 +5425,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         symbols.indexBinding(syntax.file, syntax.name, syntax.reference ? EditorKind::Class : EditorKind::Struct, type);
         for (std::size_t slot = 0; slot < syntax.fields.size(); ++slot) {
             const auto& field = syntax.fields[slot];
-            symbols.indexBinding(syntax.file, field.name, EditorKind::Field, checked.aggregates[type.id].fields[slot], field.writable ? 0u : Readonly);
+            symbols.indexBinding(syntax.file, field.name, EditorKind::Field, checked.aggregates[type.shape].fields[slot], field.writable ? 0u : Readonly);
         }
         for (const auto& member : syntax.associated) {
             auto resolved = symbols.projectionType(type, member.name.text, source, member.type.span);
@@ -5304,9 +5433,9 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
             symbols.indexBinding(syntax.file, member.name, EditorKind::TypeAlias, resolved);
         }
         if (syntax.isPublic) {
-            exposeBounds(syntax, checked.aggregates[type.id].arguments);
+            exposeBounds(syntax, checked.aggregates[type.shape].arguments);
             for (std::size_t slot = 0; slot < syntax.fields.size(); ++slot) if (syntax.fields[slot].isPublic)
-                expose(checked.aggregates[type.id].fields[slot], source, syntax.fields[slot].type.span);
+                expose(checked.aggregates[type.shape].fields[slot], source, syntax.fields[slot].type.span);
         }
     }
     for (const auto& trait : module.traits) {
@@ -5344,10 +5473,10 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         symbols.indexBinding(syntax.file, syntax.name, EditorKind::Enum, type);
         for (const auto& entry : syntax.cases) symbols.indexBinding(syntax.file, entry.name, EditorKind::EnumCase, type);
         if (syntax.isPublic) {
-            exposeBounds(syntax, checked.enums[type.id].arguments);
+            exposeBounds(syntax, checked.enums[type.shape].arguments);
             for (std::size_t index = 0; index < syntax.cases.size(); ++index)
                 for (std::size_t slot = 0; slot < syntax.cases[index].fields.size(); ++slot)
-                    expose(checked.enums[type.id].payloads[index][slot], source, syntax.cases[index].fields[slot].type.span);
+                    expose(checked.enums[type.shape].payloads[index][slot], source, syntax.cases[index].fields[slot].type.span);
         }
     }
     for (const auto& group : symbols.extensionDeclarations) {
@@ -5737,9 +5866,9 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         for (std::size_t slot = 0; slot < record.fields.size(); ++slot) {
             auto descend = [&](auto&& self, Type field) -> void {
                 if (field.kind == Type::Option || field.kind == Type::Result) {
-                    self(self, checked.sumTypes[field.id].success);
-                    if (field.kind == Type::Result) self(self, checked.sumTypes[field.id].failure);
-                } else if (field.kind == Type::Record && !checked.aggregates[field.id].syntax.reference) {
+                    self(self, checked.sumTypes[field.shape].success);
+                    if (field.kind == Type::Result) self(self, checked.sumTypes[field.shape].failure);
+                } else if (field.kind == Type::Record && !checked.aggregates[field.shape].syntax.reference) {
                     if (marks[field.id] == Mark::Visiting) throw at(sources[record.syntax.file], record.syntax.fields[slot].type.span, "LYT0007", "值字段形成无限大小的内联布局：" + record.syntax.name.text + " → " + typeName(checked, field));
                     visit(visit, field.id);
                 }

@@ -673,7 +673,7 @@ int completionKind(EditorKind kind) {
         case Function: case Macro: return 3;
         case Constructor: return 4;
         case Field: return 5;
-        case Variable: case Parameter: return 6;
+        case Variable: case Parameter: case Label: return 6;
         case Class: case TypeAlias: return 7;
         case Trait: return 8;
         case Module: case Extension: return 9;
@@ -701,7 +701,7 @@ int symbolKind(EditorKind kind) {
         case Enum: return 10;
         case Trait: return 11;
         case Function: case Macro: case Decorator: return 12;
-        case Variable: case Parameter: return 13;
+        case Variable: case Parameter: case Label: return 13;
         case Constant: return 14;
         case EnumCase: return 22;
         case Struct: return 23;
@@ -711,8 +711,8 @@ int symbolKind(EditorKind kind) {
     std::abort();
 }
 
-constexpr std::array<std::string_view, 15> semanticTypes{"namespace", "type", "class", "enum", "interface", "struct",
-    "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method", "macro", "decorator"};
+constexpr std::array<std::string_view, 16> semanticTypes{"namespace", "type", "class", "enum", "interface", "struct",
+    "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method", "macro", "decorator", "label"};
 
 int semanticType(EditorKind kind) {
     using enum EditorKind;
@@ -732,6 +732,7 @@ int semanticType(EditorKind kind) {
         case Method: case Constructor: return 12;
         case Macro: return 13;
         case Decorator: return 14;
+        case Label: return 15;
         case Keyword: std::abort();
     }
     std::abort();

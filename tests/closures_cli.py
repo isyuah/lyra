@@ -146,6 +146,74 @@ async fn main(): Unit {
     print(try { errors[0]() } catch problem: Exception { print(problem.message); 42 })
 }''', ['cold', 'kept by closure', 'started', '16', '8', '8', 'indirect', '42'])
 
+    def test_receiver_lambdas_configure_nested_http_routers(self):
+        self.executable('''import std.http.{Router, Request, Response}
+async fn health(request: Request): Response { Response.text(200, "ok") }
+fn routes(configure: Router.() -> Unit): Router {
+    val router = Router()
+    configure(router)
+    router
+}
+fn main(): Unit {
+    val nestedRoutes = routes
+    val router = routes app@ {
+        get("/root", health)
+        val child = nestedRoutes nested@ {
+            get("/child", health)
+            this@app.get("/outer", health)
+            val later = () => { this@nested.get("/captured", health) }
+            later()
+        }
+        for route in child.routes() { print(route.path) }
+        this.get("/end", health)
+    }
+    for route in router.routes() { print(route.path) }
+}''', ['/child', '/captured', '/root', '/outer', '/end'])
+
+    def test_receiver_function_values_share_type_identity_and_preserve_context(self):
+        (self.package / 'src/tools/receivers.ly').write_text('''pub class Counter(pub var total: Int)
+pub type Edit<T> = T.(Int) -> Int
+pub fn apply<T, R>(value: T, operation: T.() -> R): R { operation(value) }
+''', encoding='utf-8')
+        self.executable('''import self.tools.{Counter, Edit, apply}
+struct Box<T>(val value: T, val tag: Int = 21)
+fn plain(counter: Counter, offset: Int): Int { counter.total + offset }
+fn saved(counter: Counter): () -> Int {
+    apply(counter) outer@ { () => { this@outer.total += 1; total } }
+}
+const fn fromConst(): Int {
+    val magnitude: Int.() -> Int = () => { abs() }
+    magnitude(-8)
+}
+const ctfe: Int = fromConst()
+async fn main(): Unit {
+    val counter = Counter(5)
+    val first: Edit<Counter> = plain
+    print(first(counter, 2))
+    val marked: Edit<Counter> = edit@ (delta) => { this@edit.total += delta; total }
+    val ordinary: (Counter, Int) -> Int = marked
+    print(ordinary(counter, 2))
+    val boxed: Any = Box<Edit<Counter>>(marked)
+    val unboxed = (boxed as? Box<(Counter, Int) -> Int>).unwrap()
+    print(unboxed.value(counter, 3))
+    print(unboxed.tag)
+    print(apply(counter) { total })
+    val contextual: List<Edit<Counter>> = []
+    val flat: List<(Counter, Int) -> Int> = contextual
+    contextual.add { total + it }
+    print(flat[0](counter, 3))
+    val escaped = saved(counter)
+    gcCollect()
+    print(escaped())
+    val numbers: List<Int>.() -> Int = () => { add(9); size }
+    print(numbers([8]))
+    val optional: Int?.() -> Int = () => { this ?? 4 }
+    print(optional(None))
+    val asyncMultiply: Int.(Int) -> Task<Int> = async (factor) => { await async { this * factor } }
+    print(await asyncMultiply(6, 7))
+    print(ctfe)
+}''', ['7', '7', '10', '21', '10', '13', '11', '2', '4', '42', '8'])
+
     def test_indirect_async_factory_records_call_instead_of_reference_or_relay(self):
         self.executable('''async fn fail(): Unit { throw Exception("from indirect task") }
 fn relay(task: Task<Unit>): Task<Unit> { task }
@@ -183,6 +251,9 @@ fn main(): Unit { print(probe(false)); print(probe(true)); print(returner()(2)(5
             ('fn read(): Int? { None }', 'val local = () => { read()? }', 'LYT0013', '?'),
             ('async fn pause(): Unit {}', 'val local = () => { await pause() }', 'LYT0008', 'await'),
             ('fn ordinary(value: Int): Int { value }', 'ordinary = (number: Int) => { number }', 'LYT0004', 'ordinary'),
+            ('fn use(operation: Int.() -> Int): Unit {}', 'use actual@ { this@missing }', 'LYT0018', 'missing'),
+            ('fn use(operation: () -> Int): Unit {}', 'use ordinary@ { 1 }', 'LYT0018', 'ordinary'),
+            ('fn use<T>(operation: T.() -> Int): Unit {}', 'use { 1 }', 'LYT0015', '{ 1'),
         ]
         for declaration, body, code, bad in cases:
             with self.subTest(body=body):
@@ -195,6 +266,34 @@ fn main(): Unit { print(probe(false)); print(probe(true)); print(returner()(2)(5
                 if body.startswith('fixed('):
                     column = program.splitlines()[1].index('(value: Int)') + 1
                     self.assertIn(f'main.ly:2:{column}', error['hint'])
+
+    def test_receiver_spelling_cannot_distinguish_an_overload(self):
+        self.main.write_text('''type Builder = Int.(String) -> Unit
+fn choose(value: List<Builder>): Unit {}
+fn choose(value: List<(Int, String) -> Unit>): Unit {}
+fn main(): Unit {}
+''', encoding='utf-8')
+        checked = subprocess.run([COMPILER, 'check', self.package, '--diagnostics=json'], capture_output=True, timeout=10)
+        self.assertNotEqual(checked.returncode, 0)
+        error, = json.loads(checked.stderr)
+        self.assertEqual(error['code'], 'LYN0002')
+        self.assertEqual(error['range']['start']['line'], 3)
+
+    def test_receiver_spelling_does_not_change_dynamic_type_identity(self):
+        self.executable('''import std.reflect.{typeName}
+trait Provider { type Item; fn get(): Item }
+class CallbackSource(val block: Int.() -> Int) {
+    type Item = Int.() -> Int
+    fn get(): Int.() -> Int { block }
+}
+fn main(): Unit {
+    val block: Int.() -> Int = () => { this + 1 }
+    val provider = CallbackSource(block) as dyn Provider<Item=Int.() -> Int>
+    val boxed: Any = provider
+    print(typeName(boxed))
+    val plain = (boxed as? dyn Provider<Item=(Int) -> Int>).unwrap()
+    print(plain.get()(41))
+}''', ['dyn Provider<Item=(Int) -> Int>', '42'])
 
 
 if __name__ == '__main__':

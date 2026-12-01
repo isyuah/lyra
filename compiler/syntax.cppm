@@ -54,7 +54,7 @@ struct Call {
 };
 struct Member { ExprId receiver; Identifier name; };
 struct QualifiedMember { TypeQualifier owner; Identifier name; };
-struct This {};
+struct This { std::optional<Identifier> label{}; };
 struct ListLiteral { std::vector<ExprId> elements; };
 struct Index { ExprId receiver, offset; Span site; };
 struct SavedOperand {};
@@ -120,7 +120,7 @@ struct UnsafeBlock { ExprId body; };
 struct AsyncBlock { enum Kind { Cold, Group, Parallel }; Kind kind; ExprId body; Span site; };
 struct Deferred { ExprId body; };
 struct LambdaParameter { Identifier name; std::optional<Identifier> type; };
-struct Lambda { std::vector<LambdaParameter> parameters; std::optional<Identifier> result; ExprId body; bool implicit; bool isAsync{}; };
+struct Lambda { std::vector<LambdaParameter> parameters; std::optional<Identifier> result; ExprId body; bool implicit; bool isAsync{}; std::optional<Identifier> label{}; };
 struct EmptyOption {};
 struct Propagate { ExprId operand; Span site; };
 struct PatternName {
@@ -138,15 +138,15 @@ struct Pattern {
     std::variant<std::monostate, PatternName, SumTag, IntegerLiteral, PatternIntegerRange, PatternAlternatives, PatternList, bool, StringLiteral, CharLiteral> node;
     std::vector<Pattern> parts{};
 };
-struct While { ExprId condition, body; std::optional<Pattern> pattern{}; };
-struct For { Pattern item; ExprId input, body; std::optional<Span> awaitSite{}; };
+struct While { ExprId condition, body; std::optional<Pattern> pattern{}; std::optional<Identifier> label{}; };
+struct For { Pattern item; ExprId input, body; std::optional<Span> awaitSite{}; std::optional<Identifier> label{}; };
 struct PatternBinding { Pattern pattern; std::optional<Identifier> annotation; ExprId value; };
 struct MatchArm { Pattern pattern; ExprId value; std::optional<ExprId> guard{}; };
 enum class OptionalForm { None, Access, Default };
 struct Match { ExprId subject; std::vector<MatchArm> arms; OptionalForm optional{}; Span operation{}; };
 struct SelectArm { std::optional<Identifier> binding; ExprId operation, value; };
 struct Select { Span site; std::vector<SelectArm> arms; };
-enum class Jump { Break, Continue };
+struct Jump { enum Kind { Break, Continue }; Kind kind; std::optional<Identifier> label{}; };
 
 struct Expr {
     Span span;
@@ -242,7 +242,7 @@ std::vector<std::string_view> syntaxKeywords();
 std::vector<std::string_view> syntaxContextualKeywords();
 std::vector<SyntaxOperator> syntaxOperators();
 enum class EditorKind { Keyword, Function, Method, Constructor, Variable, Parameter, Field, Property, Constant, Class, Struct,
-    Enum, EnumCase, Trait, TypeAlias, TypeParameter, Module, Macro, Decorator, Extension };
+    Enum, EnumCase, Trait, TypeAlias, TypeParameter, Module, Macro, Decorator, Extension, Label };
 struct NameReference { SourceAnchor use, declaration; std::optional<SourceAnchor> renameTarget{}; std::optional<EditorKind> kind{}; };
 struct EditorSymbol { std::string label; EditorKind kind; Span name{}; std::string detail{}, documentation{}, insertion{}; };
 struct OutlineSymbol { std::string name; EditorKind kind; Span selection, extent; std::vector<OutlineSymbol> children{}; std::optional<Span> documentation{}; };
@@ -250,7 +250,7 @@ struct EditorParameter { std::string name, label; bool variadic{}; };
 struct EditorSignature { std::string label, documentation; std::vector<EditorParameter> parameters; std::optional<std::size_t> active{}; };
 enum class CompletionPlace { None, TopLevel, MemberDeclaration, FieldDeclaration, TraitDeclaration, ExtensionDeclaration, EnumMethod, FunctionModifier,
     Statement, Expression, AfterExpression, Type, Constraint, Import, ImportMember, ImportAlias, Member, TypeMember, ConstraintMember,
-    DeclarationMacro, ExpressionMacro, Decorator };
+    DeclarationMacro, ExpressionMacro, Decorator, Label };
 struct SyntaxCompletion {
     Span replacement;
     CompletionPlace place{};

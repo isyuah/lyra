@@ -87,6 +87,32 @@ fn main(): Unit {
 
 `it` 只表示最内层隐式参数；嵌套 lambda 想同时访问外层参数时，给外层参数起名字。`() => { ... }` 和 `(x: Int) => { ... }` 都是显式 lambda；`{ it * 2 }` 是尾块或单参数 lambda 的简写，具体取哪种由期望的函数类型决定。
 
+### 接收者 lambda
+
+`List<Int>.() -> Unit` 把调用时传入的列表绑定为 `this`。块里可以直接调用列表的 `add`，也可以用 `this.add`。只传这个 lambda 时用 `numbers { ... }`。
+
+```lyra
+fn numbers(configure: List<Int>.() -> Unit): List<Int> {
+    val items: List<Int> = []
+    configure(items)
+    items
+}
+
+fn main(): Unit {
+    val result = numbers outer@ {
+        add(1)
+        val children = numbers {
+            add(2)
+            this@outer.add(3)
+        }
+        add(children[0])
+    }
+    for value in result { print(value) }
+}
+```
+
+`result` 为 `[1, 3, 2]`。内层的 `this` 指自己的列表，`this@outer` 指带标签的外层列表。参数和局部变量优先于接收者成员。`A.(B) -> R` 和 `(A, B) -> R` 的函数值可直接互用，调用时都按顺序传入 `A` 和 `B`。
+
 ## List
 
 列表字面量用 `[a, b, c]`，元素类型可以推断，也可以显式写 `List<T>`。列表是引用对象：赋值给另一个绑定会共享同一个列表。

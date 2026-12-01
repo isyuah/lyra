@@ -670,6 +670,70 @@ class LanguageServer(unittest.TestCase):
             self.assertEqual(result[9]['signatures'][0]['documentation']['value'], 'Integer lookup.')
             self.assertIn('host: String', result[10]['signatures'][0]['label'])
 
+    def test_receiver_member_and_label_completion_use_lexical_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'src/main.ly'
+            source.parent.mkdir()
+            text = '''class Outer(val total: Int)
+class Inner(val name: String)
+fn outer(configure: Outer.() -> Unit): Unit { configure(Outer(1)) }
+fn inner(configure: Inner.() -> Unit): Unit { configure(Inner("inner")) }
+fn main(): Unit {
+    outer app@ {
+        inner section@ {
+            print(this.name)
+            print(this@app.total)
+        }
+    }
+}
+'''
+            source.write_text(text, encoding='utf-8')
+            points = [
+                ('completion', text.index('this.name') + len('this.')),
+                ('completion', text.index('this@app') + len('this@')),
+                ('definition', text.index('this@app') + len('this@a')),
+            ]
+            output = run_server([(source, text)], [document_request(index, source, method, position=position_at(text, point))
+                                                    for index, (method, point) in enumerate(points, 2)])
+            result = {item['id']: item['result'] for item in output if 'id' in item}
+            self.assertIn('name', {item['label'] for item in result[2]['items']})
+            self.assertEqual({item['label'] for item in result[3]['items']}, {'app', 'section'})
+            self.assertEqual(result[4][0]['range']['start'], position_at(text, text.index('app@')))
+
+    def test_loop_label_completion_obeys_worker_boundaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'src/main.ly'
+            source.parent.mkdir()
+            text = '''fn main(): Unit {
+    rows@ for row in [1, 2] {
+        columns@ while true {
+            continue@rows
+        }
+        defer {
+            work@ while true { break@work }
+        }
+        const computed: Int = {
+            evaluate@ while true { break@evaluate }
+            1
+        }
+    }
+}
+'''
+            source.write_text(text, encoding='utf-8')
+            points = [
+                ('completion', text.index('continue@') + len('continue@')),
+                ('definition', text.index('continue@') + len('continue@r')),
+                ('completion', text.index('break@work') + len('break@')),
+                ('completion', text.index('break@evaluate') + len('break@')),
+            ]
+            output = run_server([(source, text)], [document_request(index, source, method, position=position_at(text, point))
+                                                    for index, (method, point) in enumerate(points, 2)])
+            result = {item['id']: item['result'] for item in output if 'id' in item}
+            self.assertEqual({item['label'] for item in result[2]['items']}, {'rows', 'columns'})
+            self.assertEqual(result[3][0]['range']['start'], position_at(text, text.index('rows@')))
+            self.assertEqual({item['label'] for item in result[4]['items']}, {'work'})
+            self.assertEqual({item['label'] for item in result[5]['items']}, {'evaluate'})
+
     def test_latest_edit_wins_during_rapid_changes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

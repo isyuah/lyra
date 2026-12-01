@@ -29,7 +29,9 @@ struct Flow {
     const Source& source;
 
     Span site(ExprId id) const { return fn.syntax.expressions[id].span; }
-    bool isReceiver(ExprId id) const { return std::holds_alternative<This>(fn.syntax.expressions[id].node); }
+    bool isReceiver(ExprId id) const {
+        return std::holds_alternative<This>(fn.syntax.expressions[id].node) && fn.expressions[id].target == fn.syntax.parameters.size();
+    }
 
     void requireReady(const State& state, Span span, const char* action) const {
         auto missing = std::ranges::find_if(state, [](auto value) { return value != FieldState::Ready; });
@@ -63,7 +65,7 @@ struct Flow {
 
     bool walk(ExprId, const auto&, State&, bool) const { return true; }
     bool walk(ExprId id, This, State& state, bool) const {
-        requireReady(state, site(id), "使用 this");
+        if (isReceiver(id)) requireReady(state, site(id), "使用 this");
         return true;
     }
 

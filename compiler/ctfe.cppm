@@ -298,6 +298,7 @@ struct Validator {
 
 using EvalValue = ConstValue;
 struct Returned { EvalValue value; };
+struct LoopJump { Jump::Kind kind; ExprId target; };
 using EvalSlot = std::variant<EvalValue, EvalValue*>;
 using PatternBindings = std::vector<std::pair<std::size_t, EvalValue>>;
 
@@ -1109,7 +1110,11 @@ struct Evaluation {
                         if (!matches(fn, item.pattern->span, info.patterns.front(), condition, fn.expressions[item.condition].type, bindings)) break;
                         for (auto& [slot, bound] : bindings) initialize(fn, site, frame, slot, std::move(bound));
                     } else if (!std::get<bool>(scalarValue(condition, fn, site))) break;
-                    try { sub(item.body); } catch (Jump jump) { if (jump == Jump::Break) break; }
+                    try { sub(item.body); }
+                    catch (LoopJump jump) {
+                        if (jump.target != id) throw;
+                        if (jump.kind == Jump::Break) break;
+                    }
                 }
             } else if constexpr (std::is_same_v<Node, For>) {
                 auto input = sub(item.input);
@@ -1118,7 +1123,11 @@ struct Evaluation {
                     if (!matches(fn, item.item.span, info.patterns.front(), element, info.iteration->element, bindings))
                         error(sources, fn, item.item.span, "LYT0012", "for 解构必须匹配所有可能的元素");
                     for (auto& [slot, bound] : bindings) initialize(fn, site, frame, slot, std::move(bound));
-                    try { sub(item.body); } catch (Jump jump) { return jump != Jump::Break; }
+                    try { sub(item.body); }
+                    catch (LoopJump jump) {
+                        if (jump.target != id) throw;
+                        return jump.kind != Jump::Break;
+                    }
                     return true;
                 };
                 if (fn.expressions[item.input].type == Type::IntRange) {
@@ -1150,7 +1159,7 @@ struct Evaluation {
                         offset += width;
                     }
                 }
-            } else if constexpr (std::is_same_v<Node, Jump>) throw item;
+            } else if constexpr (std::is_same_v<Node, Jump>) throw LoopJump{item.kind, info.target};
             else if constexpr (std::is_same_v<Node, Return>) throw Returned{item.value ? sub(*item.value) : EvalValue{ConstScalar{}}};
             else if constexpr (std::is_same_v<Node, Unary>) {
                 auto operand = sub(item.operand);

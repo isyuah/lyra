@@ -48,6 +48,10 @@ visitList(ids) { printInt(it) }
 
 lambda 捕获绑定本身。期望恰好一个参数时可省略名字使用 `it`；嵌套时指最内层隐式参数，要同时用外层参数就显式命名。`it` 不是隐式接收者。`return` 和传播失败的 `?` 只退出最近的函数或 lambda：`blocking { ... }` 中的 `?` 结束这次查询，不从外层 HTTP handler 返回。
 
+接收者函数类型写作 `A.(B) -> R`。在这个目标类型下，`(value) => { ... }` 和尾部 `{ value => ... }` 都把接收者绑定为 `this`，把 `value` 绑定为普通参数。省略形参名时，`it` 只由唯一的普通参数引入。调用函数值时写 `block(receiver, value)`。只有尾部 lambda 一个实参时可以写 `configure { ... }`，前面的形参可以用默认值。
+
+接收者 lambda 可用 `configure app@ { ... }` 或 `configure(app@ () => { ... })` 声明标签。`this@app` 按词法作用域找到最近的同名接收者，普通和接收者 lambda 都可捕获它。声明写 `名字@`，引用写 `this@名字`。尾部 lambda 的标签、可选的 `async` 和 `{` 跟调用结尾同行。
+
 ### 泛型函数是首版能力
 
 **已定。** 普通函数可以引入类型参数，有约束时用 `T: Render`，按可见成员的结构签名检查，不要求类型预先声明实现。它和路由、宏、是否异步无关。
@@ -124,7 +128,8 @@ val name: String? = absent()
 
 ## 5. 控制流与清理
 
-- 值位置的 `if` 必须有 `else`；各正常完成的分支须能得到目标类型。语句位置允许 `if id == null { return Response.status(400) }`。条件要求 `Bool`，不按数字或对象的“真假”转换。普通循环结果为 `Unit`；`while`、`for item in items` 支持不带值的 `break` / `continue`，只针对当前函数内最近的循环。
+- 值位置的 `if` 必须有 `else`；各正常完成的分支须能得到目标类型。语句位置允许 `if id == null { return Response.status(400) }`。条件要求 `Bool`，不按数字或对象的“真假”转换。循环结果为 `Unit`。裸 `break` 和 `continue` 指向当前执行体内最近的循环。
+- `while`、`while let`、`for` 和 `for await` 可在同行前置 `name@`。`break@name` 退出当前执行体内包围该语句的最近同名循环，`continue@name` 执行目标循环的下一轮。跳转时，离开的块按注册的逆序执行 `defer`。函数、lambda、异步块、`blocking`、`taskGroup`、`parallel`、`defer` 体和局部 `const` 初始化式各有自己的循环标签作用域。
 - `for item in items` 只求值一次输入，每轮建立新的只读绑定。对 `List<T>` 记录开始时的长度；随后追加的元素不延长遍历，修改尚未遍历的下标会在读取时可见。
 - `for Point(x: x, y: y) in points` 可在每轮绑定必匹配的解构模式。可能匹配失败的模式在 `for` 头部报错；`while let Some(item) = cursor.next() { ... }` 则每轮重新求值，在首个不匹配值处退出。两种循环产生的绑定只在本轮循环体中可见。
 - `start..<end` 和 `start..end` 是不可变的 `Range<Int>` 值，可以保存、传参、返回及参与编译期求值；两个端点从左到右各求值一次。区间公开只读的 `start`、`end` 和 `inclusive`，按这三个值比较、哈希。`for i in range` 按步长 `1` 迭代，闭区间包含终点；起点大于终点时不迭代，闭区间到达 `Int` 最大值后直接结束。
@@ -137,4 +142,4 @@ val name: String? = absent()
 
 ## 评审边界
 
-[调用与解析正反例](0002-syntax-cases.md)列出首版验收用例。循环标签暂缓。HTTP 的 path/query/body 通过 [`std.http`](../std/http/README.md) 的 `Request` API 读取；Web 包可以用普通声明宏生成 Router 使用的处理函数。
+[调用与解析正反例](0002-syntax-cases.md)列出验收用例。HTTP 的 path/query/body 通过 [`std.http`](../std/http/README.md) 的 `Request` API 读取；Web 包可以用普通声明宏生成 Router 使用的处理函数。
