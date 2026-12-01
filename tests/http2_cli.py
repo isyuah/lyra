@@ -33,6 +33,20 @@ def literal(value):
     return integer(len(encoded), 7) + encoded
 
 
+@contextlib.contextmanager
+def serve_http2(arguments):
+    with running(arguments) as (process, output):
+        try:
+            yield process, output
+        except ConnectionRefusedError as error:
+            try:
+                status = process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                raise AssertionError('HTTP/2 listener refused a connection while the server was still running') from error
+            stderr = process.stderr.read().decode('utf-8', errors='replace')
+            raise AssertionError(f'HTTP/2 server exited with status {status}\n{stderr}') from error
+
+
 class Http2Peer:
     def __init__(self, port, ca, response_window=65535):
         trust = trust_local(ca)
@@ -357,7 +371,7 @@ async fn main(): Int {
                     result = subprocess.run([COMPILER, 'build', root, *options, '-o', app], capture_output=True, timeout=60)
                     self.assertEqual(result.returncode, 0, result.stderr.decode())
                     assert_linkage(self, app)
-                    with running([app, chain, key]) as (process, output):
+                    with serve_http2([app, chain, key]) as (process, output):
                         port = int(output.line())
                         with contextlib.closing(Http2Peer(port, ca)) as peer:
                             slow = peer.request('/slow')

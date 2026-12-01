@@ -1127,7 +1127,8 @@ async fn unexpected(transport: dyn Transport): Unit { throw Exception("the rejec
 async fn main(): Result<Unit, Error> {
     val values = args()?
     val mode = values[0]
-    val options = HttpServerOptions(capacity: 1, enableHttp2: false, streamRequestBody: mode != "tcp")
+    // Each protocol case opens a connection whose close can still be pending when the next case begins.
+    val options = HttpServerOptions(capacity: 16, enableHttp2: false, streamRequestBody: mode != "tcp")
     val router = Router()
     router.get("/duplex", async (request: Request): Response => {
         if !request.upgradeRequested(protocol) { return Response.text(400, "protocol not offered") }
