@@ -406,6 +406,26 @@ fn main(): Unit {
 }
 ''', b"second\n2\nthird\n52\nfirst\nthird\nlast\n")
 
+    def test_zero_size_and_optional_elements_keep_their_slots(self):
+        self.native('''
+struct Empty()
+fn copy(values: Empty...): List<Empty> { values }
+fn main(): Unit {
+    val empty = [Empty(), Empty()]
+    val frozen = FrozenList(empty)
+    val spread = copy(...empty.slice(1..<2))
+    val _ = spread.removeAt(0)
+    val _ = frozen[1]
+    print(spread.size == 0 && spread.firstOrNone() == None)
+    print(frozen.size == 2 && frozen.lastOrNone() != None)
+    val optional: List<String?> = [None, Some("value")]
+    val optionalFrozen = FrozenList(optional)
+    print(optional.firstOrNone() == Some(None) && optional.getOrNone(-1) == None)
+    print(optionalFrozen.getOrNone(0) == Some(None) && optionalFrozen.getOrNone(2) == None)
+    print(optionalFrozen.lastOrNone() == Some(Some("value")))
+}
+''', b"true\ntrue\ntrue\ntrue\ntrue\n")
+
     def test_remove_at_preserves_iteration_length_and_rechecks_writes(self):
         self.native('''fn main(): Unit {
     val values = [1, 2]

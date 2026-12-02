@@ -1,18 +1,25 @@
 #include "lists.h"
 #include "locks.h"
 #include "managed.h"
+#include "reflection.h"
 #include "strings.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <lyra/list_slice.hpp>
 #include <new>
 
-struct LyraList { const void** items; std::size_t count, capacity; };
+struct LyraList {
+    std::byte* items;
+    const LyraGcLayout* element;
+    std::size_t count, capacity;
+
+    std::byte* slot(std::size_t index) const { return items + index * element->size; }
+};
 
 namespace {
 
@@ -22,21 +29,45 @@ uv_once_t initialized = UV_ONCE_INIT;
 
 std::size_t stripe(const LyraList* list) { return (reinterpret_cast<std::uintptr_t>(list) >> 4) % stripes; }
 
-void reserve(LyraList* list, std::size_t extra) {
-    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(*list->items);
-    if (extra > limit - list->count) {
+std::size_t maxElements(const LyraGcLayout& element) {
+    return std::min(static_cast<std::size_t>(INT64_MAX), SIZE_MAX / std::max(element.size, std::size_t{1}));
+}
+
+void grow(LyraList* list, std::size_t capacity) {
+    const auto& element = *list->element;
+    if (capacity > maxElements(element)) {
         std::fputs("Lyra runtime: list is too large\n", stderr);
         std::abort();
     }
+    if (element.size) {
+        auto* items = static_cast<std::byte*>(element.referenceCount ? lyraGcAllocArray(&element, capacity) :
+            lyraGcAllocAtomic(element.size * capacity));
+        if (list->count) std::memcpy(items, list->items, list->count * element.size);
+        lyraRuntime::gcWrite(&list->items);
+        list->items = items;
+    }
+    list->capacity = capacity;
+}
+
+void reserve(LyraList* list, std::size_t extra) {
     auto needed = list->count + extra;
     if (needed <= list->capacity) return;
-    auto growth = list->capacity > limit / 2 ? limit : std::max<std::size_t>(4, list->capacity * 2);
-    auto capacity = std::max(needed, growth);
-    auto items = lyraGcAllocRefs<const void*>(capacity);
-    if (list->count) std::memcpy(items, list->items, list->count * sizeof(*items));
-    lyraRuntime::gcWrite(list);
-    list->items = items;
-    list->capacity = capacity;
+    auto growth = std::min(maxElements(*list->element), std::max<std::size_t>(4, list->capacity * 2));
+    grow(list, std::max(needed, growth));
+}
+
+void copyElementBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == sizeof(std::uint64_t)) std::memcpy(destination, source, sizeof(std::uint64_t));
+    else std::memcpy(destination, source, bytes);
+}
+
+void write(LyraList* list, std::byte* destination, const void* source, std::size_t bytes) {
+    if (list->element->referenceCount) lyraRuntime::gcWriteRange(destination, bytes);
+    copyElementBytes(destination, source, bytes);
+}
+
+void read(const LyraList* list, std::size_t index, void* output) {
+    if (auto bytes = list->element->size) copyElementBytes(output, list->slot(index), bytes);
 }
 
 void lockedLists(LyraList* list, const LyraList* source, const auto& work) {
@@ -47,32 +78,37 @@ void lockedLists(LyraList* list, const LyraList* source, const auto& work) {
 }
 
 LyraList* copySlice(const LyraList* source, lyra::ListSliceBounds bounds) {
-    auto* result = lyraListCreate();
-    reserve(result, bounds.count);
-    if (bounds.count) std::memcpy(result->items, source->items + bounds.start, bounds.count * sizeof(*result->items));
+    auto* result = lyraListCreate(source->element, bounds.count);
+    if (auto bytes = bounds.count * source->element->size) std::memcpy(result->items, source->slot(bounds.start), bytes);
     result->count = bounds.count;
     return result;
 }
 
 const LyraException* checkIndex(const LyraList* list, std::int64_t index, const void* type) {
-    return index < 0 || static_cast<std::uint64_t>(index) >= list->count ? lyraIndexError(type, "list", index, list->count) : nullptr;
+    return static_cast<std::uint64_t>(index) >= list->count ? lyraIndexError(type, "list", index, list->count) : nullptr;
 }
 
 }
 
-LyraList* lyraListCreate() {
+LyraList* lyraListCreate(const LyraGcLayout* element, std::size_t capacity) {
     uv_once(&initialized, [] { for (auto& mutex : listLocks) lyraRuntime::initMutex(mutex); });
-    return ::new (lyraGcAllocTyped<LyraList, offsetof(LyraList, items)>()) LyraList{};
+    auto* list = ::new (lyraGcAllocTyped<LyraList, offsetof(LyraList, items)>()) LyraList{nullptr, element, 0, 0};
+    if (capacity) grow(list, capacity);
+    return list;
 }
 
 std::int64_t lyraListSize(const LyraList* list) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    return static_cast<std::int64_t>(list->count);
+    return lyraFrozenListSize(list);
 }
+
+std::int64_t lyraFrozenListSize(const LyraList* list) { return static_cast<std::int64_t>(list->count); }
+
+const void* lyraFrozenListData(const LyraList* list) { return list->items; }
 
 LyraList* lyraListSlice(const LyraList* source, std::int64_t start) {
     lyraRuntime::Lock guard(listLocks[stripe(source)]);
-    if (start < 0 || static_cast<std::uint64_t>(start) > source->count) {
+    if (static_cast<std::uint64_t>(start) > source->count) {
         std::fputs("Lyra runtime: invalid list slice start\n", stderr);
         std::abort();
     }
@@ -95,52 +131,62 @@ LyraList* lyraListSliceRange(const LyraList* source, std::int64_t start, std::in
     return copySlice(source, *bounds);
 }
 
-const void* lyraListGet(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
+void lyraListCheckIndex(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    return lyraFrozenListGet(list, index, errorType, error);
+    *error = checkIndex(list, index, errorType);
+}
+
+void lyraListGet(const LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
+    lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    if (!(*error = checkIndex(list, index, errorType))) read(list, index, output);
 }
 
 const void* lyraFrozenListGet(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
-    *error = checkIndex(list, index, errorType);
-    return *error ? nullptr : list->items[index];
+    if ((*error = checkIndex(list, index, errorType)) || !list->element->size) return nullptr;
+    return list->slot(index);
 }
 
-const void* lyraListGetOrNone(const LyraList* list, std::int64_t index) {
+std::uint8_t lyraListGetOrNone(const LyraList* list, std::int64_t index, void* output) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    return index < 0 || static_cast<std::uint64_t>(index) >= list->count ? nullptr : list->items[index];
+    if (static_cast<std::uint64_t>(index) >= list->count) return false;
+    read(list, index, output);
+    return true;
 }
 
-const void* lyraListLastOrNone(const LyraList* list) {
+std::uint8_t lyraListLastOrNone(const LyraList* list, void* output) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    return list->count ? list->items[list->count - 1] : nullptr;
+    if (!list->count) return false;
+    read(list, list->count - 1, output);
+    return true;
 }
 
-const void* lyraFrozenListItem(const LyraList* list, std::uint64_t index) { return list->items[index]; }
-
-void lyraListSet(LyraList* list, std::int64_t index, const void* boxed, const void* errorType, const LyraException** error) {
+void lyraListSet(LyraList* list, std::int64_t index, std::size_t offset, std::size_t bytes, const void* value,
+                 const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    *error = checkIndex(list, index, errorType);
-    if (!*error) { lyraRuntime::gcWrite(list->items + index); list->items[index] = boxed; }
+    if (!(*error = checkIndex(list, index, errorType)) && bytes) write(list, list->slot(index) + offset, value, bytes);
 }
 
-const void* lyraListRemoveAt(LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
+void lyraListRemoveAt(LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    if ((*error = checkIndex(list, index, errorType))) return nullptr;
-    auto slot = list->items + index;
-    auto removed = *slot;
+    if ((*error = checkIndex(list, index, errorType))) return;
+    read(list, index, output);
     --list->count;
-    auto bytes = (list->count - static_cast<std::size_t>(index)) * sizeof(*slot);
-    lyraRuntime::gcWriteRange(slot, bytes);
-    std::memmove(slot, slot + 1, bytes);
-    list->items[list->count] = nullptr;
-    return removed;
+    if (auto stride = list->element->size) {
+        auto* slot = list->slot(index);
+        auto bytes = (list->count - static_cast<std::size_t>(index)) * stride;
+        if (bytes) {
+            if (list->element->referenceCount) lyraRuntime::gcWriteRange(slot, bytes);
+            std::memmove(slot, slot + stride, bytes);
+        }
+        if (list->element->referenceCount) std::memset(list->slot(list->count), 0, stride);
+    }
 }
 
-void lyraListAdd(LyraList* list, const void* boxed) {
+void lyraListAdd(LyraList* list, const void* value) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    reserve(list, 1);
-    lyraRuntime::gcWrite(list->items + list->count);
-    list->items[list->count++] = boxed;
+    if (list->count == list->capacity) reserve(list, 1);
+    if (auto bytes = list->element->size) write(list, list->slot(list->count), value, bytes);
+    ++list->count;
 }
 
 void lyraListExtend(LyraList* list, const LyraList* source) {
@@ -148,23 +194,25 @@ void lyraListExtend(LyraList* list, const LyraList* source) {
         auto count = source->count;
         if (!count) return;
         reserve(list, count);
-        auto* destination = list->items + list->count;
-        auto bytes = count * sizeof(*destination);
-        lyraRuntime::gcWriteRange(destination, bytes);
-        std::memcpy(destination, source->items, bytes);
+        if (auto bytes = count * list->element->size) write(list, list->slot(list->count), source->items, bytes);
         list->count += count;
     });
 }
 
 void lyraListExtendAny(LyraList* list, const LyraList* source, const void* type) {
-    struct AnyValue { const void* type; const void* data; };
     lockedLists(list, source, [&] {
         auto count = source->count;
+        if (!count) return;
         reserve(list, count);
-        if (count) lyraRuntime::gcWriteRange(list->items + list->count, count * sizeof(*list->items));
+        auto* destination = list->slot(list->count);
+        lyraRuntime::gcWriteRange(destination, count * sizeof(LyraAnyValue));
+        const auto& element = *source->element;
         for (std::size_t index = 0; index < count; ++index) {
-            auto value = ::new (lyraGcAllocTyped<AnyValue, offsetof(AnyValue, data)>()) AnyValue{type, source->items[index]};
-            list->items[list->count++] = value;
+            auto* boxed = lyraGcAllocArray(&element, 1);
+            if (element.size) std::memcpy(boxed, source->slot(index), element.size);
+            const LyraAnyValue value{type, boxed};
+            std::memcpy(destination + index * sizeof(value), &value, sizeof(value));
         }
+        list->count += count;
     });
 }

@@ -65,9 +65,50 @@ async fn checkCompletedOutcomes(): Unit {
     }
 }
 
+struct Entry(var cell: Cell, var revision: Int)
+struct Record(var entry: Entry, val tag: Int)
+
+async fn growRecords(records: List<Record>): Cell {
+    for index in 1..<48 {
+        records.add(Record(Entry(Cell(None, "cell " + index.toString()), index), index))
+    }
+    records[0].entry.revision = 7
+    gcCollect()
+    Cell(None, "cell " + 99.toString())
+}
+
+fn boxRecords(records: Any...): FrozenList<Any> { FrozenList(records) }
+
+async fn checkInlineListReferences(): Unit {
+    val records = [Record(Entry(Cell(None, "old"), 0), 0)]
+    records[0].entry.cell = await growRecords(records)
+    gcCollect()
+    #assert(records[0].entry.revision == 7)
+    val removed = records.removeAt(1)
+    gcCollect()
+    #assert(removed.entry.cell.text == "cell 1" && records[1].entry.cell.text == "cell 2")
+    val frozen = FrozenList(records.slice(0..<24))
+    val boxed = boxRecords(...records.slice(24..<records.size))
+    var index = 0
+    for record in frozen {
+        gcCollect()
+        #assert(record.entry.cell.text == "cell " + (if index == 0 { 99 } else { index + 1 }).toString())
+        index += 1
+    }
+    #assert(index == 24)
+    for value in boxed {
+        gcCollect()
+        val restored = (value as? Record).unwrap()
+        #assert(restored.tag == index + 1 && restored.entry.cell.text == "cell " + restored.tag.toString())
+        index += 1
+    }
+    #assert(index == 47)
+}
+
 async fn main(): Unit {
     print(await measureText(ByteMeasure() as dyn TextMeasure))
     await checkCompletedOutcomes()
+    await checkInlineListReferences()
     print(DelayedInit().child.text)
     val holder = Cell(None, "parent")
     val list = [holder]

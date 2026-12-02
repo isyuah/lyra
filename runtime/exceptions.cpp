@@ -67,13 +67,12 @@ const LyraException* record(const LyraException* primary, const LyraException* f
 }
 
 LyraList* snapshot(const Failures* entries) {
-    auto* result = lyraListCreate();
-    if (!entries) return result;
-    auto count = entries->count;
-    auto** ordered = lyraGcAllocRefs<const LyraException*>(count);
+    auto count = failureCount(entries);
+    auto* result = lyraListCreate(lyraGcTypeLayout<const LyraException*, 0>(), count);
+    std::vector<const LyraException*> ordered(count);
     for (auto entry = entries; entry; entry = entry->previous) ordered[entry->count - 1] = entry->error;
-    for (std::size_t index = 0; index < count; ++index)
-        lyraListAdd(result, ::new (lyraGcAllocRefs<const LyraException*>()) const LyraException*(ordered[index]));
+    for (const auto& error : ordered) lyraListAdd(result, &error);
+    lyraGcKeepAlive(entries);
     return result;
 }
 

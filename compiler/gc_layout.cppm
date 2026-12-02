@@ -82,6 +82,11 @@ struct NativeGcValues {
     void slot(const llvm::AllocaInst* address, GcShape shape) {
         storage(address, address->getAllocatedType(), std::move(shape));
     }
+    void scratch(const llvm::AllocaInst* address, GcShape shape) {
+        scratchSlots.insert(address);
+        slot(address, std::move(shape));
+    }
+    bool isScratch(const llvm::AllocaInst* address) const { return scratchSlots.contains(address); }
     void referenceSlot(const llvm::AllocaInst* address) {
         if constexpr (preciseRootsEnabled) slot(address, gcReference());
     }
@@ -167,6 +172,7 @@ private:
     llvm::DenseMap<const llvm::Value*, GcShape> values;
     llvm::DenseMap<const llvm::Value*, Storage> slots;
     llvm::DenseSet<const llvm::Instruction*> ignored;
+    llvm::DenseSet<const llvm::AllocaInst*> scratchSlots;
 };
 
 struct GcLocation {
@@ -261,8 +267,9 @@ private:
         return nullptr;
     }
 
-    static llvm::Type* callOutput(const llvm::CallBase& call, unsigned index) {
+    llvm::Type* callOutput(const llvm::CallBase& call, unsigned index) const {
         if (auto* type = call.getParamStructRetType(index)) return type;
+        if (call.getAttributes().hasParamAttr(index, "lyra.gc.output")) return values.storage(call.getArgOperand(index))->type;
         const auto* callee = call.getCalledFunction();
         if (callee) {
             auto name = callee->getName();
@@ -366,6 +373,17 @@ export llvm::Value* gcAllocate(llvm::IRBuilder<>& builder, llvm::Type* type, con
     return builder.CreateCall(module.getOrInsertFunction("lyraGcAlloc", builder.getPtrTy(), builder.getInt64Ty()), {llvm::ConstantExpr::getSizeOf(type)});
 }
 
+export llvm::Constant* gcValueLayout(llvm::IRBuilder<>& builder, llvm::Type* type, const GcShape& shape, llvm::StringRef name) {
+    return gcDescriptor(builder, type, shape, name, LYRA_GC_LAYOUT_OBJECT);
+}
+
+export llvm::Value* gcBox(llvm::IRBuilder<>& builder, llvm::Value* value, const GcShape& shape, NativeGcValues* roots = nullptr) {
+    auto* box = gcAllocate(builder, value->getType(), shape, "boxed value");
+    if (roots) roots->rememberReference(box);
+    builder.CreateStore(value, box);
+    return box;
+}
+
 export void gcDescribeStatic(llvm::IRBuilder<>& builder, llvm::GlobalVariable* object, llvm::StringRef name) {
     if constexpr (preciseRootsEnabled) {
         auto& module = *object->getParent();
@@ -421,9 +439,9 @@ export bool gcRuntimeNoSafepoint(const llvm::CallBase& call) {
         .Cases("lyraGcPushRoots", "lyraGcPopRoots", "lyraGcPollNeeded", true)
         .Cases("lyraTaskCreateDescribed", "lyraTaskSetCleanupOffset", "lyraTaskCreatedAt", "lyraTaskSharedCopy", true)
         .Cases("lyraTaskOutcome", "lyraTaskException", "lyraTaskState", true)
-        .Cases("lyraStringEqual", "lyraStringLength", "lyraListSize", "lyraFrozenListItem", true)
+        .Cases("lyraStringEqual", "lyraStringLength", "lyraListSize", "lyraFrozenListSize", "lyraFrozenListData", true)
         .Cases("lyraListGet", "lyraListGetOrNone", "lyraListLastOrNone", "lyraFrozenListGet", true)
-        .Cases("lyraListCreate", "lyraListAdd", "lyraListSet", "lyraListRemoveAt", true)
+        .Cases("lyraListCreate", "lyraListAdd", "lyraListSet", "lyraListRemoveAt", "lyraListCheckIndex", true)
         .Cases("lyraListExtend", "lyraListExtendAny", "lyraListSlice", "lyraListSliceRange", true)
         .Cases("lyraHttpMethod", "lyraHttpDisconnected", "lyraHttpRouteDispatch", true)
         .Default(false);

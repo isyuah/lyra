@@ -1,11 +1,13 @@
 module;
 #include <cstddef>
+#include <cstdint>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 export module lyra.collections;
@@ -75,28 +77,27 @@ CallPlan bindArguments(std::span<const ParameterShape> parameters, std::span<con
 
 struct NativeLists {
     llvm::IRBuilder<>& builder;
-    NativeGcValues* roots{};
+    NativeGcValues& roots;
 
-    llvm::Module& module() const { return *builder.GetInsertBlock()->getModule(); }
-
-    llvm::Value* reference(llvm::Value* value) const {
-        if (roots) roots->rememberReference(value);
-        return value;
+    llvm::Value* create(llvm::Constant* layout, std::size_t capacity = 0) const {
+        gcSafePoint(builder);
+        auto pointer = builder.getPtrTy();
+        auto call = module().getOrInsertFunction("lyraListCreate", pointer, pointer, builder.getInt64Ty());
+        return reference(builder.CreateCall(call, {layout, builder.getInt64(capacity)}));
     }
 
-    llvm::Value* create() const {
-        return reference(builder.CreateCall(module().getOrInsertFunction("lyraListCreate", builder.getPtrTy())));
-    }
-
-    llvm::Value* size(llvm::Value* list) const {
-        return builder.CreateCall(module().getOrInsertFunction("lyraListSize", builder.getInt64Ty(), builder.getPtrTy()), {list});
+    llvm::Value* size(llvm::Value* list, bool frozen = false) const {
+        return builder.CreateCall(module().getOrInsertFunction(frozen ? "lyraFrozenListSize" : "lyraListSize",
+            builder.getInt64Ty(), builder.getPtrTy()), {list});
     }
 
     llvm::Value* slice(llvm::Value* list, llvm::Value* start) const {
+        gcSafePoint(builder);
         return reference(builder.CreateCall(module().getOrInsertFunction("lyraListSlice", builder.getPtrTy(), builder.getPtrTy(), builder.getInt64Ty()), {list, start}));
     }
 
     llvm::Value* sliceRange(const char* symbol, llvm::Value* collection, llvm::Value* range, llvm::Value* errorType, llvm::Value* errorSlot) const {
+        gcSafePoint(builder);
         auto pointer = builder.getPtrTy();
         auto integer = builder.getInt64Ty();
         auto flag = builder.getInt8Ty();
@@ -105,51 +106,111 @@ struct NativeLists {
             builder.CreateZExt(builder.CreateExtractValue(range, 2), flag), errorType, errorSlot}));
     }
 
-    llvm::Value* box(llvm::Value* value, const GcShape& shape) const {
-        auto snapshot = reference(gcAllocate(builder, value->getType(), shape, "boxed value"));
-        builder.CreateStore(value, snapshot);
-        return snapshot;
-    }
-
     void add(llvm::Value* list, llvm::Value* value, const GcShape& shape) const {
+        gcSafePoint(builder);
         auto pointer = builder.getPtrTy();
-        builder.CreateCall(module().getOrInsertFunction("lyraListAdd", builder.getVoidTy(), pointer, pointer), {list, box(value, shape)});
+        auto call = module().getOrInsertFunction("lyraListAdd", builder.getVoidTy(), pointer, pointer);
+        builder.CreateCall(call, {list, input(value, shape)})->addParamAttr(1, llvm::Attribute::NoCapture);
     }
 
     void extend(llvm::Value* list, llvm::Value* values) const {
+        gcSafePoint(builder);
         auto pointer = builder.getPtrTy();
         builder.CreateCall(module().getOrInsertFunction("lyraListExtend", builder.getVoidTy(), pointer, pointer), {list, values});
     }
 
     void extendAny(llvm::Value* list, llvm::Value* values, llvm::Value* type) const {
+        gcSafePoint(builder);
         auto pointer = builder.getPtrTy();
         builder.CreateCall(module().getOrInsertFunction("lyraListExtendAny", builder.getVoidTy(), pointer, pointer, pointer), {list, values, type});
     }
 
-    llvm::Value* get(llvm::Value* list, llvm::Value* index, llvm::Value* errorType, llvm::Value* errorSlot, bool frozen) const {
-        auto pointer = builder.getPtrTy(); auto integer = builder.getInt64Ty();
-        auto access = module().getOrInsertFunction(frozen ? "lyraFrozenListGet" : "lyraListGet", pointer, pointer, integer, pointer, pointer);
+    void checkIndex(llvm::Value* list, llvm::Value* index, llvm::Value* errorType, llvm::Value* errorSlot) const {
+        auto pointer = builder.getPtrTy();
+        auto call = module().getOrInsertFunction("lyraListCheckIndex", builder.getVoidTy(), pointer, builder.getInt64Ty(), pointer, pointer);
+        builder.CreateCall(call, {list, index, errorType, errorSlot});
+    }
+
+    llvm::AllocaInst* get(llvm::Value* list, llvm::Value* index, llvm::Type* type, const GcShape& shape,
+                         llvm::Value* errorType, llvm::Value* errorSlot) const {
+        return read("lyraListGet", list, index, type, shape, errorType, errorSlot);
+    }
+
+    llvm::Value* frozenGet(llvm::Value* list, llvm::Value* index, llvm::Value* errorType, llvm::Value* errorSlot) const {
+        auto* pointer = builder.getPtrTy();
+        auto access = module().getOrInsertFunction("lyraFrozenListGet", pointer, pointer, builder.getInt64Ty(), pointer, pointer);
         return reference(builder.CreateCall(access, {list, index, errorType, errorSlot}));
     }
 
-    llvm::Value* item(llvm::Value* snapshot, llvm::Value* index) const {
-        auto pointer = builder.getPtrTy();
-        auto access = module().getOrInsertFunction("lyraFrozenListItem", pointer, pointer, builder.getInt64Ty());
-        return reference(builder.CreateCall(access, {snapshot, index}));
+    std::pair<llvm::Value*, llvm::AllocaInst*> getOrNone(llvm::Value* list, llvm::Value* index, llvm::Type* type, const GcShape& shape) const {
+        auto* slot = scratch(type, shape);
+        auto* pointer = builder.getPtrTy();
+        auto* flag = builder.getInt8Ty();
+        auto* call = index
+            ? builder.CreateCall(module().getOrInsertFunction("lyraListGetOrNone", flag, pointer, builder.getInt64Ty(), pointer), {list, index, slot})
+            : builder.CreateCall(module().getOrInsertFunction("lyraListLastOrNone", flag, pointer, pointer), {list, slot});
+        output(*call, index ? 2 : 1);
+        return {builder.CreateIsNotNull(call), slot};
     }
 
-    void set(llvm::Value* list, llvm::Value* index, llvm::Value* value, const GcShape& shape, llvm::Value* errorType, llvm::Value* errorSlot) const {
+    llvm::Value* frozenData(llvm::Value* list) const {
         auto pointer = builder.getPtrTy();
-        auto integer = builder.getInt64Ty();
-        builder.CreateCall(module().getOrInsertFunction("lyraListSet", builder.getVoidTy(), pointer, integer, pointer, pointer, pointer),
-            {list, index, box(value, shape), errorType, errorSlot});
+        return reference(builder.CreateCall(module().getOrInsertFunction("lyraFrozenListData", pointer, pointer), {list}));
     }
 
-    llvm::Value* removeAt(llvm::Value* list, llvm::Value* index, llvm::Value* errorType, llvm::Value* errorSlot) const {
+    llvm::Value* item(llvm::Value* data, llvm::Value* index, llvm::Type* type) const {
+        if (!module().getDataLayout().getTypeAllocSize(type).getFixedValue()) return llvm::Constant::getNullValue(type);
+        return builder.CreateLoad(type, builder.CreateInBoundsGEP(type, data, index));
+    }
+
+    void set(llvm::Value* list, llvm::Value* index, std::uint64_t offset, llvm::Value* value, const GcShape& shape,
+             llvm::Value* errorType, llvm::Value* errorSlot) const {
         auto pointer = builder.getPtrTy();
         auto integer = builder.getInt64Ty();
-        return reference(builder.CreateCall(module().getOrInsertFunction("lyraListRemoveAt", pointer, pointer, integer, pointer, pointer),
-            {list, index, errorType, errorSlot}));
+        auto bytes = module().getDataLayout().getTypeStoreSize(value->getType()).getFixedValue();
+        auto call = module().getOrInsertFunction("lyraListSet", builder.getVoidTy(), pointer, integer, integer, integer, pointer, pointer, pointer);
+        builder.CreateCall(call, {list, index, builder.getInt64(offset), builder.getInt64(bytes), input(value, shape), errorType, errorSlot})
+            ->addParamAttr(4, llvm::Attribute::NoCapture);
+    }
+
+    llvm::AllocaInst* removeAt(llvm::Value* list, llvm::Value* index, llvm::Type* type, const GcShape& shape,
+                              llvm::Value* errorType, llvm::Value* errorSlot) const {
+        return read("lyraListRemoveAt", list, index, type, shape, errorType, errorSlot);
+    }
+
+private:
+    llvm::Module& module() const { return *builder.GetInsertBlock()->getModule(); }
+
+    llvm::Value* reference(llvm::Value* value) const {
+        roots.rememberReference(value);
+        return value;
+    }
+
+    llvm::AllocaInst* scratch(llvm::Type* type, const GcShape& shape) const {
+        auto& entry = builder.GetInsertBlock()->getParent()->getEntryBlock();
+        auto* slot = llvm::IRBuilder<>(&entry, entry.getFirstInsertionPt()).CreateAlloca(type, nullptr, "list.value");
+        roots.scratch(slot, shape);
+        return slot;
+    }
+
+    llvm::Value* input(llvm::Value* value, const GcShape& shape) const {
+        auto* slot = scratch(value->getType(), shape);
+        builder.CreateStore(value, slot);
+        return slot;
+    }
+
+    static void output(llvm::CallInst& call, unsigned index) {
+        call.addParamAttr(index, llvm::Attribute::NoCapture);
+        call.addParamAttr(index, llvm::Attribute::get(call.getContext(), "lyra.gc.output"));
+    }
+
+    llvm::AllocaInst* read(llvm::StringRef name, llvm::Value* list, llvm::Value* index, llvm::Type* type, const GcShape& shape,
+                           llvm::Value* errorType, llvm::Value* errorSlot) const {
+        auto pointer = builder.getPtrTy();
+        auto* slot = scratch(type, shape);
+        auto call = module().getOrInsertFunction(name, builder.getVoidTy(), pointer, builder.getInt64Ty(), pointer, pointer, pointer);
+        output(*builder.CreateCall(call, {list, index, slot, errorType, errorSlot}), 2);
+        return slot;
     }
 };
 

@@ -22,7 +22,7 @@ Error* allocateError() {
 }
 
 LyraList* copySuppressed(const Error* error) {
-    auto* copy = lyraListCreate();
+    auto* copy = lyraListCreate(lyraGcTypeLayout<const Error*, 0>(), 0);
     if (error->suppressed) lyraListExtend(copy, error->suppressed);
     return copy;
 }
@@ -41,7 +41,7 @@ extern "C" LyraList* lyraErrorSuppressed(const Error* error) { return copySuppre
 
 extern "C" const Error* lyraErrorSuppress(const Error* error, const Error* additional) {
     auto* list = copySuppressed(error);
-    lyraListAdd(list, ::new (lyraGcAllocRefs<const Error*>()) const Error*(additional));
+    lyraListAdd(list, &additional);
     auto* result = ::new (allocateError()) Error(*error);
     result->suppressed = list;
     return result;
@@ -66,10 +66,9 @@ extern "C" int lyraErrorReport(const Error* error) {
         { lyraRuntime::GcBlocking blocked; std::fputs(label, stderr); }
         lyraReportStringError(record->message);
         if (auto* suppressed = record->suppressed) {
-            for (auto count = lyraListSize(suppressed); count > 0; --count) {
-                auto* boxed = lyraFrozenListItem(suppressed, count - 1);
-                pending.push_back({*static_cast<const Error* const*>(boxed), "suppressed: "});
-            }
+            auto* items = static_cast<const Error* const*>(lyraFrozenListData(suppressed));
+            for (auto count = lyraFrozenListSize(suppressed); count > 0; --count)
+                pending.push_back({items[count - 1], "suppressed: "});
         }
         if (record->cause) pending.push_back({record->cause, "caused by: "});
     }

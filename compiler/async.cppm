@@ -275,9 +275,10 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
 
     std::vector<llvm::Type*> fields{integer};
     for (auto& parameter : factory.args()) fields.push_back(parameter.getType());
-    std::vector<llvm::AllocaInst*> slots;
+    std::vector<llvm::AllocaInst*> slots, scratchSlots;
     for (auto& instruction : llvm::instructions(body)) if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction)) {
         assert(slot->isStaticAlloca() && !slot->isArrayAllocation());
+        if (roots.isScratch(slot)) { scratchSlots.push_back(slot); continue; }
         slots.push_back(slot);
         fields.push_back(slot->getAllocatedType());
     }
@@ -339,6 +340,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
     auto* invalid = llvm::BasicBlock::Create(context, "invalid.pc", step);
     auto* initial = &body.getEntryBlock();
     step->splice(step->end(), &body);
+    for (auto* slot : scratchSlots) slot->moveBefore(*dispatch, dispatch->end());
     builder.SetInsertPoint(dispatch);
     auto* task = step->getArg(0);
     auto* frame = step->getArg(1);

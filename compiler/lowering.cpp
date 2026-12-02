@@ -55,6 +55,7 @@ struct Layouts {
     std::vector<llvm::StructType*> objects;
     std::vector<std::vector<llvm::StructType*>> payloads;
     mutable std::map<Type, llvm::GlobalVariable*> typeTokens{};
+    mutable std::map<Type, llvm::Constant*> listLayouts{};
     mutable std::set<Type> initializedTypeTokens{};
     mutable std::map<std::tuple<Type, Type, std::map<std::size_t, DynamicEntry>>, llvm::Constant*> interfaceTables{};
     mutable std::map<std::pair<Type, ValueOperation>, llvm::Function*> valueHelpers{};
@@ -245,7 +246,7 @@ struct Layouts {
         if (fieldType == Type::Any) {
             any = value;
         } else {
-            auto* boxed = NativeLists{emit}.box(value, gcShape(emit, fieldType));
+            auto* boxed = gcBox(emit, value, gcShape(emit, fieldType));
             any = llvm::UndefValue::get(anyType);
             any = emit.CreateInsertValue(any, typeToken(emit, fieldType), 0);
             any = emit.CreateInsertValue(any, boxed, 1);
@@ -393,6 +394,12 @@ struct Layouts {
         llvm_unreachable("invalid Lyra type");
     }
 
+    llvm::Constant* listLayout(Builder& builder, Type element) const {
+        auto [entry, inserted] = listLayouts.try_emplace(element);
+        if (inserted) entry->second = gcValueLayout(builder, native(builder, element), gcShape(builder, element), "list element");
+        return entry->second;
+    }
+
     llvm::Function* channelPacker(Builder& builder, Type option) const {
         auto [entry, inserted] = channelPackers.try_emplace(option);
         if (!inserted) return entry->second;
@@ -410,11 +417,11 @@ struct Layouts {
         auto* empty = llvm::Constant::getNullValue(type);
         emit.SetInsertPoint(absent);
         auto shape = gcShape(emit, option);
-        emit.CreateRet(NativeLists{emit}.box(empty, shape));
+        emit.CreateRet(gcBox(emit, empty, shape));
         emit.SetInsertPoint(present);
         auto* payload = emit.CreateLoad(native(emit, program.sumTypes[option.id].success), boxed);
         auto* tagged = emit.CreateInsertValue(empty, emit.getTrue(), 0);
-        emit.CreateRet(NativeLists{emit}.box(emit.CreateInsertValue(tagged, payload, 1), shape));
+        emit.CreateRet(gcBox(emit, emit.CreateInsertValue(tagged, payload, 1), shape));
         return pack;
     }
 };
@@ -538,9 +545,11 @@ struct NativeValues {
         };
         auto* seed = builder.getInt64(valueHashSeed);
         if (type.kind == Type::FrozenList) {
-            NativeLists lists{builder};
-            auto length = lists.size(left);
-            auto otherLength = binary ? lists.size(right) : nullptr;
+            NativeLists lists{builder, roots};
+            auto length = lists.size(left, true);
+            auto otherLength = binary ? lists.size(right, true) : nullptr;
+            auto* firstData = lists.frozenData(left);
+            auto* secondData = binary ? lists.frozenData(right) : nullptr;
             if (equality) {
                 auto sameLength = label("list.sameLength");
                 builder.CreateCondBr(builder.CreateICmpEQ(length, otherLength), sameLength, failure);
@@ -559,9 +568,9 @@ struct NativeValues {
             builder.CreateCondBr(builder.CreateICmpULT(index, limit), active, done);
             builder.SetInsertPoint(active);
             auto element = layouts.program.listElements[type.id];
-            auto load = [&](Value list) { return builder.CreateLoad(layouts.native(builder, element), lists.item(list, index)); };
-            auto first = load(left);
-            auto result = comparePart(element, first, binary ? load(right) : nullptr);
+            auto* representation = layouts.native(builder, element);
+            auto first = lists.item(firstData, index, representation);
+            auto result = comparePart(element, first, binary ? lists.item(secondData, index, representation) : nullptr);
             if (result.mayThrow) {
                 auto success = label("list.returned");
                 builder.CreateCondBr(NativeExceptions{builder}.failed(error), failure, success);
@@ -995,11 +1004,18 @@ struct Emitter {
         guard(error, handlers.size(), site, "call");
     }
 
-    Value listItem(Value list, Value index, Span site, bool frozen = false) {
-        auto item = NativeLists{builder, &gc}.get(list, index, layouts.typeToken(builder, boundsError), errorSlot, frozen);
-        gc.rememberReference(item);
+    Value listItem(Value list, Value index, Type element, Span site, bool frozen = false) {
+        NativeLists lists{builder, gc};
+        auto* type = layouts.native(builder, element);
+        auto* errorType = layouts.typeToken(builder, boundsError);
+        if (frozen) {
+            auto* item = lists.frozenGet(list, index, errorType, errorSlot);
+            guardSlot(site);
+            return track(lists.item(item, builder.getInt64(0), type), element);
+        }
+        auto* slot = lists.get(list, index, type, layouts.gcShape(builder, element), errorType, errorSlot);
         guardSlot(site);
-        return item;
+        return track(builder.CreateLoad(type, slot), element);
     }
 
     void unwind(Value mark, std::size_t depth) {
@@ -1207,18 +1223,22 @@ struct Emitter {
         return payload ? builder.CreateInsertValue(value, payload, payloadSlot(tag)) : value;
     }
 
-    Value boxedOption(Type option, Value box) {
-        auto payload = layouts.native(builder, layouts.program.sumTypes[option.id].success);
+    Value optionWhen(Type option, Value present, const auto& payload) {
         auto missing = builder.GetInsertBlock(), found = label("option.found"), done = label("option.end");
-        builder.CreateCondBr(builder.CreateIsNotNull(box), found, done);
+        builder.CreateCondBr(present, found, done);
         builder.SetInsertPoint(found);
-        auto some = makeSum(option, SumTag::Some, builder.CreateLoad(payload, box));
+        auto some = makeSum(option, SumTag::Some, payload());
         builder.CreateBr(done);
         builder.SetInsertPoint(done);
         auto* result = builder.CreatePHI(some->getType(), 2);
         result->addIncoming(llvm::Constant::getNullValue(some->getType()), missing);
         result->addIncoming(some, found);
         return result;
+    }
+
+    Value boxedOption(Type option, Value box) {
+        auto payload = layouts.native(builder, layouts.program.sumTypes[option.id].success);
+        return optionWhen(option, builder.CreateIsNotNull(box), [&] { return builder.CreateLoad(payload, box); });
     }
 
     Value makeVariant(Type type, std::size_t index, llvm::ArrayRef<Value> values) {
@@ -1337,7 +1357,7 @@ struct Emitter {
     }
 
     Value box(Value value, Type type) {
-        return NativeLists{builder, &gc}.box(value, layouts.gcShape(builder, type));
+        return gcBox(builder, value, layouts.gcShape(builder, type), &gc);
     }
 
     Value pointerCall(llvm::StringRef name, llvm::ArrayRef<Value> arguments, GcShape shape = gcReference()) {
@@ -1452,9 +1472,9 @@ struct Emitter {
             for (std::size_t slot = 0; slot < stored.fields.size(); ++slot) fields.push_back(emitConstant(stored.fields[slot], types[slot], emitted));
             result = makeVariant(type, variant->index, fields);
         } else if (type.kind == Type::FrozenList) {
-            NativeLists lists{builder, &gc};
-            result = lists.create();
+            NativeLists lists{builder, gc};
             auto element = layouts.program.listElements[type.id];
+            result = lists.create(layouts.listLayout(builder, element), stored.fields.size());
             auto shape = layouts.gcShape(builder, element);
             for (const auto& field : stored.fields) lists.add(result, emitConstant(field, element, emitted), shape);
         } else {
@@ -1654,9 +1674,10 @@ struct Emitter {
     Value emitNode(ExprId id, const EmptyOption&) { return makeSum(rawType(id), SumTag::None); }
 
     Value emitNode(ExprId id, const ListLiteral& literal) {
-        NativeLists lists{builder, &gc};
-        auto result = lists.create();
-        auto shape = layouts.gcShape(builder, layouts.program.listElements[rawType(id).id]);
+        NativeLists lists{builder, gc};
+        auto elementType = layouts.program.listElements[rawType(id).id];
+        auto result = lists.create(layouts.listLayout(builder, elementType), literal.elements.size());
+        auto shape = layouts.gcShape(builder, elementType);
         for (auto element : literal.elements) {
             auto value = emit(element);
             if (!live()) return unit();
@@ -1673,7 +1694,7 @@ struct Emitter {
         auto* result = layouts.native(builder, rawType(id));
         auto owner = fn.expressions[index.receiver].type;
         if (owner.kind == Type::List || owner.kind == Type::FrozenList)
-            return builder.CreateLoad(result, listItem(receiver, offset, index.site, owner.kind == Type::FrozenList));
+            return listItem(receiver, offset, rawType(id), index.site, owner.kind == Type::FrozenList);
         auto pointer = builder.getPtrTy(); auto integer = builder.getInt64Ty();
         auto access = module.getOrInsertFunction(owner == Type::String ? "lyraStringIndex" : "lyraBytesIndex", result, pointer, integer, pointer, pointer);
         auto item = builder.CreateCall(access, {receiver, offset, layouts.typeToken(builder, boundsError), errorSlot});
@@ -1725,7 +1746,7 @@ struct Emitter {
                      Span site, Value listBase = nullptr, Value listOffset = nullptr) {
         if (auto* slot = std::get_if<PatternSlot>(&pattern.node)) bindings.emplace_back(slot->local, subject);
         else if (auto* rest = std::get_if<PatternListRest>(&pattern.node)) {
-            auto lists = NativeLists{builder, &gc};
+            auto lists = NativeLists{builder, gc};
             auto sourceList = listBase ? listBase : subject;
             auto start = listOffset ? listOffset : builder.getInt64(0);
             bindings.emplace_back(rest->local, lists.slice(sourceList, start));
@@ -1797,15 +1818,15 @@ struct Emitter {
                     emitPattern(part, value, miss, bindings, site);
                 }
             } else if (auto* list = std::get_if<ListTag>(constructor)) {
-                auto lists = NativeLists{builder, &gc};
+                auto lists = NativeLists{builder, gc};
                 auto snapshot = listBase ? listBase : lists.slice(subject, builder.getInt64(0));
                 auto offset = listOffset ? listOffset : builder.getInt64(0);
-                auto count = builder.CreateSub(lists.size(snapshot), offset);
+                auto count = builder.CreateSub(lists.size(snapshot, true), offset);
                 if (!list->cons) matchTest(builder.CreateICmpEQ(count, builder.getInt64(0)), miss);
                 else {
                     matchTest(builder.CreateICmpSGT(count, builder.getInt64(0)), miss);
                     auto* elementType = layouts.native(builder, list->element);
-                    auto head = builder.CreateLoad(elementType, lists.item(snapshot, offset));
+                    auto head = track(lists.item(lists.frozenData(snapshot), offset, elementType), list->element);
                     emitPattern(pattern.parts[0], head, miss, bindings, site);
                     emitPattern(pattern.parts[1], snapshot, miss, bindings, site, snapshot, builder.CreateAdd(offset, builder.getInt64(1)));
                 }
@@ -1878,7 +1899,7 @@ struct Emitter {
             if (!live()) return {};
             auto offset = emit(indexed->offset);
             if (!live()) return {};
-            return {listItem(list, offset, indexed->site), list, offset, rawType(id), indexed->site};
+            return {.list = list, .index = offset, .element = rawType(id), .site = indexed->site};
         }
         const auto& member = std::get<Member>(node);
         auto owner = fn.expressions[member.receiver].type;
@@ -1896,21 +1917,22 @@ struct Emitter {
     }
 
     Value loadPlace(const Place& place, Type type) {
+        if (place.list) {
+            auto* value = listItem(place.list, place.index, place.element, place.site);
+            for (auto [layout, field] : place.fields) value = builder.CreateExtractValue(value, field);
+            return track(value, type);
+        }
         auto* pointer = materialize(place);
         auto* storage = layouts.native(builder, type);
         return track(layouts.workers && place.shared ? sharedRead(builder, storage, pointer) : builder.CreateLoad(storage, pointer), type);
     }
 
-    void storePlace(const Place& place, Value value) {
+    void storePlace(const Place& place, Value value, Type type) {
         if (place.list) {
-            if (!place.fields.empty()) {
-                auto latest = listItem(place.list, place.index, place.site);
-                std::vector<unsigned> path;
-                for (const auto& field : place.fields) path.push_back(field.second);
-                auto* previous = track(builder.CreateLoad(layouts.native(builder, place.element), latest), place.element);
-                value = builder.CreateInsertValue(previous, value, path);
-            }
-            NativeLists{builder, &gc}.set(place.list, place.index, value, layouts.gcShape(builder, place.element), layouts.typeToken(builder, boundsError), errorSlot);
+            std::uint64_t offset = 0;
+            for (auto [layout, field] : place.fields) offset += layouts.dataLayout.getStructLayout(layout)->getElementOffset(field).getFixedValue();
+            NativeLists{builder, gc}.set(place.list, place.index, offset, value, layouts.gcShape(builder, type),
+                layouts.typeToken(builder, boundsError), errorSlot);
             guardSlot(place.site);
         } else if (layouts.workers && place.shared) sharedWrite(builder, value, materialize(place));
         else builder.CreateStore(value, materialize(place));
@@ -1929,7 +1951,7 @@ struct Emitter {
             savedOperands[slot] = value;
         }
         auto value = emit(assignment.result);
-        if (live() && place) storePlace(*place, value);
+        if (live() && place) storePlace(*place, value, rawType(*assignment.place));
         return unit();
     }
 
@@ -1968,7 +1990,7 @@ struct Emitter {
     Value emitNode(ExprId id, const QualifiedMember&) { return makeVariant(id); }
 
     Value collectionSize(Type owner, Value value, bool byteCount = false) {
-        if (owner.kind == Type::List || owner.kind == Type::FrozenList) return NativeLists{builder}.size(value);
+        if (owner.kind == Type::List || owner.kind == Type::FrozenList) return NativeLists{builder, gc}.size(value, owner.kind == Type::FrozenList);
         auto symbol = owner == Type::String && !byteCount ? "lyraStringScalarCount" : "lyraStringLength";
         return builder.CreateCall(module.getOrInsertFunction(symbol, builder.getInt64Ty(), builder.getPtrTy()), {value});
     }
@@ -2117,10 +2139,10 @@ struct Emitter {
             if (!live()) return unit();
         }
         bool variadic = target && !target->syntax.parameters.empty() && target->syntax.parameters.back().variadic;
-        NativeLists lists{builder, &gc};
+        NativeLists lists{builder, gc};
         if (variadic) {
-            args.back() = lists.create();
-            gc.rememberReference(args.back());
+            auto element = layouts.program.listElements[target->locals[target->syntax.parameters.size() - 1].type.id];
+            args.back() = lists.create(layouts.listLayout(builder, element));
         }
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
             auto slot = info.argumentSlots[index] + skip;
@@ -2361,19 +2383,25 @@ struct Emitter {
                 return slice;
             }
             case Callee::ListGetOrNone: case Callee::ListFirstOrNone: case Callee::ListLastOrNone: {
-                auto pointer = builder.getPtrTy();
-                Value box;
-                if (info.callee == Callee::ListLastOrNone) box = pointerCall("lyraListLastOrNone", {receiver});
-                else {
-                    auto get = module.getOrInsertFunction("lyraListGetOrNone", pointer, pointer, builder.getInt64Ty());
-                    box = builder.CreateCall(get, {receiver, args.size() == 2 ? args[1] : builder.getInt64(0)});
+                auto option = rawType(id);
+                auto element = layouts.program.sumTypes[option.id].success;
+                auto* type = layouts.native(builder, element);
+                auto* index = args.size() == 2 ? args[1] : builder.getInt64(0);
+                auto last = info.callee == Callee::ListLastOrNone;
+                if (fn.expressions[*call.receiver].type.kind == Type::FrozenList) {
+                    auto* count = lists.size(receiver, true);
+                    if (last) index = builder.CreateSub(count, builder.getInt64(1));
+                    return optionWhen(option, builder.CreateICmpULT(index, count), [&] { return lists.item(lists.frozenData(receiver), index, type); });
                 }
-                return boxedOption(rawType(id), box);
+                auto [present, slot] = lists.getOrNone(receiver, last ? nullptr : index, type, layouts.gcShape(builder, element));
+                return optionWhen(option, present, [&] { return builder.CreateLoad(type, slot); });
             }
             case Callee::ListRemoveAt: {
-                auto removed = lists.removeAt(receiver, args[1], layouts.typeToken(builder, boundsError), errorSlot);
+                auto element = rawType(id);
+                auto* type = layouts.native(builder, element);
+                auto removed = lists.removeAt(receiver, args[1], type, layouts.gcShape(builder, element), layouts.typeToken(builder, boundsError), errorSlot);
                 guardSlot(call.name.span);
-                return builder.CreateLoad(layouts.native(builder, rawType(id)), removed);
+                return builder.CreateLoad(type, removed);
             }
             case Callee::FreezeList: return lists.slice(args[0], builder.getInt64(0));
             case Callee::Size: return collectionSize(fn.expressions[*call.receiver].type, receiver);
@@ -2584,12 +2612,16 @@ struct Emitter {
             if (!live()) return unit();
             auto type = fn.expressions[binary.left].type;
             auto left = op != Op::Set ? loadPlace(place, type) : nullptr;
+            if (op == Op::Set && place.list) {
+                NativeLists{builder, gc}.checkIndex(place.list, place.index, layouts.typeToken(builder, boundsError), errorSlot);
+                guardSlot(place.site);
+            }
             auto right = emit(binary.right);
             if (!live()) return unit();
             if (op != Op::Set) {
                 right = type == Type::String || type == Type::Bytes ? concatenate(left, right) : arithmetic(compoundOperator(op), left, right, type, binary.site);
             }
-            storePlace(place, right);
+            storePlace(place, right, type);
             return unit();
         }
         auto left = emit(binary.left);
@@ -2676,7 +2708,7 @@ struct Emitter {
     }
 
     void repeatBody(ExprId id, ExprId body, Label test, Label done) {
-        if (!layouts.cooperative || deferred()) { loopBody(id, body, test, done); return; }
+        if (!preciseCollectorEnabled && (!layouts.cooperative || deferred())) { loopBody(id, body, test, done); return; }
         auto* back = label("loop.back");
         loopBody(id, body, back, done);
         builder.SetInsertPoint(back);
@@ -2782,10 +2814,16 @@ struct Emitter {
                 return builder.CreateAdd(index, builder.CreateZExt(width, integer));
             });
         }
-        NativeLists lists{builder};
-        auto type = layouts.native(builder, iteration.element);
+        NativeLists lists{builder, gc};
+        if (owner.kind == Type::FrozenList) {
+            auto* type = layouts.native(builder, iteration.element);
+            auto* data = lists.frozenData(input);
+            return countedLoop(id, loop, pattern, builder.getInt64(0), lists.size(input, true), nullptr, [&](Value index) {
+                return track(lists.item(data, index, type), iteration.element);
+            });
+        }
         return countedLoop(id, loop, pattern, builder.getInt64(0), lists.size(input), nullptr, [&](Value index) {
-            return builder.CreateLoad(type, listItem(input, index, site, owner.kind == Type::FrozenList));
+            return listItem(input, index, iteration.element, site);
         });
     }
 

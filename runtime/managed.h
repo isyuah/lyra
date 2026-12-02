@@ -119,11 +119,16 @@ inline void gcWrite(const Value* address) {
 }
 
 template<class Value, size_t... Offsets>
-Value *lyraGcAllocTyped(size_t count = 1) {
+const LyraGcLayout* lyraGcTypeLayout() {
     static_assert(((Offsets + sizeof(void *) <= sizeof(Value)) && ...));
     static constexpr std::array<size_t, sizeof...(Offsets)> offsets{Offsets...};
     static constexpr LyraGcLayout layout{sizeof(Value), offsets.size(), offsets.data(), __PRETTY_FUNCTION__, LYRA_GC_LAYOUT_OBJECT, nullptr};
-    return static_cast<Value *>(lyraGcAllocArray(&layout, count));
+    return &layout;
+}
+
+template<class Value, size_t... Offsets>
+Value *lyraGcAllocTyped(size_t count = 1) {
+    return static_cast<Value *>(lyraGcAllocArray(lyraGcTypeLayout<Value, Offsets...>(), count));
 }
 
 template<class Pointer>

@@ -33,13 +33,11 @@ extern "C" std::int64_t lyraReflectFieldCount(const void* type) {
 
 extern "C" const void* lyraReflectFieldNames(const void* type) {
     const auto* info = descriptor(type);
-    auto* names = lyraListCreate();
-    if (!info) return names;
-    for (std::int64_t index = 0; index < info->fieldCount; ++index) {
+    auto count = info ? info->fieldCount : 0;
+    auto* names = lyraListCreate(lyraGcTypeLayout<const void*, 0>(), count);
+    for (std::int64_t index = 0; index < count; ++index) {
         auto name = lyraStringFromBytes(info->fields[index].name, std::strlen(info->fields[index].name));
-        auto* boxed = lyraGcAllocRefs<const void*>();
-        *boxed = name;
-        lyraListAdd(names, boxed);
+        lyraListAdd(names, &name);
     }
     return names;
 }

@@ -1585,5 +1585,5 @@ LyraList *lyraTaskCancellationFailures(const LyraTask *task) {
         require(task->state == LYRA_TASK_CANCELLED, "task has not finished cancellation");
         error = task->error;
     }
-    return error ? lyraExceptionCleanupFailures(error) : lyraListCreate();
+    return error ? lyraExceptionCleanupFailures(error) : lyraListCreate(lyraGcTypeLayout<const LyraException*, 0>(), 0);
 }
