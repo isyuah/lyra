@@ -24,6 +24,7 @@ module;
 #include <vector>
 
 module lyra.build;
+import lyra.async;
 import lyra.check;
 import lyra.lowering;
 import lyra.platform;
@@ -291,6 +292,7 @@ std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vec
     auto module = lower(functions, sources, context, machine->createDataLayout(), options.release, symbols, options.coverage);
     llvm::ModuleAnalysisManager analyses;
     llvm::GlobalDCEPass{}.run(*module, analyses);
+    elideUnsharedCopies(*module);
     return emitExecutable(*module, *machine, fs::absolute(output).lexically_normal(), options.release, symbols, libraries);
 }
 

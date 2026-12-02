@@ -94,6 +94,15 @@ struct Layouts {
 
     bool reference(Type type) const { return program.aggregates[type.id].syntax.reference; }
     bool valueRecord(Type type) const { return type.kind == Type::Record && !reference(type); }
+    bool writableField(std::size_t owner, unsigned field) const {
+        // Initialization checks require val fields to be set before the receiver can escape.
+        return program.aggregates[owner].syntax.fields[field].writable;
+    }
+    Value readClassField(Builder& builder, std::size_t owner, Value object, unsigned field) const {
+        auto* address = builder.CreateStructGEP(objects[owner], object, field);
+        auto* type = native(builder, program.aggregates[owner].fields[field]);
+        return workers && writableField(owner, field) ? sharedRead(builder, type, address) : builder.CreateLoad(type, address);
+    }
     bool largeRecord(Type type) const {
         return valueRecord(type) && dataLayout.getTypeAllocSize(objects[type.id]) > 2 * dataLayout.getPointerSize();
     }
@@ -236,11 +245,14 @@ struct Layouts {
         auto* getter = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
             "lyra.reflect.get." + std::to_string(owner.id) + "." + std::to_string(slot), module);
         Builder emit(llvm::BasicBlock::Create(builder.getContext(), "entry", getter));
-        llvm::Value* object = getter->getArg(0);
-        if (reference(owner)) object = emit.CreateLoad(pointer, object);
-        auto* address = emit.CreateStructGEP(objects[owner.id], object, static_cast<unsigned>(slot));
-        auto* fieldNative = native(emit, fieldType);
-        auto* value = workers ? sharedRead(emit, fieldNative, address) : emit.CreateLoad(fieldNative, address);
+        Value object = getter->getArg(0);
+        Value value;
+        if (reference(owner)) value = readClassField(emit, owner.id, emit.CreateLoad(pointer, object), static_cast<unsigned>(slot));
+        else {
+            auto* address = emit.CreateStructGEP(objects[owner.id], object, static_cast<unsigned>(slot));
+            auto* fieldNative = native(emit, fieldType);
+            value = workers ? sharedRead(emit, fieldNative, address) : emit.CreateLoad(fieldNative, address);
+        }
         auto* anyType = llvm::StructType::get(emit.getContext(), {pointer, pointer});
         llvm::Value* any;
         if (fieldType == Type::Any) {
@@ -1061,10 +1073,15 @@ struct Emitter {
         return fn.locals[slot].captured ? builder.CreateLoad(builder.getPtrTy(), locals[slot]) : locals[slot];
     }
 
+    bool sharedLocal(std::size_t slot) const {
+        const auto& local = fn.locals[slot];
+        return (local.captured && local.writable) || local.passing != Passing::Value;
+    }
+
     Value read(std::size_t slot) {
         auto* type = layouts.native(builder, fn.locals[slot].type);
         auto address = cell(slot);
-        auto* value = layouts.workers && (fn.locals[slot].captured || fn.locals[slot].passing != Passing::Value) ?
+        auto* value = layouts.workers && sharedLocal(slot) ?
             sharedRead(builder, type, address) : builder.CreateLoad(type, address);
         return track(value, fn.locals[slot].type);
     }
@@ -1808,14 +1825,10 @@ struct Emitter {
                     emitPattern(part, value, miss, bindings, site);
                 }
             } else if (auto* record = std::get_if<PatternClass>(constructor)) {
-                const auto& aggregate = layouts.program.aggregates[record->owner];
                 for (unsigned slot = 0; slot < pattern.parts.size(); ++slot) {
                     const auto& part = pattern.parts[slot];
                     if (std::holds_alternative<std::monostate>(part.node)) continue;
-                    auto* fieldType = layouts.native(builder, aggregate.fields[slot]);
-                    auto* address = builder.CreateStructGEP(layouts.objects[record->owner], subject, slot);
-                    auto value = layouts.workers ? sharedRead(builder, fieldType, address) : builder.CreateLoad(fieldType, address);
-                    emitPattern(part, value, miss, bindings, site);
+                    emitPattern(part, layouts.readClassField(builder, record->owner, subject, slot), miss, bindings, site);
                 }
             } else if (auto* list = std::get_if<ListTag>(constructor)) {
                 auto lists = NativeLists{builder, gc};
@@ -1892,7 +1905,7 @@ struct Emitter {
         const auto& node = fn.syntax.expressions[id].node;
         if (std::holds_alternative<Identifier>(node) || std::holds_alternative<This>(node)) {
             auto slot = fn.expressions[id].target;
-            return {.base = cell(slot), .shared = fn.locals[slot].captured || fn.locals[slot].passing != Passing::Value};
+            return {.base = cell(slot), .shared = sharedLocal(slot)};
         }
         if (auto indexed = std::get_if<Index>(&node)) {
             auto list = emit(indexed->receiver);
@@ -1903,9 +1916,9 @@ struct Emitter {
         }
         const auto& member = std::get<Member>(node);
         auto owner = fn.expressions[member.receiver].type;
-        auto place = layouts.reference(owner) ? Place{.base = emit(member.receiver), .shared = true} : address(member.receiver);
-        if (!live()) return {};
         auto slot = static_cast<unsigned>(fn.expressions[id].target);
+        auto place = layouts.reference(owner) ? Place{.base = emit(member.receiver), .shared = layouts.writableField(owner.id, slot)} : address(member.receiver);
+        if (!live()) return {};
         place.fields.emplace_back(layouts.objects[owner.id], slot);
         return place;
     }
@@ -2049,9 +2062,7 @@ struct Emitter {
         }
         auto slot = static_cast<unsigned>(fn.expressions[id].target);
         if (!layouts.reference(owner)) return builder.CreateExtractValue(object, slot);
-        auto field = builder.CreateStructGEP(layouts.objects[owner.id], object, slot);
-        auto* type = layouts.native(builder, rawType(id));
-        return layouts.workers ? sharedRead(builder, type, field) : builder.CreateLoad(type, field);
+        return layouts.readClassField(builder, owner.id, object, slot);
     }
 
     Value emitNode(ExprId id, const Binding& binding) {
@@ -2095,10 +2106,8 @@ struct Emitter {
                 auto object = emit(*call.receiver);
                 if (!live()) return unit();
                 auto owner = fn.expressions[*call.receiver].type;
-                if (layouts.reference(owner)) {
-                    auto address = builder.CreateStructGEP(layouts.objects[owner.id], object, info.target);
-                    closure = layouts.workers ? sharedRead(builder, builder.getPtrTy(), address) : builder.CreateLoad(builder.getPtrTy(), address);
-                } else closure = builder.CreateExtractValue(object, info.target);
+                if (layouts.reference(owner)) closure = layouts.readClassField(builder, owner.id, object, static_cast<unsigned>(info.target));
+                else closure = builder.CreateExtractValue(object, info.target);
             } else {
                 closure = readNarrowed(info);
             }

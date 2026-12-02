@@ -5,6 +5,7 @@ module;
 #include <string>
 #include <utility>
 #include <vector>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/InstIterator.h>
@@ -130,7 +131,28 @@ llvm::AllocaInst* scratch(Builder& builder, llvm::Type* type) {
 
 export void copyShared(llvm::IRBuilder<>& builder, llvm::Value* destination, llvm::Value* source, llvm::Type* type) {
     auto* pointer = builder.getPtrTy();
-    builder.CreateCall(runtime(builder, "lyraTaskSharedCopy", builder.getVoidTy(), {pointer, pointer, builder.getInt64Ty()}), {destination, source, llvm::ConstantExpr::getSizeOf(type)});
+    auto* copy = builder.CreateCall(runtime(builder, "lyraTaskSharedCopy", builder.getVoidTy(), {pointer, pointer, builder.getInt64Ty()}),
+        {destination, source, llvm::ConstantExpr::getSizeOf(type)});
+    copy->addFnAttr(llvm::Attribute::get(builder.getContext(), "lyra.shared.copy"));
+}
+
+export void elideUnsharedCopies(llvm::Module& module) {
+    auto* copies = module.getFunction("lyraTaskSharedCopy");
+    if (!copies || copies->use_empty()) return;
+    // Reachable worker bodies and native callbacks can access Lyra storage from another thread.
+    for (auto name : {"lyraTaskParallel", "lyraTaskBlocking", "lyraCallbackRegister"}) {
+        if (const auto* entry = module.getFunction(name); entry && !entry->use_empty()) return;
+    }
+    for (auto* user : copies->users()) {
+        const auto* copy = llvm::dyn_cast<llvm::CallInst>(user);
+        if (!copy || !copy->hasFnAttr("lyra.shared.copy")) return;
+    }
+    for (auto* user : llvm::make_early_inc_range(copies->users())) {
+        auto* copy = llvm::cast<llvm::CallInst>(user);
+        Builder emit(copy);
+        emit.CreateMemMove(copy->getArgOperand(0), llvm::MaybeAlign(), copy->getArgOperand(1), llvm::MaybeAlign(), copy->getArgOperand(2));
+        copy->eraseFromParent();
+    }
 }
 
 export llvm::Value* sharedRead(llvm::IRBuilder<>& builder, llvm::Type* type, llvm::Value* address) {

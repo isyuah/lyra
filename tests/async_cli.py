@@ -435,6 +435,39 @@ async fn main(): Unit {
 }
 """, "11\n11\nafter!\nafter!\n5\n6\nafter!\n")
 
+    def test_tasks_keep_record_snapshots_across_collection(self):
+        source = '''
+class Cell(val name: String)
+struct Entry(val cell: Cell, val index: Int, val next: Int)
+class Cache(val initial: Entry, var entry: Entry)
+
+fn unusedWorker(): Task<Unit> { blocking {} }
+fn snapshot(in entry: Entry): Entry { entry }
+fn replace(ref entry: Entry, index: Int): Unit {
+    entry = Entry(Cell("item " + index.toString()), index, index + 1)
+}
+
+async fn main(): Unit {
+    val entry = Entry(Cell("initial"), 0, 1)
+    val cache = Cache(entry, entry)
+    gcCollect()
+    replace(ref cache.entry, 1)
+    val saved = snapshot(in cache.entry)
+    replace(ref cache.entry, 2)
+    val initial = cache.initial
+    await sleepMs(0)
+    gcCollect()
+    print(saved.cell.name)
+    print(saved.next)
+    print(cache.entry.cell.name)
+    print(initial.cell.name)
+}
+'''
+        env = {**os.environ, 'LYRA_GC_STRESS': '1', 'LYRA_GC_VERIFY_YOUNG': '1'}
+        for read in ('cache.initial', 'await blocking { cache.initial }'):
+            with self.subTest(read=read):
+                self.run_source(source.replace('val initial = cache.initial', f'val initial = {read}'), 'item 1\n2\nitem 2\ninitial\n', env=env)
+
     def test_propagate_in_blocking_exits_only_the_closure(self):
         self.run_source('''
 fn absent(): Int? { None }
