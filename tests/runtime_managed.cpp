@@ -117,6 +117,62 @@ void keepsThreadLocalAllocationsAcrossStops() {
     }
     for (auto& thread : threads) thread.join();
 }
+
+void keepsWritesToPromotedObjectsAcrossStops() {
+    struct Link { size_t number; Link* next; };
+    auto* shared = lyraGcAllocTyped<Link, offsetof(Link, next)>(3);
+    Link* local = nullptr;
+    Link* sharedChild = nullptr;
+    Link* localChild = nullptr;
+    lyraRuntime::GcNativeRoots roots(shared, local, sharedChild, localChild);
+    std::barrier initialized(2), resume(2);
+    std::thread writer([&] {
+        lyraRuntime::GcCallbackScope attached;
+        lyraRuntime::gcWrite(&shared[2].next);
+        shared[2].next = shared;
+        local = lyraGcAllocTyped<Link, offsetof(Link, next)>(3);
+        {
+            lyraRuntime::GcBlocking parked;
+            initialized.arrive_and_wait();
+            resume.arrive_and_wait();
+        }
+        lyraRuntime::gcWrite(&shared[2].next);
+        shared[2].next = sharedChild;
+        lyraRuntime::gcWrite(&local[2].next);
+        local[2].next = localChild;
+    });
+    {
+        lyraRuntime::GcBlocking parked;
+        initialized.arrive_and_wait();
+    }
+
+    auto churn = [] {
+        // Allow two nursery collections even at the maximum 16 MiB nursery budget.
+        for (size_t bytes = 0; bytes < 32 * 1024 * 1024; bytes += 4096) {
+            lyraGcAllocAtomic(4096);
+            lyraGcPoll();
+        }
+    };
+    auto makeChild = [](size_t number) {
+        auto* child = lyraGcAllocTyped<Link, offsetof(Link, next)>();
+        child->number = number;
+        lyraGcFinalizeUnordered(child, [](void*, void*) { check(false, "promoted object lost its newly linked child"); });
+        return child;
+    };
+    churn();
+    sharedChild = makeChild(41);
+    localChild = makeChild(42);
+    {
+        lyraRuntime::GcBlocking parked;
+        resume.arrive_and_wait();
+        writer.join();
+    }
+    sharedChild = localChild = nullptr;
+    churn();
+    check(shared[2].next->number == 41 && local[2].next->number == 42, "cross-thread writes lost reachable payloads");
+    lyraGcFinalizeUnordered(shared[2].next, nullptr);
+    lyraGcFinalizeUnordered(local[2].next, nullptr);
+}
 #endif
 
 }
@@ -139,6 +195,7 @@ int main() {
     check(strcmp(collection->bytes, "alive") == 0, "pointer-free byte allocation was lost");
     lyraGcRootDrop(root);
 #ifdef LYRA_PRECISE_GC
+    keepsWritesToPromotedObjectsAcrossStops();
     keepsThreadLocalAllocationsAcrossStops();
     collectsLargeObjectsWithoutYoungChurn();
 #endif

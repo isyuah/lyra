@@ -106,13 +106,19 @@ struct Mutator {
     PreciseHeap::Cache cache;
     std::array<std::pair<const void*, const LyraGcLayout*>, 128> recentStatics{};
     std::array<const void*, 128> dirty{};
+    std::array<uintptr_t, 64> youngPages{};
     size_t dirtyCount{};
-    const void* lastYoung{};
+    uintptr_t lastYoung{};
     size_t lastYoungBytes{};
     std::atomic<uint64_t> allocated{}, allocations{};
     std::atomic<bool> active{};
     bool enrolled{}, profiling{}, generations = true;
     ~Mutator();
+
+    void clearYoungCache() {
+        lastYoungBytes = 0;
+        youngPages.fill(0);
+    }
 };
 
 struct Profile {
@@ -193,10 +199,7 @@ void flushWrites(World& state, Mutator& mutator) {
     mutator.dirtyCount = 0;
 }
 
-void park() {
-    thread.lastYoungBytes = 0;
-    thread.active.store(false);
-}
+void park() { thread.active.store(false); }
 
 void activate(World& state, std::unique_lock<std::mutex>& lock) {
     state.changed.wait(lock, [&] { return !state.requested.load(std::memory_order_relaxed); });
@@ -242,7 +245,7 @@ void detach(World& state, Mutator& mutator) {
         state.profile.allocations += mutator.allocations.exchange(0, std::memory_order_relaxed);
     }
     std::erase(state.mutators, &mutator);
-    mutator.lastYoungBytes = 0;
+    mutator.clearYoungCache();
     mutator.active.store(false, std::memory_order_relaxed);
     mutator.enrolled = false;
     state.changed.notify_all();
@@ -279,6 +282,7 @@ void collect(bool forceFull) {
     std::unique_lock rootsLock(state.rootsMutex);
     for (auto* root = state.roots; root; root = root->next) visit(root->value, "strong root");
     for (auto* mutator : state.mutators) {
+        mutator->clearYoungCache();
         state.pacer.spentYoung -= state.heap.release(mutator->cache);
         if (full) mutator->dirtyCount = 0;
         else flushWrites(state, *mutator);
@@ -324,7 +328,7 @@ void* noteAllocation(Mutator& mutator, const PreciseHeap::Request& request, void
         mutator.allocations.store(mutator.allocations.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
     if (!request.tenured()) {
-        mutator.lastYoung = object;
+        mutator.lastYoung = reinterpret_cast<uintptr_t>(object);
         mutator.lastYoungBytes = request.bytes;
     }
     return object;
@@ -449,9 +453,20 @@ void lyraGcRootDrop(LyraGcRoot* root) {
 
 void lyraGcWriteBarrier(const void* address) {
     auto& mutator = thread;
-    if (!mutator.generations ||
-        reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(mutator.lastYoung) < mutator.lastYoungBytes) return;
+    if (!mutator.generations) return;
+    auto raw = reinterpret_cast<uintptr_t>(address);
+    bool active = mutator.active.load(std::memory_order_relaxed);
+    if (active && raw - mutator.lastYoung < mutator.lastYoungBytes) return;
     if (mutator.dirtyCount && mutator.dirty[mutator.dirtyCount - 1] == address) return;
+    if (active) {
+        auto page = raw / PreciseHeap::pageBytes;
+        auto& cached = mutator.youngPages[page % mutator.youngPages.size()];
+        if (cached == page + 1) return;
+        if (world().heap.isYoungPage(page)) {
+            cached = page + 1;
+            return;
+        }
+    }
     if (mutator.dirtyCount == mutator.dirty.size()) {
         auto& state = world();
         std::lock_guard lock(state.mutex);

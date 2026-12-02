@@ -17,14 +17,26 @@ namespace lyraRuntime {
 namespace {
 
 constexpr size_t spanSize = 32 * 1024;
-constexpr size_t granularity = 4 * 1024;
-constexpr auto spanAlignment = std::align_val_t(granularity);
+constexpr auto spanAlignment = std::align_val_t(PreciseHeap::pageBytes);
 constexpr size_t wordSlots = 64;
 constexpr std::array<size_t, 32> sizeClasses{
     16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
     640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
 };
 static_assert(spanSize / sizeClasses.front() / wordSlots <= 32);
+
+constexpr unsigned strideShift = 32;
+constexpr uint64_t strideUnit = uint64_t{1} << strideShift;
+// For any span offset, rounding up the reciprocal adds less than 1 / stride to the quotient.
+static_assert(spanSize * sizeClasses.back() < strideUnit);
+constexpr auto strideReciprocals = [] {
+    std::array<uint32_t, sizeClasses.size()> result{};
+    for (size_t index = 0; index < result.size(); ++index) {
+        auto stride = sizeClasses[index];
+        result[index] = static_cast<uint32_t>((strideUnit + stride - 1) / stride);
+    }
+    return result;
+}();
 
 constexpr auto classesBySize = [] {
     std::array<uint8_t, sizeClasses.back() / 16> result{};
@@ -49,8 +61,6 @@ bool traces(const LyraGcLayout& layout) {
     return layout.referenceCount || layout.kind == LYRA_GC_LAYOUT_FRAME || layout.kind == LYRA_GC_LAYOUT_OPAQUE;
 }
 
-uintptr_t blockOf(uintptr_t address) { return address & ~(static_cast<uintptr_t>(granularity) - 1); }
-
 }
 
 namespace gc {
@@ -60,16 +70,19 @@ struct Span {
     struct Word { uint64_t used{}, young{}, aged{}, marked{}, checked{}, remembered{}, pending{}; };
 
     std::byte* memory;
-    size_t bytes, stride, bucket;
+    size_t bytes, stride;
+    uint32_t bucket, reciprocal;
     size_t position{}, availableIndex = SIZE_MAX, freeWord{}, used{}, young{}, wideCount{};
     uint32_t pendingWords{}, rememberedWords{};
-    bool listedYoung{}, listedRemembered{};
+    bool listedYoung{}, listedRemembered{}, hasOld{};
     std::vector<Slot> slots;
     std::vector<Word> words;
 
     Span(size_t bytes, size_t stride, size_t bucket)
         : memory(static_cast<std::byte*>(::operator new(bytes, spanAlignment, std::nothrow))),
-          bytes(bytes), stride(stride), bucket(bucket), slots(bytes / stride), words((slots.size() + wordSlots - 1) / wordSlots) {
+          bytes(bytes), stride(stride), bucket(static_cast<uint32_t>(bucket)),
+          reciprocal(bucket == sizeClasses.size() ? 0 : strideReciprocals[bucket]),
+          slots(bytes / stride), words((slots.size() + wordSlots - 1) / wordSlots) {
         if (!memory) reject("managed allocation failed", "heap");
     }
 
@@ -98,6 +111,90 @@ namespace {
 
 using gc::Span;
 
+class PageIndex {
+    static constexpr unsigned levelBits = 12;
+    static_assert(sizeof(uintptr_t) == 8 && PreciseHeap::pageBytes == 4096);
+
+    template<class Entry, unsigned Shift, unsigned Bits = levelBits>
+    struct Table {
+        static constexpr size_t width = size_t{1} << Bits;
+        std::array<std::atomic<Entry*>, width> entries{};
+        size_t used{};
+
+        ~Table() {
+            if constexpr (Shift != 0) {
+                if (used) for (auto& entry : entries) delete entry.load(std::memory_order_relaxed);
+            }
+        }
+
+        static size_t index(uintptr_t page) { return (page >> Shift) & (width - 1); }
+
+        Span* find(uintptr_t page) const {
+            auto* entry = entries[index(page)].load(std::memory_order_acquire);
+            if constexpr (Shift == 0) return entry;
+            else return entry ? entry->find(page) : nullptr;
+        }
+
+        void add(uintptr_t page, Span& span, size_t& bytes) {
+            auto& slot = entries[index(page)];
+            if constexpr (Shift == 0) {
+                slot.store(&span, std::memory_order_release);
+                ++used;
+            } else {
+                if (auto* entry = slot.load(std::memory_order_relaxed)) entry->add(page, span, bytes);
+                else {
+                    auto* child = new Entry;
+                    child->add(page, span, bytes);
+                    slot.store(child, std::memory_order_release);
+                    ++used;
+                    bytes += sizeof(Entry);
+                }
+            }
+        }
+
+        // Unlink and free empty tables while all mutators and marking workers are stopped.
+        void erase(uintptr_t page, size_t& bytes) {
+            auto& slot = entries[index(page)];
+            if constexpr (Shift == 0) slot.store(nullptr, std::memory_order_relaxed);
+            else {
+                auto* entry = slot.load(std::memory_order_relaxed);
+                entry->erase(page, bytes);
+                if (entry->used) return;
+                slot.store(nullptr, std::memory_order_relaxed);
+                delete entry;
+                bytes -= sizeof(Entry);
+            }
+            --used;
+        }
+    };
+
+    using Leaf = Table<Span, 0>;
+    using Branch = Table<Leaf, levelBits>;
+    using Root = Table<Branch, 2 * levelBits>;
+    using Upper = Table<Root, 3 * levelBits>;
+    Root low;
+    Table<Upper, 4 * levelBits, 4> high;
+    size_t allocatedBytes{};
+
+    // Most addresses fit in 48 bits and use three levels, including the page entry.
+    static bool extended(uintptr_t page) { return page >> (3 * levelBits); }
+
+public:
+    Span* find(uintptr_t page) const { return extended(page) ? high.find(page) : low.find(page); }
+
+    void add(uintptr_t page, Span& span) {
+        if (extended(page)) high.add(page, span, allocatedBytes);
+        else low.add(page, span, allocatedBytes);
+    }
+
+    void erase(uintptr_t page) {
+        if (extended(page)) high.erase(page, allocatedBytes);
+        else low.erase(page, allocatedBytes);
+    }
+
+    size_t bytes() const { return sizeof(*this) + allocatedBytes; }
+};
+
 struct Object {
     Span* span{};
     size_t index{};
@@ -116,8 +213,7 @@ struct PreciseHeap::State {
     std::vector<std::unique_ptr<Span>> spans;
     std::array<std::vector<Span*>, sizeClassCount> available;
     std::array<Span*, sizeClassCount> spares{};
-    std::unordered_map<uintptr_t, Span*> ownership;
-    std::array<Span*, 128> recent{};
+    PageIndex pages;
     std::unordered_map<const void*, const LyraGcLayout*> statics;
     std::unordered_map<void*, LyraGcFinalizer> finalizers;
     std::unordered_set<void*> finalizing;
@@ -125,25 +221,16 @@ struct PreciseHeap::State {
     std::vector<Span::Word*> checked;
     size_t reserved{}, footprint{};
 
-    using SpanCache = decltype(recent);
-    static Span*& recentSpan(SpanCache& cache, uintptr_t block) { return cache[(block / granularity) % cache.size()]; }
-
-    Object find(const void* address, SpanCache& cache) const {
+    Object find(const void* address) const {
         auto raw = reinterpret_cast<uintptr_t>(address);
-        auto block = blockOf(raw);
-        auto& span = recentSpan(cache, block);
-        if (!span || raw - span->base() >= span->bytes) {
-            auto found = ownership.find(block);
-            if (found == ownership.end()) return {};
-            span = found->second;
-        }
-        auto index = (raw - span->base()) / span->stride;
+        auto* span = pages.find(raw / pageBytes);
+        if (!span) return {};
+        auto offset = static_cast<uint64_t>(raw - span->base());
+        auto index = static_cast<size_t>((offset * span->reciprocal) >> strideShift);
         if (index >= span->slots.size()) return {};
         Object object{span, index};
         return object.word().used & object.bit() ? object : Object{};
     }
-
-    Object find(const void* address) { return find(address, recent); }
 
     Object base(const void* address, const char* from) {
         auto object = find(address);
@@ -167,11 +254,12 @@ struct PreciseHeap::State {
 
     Span& addSpan(size_t bucket, size_t size) {
         bool dedicated = bucket == sizeClasses.size();
-        if (size > SIZE_MAX - (granularity - 1)) gc::reject("managed allocation is too large", "heap");
-        auto bytes = dedicated ? ((size + granularity - 1) / granularity) * granularity : spanSize;
+        if (size > SIZE_MAX - (pageBytes - 1)) gc::reject("managed allocation is too large", "heap");
+        auto bytes = dedicated ? ((size + pageBytes - 1) / pageBytes) * pageBytes : spanSize;
         auto& span = *spans.emplace_back(std::make_unique<Span>(bytes, dedicated ? bytes : sizeClasses[bucket], bucket));
         span.position = spans.size() - 1;
-        for (size_t offset = 0; offset < bytes; offset += granularity) ownership.emplace(span.base() + offset, &span);
+        auto first = span.base() / pageBytes;
+        for (size_t offset = 0; offset < bytes / pageBytes; ++offset) pages.add(first + offset, span);
         reserved += bytes;
         footprint += span.footprint();
         if (!dedicated) makeAvailable(span);
@@ -193,12 +281,8 @@ struct PreciseHeap::State {
             if (spares[span.bucket] == &span) spares[span.bucket] = nullptr;
             removeAvailable(span);
         }
-        for (size_t offset = 0; offset < span.bytes; offset += granularity) {
-            auto block = span.base() + offset;
-            ownership.erase(block);
-            auto& cached = recentSpan(recent, block);
-            if (cached == &span) cached = nullptr;
-        }
+        auto first = span.base() / pageBytes;
+        for (size_t offset = 0; offset < span.bytes / pageBytes; ++offset) pages.erase(first + offset);
         reserved -= span.bytes;
         footprint -= span.footprint();
         auto position = span.position;
@@ -304,7 +388,6 @@ struct PreciseHeap::State {
     struct ParallelMark {
         struct Job {
             std::vector<Object> work, next, remembered;
-            SpanCache cache{};
         };
 
         State& heap;
@@ -347,7 +430,7 @@ struct PreciseHeap::State {
 
         bool push(Job& job, const void* address, const char* from) {
             if (!address) return false;
-            auto object = heap.find(address, job.cache);
+            auto object = heap.find(address);
             if (!object.span) {
                 if (std::as_const(heap.statics).contains(address)) return false;
                 gc::reject("unregistered object layout", from);
@@ -358,10 +441,6 @@ struct PreciseHeap::State {
             if (!(marked.load(std::memory_order_relaxed) & bit) && !(marked.fetch_or(bit, std::memory_order_relaxed) & bit) &&
                 traces(object.layout())) job.next.push_back(object);
             return object.young();
-        }
-
-        void reset() {
-            for (auto& job : jobs) job.cache.fill(nullptr);
         }
 
         void roots(std::span<const void* const> roots) {
@@ -463,6 +542,7 @@ struct PreciseHeap::State {
             word.marked = 0;
         }
         if (wasFull && span.used != span.slots.size() && !span.dedicated()) makeAvailable(span);
+        span.hasOld = span.used != span.young;
         if (!span.used) empty.push_back(&span);
     }
 };
@@ -546,6 +626,11 @@ size_t PreciseHeap::release(Cache& cache) {
 
 void PreciseHeap::describeStatic(const void* object, const LyraGcLayout& layout) { state->statics.insert_or_assign(object, &layout); }
 
+bool PreciseHeap::isYoungPage(uintptr_t page) const {
+    auto* span = state->pages.find(page);
+    return span && !span->dedicated() && !span->hasOld;
+}
+
 void PreciseHeap::writeBarrier(const void* address) {
     auto object = state->find(address);
     if (object.span && !object.young() && !(object.word().remembered & object.bit()) && traces(object.layout()) &&
@@ -581,7 +666,6 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
     if (!onlyYoung && state->parallel) {
         auto& mark = *state->parallel;
         state->clearRemembered();
-        mark.reset();
         mark.roots(roots);
         mark.drain();
         finalizers([&](const void* root) { mark.push(mark.jobs.front(), root, "new finalizer"); });
@@ -615,6 +699,6 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
 }
 
 size_t PreciseHeap::reservedBytes() const { return state->reserved; }
-size_t PreciseHeap::spanBytes() const { return state->footprint; }
+size_t PreciseHeap::spanBytes() const { return state->footprint + state->pages.bytes(); }
 
 }

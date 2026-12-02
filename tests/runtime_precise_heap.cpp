@@ -21,6 +21,7 @@ constexpr LyraGcLayout nodeLayout{sizeof(Node), 1, childOffset, "Node", LYRA_GC_
 
 void fullCollectionUsesOnlyDeclaredReferences() {
     PreciseHeap heap;
+    const auto emptyBytes = heap.spanBytes();
     auto* array = static_cast<Node*>(heap.allocate(nodeLayout, 3));
     auto* live = static_cast<Node*>(heap.allocate(nodeLayout));
     auto* dead = static_cast<Node*>(heap.allocate(nodeLayout));
@@ -34,10 +35,12 @@ void fullCollectionUsesOnlyDeclaredReferences() {
     check(array[2].child == live && live->number == 42, "array reference was lost or moved");
     check(heap.collect(Full, {}).reclaimedBytes == 4 * sizeof(Node), "unreachable objects were not released");
     check(heap.reservedBytes() == 0, "empty pages were not released");
+    check(heap.spanBytes() == emptyBytes, "empty page index tables were not released");
 }
 
 void promotionAndInteriorWritesKeepYoungObjects() {
     PreciseHeap heap;
+    heap.allocate(nodeLayout, 3);
     auto* array = static_cast<Node*>(heap.allocate(nodeLayout, 3));
     const void* roots[]{array};
     check(heap.collect(Young, roots, true).promotedBytes == 0, "object promoted after only one survival");
@@ -68,7 +71,14 @@ void largeObjectsStartTenured() {
     check(heap.collect(Young, roots, true).reclaimedBytes == 0, "fresh tenured page lost an initialized reference");
     array[count - 1].child = nullptr;
     check(heap.collect(Young, {}, true).reclaimedBytes == sizeof(Node), "minor collection reclaimed a large object or kept a detached child");
-    check(heap.collect(Full, {}).reclaimedBytes == sizeof(Node) * count, "major collection did not reclaim a large object");
+
+    auto* replacement = static_cast<Node*>(heap.allocate(nodeLayout));
+    replacement->number = 17;
+    heap.writeBarrier(&array[count - 1].child);
+    array[count - 1].child = replacement;
+    check(heap.collect(Young, roots, true).reclaimedBytes == 0 && array[count - 1].child->number == 17,
+        "an interior write on the last page of a large object was lost");
+    check(heap.collect(Full, {}).reclaimedBytes == sizeof(Node) * (count + 1), "major collection did not reclaim a large object");
 }
 
 void asyncLayoutFollowsOnlyCurrentState() {
