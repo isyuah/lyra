@@ -270,6 +270,22 @@ pub class Database {
         result
     }
 
+    async fn describeOnce(text: String): Result<QueryDescription, SqlError> {
+        await withResources<Result<QueryDescription, SqlError>>(async (scope: ResourceScope): Result<QueryDescription, SqlError> => {
+            val connection = await this.connection(scope)?
+            await connection.describe(text)
+        })
+    }
+
+    /// Describe a statement with an implicit checkout. Retry once on `NotSent`.
+    pub async fn describe(text: String): Result<QueryDescription, SqlError> {
+        val result = await describeOnce(text)
+        if let Err(error) = result {
+            if error.disposition == ConnectionDisposition.NotSent { return await describeOnce(text) }
+        }
+        result
+    }
+
     /// Prepare on demand on each physical connection used by this logical statement.
     pub fn prepare(scope: ResourceScope, text: String): PoolStatement {
         scope.adopt(PoolStatement(this, text), (value: PoolStatement) => { value.close() })

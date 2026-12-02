@@ -4,6 +4,7 @@
 
 - `withRows` 在读取回调及其子任务结束后关闭游标。`Rows.next()` 逐行返回可以独立保留的 `Row`，同名列可按位置读取，按名称读取时报告歧义。
 - `SqlCodec<T>` 用于绑定应用类型及读取列，可组合整数、文本、精确小数、可空值等基础 codec。`Row.read` 和 `Row.readAt` 分别按名称与位置解码。
+- `Executor.describe(text)` 在执行前读取单条 SQL 的参数与结果列。连接池、连接和事务均可调用，由驱动提供可确定的类型、列名和可空性。驱动不支持时返回 `Unsupported`。
 - `Query(multipleResults: true)` 请求保留游标，以便在当前结果集读完后通过 `Rows.nextResult()` 读取下一组列信息。支持多结果的驱动由同名游标方法推进。
 - `Database.prepare` 创建池级语句，每条物理连接按需准备。`Connection.prepare` 和 `Transaction.prepare` 将语句限定在对应会话内。
 - `Database.transaction` 为回调独占一条物理连接。可以提前保留 `TransactionReceipt`，在 Task 收尾后查询提交、回滚或结果未知。

@@ -53,6 +53,20 @@ async fn printUser(driver: dyn Driver): Result<Unit, SqlError> {
 
 `SqlCodec<T>` 描述应用类型与 `Value` 的双向映射。`sqlText()`、`sqlInt()`、`sqlReal()`、`sqlNumeric()`、`sqlBytes()` 和日期时间 codec 可以直接组合；`sqlNullable(codec)` 把 `T?` 映射为 SQL NULL；`sqlCodec(encode, decode)` 用于自定义类型。
 
+## 执行前读取元数据
+
+`await executor.describe(text)` 把单条 SQL 交给驱动描述，无需绑定参数或执行语句。`QueryDescription.parameters` 按绑定位置排列。`Some([])` 表示零个参数，`None` 表示驱动无法提供绑定位置。每个参数的名称和类型也可以分别未知。`QueryDescription.columns` 按结果顺序保留列名，包括同名列。列的类型、精度、标度和可空性取驱动能确定的值。没有结果集的语句返回空的列列表。
+
+```lyra
+import std.sql.{Executor, QueryDescription, SqlError}
+
+pub async fn describeUserLookup(db: dyn Executor): Result<QueryDescription, SqlError> {
+    await db.describe("SELECT id, name FROM users WHERE id = ?")
+}
+```
+
+连接池会在 `describe` 返回前归还连接。对显式连接或事务调用时，驱动用当前会话解析 SQL，例如访问该会话里的临时表。驱动无法在执行前确定结果列时返回 `SqlErrorKind.Unsupported`。
+
 ## 事务、预编译与多结果
 
 `Database.transaction` 为回调独占一条连接：回调返回 `Ok` 时提交，返回 `Err` 时回滚。可以在调用前创建 `TransactionReceipt`，在作用域清理后读取最终状态。
@@ -92,7 +106,7 @@ async fn transfer(db: Database, fromId: Int, toId: Int, amount: Int): Result<Uni
 驱动作者实现四个类型：
 
 - `Driver.connect` 打开一条物理连接，并在拿到原生资源后通过 `Acquisition.publish` 交付。
-- `DriverConnection` 负责单条会话上的 `execute`、`query`、`prepare`、`begin`/`commit`/`rollback`、`reset` 和 `close`。
+- `DriverConnection` 负责单条会话上的 `execute`、`query`、`prepare`、`begin`/`commit`/`rollback`、`reset` 和 `close`，并可实现 `describe`。若为描述 SQL 临时准备了语句，驱动负责在返回或取消时释放它。
 - `DriverRows` 按列顺序逐行返回 `Value`，可选实现 `nextResult`。
 - `DriverStatement` 在一条物理连接上执行预编译语句。
 

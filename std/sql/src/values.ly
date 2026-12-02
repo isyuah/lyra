@@ -61,6 +61,22 @@ pub struct Column(
     pub val nullable: Bool? = None,
 )
 
+/// Metadata for a bind slot in a described query.
+pub struct Parameter(
+    /// Native placeholder name, when the driver reports one.
+    pub val name: String? = None,
+    /// SQL type inferred or declared by the database, when known.
+    pub val type: TypeId? = None,
+)
+
+/// Metadata obtained from one SQL statement before execution.
+pub struct QueryDescription(
+    /// Slots in binding order. An empty list means no parameters. `None` means the driver cannot report the slots.
+    pub val parameters: FrozenList<Parameter>?,
+    /// Columns in result order, including duplicate names. Use an empty list for a statement with no result set.
+    pub val columns: FrozenList<Column>,
+)
+
 /// A row snapshot. Column names can repeat and positions are zero based.
 pub struct Row(
     /// Column metadata in result order.

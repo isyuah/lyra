@@ -33,6 +33,8 @@ pub class Transaction {
     pub async fn execute(query: Query): Result<ExecResult, SqlError> { await session.execute(query) }
     /// Open a cursor that ends before the transaction commits or rolls back.
     pub async fn query(scope: ResourceScope, query: Query): Result<Rows, SqlError> { await session.query(scope, query) }
+    /// Describe a statement in the current transaction.
+    pub async fn describe(text: String): Result<QueryDescription, SqlError> { await session.describe(text) }
     /// Prepare a statement confined to this transaction.
     pub async fn prepare(scope: ResourceScope, text: String): Result<Statement, SqlError> {
         await prepareSession(scope, session, text)
