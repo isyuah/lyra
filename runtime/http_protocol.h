@@ -11,6 +11,8 @@
 #include "net.h"
 #include "managed.h"
 
+struct LyraTask;
+
 namespace lyraRuntime::http {
 
 struct Endpoint;
@@ -46,6 +48,7 @@ struct Request {
     Connection* connection{};
     std::atomic<Delivery> delivery{Delivery::Pending};
     std::atomic<bool> peerLost{};
+    std::atomic<LyraTask*> servingScope{};
     int64_t offerExpires{};
     bool keepAlive{};
     bool http10{};
@@ -75,8 +78,8 @@ inline Field* fieldArray(std::size_t count) {
 }
 
 inline Request* requestStorage() {
-    return lyraGcAllocTyped<Request, offsetof(Request, session), offsetof(Request, method), offsetof(Request, target),
-        offsetof(Request, body), offsetof(Request, path) + offsetof(RequestPath, segments), offsetof(Request, query),
+    return lyraGcAllocTyped<Request, offsetof(Request, session), offsetof(Request, servingScope), offsetof(Request, method),
+        offsetof(Request, target), offsetof(Request, body), offsetof(Request, path) + offsetof(RequestPath, segments), offsetof(Request, query),
         offsetof(Request, route), offsetof(Request, headers), offsetof(Request, trailers), offsetof(Request, responseTrailerNames)>();
 }
 

@@ -287,6 +287,14 @@ void finishUpgradeTransfer(Operation& operation, int status, int64_t count = 0, 
 
 uint8_t unit{};
 
+void markPeerLost(Request& request) {
+    request.peerLost.store(true);
+    if (auto* scope = request.servingScope.load()) {
+        GcNativeRoots keepScope(scope);
+        lyraTaskRequestCancel(scope);
+    }
+}
+
 void releaseServing(Request& request) {
     if (auto* server = request.session->endpoint->server) server->released(request, true);
 }
@@ -342,12 +350,15 @@ LyraTask* nativeTask(Operation input) {
             return false;
         gcWrite(&operation);
         operation.task = task;
-        if (operation.kind == OperationKind::CloseServing && operation.request->delivery.load() == Delivery::Closed) {
-            operation.reactor = operation.endpoint->reactor;
-            return operation.reactor->post<[](Operation& operation) {
-                releaseServing(*operation.request);
-                lyraNativeComplete(std::exchange(operation.task, nullptr), &unit);
-            }>(operation);
+        if (operation.kind == OperationKind::CloseServing) {
+            operation.request->servingScope.store(nullptr);
+            if (operation.request->delivery.load() == Delivery::Closed) {
+                operation.reactor = operation.endpoint->reactor;
+                return operation.reactor->post<[](Operation& operation) {
+                    releaseServing(*operation.request);
+                    lyraNativeComplete(std::exchange(operation.task, nullptr), &unit);
+                }>(operation);
+            }
         }
         if (operation.kind == OperationKind::Accept || operation.kind == OperationKind::Observe)
             operation.expires = validWait(operation.argument) ? deadline(operation.argument) : forever;
@@ -466,6 +477,7 @@ struct Connection {
     void pump();
     void pumpTls();
     void queueWrite(std::string_view bytes);
+    void queueTcpWrite(const uv_buf_t* buffers, unsigned count);
     void notifyWireReader();
     void notifyWireWriter();
     void sent(int status);
@@ -672,7 +684,7 @@ void Connection::openHttp2() {
 void Connection::finishHttp2(Http2Stream& stream, int status, bool peer) {
     auto& message = *stream.request;
     message.connection = nullptr;
-    if (peer) message.peerLost.store(true);
+    if (peer) markPeerLost(message);
     if (!message.bodyError && status) message.bodyError = status;
     message.delivery.store(Delivery::Closed);
     if (message.capacity != RequestCapacity::Long) session.endpoint->http2Short.fetch_sub(1, std::memory_order_relaxed);
@@ -1111,18 +1123,23 @@ void Connection::consumeChunk(std::size_t count) {
 }
 
 void Connection::queueWrite(std::string_view bytes) {
-    writePending = true;
     if (phase == Phase::Http2) {
         wireDue = deadline(session.endpoint->options.writeTimeoutMs);
         refreshTimer();
     }
     if (session.wire) {
+        writePending = true;
         session.wire->output = bytes;
         notifyWireWriter();
         return;
     }
     auto buffer = uv_buf_init(const_cast<char*>(bytes.data()), static_cast<unsigned>(bytes.size()));
-    auto status = uv_write(&write, reinterpret_cast<uv_stream_t*>(&tcp), &buffer, 1, [](uv_write_t* write, int status) {
+    queueTcpWrite(&buffer, 1);
+}
+
+void Connection::queueTcpWrite(const uv_buf_t* buffers, unsigned count) {
+    writePending = true;
+    auto status = uv_write(&write, reinterpret_cast<uv_stream_t*>(&tcp), buffers, count, [](uv_write_t* write, int status) {
         GcCallbackScope gc;
         static_cast<Connection*>(write->data)->sent(status);
     });
@@ -1274,9 +1291,25 @@ void Connection::pump() {
         return;
     }
     if (phase != Phase::Writing) return;
-    auto bytes = nextChunk();
-    if (bytes.empty()) completeWrite();
-    else { consumeChunk(bytes.size()); queueWrite(bytes); }
+    if (session.wire) {
+        auto bytes = nextChunk();
+        if (bytes.empty()) completeWrite();
+        else { consumeChunk(bytes.size()); queueWrite(bytes); }
+        return;
+    }
+    // Gather adjacent response parts within one write window.
+    std::array<uv_buf_t, 3> buffers;
+    unsigned count = 0;
+    std::size_t remaining = writeChunk;
+    for (auto* part : {&outgoingHead, &outgoingBody, &outgoingTail}) {
+        const auto size = std::min(remaining, part->size());
+        if (!size) continue;
+        buffers[count++] = uv_buf_init(const_cast<char*>(part->data()), static_cast<unsigned>(size));
+        part->remove_prefix(size);
+        remaining -= size;
+    }
+    if (count) queueTcpWrite(buffers.data(), count);
+    else completeWrite();
 }
 
 void Connection::pumpTls() {
@@ -1506,7 +1539,7 @@ void Connection::beginClose(int status, bool peer) {
     if (phase == Phase::Closing) return;
     auto previous = request->delivery.exchange(Delivery::Closing);
     if (previous == Delivery::Closing && peer) status = EBADF;
-    else if (peer) request->peerLost.store(true);
+    else if (peer) markPeerLost(*request);
     if (peer && !ingressError && (phase == Phase::Reading || phase == Phase::ReadingBody || phase == Phase::Handshake))
         ingressError = phase == Phase::Handshake ? handshakeFailed : status;
     if ((phase == Phase::ReadingBody || bodyReader) && !request->bodyError) request->bodyError = status ? status : EBADF;
@@ -2369,6 +2402,14 @@ extern "C" LyraTask* lyraHttpAcceptAsync(Endpoint* endpoint, int64_t timeoutMs, 
 extern "C" LyraTask* lyraHttpAcceptServingAsync(Endpoint* endpoint) {
     return nativeTask({.kind = OperationKind::Accept, .reactor = endpoint->reactor, .endpoint = endpoint,
         .argument = -1, .scoped = true, .managedAccept = true});
+}
+
+extern "C" void lyraHttpCancelServingOnDisconnect(Request* request) {
+    auto* scope = lyraResourceScopeCurrent();
+    lyraRuntime::gcWrite(request);
+    request->servingScope.store(scope);
+    // The reactor sees the published scope or this check observes an earlier disconnect.
+    if (request->peerLost.load()) lyraTaskRequestCancel(scope);
 }
 
 extern "C" LyraTask* lyraHttpDrainAsync(Endpoint* endpoint) {

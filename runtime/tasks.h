@@ -58,6 +58,7 @@ void lyraTaskWake(LyraTask *task);
 void lyraTaskBlock(LyraTask *task, LyraNativeWork work, void *nativeData);
 void lyraTaskComplete(LyraTask *task, void *value);
 void lyraTaskFail(LyraTask *task, const LyraException *error);
+LyraTask *lyraResourceScopeCurrent(void);
 void lyraTaskRequestCancel(LyraTask *task);
 int lyraTaskCancelRequested(LyraTask *task);
 int lyraBlockingCancelled(void);

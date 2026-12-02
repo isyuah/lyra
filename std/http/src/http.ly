@@ -20,6 +20,7 @@ extern fn lyraHttpDrainAsync(server: ManagedHandle): Task<Unit>;
 extern fn lyraHttpKeepListener(server: ManagedHandle): Unit;
 extern fn lyraHttpAcceptAsync(server: ManagedHandle, timeoutMs: Int, scoped: Bool, reportRejections: Bool): Task<ManagedHandle>;
 extern fn lyraHttpAcceptServingAsync(server: ManagedHandle): Task<ManagedHandle>;
+extern fn lyraHttpCancelServingOnDisconnect(request: ManagedHandle): Unit;
 extern fn lyraHttpRequestStatus(request: ManagedHandle): Int;
 extern fn lyraHttpMethod(request: ManagedHandle): String;
 extern fn lyraHttpTarget(request: ManagedHandle): String;
@@ -828,10 +829,6 @@ async fn serveRequests(listener: Listener, handler: (Request) -> Task<Response>,
     };
 }
 
-async fn cancelOnDisconnect(request: Request, handler: Task<Unit>): Unit {
-    if await request.waitDisconnect() { handler.cancel() }
-}
-
 async fn dispatch(request: Request, snapshot: RouterSnapshot): Response {
     val routes = snapshot.routes
     val routeId = lyraHttpRouteDispatch(routes.index, request.handle)
@@ -853,7 +850,27 @@ async fn dispatch(request: Request, snapshot: RouterSnapshot): Response {
     Response(response.code, response.contentType, response.body, FrozenList(headers))
 }
 
-async fn respond(request: Request, handler: (Request) -> Task<Response>): Unit {
+async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>): Unit {
+    // Pending accepts each own one request through cleanup. Refill when they receive it.
+    val window = lyraHttpAcceptWindow(listener.handle)
+    val accepted = Channel<Bool>(window)
+    for slot in 0..<window { spawn serveRequest(listener, handle, accepted); }
+    while (await accepted.receive()) == Some(true) {
+        spawn serveRequest(listener, handle, accepted);
+    }
+}
+
+async fn serveRequest(listener: Listener, handler: (Request) -> Task<Response>, accepted: Channel<Bool>): Unit {
+    val request = match acceptResult(await lyraHttpAcceptServingAsync(listener.handle)) {
+        Ok(value) => value,
+        Err(error) => {
+            val _ = accepted.trySend(false)
+            if error.kind == HttpErrorKind.Closed { return }
+            throw Exception(error.message())
+        },
+    }
+    val _ = accepted.trySend(true)
+    lyraHttpCancelServingOnDisconnect(request.handle)
     val response = try { await handler(request) } catch {
         val _ = writeError("HTTP handler raised an exception\n")
         Response.text(500, "internal server error")
@@ -873,34 +890,6 @@ async fn respond(request: Request, handler: (Request) -> Task<Response>): Unit {
             val _ = await request.respond(Response.text(500, "internal server error"))
         }
     }
-}
-
-async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>): Unit {
-    // Pending accepts each own one request through cleanup. Refill when they receive it.
-    val window = lyraHttpAcceptWindow(listener.handle)
-    val accepted = Channel<Bool>(window)
-    for slot in 0..<window { spawn serveRequest(listener, handle, accepted); }
-    while (await accepted.receive()) == Some(true) {
-        spawn serveRequest(listener, handle, accepted);
-    }
-}
-
-async fn serveRequest(listener: Listener, handle: (Request) -> Task<Response>, accepted: Channel<Bool>): Unit {
-    val request = match acceptResult(await lyraHttpAcceptServingAsync(listener.handle)) {
-        Ok(value) => value,
-        Err(error) => {
-            val _ = accepted.trySend(false)
-            if error.kind == HttpErrorKind.Closed { return }
-            throw Exception(error.message())
-        },
-    }
-    val _ = accepted.trySend(true)
-    taskGroup {
-        val handler = spawn respond(request, handle)
-        val watcher = spawn cancelOnDisconnect(request, handler)
-        if let Failed(error) = awaitOutcome(handler) { throw error }
-        watcher.cancel()
-    };
 }
 
 async fn drainOnShutdown(listener: Listener, stop: Shutdown, serving: Task<Unit>): Unit {
