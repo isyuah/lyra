@@ -35,7 +35,7 @@ SDK 提供 `std.*` 标准包，但不把所有服务端能力都塞进工具链�
 - **没有内置 Web 框架。** `std.http` 提供 HTTP 客户端、服务端、Router 和请求/响应契约，可以写小型服务；需要模板、会话等完整框架能力时，可以选择外置实现，或直接基于 Router 构建。
 - **没有内置具体 SQL 驱动。** `std.sql` 只定义数据库句柄、连接池、事务、语句和驱动接口。应用要选择一个实现这些接口的驱动包，SDK 不携带 SQLite 或其他数据库驱动。
 - **WebSocket 和 TLS 是独立模块。** WebSocket 握手与帧读写使用 `std.websocket`；TLS 传输使用 `std.tls`，HTTPS 服务端使用 `std.httpTls`；`std.http` 负责 HTTP 请求、响应和路由，不包含 WebSocket 的帧处理。
-- **JSON 和 TOML 不能表达任意对象图。** 两者都用显式 `#derive(Json)` / `#derive(Toml)` 生成静态编解码；格式无法表示的多层空值、对象身份图等需要显式映射，派生器不会静默丢信息。解码默认拒绝未知键，需要宽松解码时使用对应的 `IgnoringUnknownFields` 入口。
+- **JSON 和 TOML 派生面向 `struct` 和 `enum`。** 多层空值和对象身份图可能需要显式映射。默认严格解码，宽松入口为 `Type.fromJsonIgnoringUnknownFields(text)` 和 `Type.fromTomlIgnoringUnknownFields(text)`。
 
 ## 工具链边界
 

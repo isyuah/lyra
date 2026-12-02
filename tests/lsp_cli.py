@@ -670,6 +670,33 @@ class LanguageServer(unittest.TestCase):
             self.assertEqual(result[9]['signatures'][0]['documentation']['value'], 'Integer lookup.')
             self.assertIn('host: String', result[10]['signatures'][0]['label'])
 
+    def test_attached_member_completion_and_definition(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            model = package / 'src/model/types.ly'
+            attachment = model.with_name('label.ly')
+            model.parent.mkdir(parents=True)
+            (package / 'lyra.json').write_text('{"name":"test/app","version":"0.1.0"}')
+            model.write_text('#derive(Json, public)\npub struct Item(pub val id: Int)\n')
+            attachment.write_text('attached Item {\n    pub fn label(): String { id.toString() }\n}\n')
+            source = package / 'src/main.ly'
+            text = ('import self.model.{Item}\n'
+                    'trait Factory { static fn create(): Self }\n'
+                    'fn make<T: Factory>(): T { T.create() }\n'
+                    'fn main(): Unit {\n    val item = Item.fromJson("{}").unwrap()\n    print(item.label())\n}\n')
+            source.write_text(text)
+            requests = [('Item.', 'completion'), ('T.', 'completion'), ('item.la', 'definition'), ('Item.fr', 'definition')]
+            responses = run_server([(source, text)], [
+                document_request(index, source, method, position=position_at(text, text.index(fragment) + len(fragment)))
+                for index, (fragment, method) in enumerate(requests, 2)])
+            result = {item['id']: item['result'] for item in responses if 'id' in item}
+            self.assertIn('fromJson', {item['label'] for item in result[2]['items']})
+            self.assertIn('create', {item['label'] for item in result[3]['items']})
+            self.assertEqual(result[4][0]['uri'], uri(attachment))
+            self.assertEqual(result[4][0]['range']['start']['line'], 1)
+            self.assertEqual(result[5][0]['uri'], uri(model))
+            self.assertEqual(result[5][0]['range']['start']['line'], 0)
+
     def test_receiver_member_and_label_completion_use_lexical_scope(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'src/main.ly'

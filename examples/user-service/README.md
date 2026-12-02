@@ -17,23 +17,21 @@
 
 ```text
 #derive(Json)
-struct NewUser {
-    pub name: String
-}
+struct NewUser(pub val name: String)
 
 async fn createUser(request: Request): Response {
     val teamId = request.path<Int>("teamId")
     if teamId == null { return Response.status(400) }
 
     val tags = request.queryAll("tag")
-    match await request.json<NewUser>() {
+    match request.json(NewUser.jsonCodec()) {
         Ok(input) => await saveUser(teamId, tags, input),
         Err(_) => Response.status(400),
     }
 }
 ```
 
-这里 `path<Int>` 把命中的路径段解析成 `Int?`；`queryAll` 取同名键的所有字符串，按出现顺序得到 `["a", "b"]`，没传就是空列表。`request.json<NewUser>()` 在编译时要求 `NewUser` 有解码实现（此处由宏生成，手写也可以）；收到请求才异步读一次 body。若输入 `{}` 缺了必填的 `name`，解码返回 `Err`，由 handler 回 400。`saveUser` 是业务函数，成功时收到 `7`、两个标签组成的**一个列表**和**一个** `NewUser`。读取期间客户端断开走请求取消，而不是 JSON 解码的 `Err`。这些方法名可以更换，不需要为每种字段类型各发明一个关键字或 `pathInt` 式方法。
+`path<Int>` 把命中的路径段解析成 `Int?`。`queryAll` 按出现顺序得到 `["a", "b"]`，没传同名键时返回空列表。`request.json(NewUser.jsonCodec())` 用 `NewUser` 的派生 codec 读取请求体。若输入 `{}` 缺了必填的 `name`，解码返回 `Err`，由 handler 回 400。`saveUser` 是业务函数，成功时收到 `7`、标签列表和一个 `NewUser`。
 
 ## 想连取参代码也省掉：一种可选短写
 

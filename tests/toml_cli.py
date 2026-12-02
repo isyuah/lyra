@@ -32,8 +32,8 @@ struct Config(pub val title: String, pub val active: Bool, pub val rate: Float32
               pub val mirrors: List<Host>, pub val matrix: List<List<Int>>, pub val note: String? = None,
               val internal: String = title, [tomlName("app.label")] pub val label: String = internal)
 fn runConfig(text: String): Result<String,String> {
-    val config = decodeConfigToml(text)?
-    val again = decodeConfigToml(encodeConfigToml(config))?
+    val config = Config.fromToml(text)?
+    val again = Config.fromToml(config.toToml())?
     Ok("${again.title}\n${again.active}\n${again.rate}\n${again.host.name}:${again.host.port}\n${again.mirrors[1].name}:${again.mirrors[1].port}\n${again.matrix[1][0]}\n${again.label}\n${again.note == None}")
 }
 fn main(): Unit {
@@ -54,7 +54,7 @@ struct Record([tomlName("team.name")] pub val name: String, pub val num: Int8)
 #derive(Toml)
 struct Batch(pub val records: List<Record>, pub val active: Bool = true)
 fn show(text: String, loose: Bool): String {
-    val result = if loose { decodeBatchTomlIgnoringUnknownFields(text) } else { decodeBatchToml(text) }
+    val result = if loose { Batch.fromTomlIgnoringUnknownFields(text) } else { Batch.fromToml(text) }
     match result { Ok(batch) => batch.records[0].name, Err(error) => error }
 }
 fn main(): Unit {
@@ -83,10 +83,10 @@ struct Schedule(pub val date: CivilDate, pub val times: List<TimeOfDay>,
                 pub val local: LocalDateTime, pub val offset: DateTime, pub val label: Date)
 
 fn check(text: String): Result<Unit,String> {
-    val original = decodeScheduleToml(text)?
-    val encoded = encodeScheduleToml(original)
+    val original = Schedule.fromToml(text)?
+    val encoded = original.toToml()
     print(encoded)
-    val again = decodeScheduleToml(encoded)?
+    val again = Schedule.fromToml(encoded)?
     print(original.date == again.date && original.times[0] == again.times[0] &&
           original.local == again.local && original.offset == again.offset && original.label == again.label)
     print(again.offset.offsetMinutes)
@@ -119,12 +119,12 @@ fn main(): Unit {
 struct Values(pub val text: String, pub val amount: Float, pub val port: UInt, pub val tag: String? = "fallback")
 fn main(): Unit {
     val input = Values("mid\0\u{7f}\t\n\"\\🙂", -0.0, 17)
-    val output = encodeValuesToml(input)
-    print(match decodeValuesToml(output) { Ok(v) => v.text == input.text && (1.0 / v.amount) < 0.0 && v.port == 17 && (v.tag ?? "") == "fallback", Err(_) => false })
+    val output = input.toToml()
+    print(match Values.fromToml(output) { Ok(v) => v.text == input.text && (1.0 / v.amount) < 0.0 && v.port == 17 && (v.tag ?? "") == "fallback", Err(_) => false })
     val zero: Float = 0.0
-    print(match decodeValuesToml(encodeValuesToml(Values("inf", 1.0 / zero, 0))) { Ok(v) => v.amount > 1e300, Err(_) => false })
-    print(try { encodeValuesToml(Values("", 0.0, 0, None)) } catch error: Exception { error.message })
-    print(try { encodeValuesToml(Values("", 0.0, 18446744073709551615)) } catch error: Exception { error.message })
+    print(match Values.fromToml(Values("inf", 1.0 / zero, 0).toToml()) { Ok(v) => v.amount > 1e300, Err(_) => false })
+    print(try { Values("", 0.0, 0, None).toToml() } catch error: Exception { error.message })
+    print(try { Values("", 0.0, 18446744073709551615).toToml() } catch error: Exception { error.message })
 }'''
         result = self.command(source, 'run')
         self.assertEqual(result.returncode, 0, result.stderr.decode())
@@ -149,13 +149,13 @@ import std.toml.{tomlCodecOption}
 import std.toml.{tomlCodecInt}
 import std.toml.{parseToml}
 type Counter = UInt16
-#derive(Json, Toml)
-enum Status<T> { Ready, Failed(T), Retry(T, Counter) }
+#derive(Json, Toml, export toJson, toToml, fromToml, tomlCodec)
+pub enum Status<T> { Ready, Failed(T), Retry(T, Counter) }
 #derive(Toml)
 struct Config<T>(pub val status: Status<T>, pub val count: Counter = 3, pub val events: List<Status<T>> = [])
 
 fn read(text: String, loose: Bool): Result<String,String> {
-    val item = tomlCodecConfig(tomlCodecString())
+    val item = Config<String>.tomlCodec(tomlCodecString())
     val parsed = parseToml(text)?
     val config = item.read(if loose { parsed.ignoringUnknownFields() } else { parsed }, "$")?
     Ok(item.write(config, "$", false))
@@ -167,7 +167,7 @@ fn show(text: String, loose: Bool): String {
 
 fn main(): Unit {
     val ready = Status<String>.Ready
-    print(encodeStatusToml(ready, tomlCodecString()))
+    print(ready.toToml(tomlCodecString()))
     print(show("status = { tag = 'Retry', value = ['network', 3] }\n", false))
     print(show("status = { tag = 'Failed', value = true }\n", false))
     print(show("status = { tag = 'Ready', extra = 1 }\n", false))

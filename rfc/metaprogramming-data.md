@@ -90,7 +90,7 @@ async fn createUser([path] teamId: Int, [query("tag")] tags: List<String>, [body
 
 宏实现中的 `quote { ... }` 创建 `Syntax`；其中的 `splice(node)` 先在宏中求值为 `Syntax`，再将节点嵌入模板。例如 `quote { checked(splice(syntaxArgument(0))) }`。生成的局部名字不会捕获调用处同名变量，插入的实参节点保留原作用域及诊断范围。单个模板最多包含 64 个 `splice`，更大的生成物可分段构造。`syntaxCode` 用于有意构造普通代码文本；生成物始终经常规 parser、名称解析和类型检查。
 
-`syntaxStart/End/Line/Column` 与生成片段的源映射令编译期错误回到手写调用或目标源码。默认宏只能生成私有辅助声明；生成公开 API 必须在调用处逐名授权，如 `#makeCodec(export publicCodec)`，且不能生成未授权的额外公开声明、`extern` 或公开重导出。节点数量、展开文本、求值步骤、调用深度和递归展开均受预算限制；预算耗尽时报告宏诊断。具体 Lyra helper、参数标记与路由示例见 [`std.meta`](../std/meta/README.md)。
+`syntaxStart/End/Line/Column` 与生成片段的源映射令编译期错误回到手写调用或目标源码。模块级公开生成物用 `#name(export first, second)` 逐名授权。类型附加成员还可用 `#name(public)` 授权，范围限于当前展开为被标注类型生成的 `pub` 成员。`extern`、新宏调用和公开重导出仍受限。节点数量、展开文本、求值步骤、调用深度和递归展开均受预算限制。 [std.meta](../std/meta/README.md) · [attached 成员](attached-members.md)
 
 类型宏在普通表达式宏、声明宏、装饰器和 HTTP 路由汇总之后运行。编译器用同一个检查器检查被标注的函数或方法，并按需推断它依赖的签名；有装饰器时查询原业务函数体。`syntaxResultType()` 返回函数体的结果类型（异步函数返回 `T` 而不是 `Task<T>`）。`syntaxTypeOf(node): Syntax?` 返回目标节点的静态类型：已检查的表达式、形参或局部绑定名称以及显式类型标注可查询；其他节点和宏新构造的语法返回 `None`。泛型以符号形参查询一次，不按每个原生实例重跑。
 
@@ -125,7 +125,7 @@ val row = await query.fetchOptional(db)?
 
 TOML 同样显式写 `#derive(Toml)`；已有实现直接使用，多项可合写为 `#derive(Json, Toml)`。两种格式只自动映射公开字段；未知输入键默认报错，诊断包含字段路径，接口可显式改为忽略。编码普通可空字段的 `None` 默认省略键；若省略会在解码时得到非空默认值，JSON 写 `null`，TOML 需显式表示或报错。
 
-泛型类型的派生工厂需要按声明顺序传入每个类型实参的 codec，例如 `jsonCodecPage(jsonCodecString())`。传入的 codec 与字段、载荷和构造签名一起接受静态检查。库可以通过普通公开函数跨包提供 `JsonCodec<T>` 或 `TomlCodec<T>`。枚举使用包含 `tag` 的对象或表；单项载荷为 `value`，多项载荷按声明顺序放在 `value` 数组里，单位分支无 `value`。字段路径继续向内传递，例如 `$.status.value[1]`。Class 身份图仍需要手写映射。
+派生的 codec 工厂是类型成员，例如 `Page<String>.jsonCodec(jsonCodecString())`。泛型的显式 codec 实参按类型形参顺序传入。全部实参满足 `JsonMapped` 或 `TomlMapped` 时，还可调用相应的零参工厂。公开成员随类型导入。枚举使用包含 `tag` 的对象或表，单项载荷为 `value`，多项载荷在 `value` 数组中按声明顺序存储。字段路径继续向内传递，例如 `$.status.value[1]`。Class 身份图需要手写映射。
 
 JSON 派生支持 `[jsonName("display-name")]`：编码和解码使用该键，源码中的字段名不变。别名不可为空或含 NUL；同一结构体有两个字段映射到同一键时编译报错。错误路径使用 JSON 键，而非源码中的字段名；非标识符键用方括号和 JSON 字符串表示，例如 `$.users[2]["display-name"]`。
 
@@ -142,7 +142,7 @@ JSON 解码每个对象时，先解码它的公开输入字段。缺少必填字
 - 普通声明元数据本身不擅自改变函数执行。
 - 函数装饰器改变直接调用可见的函数行为；装饰后仍满足原异步和类型契约。
 - 类型装饰器只生成辅助声明，不改变被装饰类型本身；导出的生成 API 必须逐名授权并接受常规检查。
-- `META-006`：在[小服务](../examples/user-service/src/main.ly)中保留 `User → Response` 的无名转换，只删掉 `User` 的 `#derive(Json)`，且不提供其他编码实现。`User` 仍可声明和构造；类型检查在转换体的 `Response.json(user)` 报缺少 `User` 的 JSON 编码实现。补回派生或提供手写编码实现即可通过。
+- `META-006`：在小服务的 `User → Response` 转换中，`Response.json(user, User.jsonCodec())` 使用派生工厂。删除 `User` 的 `#derive(Json)` 时，类型检查在转换体报告缺少 `jsonCodec`。 [小服务](../examples/user-service/src/main.ly)
 - 若 `User` 请求了 JSON 派生，但字段 `address: Address` 的类型没有所需实现，编译期诊断指出 `address`，不会替 `Address` 派生。编解码实现齐备后，输入 JSON 缺少必填字段才是运行时的解码错误。
 - `Option` 的多种空值状态在格式本身表达不了时，不得无声压扁或错误往返。
 - 若 `name: String?` 默认 `"Ada"`，值为 `None` 时 JSON 写 `{"name":null}`，而不是解码后会成为 `"Ada"` 的 `{}`。默认严格模式对未知键 `profile.nmae` 给出完整路径。

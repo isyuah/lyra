@@ -37,8 +37,8 @@ std::string_view valueMethodName(ValueOperation operation) {
     return operation == ValueOperation::Equal ? "equals" : operation == ValueOperation::Hash ? "hashCode" : "compareTo";
 }
 
-std::string describeRequirement(const std::string& name, const RequiredMethod& method, const auto& typeName) {
-    std::string text = method.asynchronous ? "async fn " : "fn ";
+std::string describeRequirement(const std::string& name, const RequiredMethod& method, const auto& typeName, bool staticMember = false) {
+    std::string text = staticMember ? "static fn " : method.asynchronous ? "async fn " : "fn ";
     text += name + '(';
     for (std::size_t index = 0; index < method.parameters.size(); ++index) {
         if (index) text += ", ";
@@ -55,11 +55,12 @@ public:
     void declare(const Trait& trait, const Source& source) {
         if (valueConstraint(trait.name.text)) throw at(source, trait.name.span, "LYN0002", "trait 名称是内置值能力：" + trait.name.text);
         if (!traits.emplace(trait.name.text, &trait).second) throw at(source, trait.name.span, "LYN0002", "结构约束重复：" + trait.name.text);
-        std::set<std::string> associated, methods;
+        std::set<std::string> associated;
+        std::set<std::pair<std::string, bool>> methods;
         for (const auto& type : trait.associated)
             if (!associated.insert(type.text).second) throw at(source, type.span, "LYN0002", "关联类型重复：" + type.text);
         for (const auto& method : trait.methods) {
-            if (!methods.insert(method.name.text).second) throw at(source, method.name.span, "LYN0002", "约束方法重复：" + method.name.text);
+            if (!methods.emplace(method.name.text, method.staticMember).second) throw at(source, method.name.span, "LYN0002", "约束方法重复：" + method.name.text);
             std::set<std::string> parameters;
             for (const auto& parameter : method.parameters)
                 if (!parameters.insert(parameter.name.text).second) throw at(source, parameter.name.span, "LYN0002", "约束方法形参重复：" + parameter.name.text);

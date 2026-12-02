@@ -75,6 +75,14 @@ std::size_t Source::hygieneAt(Span span) const {
     return piece.copied ? previous->hygieneAt(beforeExpansion(*this, span)) : piece.hygiene;
 }
 
+std::string_view Source::typeReferenceAt(Span span) const {
+    if (!previous) return {};
+    const auto& piece = pieceAt(*this, span.begin);
+    if (span.end > piece.output.end) return {};
+    if (piece.copied) return previous->typeReferenceAt(beforeExpansion(*this, span));
+    return span == piece.output ? std::string_view(piece.typeReference) : std::string_view{};
+}
+
 std::optional<Site> Source::generatedSite(Span span) const {
     if (!previous) return {};
     const auto& piece = pieceAt(*this, span.begin);

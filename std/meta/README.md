@@ -18,7 +18,7 @@ fn banner(target: String, argument: String): Syntax {
 
 `syntaxCommentCount(node: Syntax): Int` 和 `syntaxComment(node: Syntax, index: Int): Syntax` 按源文件顺序查询节点范围内的注释（含 `///`）。注释不占原有子节点下标；取出的节点 `syntaxKind` 为 `comment`，用 `syntaxText` 读取原文，用位置查询定位到源码。纯生成节点没有源码注释，下标越界会报告宏诊断。
 
-显式类型标注可传给 `syntaxResolvedType(annotation)`。返回的只读节点展开透明别名，跟随导入和重导出，保留类型形参。`syntaxKind` 区分 `builtin`、`standard`、`named`、`parameter`、`function`、`projection` 和 `dyn`，`syntaxText` 读节点名称，`syntaxTypeModule` 读所属模块，子节点表示类型实参。`dyn` 下的 `binding` 子节点名称是关联类型名，唯一子节点是绑定的类型。生成代码时使用原标注的 `syntaxText` 或语法拼接，不直接输出已解析的节点。`syntaxCodeAt(node, text)` 让生成片段的诊断定位到传入节点；名称节点可用 `syntaxIdentifier(node)` 读取去掉反引号的标识符。泛型声明的 `typeParameterDeclarations()` 保留约束，`typeParameterArguments()` 只列形参名。
+显式类型标注可传给 `syntaxResolvedType(annotation)`。返回的只读节点展开透明别名，跟随导入和重导出，保留类型形参。`syntaxKind` 区分 `builtin`、`standard`、`named`、`parameter`、`function`、`projection` 和 `dyn`，`syntaxText` 读节点名称，`syntaxTypeModule` 读所属模块，子节点表示类型实参。`dyn` 下的 `binding` 子节点名称是关联类型名，唯一子节点是绑定的类型。用 `syntaxTypeReference(node)` 把具名类型节点放到生成的静态调用中，保留解析后的类型绑定。`syntaxCodeAt(node, text)` 让生成片段的诊断定位到传入节点。`syntaxIdentifier(node)` 读取去掉反引号的标识符。泛型声明的 `typeParameterDeclarations()` 保留约束，`typeParameterArguments()` 只列形参名。
 
 使用 `syntaxCode(text)` 创建可信的 Lyra 源码片段；使用 `syntaxName`、`syntaxString`、`syntaxInt`、`syntaxCall`、`syntaxMember`、`syntaxBlock`、`syntaxJoin`、`syntaxConcat` 和 `syntaxArgs` 从节点构造输出。`syntaxArgument` 代表一个安全的语法插槽：只有将它放进输出代码，该实参才会在对应位置求值；映射括号也保留实参的来源位置。`syntaxError(node, message)` 把自定义错误指向被选中的源节点。生成代码进入正常名称解析、可见性、类型和泛型检查，因此宏不能绕过语言规则。
 
@@ -31,7 +31,7 @@ pub fn increment(target: String, argument: String): Syntax {
 }
 ```
 
-声明宏可通过 `#derive(Json)` 生成私有辅助实现；若希望生成公开 API，必须在调用处写 `#name(export apiName)`，且生成内容必须恰好提供该公开名称。不能通过生成物发布未点名的 API、`extern`、新的宏或公开重导出。宏能查看目标函数体，但不接收全程序类型检查后的 AST。标准库 JSON 和 TOML 派生器分别见 [`std.json`](../json/README.md) 与 [`std.toml`](../toml/README.md)。
+声明宏可生成模块私有声明，也可用 `attached Type { ... }` 为被标注类型增加成员。宏输出中的 `pub` 成员可用 `#name(public)` 或 `#name(export first, second)` 授权公开，未授权的目标类型成员仍在模块内可用。`public` 与 `export` 互斥。模块级公开声明须用 `export` 点名。宏输出禁止 `extern`、新宏调用和公开重导出。声明宏可用 `attached Type satisfies Trait { ... }` 在模型声明处检查结构约束。 [std.json](../json/README.md) · [std.toml](../toml/README.md)
 
 ## 类型宏
 

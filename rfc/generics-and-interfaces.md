@@ -78,6 +78,8 @@ val length = cell.map { it.size }
 
 trait 方法签名中的 `Self` 指满足约束的类型，例如 `trait Duplicate { fn duplicate(): Self }`。这些 trait 可用于静态结构匹配，不能用于 `dyn`，因为动态接口值不公开其底层具体类型。
 
+trait 也可声明 `static fn make(value: Int): Self`，泛型通过 `T.make(value)` 调用。方法可以定义在类型体或 `attached` 块里，按泛型约束声明模块的可见性精确匹配静态签名。静态要求只写同步签名，含静态要求的 trait 只用于泛型约束。 [attached 成员](attached-members.md)
+
 Trait 可以声明 `fn operator +(rhs: Self): Self` 一类的静态运算符要求。泛型比较可以用内置 `T: Ord`，它也满足 `Eq`。[运算符重载与全序](operator-overloading.md)
 
 结构约束解决“这个具体类型能否传给某个泛型函数”。它本身不解决“如何在同一集合中保存不同具体类型，然后通过共同接口动态调用”。

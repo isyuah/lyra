@@ -55,8 +55,8 @@ async function checkSmoke() {
     const originalLibrary = await vscode.workspace.fs.readFile(library);
     const libraryText = new TextDecoder('utf-8', { fatal: true }).decode(originalLibrary);
     const changedLibrary = libraryText.replace(
-        'pub fn parseLine(line: String): Result<Reading,String> { decodeReading(line) }',
-        'pub fn parseLine(line: Bool): Result<Reading,String> { decodeReading("{}") }',
+        'pub fn parseLine(line: String): Result<Reading,String> { Reading.fromJson(line) }',
+        'pub fn parseLine(line: Bool): Result<Reading,String> { Reading.fromJson("{}") }',
     );
     assert.notEqual(changedLibrary, libraryText);
     await writeFile(library.fsPath, changedLibrary, 'utf-8');

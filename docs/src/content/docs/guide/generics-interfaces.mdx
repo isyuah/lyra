@@ -63,6 +63,28 @@ fn main(): Unit {
 
 多个约束用 `&` 连接：`fn show<T: Readable & Labelled>(value: T)`。每个约束的方法都必须存在；两个 trait 声明同名方法但返回类型不同时，调用处会报冲突，需要显式写出你想要的接口。
 
+静态要求写 `static fn`，泛型代码通过类型形参调用。`Self` 代表满足约束的类型。下面把工厂放在 `attached` 块里，并用 `satisfies` 在声明处核对签名。
+
+```lyra
+trait FromId { static fn fromId(id: Int): Self }
+
+struct User(pub val id: Int)
+
+attached User satisfies FromId {
+    static fn fromId(id: Int): Self { User(id) }
+}
+
+fn lookup<T: FromId>(id: Int): T { T.fromId(id) }
+
+fn main(): Unit { print(lookup<User>(7).id) }
+```
+
+```output
+7
+```
+
+`attached` 写在原类型的定义模块内。成员可见性按 `pub` 判断，结构匹配使用声明泛型约束的模块的可见性。含静态要求的 trait 只用于泛型约束。
+
 trait 可以提供默认方法，也可以声明关联类型：
 
 ```lyra

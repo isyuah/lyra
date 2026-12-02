@@ -20,10 +20,10 @@ namespace {
 
 enum class Kind { Name, Keyword, Escaped, Number, String, Bytes, Char, TextHead, TextMiddle, TextTail, Symbol, Bad, Hole, End };
 constexpr std::string_view keywords[] = {"fn", "val", "var", "const", "if", "else", "while", "for", "in", "ref", "return", "break", "continue", "true", "false", "struct", "class", "enum", "trait", "pub", "import", "as", "is", "async", "await", "spawn", "extern", "match", "null", "implicit", "defer", "throw", "try", "catch", "this", "static", "operator"};
-enum class Contextual { None, Self, Blocking, Decorator, Dyn, Exception, Export, Extension, Get, Init, Let, Macro,
-    Parallel, Quote, Select, Splice, TaskGroup, Throws, Type, Unsafe, Count };
-constexpr std::string_view contextualWords[] = {"None", "Self", "blocking", "decorator", "dyn", "exception", "export", "extension", "get", "init", "let", "macro",
-    "parallel", "quote", "select", "splice", "taskGroup", "throws", "type", "unsafe"};
+enum class Contextual { None, Self, Attached, Blocking, Decorator, Dyn, Exception, Export, Extension, Get, Init, Let, Macro,
+    Parallel, Public, Quote, Satisfies, Select, Splice, TaskGroup, Throws, Type, Unsafe, Count };
+constexpr std::string_view contextualWords[] = {"None", "Self", "attached", "blocking", "decorator", "dyn", "exception", "export", "extension", "get", "init", "let", "macro",
+    "parallel", "public", "quote", "satisfies", "select", "splice", "taskGroup", "throws", "type", "unsafe"};
 static_assert(std::size(contextualWords) == static_cast<std::size_t>(Contextual::Count));
 constexpr std::string_view word(Contextual token) { return contextualWords[static_cast<std::size_t>(token)]; }
 
@@ -457,6 +457,12 @@ private:
                 module.extensions.back().name.documentation = documentation;
                 return;
             }
+            if (is(Contextual::Attached)) {
+                if (pub || firstPrefix != module.expansions.size())
+                    throw at(source, token.span, "LYP0001", "attached 块的可见性和装饰器只写在成员上");
+                attached(module);
+                return;
+            }
             if (is(Contextual::Exception)) {
                 if (firstPrefix != module.expansions.size()) throw at(source, module.expansions[firstPrefix].name.span, "LYM0001", "此版本不能修饰异常声明");
                 auto start = consume().span.begin;
@@ -589,7 +595,7 @@ private:
         bool declarationName = !next.newlineBefore && (next.kind == Kind::Name || next.kind == Kind::Escaped);
         return is("pub") || is("fn") || is("extern") || is("implicit") || is("static") || is("operator") ||
             is("import") || is("struct") || is("class") || is("enum") || is("trait") ||
-            (declarationName && (is(Contextual::Extension) || is(Contextual::Type) || is(Contextual::Exception))) ||
+            (declarationName && (is(Contextual::Attached) || is(Contextual::Extension) || is(Contextual::Type) || is(Contextual::Exception))) ||
             (!next.newlineBefore && (is("async") || is("const")) && text(next) == "fn");
     }
 
@@ -623,19 +629,30 @@ private:
             auto name = identifier();
             std::optional<Identifier> argument;
             std::vector<Identifier> extra, exports;
+            bool publicMembers = false;
             if (is("(")) {
                 consume();
-                if (!is(")") && !is(Contextual::Export)) argument = metadataValue();
+                if (!is(")") && !is(Contextual::Export) && !is(Contextual::Public)) argument = metadataValue();
                 while (!is(")")) {
-                    if (argument || !exports.empty()) require(",");
-                    if (is(Contextual::Export)) { consume(); exports.push_back(identifier()); }
-                    else if (!decorator && name.text == "derive" && exports.empty()) extra.push_back(metadataValue());
-                    else throw at(source, token.span, "LYM0001", "此处需要 export name 或结束宏实参");
+                    if (argument || !exports.empty() || publicMembers) require(",");
+                    if (is(Contextual::Public)) {
+                        if (publicMembers || !exports.empty()) throw at(source, token.span, "LYM0001", "public 只能写一次，且与 export 互斥");
+                        publicMembers = true;
+                        consume();
+                    } else if (is(Contextual::Export) || !exports.empty()) {
+                        if (publicMembers) throw at(source, token.span, "LYM0001", "public 与 export 互斥");
+                        if (is(Contextual::Export)) consume();
+                        auto exported = identifier();
+                        if (std::ranges::find(exports, exported.text, &Identifier::text) != exports.end())
+                            throw at(source, exported.span, "LYM0001", "export 名称重复：" + exported.text);
+                        exports.push_back(std::move(exported));
+                    } else if (!decorator && name.text == "derive" && !publicMembers) extra.push_back(metadataValue());
+                    else throw at(source, token.span, "LYM0001", "此处需要 public、export name 或结束宏实参");
                 }
                 require(")");
             }
-            module.expansions.push_back({file, name, std::move(argument), decorator, ExpansionTarget::Function, 0, exports});
-            for (auto& item : extra) module.expansions.push_back({file, name, std::move(item), decorator, ExpansionTarget::Function, 0, exports});
+            module.expansions.push_back({file, name, std::move(argument), decorator, ExpansionTarget::Function, 0, exports, publicMembers});
+            for (auto& item : extra) module.expansions.push_back({file, name, std::move(item), decorator, ExpansionTarget::Function, 0, exports, publicMembers});
         }
         return first;
     }
@@ -867,13 +884,16 @@ private:
             } else {
                 auto begin = token.span.begin;
                 auto documentation = token.documentation;
+                bool staticMember = is("static");
+                if (staticMember) consume();
                 bool asynchronous = is("async");
+                if (staticMember && asynchronous) throw at(source, token.span, "LYP0001", "trait 的静态方法必须是同步方法");
                 if (asynchronous) consume();
                 require("fn");
                 bool isOperator = is("operator");
                 if (isOperator) consume();
                 auto name = isOperator ? operatorSymbol() : identifier();
-                if (isOperator && asynchronous) throw at(source, name.span, "LYP0001", "运算符需要同步实现");
+                if (isOperator && (asynchronous || staticMember)) throw at(source, name.span, "LYP0001", "trait 的运算符需要同步实例方法");
                 name.documentation = documentation;
                 std::vector<Identifier> generics;
                 std::vector<Bound> bounds;
@@ -895,7 +915,9 @@ private:
                 auto end = result.span.end;
                 TraitMethod method{std::move(name), std::move(parameters), std::move(result), asynchronous, {begin, end}, std::move(generics), std::move(bounds)};
                 method.operation = operation;
+                method.staticMember = staticMember;
                 if (is("{")) {
+                    if (staticMember) throw at(source, token.span, "LYP0001", "trait 的静态方法不能声明默认实现");
                     if (completingBlock()) {
                         for (const auto& parameter : method.parameters) completion->add(parameter.name, EditorKind::Parameter);
                         completion->receiver = true;
@@ -949,6 +971,20 @@ private:
 
     bool visibility() { if (!is("pub")) return false; consume(); return true; }
 
+    void constraints(std::size_t parameter, std::vector<Bound>& bounds) {
+        for (;;) {
+            completeAt(CompletionPlace::Constraint);
+            Bound bound{parameter, typePath(CompletionPlace::ConstraintMember)};
+            if (is("<")) {
+                std::size_t end;
+                bound.bindings = associatedBindings(end);
+            }
+            bounds.push_back(std::move(bound));
+            if (!is("&")) break;
+            consume();
+        }
+    }
+
     void typeParameters(std::vector<Identifier>& parameters, std::vector<Bound>& bounds) {
         if (!is("<")) return;
         consume();
@@ -957,17 +993,7 @@ private:
             if (completion) completion->add(parameters.back(), EditorKind::TypeParameter);
             if (is(":")) {
                 consume();
-                for (;;) {
-                    completeAt(CompletionPlace::Constraint);
-                    Bound bound{parameters.size() - 1, typePath(CompletionPlace::ConstraintMember)};
-                    if (is("<")) {
-                        std::size_t end;
-                        bound.bindings = associatedBindings(end);
-                    }
-                    bounds.push_back(std::move(bound));
-                    if (!is("&")) break;
-                    consume();
-                }
+                constraints(parameters.size() - 1, bounds);
             }
             if (!is(",")) break;
             consume();
@@ -1009,8 +1035,10 @@ private:
                 auto firstPrefix = prefixes(module);
                 auto publicMember = visibility();
                 completeAt(CompletionPlace::EnumMethod);
-                if (!is("fn") && !is("async")) throw at(source, token.span, "LYP0001", "enum 分支之后只允许实例方法");
-                appendFunction(module, function(result.name, publicMember, result.typeParameters, false, false, result.bounds), firstPrefix, documentation);
+                bool staticMember = is("static");
+                if (staticMember) consume();
+                if (!is("fn") && !is("async")) throw at(source, token.span, "LYP0001", "enum 分支之后只允许方法");
+                appendFunction(module, function(result.name, publicMember, result.typeParameters, false, staticMember, result.bounds), firstPrefix, documentation);
                 if (is(";")) consume();
                 else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "成员之间需要换行或分号");
             }
@@ -1158,6 +1186,48 @@ private:
         function.incompleteBody = bodyFailures != failures;
         function.header = header;
         return function;
+    }
+
+    void attached(Module& module) {
+        auto start = require(word(Contextual::Attached)).span.begin;
+        completeAt(CompletionPlace::Type);
+        Attachment declaration{file, typePath(CompletionPlace::TypeMember)};
+        typeParameters(declaration.typeParameters, declaration.bounds);
+        selfType = nominalAnnotation(declaration).text;
+        if (is(Contextual::Satisfies)) {
+            consume();
+            constraints(declaration.typeParameters.size(), declaration.conformance);
+        }
+        require("{");
+        while (!is("}")) {
+            auto documentation = token.documentation;
+            auto firstPrefix = prefixes(module);
+            auto pub = visibility();
+            if (token.kind == Kind::Hole && completion) completion->result.afterPublic = pub;
+            completeAt(CompletionPlace::AttachedDeclaration);
+            if (is("val") && firstPrefix == module.expansions.size()) {
+                auto begin = consume().span.begin;
+                auto name = identifier();
+                require(":");
+                auto result = type();
+                if (!is(Contextual::Get)) throw at(source, name.span, "LYP0001", "attached 的 val 需要 get()，不能声明存储字段");
+                auto getter = propertyGetter(std::move(name), std::move(result), nominalAnnotation(declaration), pub,
+                    declaration.typeParameters, declaration.bounds, declaration.name);
+                getter.header.begin = begin;
+                appendFunction(module, std::move(getter), firstPrefix, documentation);
+            } else {
+                auto staticMember = is("static");
+                if (staticMember) consume();
+                if (!is("fn") && !is("async")) throw at(source, token.span, "LYP0001", "attached 只能声明方法和只读计算属性");
+                appendFunction(module, function(declaration.name, pub, declaration.typeParameters, false, staticMember, declaration.bounds), firstPrefix, documentation);
+            }
+            module.functions.back().attached = true;
+            if (is(";")) consume();
+            else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "成员之间需要换行或分号");
+        }
+        declaration.span = {start, consume().span.end};
+        selfType.clear();
+        module.attachments.push_back(std::move(declaration));
     }
 
     void extension(Module& module, bool pub) {
@@ -2283,7 +2353,7 @@ SyntaxCompletion completeSyntax(const Source& source, std::size_t offset) {
     switch (result.place) {
         case TopLevel:
             offer({"fn", "const", "async", "extern", "implicit", "struct", "class", "enum", "trait", "type", "exception", "extension", "import"});
-            if (!result.afterPublic) offer({"pub"});
+            if (!result.afterPublic) offer({"pub", "attached"});
             break;
         case MemberDeclaration:
             offer({"fn", "async", "static", "type", "val", "var", "init"});
@@ -2293,9 +2363,13 @@ SyntaxCompletion completeSyntax(const Source& source, std::size_t offset) {
             offer({"val", "var"});
             if (!result.afterPublic) offer({"pub"});
             break;
-        case TraitDeclaration: offer({"fn", "async", "type"}); break;
+        case TraitDeclaration: offer({"fn", "async", "static", "type"}); break;
         case ExtensionDeclaration: offer({"fn", "async", "val"}); break;
-        case EnumMethod: offer({"fn", "async", "pub"}); break;
+        case AttachedDeclaration:
+            offer({"fn", "async", "static", "val"});
+            if (!result.afterPublic) offer({"pub"});
+            break;
+        case EnumMethod: offer({"fn", "async", "static", "pub"}); break;
         case FunctionModifier: offer({"fn"}); break;
         case Import:
             if (result.importPath.empty() && result.importKind == ImportKind::Runtime) offer({"macro", "decorator"});
@@ -2338,6 +2412,7 @@ Module indexFileSyntax(const Source& source, std::vector<ExpressionExpansion>* e
 std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syntax) {
     std::vector<OutlineSymbol> result;
     std::map<std::string, std::size_t> owners;
+    std::map<Span, std::size_t> attachments;
     auto symbol = [&](const Identifier& name, EditorKind kind, Span extent) -> OutlineSymbol {
         return {editorSpelling(source, name), kind, name.span,
             {std::min(extent.begin, name.span.begin), std::max(extent.end, name.span.end)}, {}, name.documentation};
@@ -2365,6 +2440,12 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
         for (const auto& member : trait.associated) children.push_back(symbol(member, EditorKind::TypeAlias, member.span));
     }
     for (const auto& group : syntax.extensions) container(group, EditorKind::Extension);
+    for (const auto& item : syntax.attachments) {
+        attachments.emplace(item.name.span, result.size());
+        auto declaration = symbol(item.name, EditorKind::Extension, item.span);
+        declaration.name = "attached " + declaration.name;
+        result.push_back(std::move(declaration));
+    }
     for (const auto& alias : syntax.aliases) result.push_back(symbol(alias.name, EditorKind::TypeAlias, alias.span));
     for (const auto& exception : syntax.exceptions) result.push_back(symbol(exception.name, EditorKind::Class, exception.span));
     auto directory = source.path.parent_path().filename();
@@ -2380,6 +2461,7 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
             fn.property ? EditorKind::Property : owner ? EditorKind::Method : topFunction;
         auto declaration = operatorLabel(symbol(fn.name, kind, where), fn.operation);
         if (!owner) result.push_back(std::move(declaration));
+        else if (fn.attached) result[attachments.at(owner->span)].children.push_back(std::move(declaration));
         else if (auto found = owners.find(owner->text); found != owners.end())
             result[found->second].children.push_back(std::move(declaration));
     }

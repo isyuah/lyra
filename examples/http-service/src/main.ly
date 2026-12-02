@@ -24,14 +24,14 @@ class Users {
         }
         withLock(mutex) {
             for user in entries {
-                if user.id == id { return http.Response.json(user, jsonCodecUser()) }
+                if user.id == id { return http.Response.json(user, User.jsonCodec()) }
             }
             http.Response.text(404, "not found")
         }
     }
 
     fn create(request: http.Request): http.Response {
-        val input = match request.json(jsonCodecNewUser()) {
+        val input = match request.json(NewUser.jsonCodec()) {
             Ok(value) => value,
             Err(error) => return http.Response.text(400, error.message()),
         }
@@ -40,7 +40,7 @@ class Users {
             entries.add(user)
             user
         }
-        http.Response.json(user, jsonCodecUser(), code: 201)
+        http.Response.json(user, User.jsonCodec(), code: 201)
     }
 }
 

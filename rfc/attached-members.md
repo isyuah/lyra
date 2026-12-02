@@ -1,6 +1,6 @@
 # Lyra RFC：attached 成员与静态 trait 方法
 
-**状态：提案（待评审）**
+**状态：已实现。**
 
 **范围：** 类型装饰器生成 inherent 成员、trait 静态方法、声明宏的 `export` / `public` 授权，以及 `#derive(Json)` / `#derive(Toml)` 的派生入口迁移。下游 SQL 查询层的 `FromRow` 作为验收样例，不属于 Lyra 标准库。
 
@@ -16,7 +16,7 @@
 声明宏的公开 API 授权同时扩展为：
 
 - `export name, name, ...`：最小授权，只放行点名的生成物；
-- `public`：一次性授权本次宏展开生成的全部公开声明，内置和第三方 derive 走同一条规则，不设白名单。
+- `public` 一次性授权本次宏展开为被标注类型生成的 `pub` attached 成员。内置和第三方声明宏适用同一条规则。模块级生成物需用 `export` 点名。
 
 随后把 `#derive(Json)` / `#derive(Toml)` 迁移到 attached 成员，删除旧的生成自由函数，并更新标准库、示例、文档和测试。
 
@@ -65,7 +65,7 @@ pub fn userWire(): JsonCodec<User> { jsonCodecUser() }
 - 让 trait 可以要求静态成员，泛型代码静态分派；
 - 让内置和第三方 derive 都能生成 attached 成员，并获得同等的公开授权能力；
 - 用 attached 成员重写 JSON / TOML 派生；
-- 为下游 `#derive(Row)` + `FromRow` 提供语言基础。
+- 为下游 `#deriveRow` 和 `FromRow` 提供语言基础。
 
 **非目标：**
 
@@ -103,13 +103,14 @@ attached Page<T> {
 规则：
 
 - 只能出现在类型定义所在模块；接收者必须是本模块定义的 `struct`、`class` 或 `enum`，不能是类型别名或导入的外部类型。
-- 块内可声明实例方法、静态方法和只读计算属性；不能声明字段、`var` 存储、`init` 或构造器。运算符是否纳入首批实现见“待定事项”。
+- 块内可声明实例方法、静态方法、运算符和只读计算属性。字段、`var` 存储和 `init` 只能在类型声明内定义。
 - 不改变类型的布局、对象身份、复制语义或 GC 布局。
-- 可以写多个 `attached` 块；成员合并到类型，重复成员（包括与类型体内同名成员）报错。
+- 可以写多个 `attached` 块。合并时按普通成员的重载键检查重复签名。枚举的静态方法与分支共用名称空间。
 - 成员可见性按成员自己的 `pub` 判断；`pub` 成员随类型可见，私有成员只在定义模块可见。
 - 成员是 inherent 成员，不需要导入任何组；它们参与结构约束，实例成员也参与 `dyn` 转换。
 - 声明顺序不影响解析；类型体内的成员和所有 attached 块在类型检查前合并。
 - attached 块可以由宏生成；生成物仍经过普通解析、名称解析、可见性和类型检查。
+- 块头可按原类型顺序重新命名类型形参，自动继承原类型的约束。附加约束只作用于这个块的成员，如 `attached Page<T: JsonMapped>`。`attached User satisfies FromRow` 在类型成员合并后检查结构约束，派生失败时定位到模型声明。
 
 和普通扩展的区别：
 
@@ -151,7 +152,7 @@ pub trait FromRow {
 
 语义：
 
-- 类型只要有一个**在 trait 定义模块可见**、签名匹配的静态方法，就满足该静态要求；
+- 查找签名匹配的静态方法时，使用**声明泛型约束的模块**的可见性；
 - 签名匹配包含方法名、参数名和类型、结果类型、泛型形参及约束，规则与实例方法一致；
 - `Self` 在静态方法签名中指满足约束的类型；
 - 泛型代码通过类型形参调用，例如 `T.fromRow(row)`；具体类型也可以写 `User.fromRow(row)`；
@@ -187,16 +188,16 @@ fn decodeOne<T: FromRow>(row: Row): Result<T, QueryError> {
 
 规则：
 
-- `export` 后面是一个或多个名字，逗号分隔；名字必须是本次展开生成的公开声明。
-- `public` 授权**本次宏展开生成的全部公开声明**，包括 attached 成员；它不只针对内置 derive，任何声明宏都可以使用。
+- `export` 后面是一个或多个名字，逗号分隔。名字须指向本次生成的公开声明或被标注类型的 `pub` attached 成员。`#derive(Json, Toml, export ...)` 的列表在两项派生的输出中检查。
+- `public` 授权**本次宏展开为被标注类型生成的全部 `pub` attached 成员**。模块级公开声明使用逐名授权。
 - `public` 与 `export` 互斥；同时出现报错。
-- 如果本次展开没有生成公开声明，`public` 报错，避免空授权。
+- 如果本次展开没有为目标类型生成 `pub` attached 成员，`public` 报错。
 - `public` 只放行本次展开的公开声明；不会授权其他宏、手写代码或另一个展开的生成物。
 - `public` 不改变现有宏限制：仍不能生成未点名的 `extern`、新的宏或公开重导出。
-- 编译器按宏展开来源归属生成声明；`lyra doc` 和诊断信息列出 `public` 实际放行的名字。
+- 编译器按展开来源归属生成声明。授权错误定位到宏前缀或 `export` 名称。`lyra doc` 在类型的 `publicExpansions` 中列出经 `public` 放行的成员名。
 - 默认可见性不变：不写 `public` / `export` 时，生成物仍是模块私有。
 
-`public` 是显式的信任声明：等价于“我确认这个 derive 的公开面”。需要最小授权时仍用 `export name`。内置 derive 和第三方 derive 没有区别，不存在内置白名单。
+`public` 确认派生器生成的目标类型公开面。通过 `export name` 可以只公开选中的成员，其余派生成员保持模块私有。
 
 ### 4. 标准 derive 迁移
 
@@ -269,11 +270,11 @@ attached Page<T> {
 
 ```lyra
 page.toJson(jsonCodecInt())
-Page.fromJson(text, jsonCodecInt())
-Page.jsonCodec(jsonCodecInt())
+Page<Int>.fromJson(text, jsonCodecInt())
+Page<Int>.jsonCodec(jsonCodecInt())
 ```
 
-TOML 同理使用 `tomlCodec` 参数。
+`JsonMapped` 和 `TomlMapped` 分别要求零参、返回 `JsonCodec<Self>` 和 `TomlCodec<Self>` 的同名静态工厂。派生器在带这些约束的块内生成零参重载，因此 `Page<User>.jsonCodec()` 可使用 `User` 的默认映射。给 `Page<T>` 的 `T` 传入内置标量或容器时，用现有工厂构造显式实参。TOML 使用同样的规则。
 
 #### 字段标记和公开工厂
 
@@ -296,7 +297,8 @@ pub trait FromRow {
 }
 
 // 用户包
-#derive(Row, public)
+import macro shuttle.deriveRow
+#deriveRow(public)
 pub struct User {
     pub id: Int
     pub name: String
@@ -304,11 +306,11 @@ pub struct User {
 }
 ```
 
-生成：
+生成的块用 `satisfies` 在模型声明处验证签名。
 
 ```lyra
-attached User {
-    pub static fn fromRow(row: Row): Result<User, QueryError> { ... }
+attached User satisfies FromRow {
+    pub static fn fromRow(row: Row): Result<Self, QueryError> { ... }
 }
 ```
 
@@ -329,7 +331,7 @@ val user = await db.queryOne(
 ### attached 的合并与可见性
 
 - 类型体内的成员和所有 attached 成员在类型检查前合并为同一个成员集合。
-- 同名成员报错，不论来自类型体、另一个 attached 块还是同一声明多次展开。
+- 重复签名报错，不论来自类型体、另一个 attached 块还是同一声明多次展开。
 - 成员可见性按声明处计算；`pub` 成员跨模块可见，但类型本身也必须可见。
 - attached 不能给外部类型或类型别名增加成员；不能跨包为已有类型扩展结构约束成员。
 - attached 实例成员可用于 `dyn` 转换；静态成员不进入动态分派表。
@@ -337,7 +339,7 @@ val user = await db.queryOne(
 
 ### 静态约束匹配
 
-- 静态要求按 trait 声明模块的可见性检查具体类型成员。
+- 静态要求按泛型约束声明模块的可见性检查具体类型成员。
 - 匹配前先展开透明别名，代入 `Self`，再逐项比较签名。
 - 类型形参有多个静态约束且提供同名静态方法时，按实例方法的歧义规则在调用处报错。
 - 静态方法可以有自己的类型形参；调用时按普通泛型方法和重载规则推断。
@@ -353,7 +355,7 @@ val user = await db.queryOne(
 
 - 编译器为宏生成的每个声明记录展开来源。
 - `public` 只放行来源为该次展开的公开声明；手写声明和其他展开不受影响。
-- `export` 列表中的名字必须在该次展开的公开声明中恰好存在；缺失、重复或不公开都报错。
+- `export` 列表中的每个名字须匹配该前缀生成的公开声明或被标注类型的 `pub` attached 成员。缺失、重复授权或没有 `pub` 的名字会报错。
 - `public` 与 `export` 不能混用；空公开面报错。
 - `lyra doc` 在类型下展示 attached 成员；宏文档列出 `public` 实际放行的名字。
 
@@ -403,7 +405,7 @@ val user = await db.queryOne(
 | ATT-006 | 静态 trait 签名不匹配、缺少方法、多个约束歧义、`dyn`、`static async fn`、静态默认体 | 均在编译期报告，不进入运行时 |
 | ATT-007 | JSON 派生 struct / enum / 泛型；严格与忽略未知键；字段标记；跨模块 public | 新入口行为与旧入口一致；旧名字不存在 |
 | ATT-008 | TOML 派生 struct / enum / 泛型；严格与忽略未知键；字段标记；跨模块 public | 新入口行为与旧入口一致；旧名字不存在 |
-| ATT-009 | 下游 `#derive(Row, public)` + `FromRow`；`#queryAs(User, ...)` | 不导入生成 codec；`User.fromRow` 被静态解析 |
+| ATT-009 | 下游 `#deriveRow(public)` 和 `FromRow`，消费方调用 `decodeRow<User>(row)` | `User.fromRow` 被静态解析，消费方只导入类型和查询 API |
 | ATT-010 | 普通 `extension` 与新 attached 并存 | `extension` 仍需导入且不改变结构约束；attached 不需要导入并参与约束 |
 | ATT-011 | `lyra doc`、LSP 补全、跳转到 attached 成员 | 成员显示在类型下；`public` 名字可列出；跳转到定义正确 |
 | ATT-012 | 迁移后编译标准库、示例和测试 | 没有旧生成函数引用；check/test 通过 |
@@ -443,9 +445,6 @@ write<Type>Toml / encode<Type>Toml / decode<Type>Toml / tomlCodec<Type>
 ## 待定事项
 
 - trait 静态方法的默认体与 `static async fn`：首版不支持，后续按使用需求另开 RFC。
-- attached 成员的只读计算属性和运算符：本 RFC 允许方法；属性/运算符是否在首批实现中开放，由实现评审决定，但不得改变“无字段、无存储”的边界。
-- `public` 在诊断和 `lyra doc` 中的具体展示格式。
-- 第三方 derive 是否需要额外的公开面声明清单；当前规则是 `public` 直接授权该次展开的全部公开声明。
 
 ## 已定决策
 
@@ -460,7 +459,8 @@ write<Type>Toml / encode<Type>Toml / decode<Type>Toml / tomlCodec<Type>
 | Q21 | 默认模块私有；`public` 或 `export` 才公开 |
 | Q22 | 删除旧生成自由函数，不保留包装 |
 | Q23 | `export` 支持逗号分隔的名字列表 |
-| Q24 | `public` 对所有 derive 通用，授权该次展开生成的全部公开声明 |
+| Q24 | `public` 对所有声明宏通用，授权该次展开为目标类型生成的 `pub` attached 成员 |
+| Q25 | `attached Type satisfies Trait` 检查结构约束，额外泛型约束作用于块内成员 |
 
 ## 参考
 

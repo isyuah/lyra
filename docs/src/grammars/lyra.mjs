@@ -71,7 +71,7 @@ export default {
       patterns: [
         {
           match:
-            "\\b(?:fn|val|var|struct|class|enum|trait|type|pub|import|as|if|else|while|for|in|match|return|break|continue|defer|throw|try|catch|async|await|spawn|parallel|taskGroup|blocking|select|const|static|init|self|this|true|false|null|None|Some|Ok|Err|Unit|Bool|Int|UInt|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float|Float32|Float64|String|Char|Bytes|Any|Task|Channel|Option|Result|List|HashMap|HashSet|FrozenList|dyn|implicit|extension|macro|decorator|extern|unsafe|exception|throws)\\b",
+            "\\b(?:fn|val|var|struct|class|enum|trait|type|pub|import|as|if|else|while|for|in|match|return|break|continue|defer|throw|try|catch|async|await|spawn|parallel|taskGroup|blocking|select|const|static|init|self|Self|this|true|false|null|None|Some|Ok|Err|Unit|Bool|Int|UInt|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float|Float32|Float64|String|Char|Bytes|Any|Task|Channel|Option|Result|List|HashMap|HashSet|FrozenList|dyn|implicit|attached|satisfies|extension|macro|decorator|extern|unsafe|exception|throws)\\b",
           name: "keyword.control.lyra",
         },
       ],

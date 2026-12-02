@@ -454,6 +454,17 @@ struct Linker {
             renameBounds(item, item.bounds);
             for (auto& entry : item.cases) for (auto& field : entry.fields) renameTypeIn(item.file, field.type, item.typeParameters);
         }
+        for (auto& item : syntax.attachments) {
+            const auto& definitions = spaces.at(sources[item.file].moduleId).definitions;
+            if (auto found = definitions.find(item.name.text); found != definitions.end() && found->second.kind == SymbolKind::Type) {
+                if (indexing && found->second.targets.size() == 1)
+                    references.push_back({{item.file, item.name.span}, found->second.targets.front().anchor});
+                item.name.text = found->second.name;
+            }
+            group(item.name.text);
+            renameBounds(item, item.bounds);
+            renameBounds(item, item.conformance);
+        }
         for (auto& alias : syntax.aliases) {
             group(alias.name.text);
             renameTypeIn(alias.file, alias.target, alias.typeParameters);
@@ -532,6 +543,20 @@ struct Linker {
                 if (needs) needs->insert(symbol.name);
             };
             auto reference = [&](Identifier& name, std::optional<SymbolKind> kind = {}) {
+                if (auto type = sources[fn.file].typeReferenceAt(name.span); !type.empty()) {
+                    auto separator = type.rfind("::");
+                    auto module = std::string(type.substr(0, separator));
+                    auto scope = spaces.find(module);
+                    if (scope != spaces.end()) {
+                        auto found = scope->second.definitions.find(name.text);
+                        if (found != scope->second.definitions.end() && found->second.name == type && found->second.kind == SymbolKind::Type &&
+                            (found->second.visible || module == sources[fn.file].moduleId)) {
+                            link(name, found->second);
+                            return;
+                        }
+                    }
+                    throw at(sources[fn.file], name.span, "LYN0003", "宏引用的类型在此处不可见：" + name.text);
+                }
                 if (name.internalReference) {
                     if (needs) needs->insert(name.linked);
                     return;
@@ -542,6 +567,7 @@ struct Linker {
                 else if (!kind && name.text == "main") name.linked = sources[fn.file].moduleId + "::main";
             };
             auto qualify = [&](const Identifier& alias, Identifier& name, std::optional<SymbolKind> kind = {}) {
+                if (!sources[fn.file].typeReferenceAt(alias.span).empty()) return false;
                 auto scope = lookup(fn.file, alias.text);
                 if (!scope || scope->kind != SymbolKind::Module) return false;
                 name.moduleMember = true;
@@ -569,7 +595,7 @@ struct Linker {
                 if (auto* name = std::get_if<Identifier>(&expr.node)) reference(*name);
                 auto renameQualifier = [&](TypeQualifier& owner) {
                     if (owner.moduleReceiver) qualifyReceiver(*owner.moduleReceiver, owner.name, SymbolKind::Type);
-                    else reference(owner.name);
+                    else if (!genericParameter(fn, owner.name.text) || !sources[fn.file].typeReferenceAt(owner.name.span).empty()) reference(owner.name);
                     for (auto& type : owner.arguments) renameType(type);
                 };
                 if (auto* member = std::get_if<Member>(&expr.node)) qualifyReceiver(member->receiver, member->name);
@@ -709,7 +735,9 @@ struct DeclarationTypes {
                     module = path == std::string::npos ? std::move(prefix) : prefix + module.substr(path);
                     std::ranges::replace(module, '/', '.');
                 }
-                return make(dynamic ? "dyn" : standard ? "standard" : "named", lookup.substr(separator + 2), std::move(module));
+                auto result = make(dynamic ? "dyn" : standard ? "standard" : "named", lookup.substr(separator + 2), std::move(module));
+                result.linked = std::move(lookup);
+                return result;
             }
             if (!dynamic) {
                 if (form.arguments.empty() && isSdkManagedHandle(source, name)) return make("builtin", name);
@@ -785,6 +813,10 @@ void appendCachedSyntax(Module& target, const Module& cached, std::size_t file) 
     for (auto alias : cached.aliases) {
         alias.file = file;
         target.aliases.push_back(std::move(alias));
+    }
+    for (auto attachment : cached.attachments) {
+        attachment.file = file;
+        target.attachments.push_back(std::move(attachment));
     }
 }
 
@@ -896,7 +928,7 @@ std::vector<std::size_t> retainLinkedDeclarations(Module& syntax, const SymbolDe
             work.insert(work.end(), found->second.begin(), found->second.end());
     }
     auto remove = [&](auto& declarations) { std::erase_if(declarations, [&](const auto& item) { return !kept.contains(item.name.text); }); };
-    remove(syntax.aggregates); remove(syntax.enums); remove(syntax.aliases); remove(syntax.traits); remove(syntax.exceptions); remove(syntax.extensions);
+    remove(syntax.aggregates); remove(syntax.enums); remove(syntax.aliases); remove(syntax.traits); remove(syntax.exceptions); remove(syntax.extensions); remove(syntax.attachments);
     std::vector<std::size_t> relocated(syntax.functions.size());
     std::vector<Function> functions;
     for (std::size_t index = 0; index < syntax.functions.size(); ++index) {
