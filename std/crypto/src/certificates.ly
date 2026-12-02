@@ -19,7 +19,10 @@ pub class Certificate(val certificateHandle: ManagedHandle) {
 
     /// Decode one `CERTIFICATE` PEM block.
     pub static fn fromPem(input: String): Result<Certificate, CryptoError> {
-        Certificate.fromDer(readPemKey(input, "CERTIFICATE")?)
+        val operation = "PEM CERTIFICATE"
+        val block = readPemBlock(input, operation)?
+        if block.label == "CERTIFICATE" { Certificate.fromDer(block.bytes) }
+        else { Err(CryptoError(CryptoErrorKind.Invalid, operation)) }
     }
 
     /// Encode this certificate as a single DER value.

@@ -4,6 +4,8 @@ extern fn lyraCryptoRawKey(algorithm: Int, privateKey: Bool, input: Bytes): Mana
 extern fn lyraCryptoGenerateKey(algorithm: Int, rsaBits: Int): ManagedHandle;
 extern fn lyraCryptoDecodeKey(privateKey: Bool, input: Bytes): ManagedHandle;
 extern fn lyraCryptoEncodeKey(key: ManagedHandle, privateKey: Bool): ManagedHandle;
+extern fn lyraCryptoDecodePkcs1Key(privateKey: Bool, input: Bytes): ManagedHandle;
+extern fn lyraCryptoEncodePkcs1Key(key: ManagedHandle, privateKey: Bool): ManagedHandle;
 extern fn lyraCryptoRawPublicKey(key: ManagedHandle): ManagedHandle;
 extern fn lyraCryptoKeyType(key: ManagedHandle): Int;
 extern fn lyraCryptoSign(key: ManagedHandle, algorithm: Int, message: Bytes): ManagedHandle;
@@ -16,7 +18,7 @@ pub enum KeyAlgorithm {
     Ed25519,
     /// X25519 key agreement keys.
     X25519,
-    /// RSA keys for RSA-PSS signatures.
+    /// RSA keys for PKCS#1 v1.5 and RSA-PSS. Restricted RSA-PSS keys support only PSS.
     Rsa,
     /// ECDSA keys on NIST P-256.
     EcdsaP256,
@@ -35,7 +37,7 @@ fn keyType(key: ManagedHandle): KeyAlgorithm {
         3 => KeyAlgorithm.EcdsaP256, 4 => KeyAlgorithm.EcdsaP384, _ => KeyAlgorithm.EcdsaP521 }
 }
 
-/// RFC 8032 Ed25519 and SHA-2 based RSA-PSS and ECDSA signatures.
+/// RFC 8032 Ed25519 and SHA-2 based RSA and ECDSA signatures.
 /// RSA-PSS uses a salt the length of the digest and MGF1 with the same digest.
 /// ECDSA signatures are ASN.1 DER and require the corresponding curve.
 pub enum SignatureAlgorithm {
@@ -53,18 +55,24 @@ pub enum SignatureAlgorithm {
     EcdsaP384Sha384,
     /// ECDSA on P-521 with SHA-512.
     EcdsaP521Sha512,
+    /// RSASSA-PKCS1-v1_5 with SHA-256 (JWS RS256).
+    RsaPkcs1Sha256,
+    /// RSASSA-PKCS1-v1_5 with SHA-384 (JWS RS384).
+    RsaPkcs1Sha384,
+    /// RSASSA-PKCS1-v1_5 with SHA-512 (JWS RS512).
+    RsaPkcs1Sha512,
 }
 
 fn signatureId(algorithm: SignatureAlgorithm): Int {
     match algorithm { Ed25519 => 0, RsaPssSha256 => 1, RsaPssSha384 => 2, RsaPssSha512 => 3,
-        EcdsaP256Sha256 => 4, EcdsaP384Sha384 => 5, EcdsaP521Sha512 => 6 }
+        EcdsaP256Sha256 => 4, EcdsaP384Sha384 => 5, EcdsaP521Sha512 => 6,
+        RsaPkcs1Sha256 => 7, RsaPkcs1Sha384 => 8, RsaPkcs1Sha512 => 9 }
 }
 
-fn readPemKey(input: String, label: String): Result<Bytes, CryptoError> {
-    val failure = CryptoError(CryptoErrorKind.Invalid, "PEM " + label)
+fn readPemBlock(input: String, operation: String): Result<PemBlock, CryptoError> {
     match decodePem(input) {
-        Ok(block) => { if block.label == label { Ok(block.bytes) } else { Err(failure) } },
-        Err(_) => Err(failure),
+        Ok(block) => Ok(block),
+        Err(_) => Err(CryptoError(CryptoErrorKind.Invalid, operation)),
     }
 }
 
@@ -86,9 +94,20 @@ pub class PublicKey(val keyHandle: ManagedHandle) {
         checkedPublicKey(lyraCryptoDecodeKey(false, input), "public key DER")
     }
 
-    /// Decode a `PUBLIC KEY` PEM block.
+    /// Decode exactly one PKCS#1 DER RSAPublicKey value.
+    pub static fn fromPkcs1Der(input: Bytes): Result<PublicKey, CryptoError> {
+        checkedPublicKey(lyraCryptoDecodePkcs1Key(false, input), "PKCS#1 public key DER")
+    }
+
+    /// Decode a `PUBLIC KEY` (SPKI) or `RSA PUBLIC KEY` (PKCS#1) PEM block.
     pub static fn fromPem(input: String): Result<PublicKey, CryptoError> {
-        PublicKey.fromDer(readPemKey(input, "PUBLIC KEY")?)
+        val operation = "PEM PUBLIC KEY"
+        val block = readPemBlock(input, operation)?
+        match block.label {
+            "PUBLIC KEY" => PublicKey.fromDer(block.bytes),
+            "RSA PUBLIC KEY" => PublicKey.fromPkcs1Der(block.bytes),
+            _ => Err(CryptoError(CryptoErrorKind.Invalid, operation)),
+        }
     }
 
     /// Read a 32-byte Ed25519 or X25519 public key.
@@ -102,6 +121,12 @@ pub class PublicKey(val keyHandle: ManagedHandle) {
     pub fn toDer(): Result<Bytes, CryptoError> { cryptoData(lyraCryptoEncodeKey(keyHandle, false), "public key DER") }
     /// Encode the key as a `PUBLIC KEY` PEM block.
     pub fn toPem(): Result<String, CryptoError> { writePemKey(toDer()?, "PUBLIC KEY") }
+    /// Encode an unrestricted RSA public key as a PKCS#1 DER RSAPublicKey value.
+    pub fn toPkcs1Der(): Result<Bytes, CryptoError> {
+        cryptoData(lyraCryptoEncodePkcs1Key(keyHandle, false), "PKCS#1 public key DER")
+    }
+    /// Encode an unrestricted RSA public key as an `RSA PUBLIC KEY` PEM block.
+    pub fn toPkcs1Pem(): Result<String, CryptoError> { writePemKey(toPkcs1Der()?, "RSA PUBLIC KEY") }
     /// Return the 32-byte representation of an Ed25519 or X25519 public key.
     pub fn toRaw(): Result<Bytes, CryptoError> { cryptoData(lyraCryptoRawPublicKey(keyHandle), "raw public key") }
 
@@ -137,9 +162,20 @@ pub class PrivateKey(val keyHandle: ManagedHandle) {
         privateKey(lyraCryptoDecodeKey(true, input), "private key DER")
     }
 
-    /// Decode an unencrypted `PRIVATE KEY` PEM block.
+    /// Decode exactly one unencrypted PKCS#1 DER RSAPrivateKey value.
+    pub static fn fromPkcs1Der(input: Bytes): Result<PrivateKey, CryptoError> {
+        privateKey(lyraCryptoDecodePkcs1Key(true, input), "PKCS#1 private key DER")
+    }
+
+    /// Decode an unencrypted `PRIVATE KEY` (PKCS#8) or `RSA PRIVATE KEY` (PKCS#1) PEM block.
     pub static fn fromPem(input: String): Result<PrivateKey, CryptoError> {
-        PrivateKey.fromDer(readPemKey(input, "PRIVATE KEY")?)
+        val operation = "PEM PRIVATE KEY"
+        val block = readPemBlock(input, operation)?
+        match block.label {
+            "PRIVATE KEY" => PrivateKey.fromDer(block.bytes),
+            "RSA PRIVATE KEY" => PrivateKey.fromPkcs1Der(block.bytes),
+            _ => Err(CryptoError(CryptoErrorKind.Invalid, operation)),
+        }
     }
 
     /// Import a 32-byte Ed25519 seed or X25519 private key.
@@ -153,6 +189,12 @@ pub class PrivateKey(val keyHandle: ManagedHandle) {
     pub fn toDer(): Result<Bytes, CryptoError> { cryptoData(lyraCryptoEncodeKey(keyHandle, true), "private key DER") }
     /// Copy the key into an unencrypted `PRIVATE KEY` PEM block.
     pub fn toPem(): Result<String, CryptoError> { writePemKey(toDer()?, "PRIVATE KEY") }
+    /// Encode an unrestricted RSA private key as unencrypted PKCS#1 DER. Treat the returned bytes as private material.
+    pub fn toPkcs1Der(): Result<Bytes, CryptoError> {
+        cryptoData(lyraCryptoEncodePkcs1Key(keyHandle, true), "PKCS#1 private key DER")
+    }
+    /// Encode an unrestricted RSA private key as an unencrypted `RSA PRIVATE KEY` PEM block.
+    pub fn toPkcs1Pem(): Result<String, CryptoError> { writePemKey(toPkcs1Der()?, "RSA PRIVATE KEY") }
     /// Obtain a separate handle containing only the public key.
     pub fn publicKey(): Result<PublicKey, CryptoError> {
         PublicKey.fromDer(cryptoData(lyraCryptoEncodeKey(keyHandle, false), "public key DER")?)
