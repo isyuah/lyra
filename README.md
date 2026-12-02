@@ -37,6 +37,8 @@ sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 
 安装脚本需要 `curl`、`tar` 和 `sha256sum`；Linux 脚本还使用 `flock` 避免并发安装。
 
+安装脚本在 GitHub API 查询失败时改读 GitHub Releases 订阅，在归档下载失败或校验不符时依次尝试内置加速站。也可以指定版本和加速站。 [固定版本及加速命令](https://isyuah.github.io/lyra/manual/install/#github-api-限流与下载加速)
+
 两端脚本也可通过 GitHub Actions 的 **package_sdk** 手动构建任务下载；Release 同时提供脚本和原始压缩包。需要离线安装时，可下载对应 SDK 归档并手动校验发布页中的 `SHA256SUMS`。
 
 ## 用预编译 SDK 新建项目

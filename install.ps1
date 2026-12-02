@@ -11,7 +11,8 @@ param(
     [string] $ReleaseOutput,
     [string] $PreparedPayload,
     [string] $ResultLog,
-    [switch] $Help
+    [switch] $Help,
+    [string] $DownloadProxy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,13 +57,19 @@ function Clear-Progress([string] $Activity) {
 }
 
 if ($Help) {
-    Write-Output 'Usage: install.ps1 [-InstallDir <directory>] [-Tag vX.Y.Z]'
+    Write-Output 'Usage: install.ps1 [-InstallDir <directory>] [-Tag vX.Y.Z] [-DownloadProxy <https://host>]'
     Write-Output '       install.ps1 -InstallDir <directory> -Tag vX.Y.Z -ArchivePath <zip> -Sha256 <hash> [-NoPath]'
     exit 0
 }
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'The Lyra SDK installer requires 64-bit Windows.' }
 if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw "Invalid GitHub repository: $Repository" }
+$releasesUri = "https://github.com/$Repository/releases"
+if ($DownloadProxy) {
+    if ($ArchivePath) { throw '-DownloadProxy requires a remote archive.' }
+    if ($DownloadProxy -cnotmatch '\Ahttps://[A-Za-z0-9.-]+/?\z') { throw '-DownloadProxy requires an HTTPS origin.' }
+    $DownloadProxy = $DownloadProxy.TrimEnd('/')
+}
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Save-HttpsFile([uri] $Uri, [string] $Destination, [long] $MaxBytes, [int] $Redirects = 0,
@@ -115,6 +122,37 @@ function Save-HttpsFile([uri] $Uri, [string] $Destination, [long] $MaxBytes, [in
     } finally {
         if ($ShowProgress) { Clear-Progress $Activity }
     }
+}
+
+function Test-ArchiveHash([string] $File, [string] $ExpectedHash) {
+    Write-Phase 'Verifying the SDK archive SHA-256...'
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash -ieq $ExpectedHash
+}
+
+function Save-SdkArchive([string] $Uri, [string] $Destination, [string] $ExpectedHash) {
+    $asset = [IO.Path]::GetFileName($Destination)
+    $sources = if ($DownloadProxy) { $DownloadProxy }
+        elseif ($Repository -ieq 'isyuah/lyra') { '', 'https://ghfast.top', 'https://gh-proxy.com', 'https://ghfile.geekertao.top' }
+        else { '' }
+    foreach ($proxy in $sources) {
+        if ($proxy) {
+            $source = "$proxy/$Uri"
+            $activity = "Downloading $asset via $proxy"
+        } else {
+            $source = $Uri
+            $activity = "Downloading $asset from GitHub"
+        }
+        Write-Phase "$activity..."
+        try {
+            Save-HttpsFile $source $Destination 1GB 5 -Activity $activity -ShowProgress
+        } catch {
+            Write-Phase "Download failed. $($_.Exception.Message)"
+            continue
+        }
+        if (Test-ArchiveHash $Destination $ExpectedHash) { return }
+        Write-Phase 'The downloaded SDK archive failed its SHA-256 check.'
+    }
+    throw "Could not download and verify $asset."
 }
 
 if ($ReleasePage -or $ReleaseOutput) {
@@ -388,17 +426,32 @@ try {
     if ($ArchivePath) {
         if (-not $Tag -or $Sha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'Local archives require both -Tag and a 64-character -Sha256 hash.' }
         $archive = [IO.Path]::GetFullPath($ArchivePath)
-        $expectedHash = $Sha256
         Write-Phase "Using local archive: $archive"
     } else {
         if ($Sha256) { throw '-Sha256 is only used with -ArchivePath.' }
         if (-not $Tag) {
             Write-Phase 'Fetching the latest Lyra release...'
             $releaseList = Join-Path $stage 'releases.json'
-            Save-HttpsFile "https://api.github.com/repos/$Repository/releases?per_page=1" $releaseList 16MB
-            $release = @(Get-Content -LiteralPath $releaseList -Raw -Encoding UTF8 | ConvertFrom-Json)[0]
-            if (-not $release -or $release.draft) { throw 'No published Lyra release was found.' }
-            $Tag = $release.tag_name
+            try {
+                Save-HttpsFile "https://api.github.com/repos/$Repository/releases?per_page=1" $releaseList 16MB
+                $release = @(Get-Content -LiteralPath $releaseList -Raw -Encoding UTF8 | ConvertFrom-Json)[0]
+                if ($release -and -not $release.draft) { $Tag = $release.tag_name }
+            } catch {
+                Write-Phase "GitHub API query failed. $($_.Exception.Message)"
+            }
+            if (-not $Tag) {
+                Write-Phase 'Trying the GitHub Releases feed...'
+                try {
+                    Save-HttpsFile "$releasesUri.atom" $releaseList 16MB 5
+                    [xml] $feed = Get-Content -LiteralPath $releaseList -Raw -Encoding UTF8
+                    $prefix = "$releasesUri/tag/"
+                    $tagLink = $feed.feed.entry.link | Where-Object { $_.href -clike "$prefix*" } | Select-Object -First 1
+                    if ($tagLink) { $Tag = $tagLink.href.Substring($prefix.Length) }
+                } catch {
+                    Write-Phase "GitHub Releases feed query failed. $($_.Exception.Message)"
+                }
+                if (-not $Tag) { throw 'Could not query GitHub releases. Use -Tag <version-tag> to install a known release directly.' }
+            }
         }
     }
     if ($Tag -notmatch '^v(?<version>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$') {
@@ -407,7 +460,7 @@ try {
     $Version = $Matches.version
     if (-not $ArchivePath) {
         $assetName = "lyra-$Version-windows-x64.zip"
-        $baseUri = "https://github.com/$Repository/releases/download/$Tag"
+        $baseUri = "$releasesUri/download/$Tag"
         $sums = Join-Path $stage 'SHA256SUMS'
         Write-Phase "Downloading Lyra $Version..."
         Save-HttpsFile "$baseUri/SHA256SUMS" $sums 1MB 5 -Activity 'Downloading SHA256SUMS'
@@ -415,10 +468,8 @@ try {
         if ($sumLines.Count -ne 1) { throw "SHA256SUMS must contain exactly one entry for $assetName." }
         $expectedHash = $sumLines[0].Substring(0, 64)
         $archive = Join-Path $stage $assetName
-        Save-HttpsFile "$baseUri/$assetName" $archive 1GB 5 -Activity "Downloading $assetName" -ShowProgress
-    }
-    Write-Phase 'Verifying the SDK archive SHA-256...'
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ine $expectedHash) {
+        Save-SdkArchive "$baseUri/$assetName" $archive $expectedHash
+    } elseif (-not (Test-ArchiveHash $archive $Sha256)) {
         throw 'The SDK archive failed its SHA-256 check.'
     }
     $extracted = Join-Path $stage 'extracted'

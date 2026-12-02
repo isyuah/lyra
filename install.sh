@@ -5,6 +5,7 @@ repository=isyuah/lyra
 tag=
 install_dir=
 archive_path=
+download_proxy=
 expected_sha256=
 expected_version=
 no_path=false
@@ -12,7 +13,7 @@ release_page=
 release_output=
 
 usage() {
-    printf '%s\n' 'Usage: install.sh [--install-dir <directory>] [--tag vX.Y.Z]' \
+    printf '%s\n' 'Usage: install.sh [--install-dir <directory>] [--tag vX.Y.Z] [--download-proxy <https://host>]' \
         '       install.sh --install-dir <directory> --tag vX.Y.Z --archive <tar.gz> --sha256 <hash>'
 }
 
@@ -42,6 +43,36 @@ download_with_progress() {
     fi
 }
 
+verify_archive() {
+    phase 'Verifying the SDK archive SHA-256...'
+    printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum -c --status
+}
+
+download_sdk_archive() (
+    official_uri=$1
+    if [ -n "$download_proxy" ]; then
+        set -- "$download_proxy"
+    elif [ "$repository" = isyuah/lyra ]; then
+        set -- '' https://ghfast.top https://gh-proxy.com https://ghfile.geekertao.top
+    else
+        set -- ''
+    fi
+    for proxy do
+        if [ -n "$proxy" ]; then
+            phase "Downloading $asset_name via $proxy..."
+            uri="$proxy/$official_uri"
+        else
+            phase "Downloading $asset_name from GitHub..."
+            uri=$official_uri
+        fi
+        if download_with_progress --max-time 1200 --max-filesize 1073741824 --speed-limit 1024 --speed-time 30 "$uri" -o "$archive_path"; then
+            if verify_archive; then exit 0; fi
+            phase 'The downloaded SDK archive failed its SHA-256 check.'
+        fi
+    done
+    exit 1
+)
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --install-dir)
@@ -57,6 +88,11 @@ while [ "$#" -gt 0 ]; do
         --archive)
             [ "$#" -ge 2 ] || fail 'missing value for --archive'
             archive_path=$2
+            shift 2
+            ;;
+        --download-proxy)
+            [ "$#" -ge 2 ] || fail 'missing value for --download-proxy'
+            download_proxy=${2%/}
             shift 2
             ;;
         --sha256)
@@ -103,6 +139,13 @@ case "$(uname -m)" in
     *) fail 'the Linux SDK installer requires x86-64 or AArch64.' ;;
 esac
 printf '%s\n' "$repository" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || fail "invalid GitHub repository: $repository"
+releases_uri="https://github.com/$repository/releases"
+if [ -n "$download_proxy" ]; then
+    [ -z "$archive_path" ] || fail '--download-proxy requires a remote archive.'
+    proxy_host=${download_proxy#https://}
+    [ "$proxy_host" != "$download_proxy" ] || fail '--download-proxy requires an HTTPS origin.'
+    case "$proxy_host" in ''|*[!A-Za-z0-9.-]*) fail '--download-proxy requires an HTTPS origin.' ;; esac
+fi
 if [ -z "$archive_path" ]; then command -v curl >/dev/null 2>&1 || fail 'curl is required.'; fi
 if [ -n "$release_page" ] || [ -n "$release_output" ]; then
     case "$release_page" in ''|0|*[!0-9]*) fail 'invalid release page';; esac
@@ -127,14 +170,25 @@ else
     [ -z "$expected_sha256" ] || fail '--sha256 is only used with --archive.'
     if [ -z "$tag" ]; then
         phase 'Fetching the latest Lyra release...'
-        release_json=$(mktemp "${TMPDIR:-/tmp}/lyra-release.XXXXXX") || fail 'could not create a temporary file.'
-        if ! download --max-time 30 -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$repository/releases?per_page=1" -o "$release_json"; then
-            rm -f -- "$release_json"
-            fail 'could not query GitHub releases.'
+        release_data=$(mktemp "${TMPDIR:-/tmp}/lyra-release.XXXXXX") || fail 'could not create a temporary file.'
+        if download --max-time 30 --max-filesize 16777216 -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$repository/releases?per_page=1" -o "$release_data"; then
+            tag=$(sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' "$release_data" | sed -n '1p')
         fi
-        tag=$(sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' "$release_json" | sed -n '1p')
-        rm -f -- "$release_json"
+        if [ -z "$tag" ]; then
+            phase 'Trying the GitHub Releases feed...'
+            if download --max-time 30 --max-filesize 16777216 "$releases_uri.atom" -o "$release_data"; then
+                tag=$(awk -v prefix="href=\"$releases_uri/tag/" '
+                    /^[[:space:]]*<link[[:space:]]/ && (start = index($0, prefix)) {
+                        split(substr($0, start + length(prefix)), fields, "\"")
+                        print fields[1]
+                        exit
+                    }
+                ' "$release_data")
+            fi
+        fi
+        rm -f -- "$release_data"
+        [ -n "$tag" ] || fail 'could not query GitHub releases. Use --tag <version-tag> to install a known release directly.'
     fi
 fi
 
@@ -191,20 +245,19 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 if [ -z "$archive_path" ]; then
-    base_uri="https://github.com/$repository/releases/download/$tag"
+    base_uri="$releases_uri/download/$tag"
     archive_path=$work/$asset_name
     sums=$work/SHA256SUMS
     phase "Downloading Lyra $version..."
     download --max-time 30 --max-filesize 1048576 "$base_uri/SHA256SUMS" -o "$sums" || fail 'could not download SHA256SUMS.'
     expected_sha256=$(awk -v name="$asset_name" '$2 == name || $2 == "*" name { hash = $1; ++count } END { if (count != 1) exit 1; print hash }' "$sums") \
         || fail "SHA256SUMS must contain exactly one entry for $asset_name."
-    download_with_progress --max-time 1200 --max-filesize 1073741824 "$base_uri/$asset_name" -o "$archive_path" || fail "could not download $asset_name."
+    case "$expected_sha256" in *[!0-9A-Fa-f]*|'') fail 'invalid SHA-256 hash.' ;; esac
+    [ "${#expected_sha256}" -eq 64 ] || fail 'invalid SHA-256 hash.'
+    download_sdk_archive "$base_uri/$asset_name" || fail "could not download and verify $asset_name."
+else
+    verify_archive || fail 'the SDK archive failed its SHA-256 check.'
 fi
-
-case "$expected_sha256" in *[!0-9A-Fa-f]*|'') fail 'invalid SHA-256 hash.' ;; esac
-[ "${#expected_sha256}" -eq 64 ] || fail 'invalid SHA-256 hash.'
-phase 'Verifying the SDK archive SHA-256...'
-printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum -c --status || fail 'the SDK archive failed its SHA-256 check.'
 
 expected_root=${asset_name%.tar.gz}
 phase 'Extracting the SDK archive...'

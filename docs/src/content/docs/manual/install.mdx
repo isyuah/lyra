@@ -33,7 +33,7 @@ Linux 在 Shell 里运行：
 curl -fsSL https://raw.githubusercontent.com/isyuah/lyra/main/install.sh | sh
 ```
 
-脚本会查询最新发布版，校验 `SHA256SUMS` 和 SDK 内部的 `share/lyra/sdk-sha256.txt` 文件清单，再替换 SDK。安装不需要管理员权限。Linux 脚本依赖 `curl`、`tar`、`sha256sum` 和 `flock`。
+脚本会显示版本查询、下载、校验、解包和安装的进度。它会校验 `SHA256SUMS` 和 SDK 内部的 `share/lyra/sdk-sha256.txt` 文件清单，再替换 SDK。安装不需要管理员权限。Linux 脚本依赖 `curl`、`tar`、`sha256sum` 和 `flock`。
 
 默认位置和 PATH：
 
@@ -49,6 +49,23 @@ curl -fsSL https://raw.githubusercontent.com/isyuah/lyra/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/isyuah/lyra/main/install.sh -o /tmp/lyra-install.sh
 sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 ```
+
+### GitHub API 限流与下载加速
+
+GitHub API 查询失败时，安装脚本会尝试从 GitHub Releases 订阅获取最新发布标签。归档下载失败或 SHA-256 不符时，脚本会依次尝试内置的第三方加速站，并用从 GitHub 获取的 `SHA256SUMS` 校验每次下载。
+
+指定 `-Tag` 或 `--tag` 可以直接安装某个版本，跳过版本查询。`lyra self-update` 遇到 API 限流时也可以用这个方式更新。加上 `-DownloadProxy` 或 `--download-proxy` 可直接选择一个下载站。
+
+```powershell
+& $installer -Tag v0.1.0-alpha.4 -DownloadProxy 'https://ghfast.top'
+```
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/isyuah/lyra/main/install.sh | \
+  sh -s -- --tag v0.1.0-alpha.4 --download-proxy https://ghfast.top
+```
+
+内置加速站按以下顺序尝试。 [GHFast](https://ghfast.top/) · [GH-Proxy](https://gh-proxy.com/) · [GitHub 文件加速](https://ghfile.geekertao.top/)
 
 ### 手动解压
 
