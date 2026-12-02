@@ -81,6 +81,12 @@ pub trait DriverConnection {
     async fn execute(query: Query): Result<ExecResult, SqlError>
     /// Start a query and publish the cursor used to read successive rows.
     async fn query(query: Query, acquired: Acquisition<dyn DriverRows>): Result<Unit, SqlError>
+    /// Inspect one statement's bind slots and result shape without executing it.
+    /// Finish any temporary preparation's cleanup before this operation ends, including on cancellation.
+    /// Return `Unsupported` if the driver cannot determine the result columns before execution.
+    async fn describe(text: String): Result<QueryDescription, SqlError> {
+        Err(SqlError(SqlErrorKind.Unsupported, "describe", "query description unsupported by driver"))
+    }
     /// Create and publish a prepared handle tied to this session.
     async fn prepare(text: String, acquired: Acquisition<dyn DriverStatement>): Result<Unit, SqlError>
     /// Begin a transaction on this physical session.

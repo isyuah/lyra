@@ -7,6 +7,10 @@ pub trait Executor {
     async fn execute(query: Query): Result<ExecResult, SqlError>
     /// Open a cursor owned by `scope` and bounded by the lifetime of this executor.
     async fn query(scope: ResourceScope, query: Query): Result<Rows, SqlError>
+    /// Inspect one statement's bind slots and result columns without executing it.
+    async fn describe(text: String): Result<QueryDescription, SqlError> {
+        Err(SqlError(SqlErrorKind.Unsupported, "describe", "query description unsupported by executor"))
+    }
 }
 
 /// Call `read` with a streaming cursor and await its cleanup before returning.
@@ -174,6 +178,15 @@ class Session {
         await openRows(scope, this, giveBack, (acquired: Acquisition<dyn DriverRows>) => { native.query(query, acquired) },
             multipleResults: query.multipleResults)
     }
+
+    async fn describe(text: String): Result<QueryDescription, SqlError> {
+        val permit = Permit(gate)
+        defer permit.finish()
+        gate.enter(permit, "describe")?
+        val result = await entry.run(() => { native.describe(text) })
+        permit.reusable = isReusable(result)
+        result
+    }
 }
 
 class CursorLease {
@@ -335,6 +348,8 @@ pub class Connection {
     pub async fn execute(query: Query): Result<ExecResult, SqlError> { await session.execute(query) }
     /// Open a cursor on this session. Closing the connection also ends the cursor.
     pub async fn query(scope: ResourceScope, query: Query): Result<Rows, SqlError> { await session.query(scope, query) }
+    /// Describe a statement using this connection's current session.
+    pub async fn describe(text: String): Result<QueryDescription, SqlError> { await session.describe(text) }
     /// Close live cursors and statements, then return this checkout to its pool.
     pub async fn close(): Unit { await session.close() }
 

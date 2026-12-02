@@ -19,7 +19,7 @@
 | 压缩、归档和上传 | [`std.compression`](compression/README.md) 的 gzip、zlib、DEFLATE、Zstd，[`std.archive`](archive/README.md) 的 TAR/PAX、ZIP64，[`std.httpMultipart`](httpMultipart/README.md) 和 [`std.httpCompression`](httpCompression/README.md) 的正文适配器 |
 | 测试工具 | 内置 `#assert`，[`std.testing`](testing/README.md) 的夹具以及 `lyra test` 的基准、fuzz 和 LCOV 行覆盖率 |
 
-JSON 与 TOML 都使用显式 `#derive(Json)` / `#derive(Toml)` 生成静态编解码实现；格式不能表示的多层空值、对象身份图等仍需显式映射，不会静默丢信息。
+JSON 和 TOML 通过 `#derive(Json)` 与 `#derive(Toml)` 生成类型自身的编解码成员。用 `public` 或 `export` 公开成员后，调用方只需导入类型。多层空值和对象身份图可能需要显式映射。
 
 需要按运行时类型检查公开字段时，可显式导入 `std.reflect.typeName`、`fieldCount`、`fieldNames` 和 `field`。反射 API 不替代静态 JSON/TOML 派生，也不暴露私有字段。
 

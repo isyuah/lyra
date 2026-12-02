@@ -13,7 +13,7 @@ import lyra.syntax;
 
 export namespace lyra {
 
-enum class SyntaxForm { Code, Input, Argument, Join, Call, Member, Block, Around, Type };
+enum class SyntaxForm { Code, Input, Argument, Join, Call, Member, Block, Around, Type, TypeReference };
 struct SyntaxNode {
     SyntaxForm form;
     std::string kind, text;
@@ -24,7 +24,7 @@ struct SyntaxNode {
     std::optional<ExprId> expression{};
     std::optional<Span> documentation{};
 };
-struct SyntaxPiece { std::string text; std::optional<Span> span{}; bool copied{}; };
+struct SyntaxPiece { std::string text; std::optional<Span> span{}; bool copied{}; std::string typeReference{}; };
 struct SyntaxOutput { std::vector<SyntaxPiece> code; std::optional<std::vector<std::vector<SyntaxPiece>>> hooks{}; };
 
 struct SyntaxArena {
@@ -190,10 +190,10 @@ struct SyntaxArena {
 
     void emit(SyntaxRef ref, std::vector<SyntaxPiece>& out, std::size_t& size, std::size_t& steps, unsigned depth = 0) const {
         if (++steps > 100000 || depth > 128) throw at(source, site, "LYM0002", "生成语法超过节点预算");
-        auto append = [&](std::string value, std::optional<Span> span = {}, bool copied = false) {
+        auto append = [&](std::string value, std::optional<Span> span = {}, bool copied = false, std::string typeReference = {}) {
             size += value.size();
             if (size > 1024 * 1024) throw at(source, site, "LYM0002", "生成语法超过字节预算");
-            if (!value.empty()) out.push_back({std::move(value), span, copied});
+            if (!value.empty()) out.push_back({std::move(value), span, copied, std::move(typeReference)});
         };
         const auto& node = get(ref);
         auto child = [&](std::size_t index) { emit(node.children[index], out, size, steps, depth + 1); };
@@ -207,6 +207,7 @@ struct SyntaxArena {
             case SyntaxForm::Block: append("{\n"); child(0); append("\n}"); break;
             case SyntaxForm::Around: throw at(source, site, "LYM0002", "syntaxAround 只能作为装饰器的整个输出");
             case SyntaxForm::Type: throw at(source, site, "LYM0002", "已解析类型只能查询，不能当作源码输出");
+            case SyntaxForm::TypeReference: append(node.text, node.span, false, node.canonical); break;
         }
     }
 

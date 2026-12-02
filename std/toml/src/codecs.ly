@@ -1,6 +1,12 @@
 import std.collections.{HashMap, stringMap}
 import std.time.{Date, DateTime, LocalDateTime, TimeOfDay}
 
+/// 由类型提供的默认 TOML 映射。需要预设映射的泛型方法可用它约束类型实参。
+pub trait TomlMapped {
+    /// 返回类型的默认 TOML 映射。
+    static fn tomlCodec(): TomlCodec<Self>
+}
+
 /// 可组合的静态 TOML 映射，读写时保留嵌套位置的诊断路径。
 pub struct TomlCodec<T>(val writeValue: (T, String, Bool) -> String, val readValue: (TomlValue, String) -> Result<T,String>) {
     /// 编码一个值；`inline` 为真时返回能嵌入外层文档的片段。

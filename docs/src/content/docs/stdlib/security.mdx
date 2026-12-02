@@ -35,7 +35,9 @@ async fn main(): Result<Unit, Error> {
 
 `seal` 和 `open` 支持 AES-128-GCM、AES-256-GCM 和 ChaCha20-Poly1305。每条消息使用 12 字节 nonce，输出是密文紧接 16 字节标签；同一个密钥下 nonce 必须唯一，重复使用会破坏 AEAD 的安全性。随机生成 96 位 nonce 时要评估消息量，高频场景更适合计数器或协议规定的构造。`sealInto`/`openInto` 写入调用方缓冲区，`openInto` 只在认证成功后写入明文；附加数据用 `associatedData` 传入，它会被认证但不加密。
 
-`PrivateKey` 和 `PublicKey` 支持 Ed25519、X25519、RSA 和 NIST P-256/P-384/P-521。Ed25519 提供完整消息签名，X25519 提供密钥协商，协商结果要再用协议约定的 KDF 处理；RSA-PSS 使用与摘要等长的盐和同一摘要的 MGF1，ECDSA 签名使用 DER。公钥以 SPKI、私钥以明文 PKCS#8 导入导出，DER 和 PEM 都支持，导出的私钥内容要按秘密保护。
+`PrivateKey` 和 `PublicKey` 支持 Ed25519、X25519、RSA 和 NIST P-256/P-384/P-521。Ed25519 提供完整消息签名，X25519 的协商结果要再用协议约定的 KDF 处理。RSA-PSS 使用与摘要等长的盐和同一摘要的 MGF1。ECDSA 签名使用 DER。常规公钥格式为 SPKI，私钥格式为明文 PKCS#8。RSA 还支持 PKCS#1 DER 和 PEM，`fromPem` 根据标签识别密钥格式。导出的私钥内容要按秘密保护。
+
+JWT 的 `RS256`、`RS384`、`RS512` 分别使用 `SignatureAlgorithm.RsaPkcs1Sha256`、`RsaPkcs1Sha384`、`RsaPkcs1Sha512`。调用 `sign` 和 `verify` 时传入 JWS 的完整签名输入 `base64url(header) + "." + base64url(payload)` 的 ASCII 字节。头部、载荷和签名段均使用无填充的 Base64URL 编码。
 
 `Certificate` 解析和导出 X.509 证书。`TrustStore` 保存应用显式选择的受信根，`CertificateChain` 提供候选中间证书，`verify` 可以选择校验 DNS 或 IP SAN，并注入 Unix 秒数以便测试证书有效期。TLS 和 HTTP 客户端的信任根最终都落在同一类验证上，所以不要把“能建立连接”当成“证书链一定符合业务预期”。
 

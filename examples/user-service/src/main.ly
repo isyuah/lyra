@@ -1,16 +1,12 @@
 import std.http.{HttpError, Request, Response, Server}
-import std.json.{Json}
 import std.log.{reportError}
 import std.task.{blocking}
 import sqlite.{Connection, DbError}
 
 #derive(Json)
-struct User {
-    pub id: Int
-    pub name: String
-}
+struct User(pub val id: Int, pub val name: String)
 
-implicit (user: User): Response { Response.json(user) }
+implicit (user: User): Response { Response.json(user, User.jsonCodec()) }
 
 pub async fn main(): Result<Unit, HttpError> {
     val server = Server().get("/users/{id}", getUser)

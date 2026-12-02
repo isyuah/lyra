@@ -8,6 +8,7 @@ module;
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,7 +39,7 @@ struct Site {
 };
 
 
-struct SourcePiece { Span output, input; bool copied; std::size_t hygiene; std::shared_ptr<const Site> macroDefinition{}; };
+struct SourcePiece { Span output, input; bool copied; std::size_t hygiene; std::shared_ptr<const Site> macroDefinition{}; std::string typeReference{}; };
 using SourceOverlay = std::map<std::filesystem::path, std::string>;
 
 struct Source {
@@ -51,12 +52,14 @@ struct Source {
     std::vector<SourcePiece> pieces{};
     std::optional<std::size_t> importParent{};
     std::shared_ptr<const Site> macroDefinition{};
+    std::string publicMacro{};
 
     Position position(std::size_t offset) const;
     Site site(Span span) const;
     Site userSite(Span span) const;
     std::optional<Span> authoredSpan(Span span) const;
     std::size_t hygieneAt(Span span) const;
+    std::string_view typeReferenceAt(Span span) const;
     std::optional<Site> generatedSite(Span span) const;
     const Site* macroSite(Span span) const;
 };

@@ -15,7 +15,8 @@ description: 一页查清 Lyra 的声明、模块、表达式与模式、运算�
 | `struct Name(val field: T, var other: T = ...)` | 值类型；复制时值字段独立，引用字段仍指向同一对象 |
 | `class Name(var field: T)` | 引用类型；赋值和传参共享对象身份 |
 | `enum Name { A, B(T), C(x: T) }` | 封闭标签联合；分支可无载荷、位置载荷或命名载荷 |
-| `trait Name { fn run(): T }` | 方法签名集合，用作泛型的结构约束 |
+| `trait Name { static fn make(): Self }` | 用实例或静态方法签名约束类型 |
+| `attached Type { ... }` | 在原类型的定义模块增加类型自身的成员 |
 | `extension Group for Type { ... }` | 给已有类型增加方法和只读计算属性 |
 | `implicit (value: From): To { ... }` | 声明一条从 `From` 到 `To` 的直接转换 |
 | `type Alias = Type` | 透明类型别名，不产生新类型 |
@@ -64,8 +65,10 @@ fn main(): Unit {
 几个容易查错的地方：
 
 - 实例方法不写接收者，方法体里直接读字段；参数与字段同名时用 `this.name`。`static fn` 属于类型，没有 `this`。
+- `attached` 允许方法、运算符和只读计算属性。公开成员随类型导入，参与结构匹配。泛型块如 `attached Page<T: JsonMapped>` 的额外约束只作用于块内成员。
 - `val doubled: Int get() { ... }` 是只读计算属性，不是字段，不参与构造、布局和解构。
 - trait 的方法按签名结构匹配，不需要在类型上写「实现了哪个 trait」。多个约束写 `T: Render & Eq`，关联类型用 `T.Output` 引用。
+- 静态 trait 方法用 `T.make()` 调用，其中 `Self` 代入 `T`。静态要求须同步且只写签名，含静态要求的 trait 只用于泛型约束。
 - 每个 `val` 字段必须在每条正常返回路径上初始化一次；需要依赖其他字段时用 `init`，不要硬塞进字段默认值。
 - `pub` 只作用在具名声明上；`pub struct` 里的私有字段不能从其他模块显式传入或读取，有默认值的字段可以省略。
 
@@ -238,7 +241,7 @@ pub fn increment(target: String, argument: String): Syntax {
 }
 ```
 
-`#derive(Json)` 和 `#derive(Toml)` 是标准库提供的声明宏，按当前模块的类型生成编解码入口。字段和形参上的 `[jsonName("display-name")]` 之类标记会被派生器读取。解码默认严格拒绝未知键，需要宽松解码时使用生成的 `decode类型名IgnoringUnknownFields` 入口。
+`#derive(Json)` 和 `#derive(Toml)` 为类型生成编解码成员。字段上的 `[jsonName("display-name")]` 等标记控制线格式。解码默认严格拒绝未知键，宽松入口是 `Type.fromJsonIgnoringUnknownFields(text)` 和 `Type.fromTomlIgnoringUnknownFields(text)`。跨模块使用时在派生处写 `public` 或 `export`。
 
 ```lyra
 #derive(Json)
@@ -249,10 +252,10 @@ const answer: Int = double(21)
 const Names: FrozenList<String> = FrozenList(["Ada", "Lin"])
 
 fn main(): Unit {
-    print(encodeUser(User(7, "Ada")))
+    print(User(7, "Ada").toJson())
     print(answer)
     print(Names.size)
-    match decodeUser(r#"{"id":7,"display-name":"Ada"}"#) {
+    match User.fromJson(r#"{"id":7,"display-name":"Ada"}"#) {
         Ok(user) => print(user.name),
         Err(reason) => print(reason),
     }

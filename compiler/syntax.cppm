@@ -168,6 +168,7 @@ struct TraitMethod {
     std::vector<Bound> bounds{};
     std::optional<Identifier> defaultFunction{};
     std::optional<Operator> operation{};
+    bool staticMember{};
 };
 struct Trait { std::size_t file; Identifier name; std::vector<TraitMethod> methods; bool isPublic; std::vector<Identifier> associated{}; Span span{}; };
 enum class ConstKind { None, Value, Function };
@@ -198,6 +199,7 @@ struct Function {
     std::optional<Operator> operation{};
     std::map<ExprId, std::pair<std::string, std::vector<std::string>>> operatorBounds{};
     bool builtinOperatorBody{};
+    bool attached{};
 };
 
 struct FieldDefault { std::size_t function; bool emptyOption; };
@@ -210,6 +212,14 @@ struct EnumCase { Identifier name; std::vector<EnumField> fields; Span span{}; }
 struct Enumeration { std::size_t file; Identifier name; std::vector<EnumCase> cases; bool isPublic; std::vector<Identifier> typeParameters{}; std::vector<Bound> bounds{}; Span span{}; };
 struct ExceptionType { std::size_t file; Identifier name; bool isPublic; Span span{}; };
 struct TypeAlias { std::size_t file; Identifier name, target; bool isPublic; std::vector<Identifier> typeParameters{}; Span span{}; };
+struct Attachment {
+    std::size_t file;
+    Identifier name;
+    std::vector<Identifier> typeParameters{};
+    std::vector<Bound> bounds{}, conformance{};
+    Span span{};
+    std::optional<SourceAnchor> model{};
+};
 Identifier nominalAnnotation(const auto& declaration) {
     auto result = declaration.name;
     if (declaration.typeParameters.empty()) return result;
@@ -232,7 +242,7 @@ struct Import {
     std::optional<Identifier> generator{};
 };
 enum class ExpansionTarget { Function, Aggregate, Enumeration };
-struct Expansion { std::size_t file; Identifier name; std::optional<Identifier> argument; bool decorator; ExpansionTarget kind; std::size_t target; std::vector<Identifier> exports{}; };
+struct Expansion { std::size_t file; Identifier name; std::optional<Identifier> argument; bool decorator; ExpansionTarget kind; std::size_t target; std::vector<Identifier> exports{}; bool publicMembers{}; };
 struct MacroArgument { Span span; std::optional<std::string> literal; };
 struct ExpressionExpansion { Identifier name; Span span, argumentsSpan; std::vector<MacroArgument> arguments; };
 struct SyntaxRef { std::size_t index; };
@@ -248,7 +258,7 @@ struct EditorSymbol { std::string label; EditorKind kind; Span name{}; std::stri
 struct OutlineSymbol { std::string name; EditorKind kind; Span selection, extent; std::vector<OutlineSymbol> children{}; std::optional<Span> documentation{}; };
 struct EditorParameter { std::string name, label; bool variadic{}; };
 struct EditorSignature { std::string label, documentation; std::vector<EditorParameter> parameters; std::optional<std::size_t> active{}; };
-enum class CompletionPlace { None, TopLevel, MemberDeclaration, FieldDeclaration, TraitDeclaration, ExtensionDeclaration, EnumMethod, FunctionModifier,
+enum class CompletionPlace { None, TopLevel, MemberDeclaration, FieldDeclaration, TraitDeclaration, ExtensionDeclaration, AttachedDeclaration, EnumMethod, FunctionModifier,
     Statement, Expression, AfterExpression, Type, Constraint, Import, ImportMember, ImportAlias, Member, TypeMember, ConstraintMember,
     DeclarationMacro, ExpressionMacro, Decorator, Label };
 struct SyntaxCompletion {
@@ -262,7 +272,7 @@ struct SyntaxCompletion {
     std::optional<Identifier> qualifier{};
     bool argumentLabel{}, incomplete{}, afterPublic{}, asynchronous{}, implicitReceiver{};
 };
-struct Module { std::vector<Function> functions; std::vector<Aggregate> aggregates; std::vector<Import> imports; std::vector<Expansion> expansions; std::vector<Trait> traits{}; std::vector<Enumeration> enums{}; std::vector<Extension> extensions{}; std::vector<std::vector<std::string>> importedExtensions{}; std::vector<ExceptionType> exceptions{}; std::vector<TypeAlias> aliases{}; };
+struct Module { std::vector<Function> functions; std::vector<Aggregate> aggregates; std::vector<Import> imports; std::vector<Expansion> expansions; std::vector<Trait> traits{}; std::vector<Enumeration> enums{}; std::vector<Extension> extensions{}; std::vector<std::vector<std::string>> importedExtensions{}; std::vector<ExceptionType> exceptions{}; std::vector<TypeAlias> aliases{}; std::vector<Attachment> attachments{}; };
 Module parse(const std::vector<Source>& sources);
 struct RecoveredSyntax { Module syntax; std::vector<Diagnostic> errors{}; bool incompleteDeclaration{}; };
 void parseFile(Module& module, const Source& source, std::size_t file, std::vector<ExpressionExpansion>* expressions = nullptr, bool macroImplementation = false);

@@ -156,7 +156,10 @@ Function specializeGeneric(Function result, const std::vector<std::string>& type
         }
         if (auto member = std::get_if<QualifiedMember>(&expression.node)) for (auto& type : member->owner.arguments) substitute(type);
         if (auto call = std::get_if<Call>(&expression.node)) {
-            if (call->typeOwner) for (auto& type : call->typeOwner->arguments) substitute(type);
+            if (call->typeOwner) {
+                if (call->boundTrait) call->typeOwner->name.linked = types[*genericParameter(result, call->typeOwner->name.text)];
+                for (auto& type : call->typeOwner->arguments) substitute(type);
+            }
             for (auto& type : call->typeArguments) substitute(type);
         }
     }

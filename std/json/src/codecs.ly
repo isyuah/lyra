@@ -1,5 +1,11 @@
 import std.collections.{HashMap, stringMap}
 
+/// 由类型提供的默认 JSON 映射。需要预设映射的泛型方法可用它约束类型实参。
+pub trait JsonMapped {
+    /// 返回类型的默认 JSON 映射。
+    static fn jsonCodec(): JsonCodec<Self>
+}
+
 /// 可组合的静态 JSON 映射，用于在 Lyra 值与 JSON 文本或节点之间转换。
 pub struct JsonCodec<T>(val encodeValue: (T) -> String, val readValue: (JsonValue, String) -> Result<T,String>) {
     /// 通过当前映射编码一个完整 JSON 值。

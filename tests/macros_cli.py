@@ -199,6 +199,95 @@ fn main(): Unit { print(api()) }
         implementation.write_text(code.removeprefix('pub '))
         self.diagnostic('LYM0001', 'pub fn')
 
+    def test_from_row_attached_members_across_packages(self):
+        driver = self.library('driver')
+        macros = driver / 'src/.macros'
+        macros.mkdir()
+        derive = macros / 'deriveRow.ly'
+        derive.write_text(r'''pub fn deriveRow(target: String, argument: String): Syntax {
+    val owner = syntaxName(target)
+    quote {
+        import std.sql.{Row, SqlError, sqlInt}
+        import driver.{FromRow}
+        attached splice(owner) satisfies FromRow {
+            pub static fn fromRow(row: Row): Result<Self, SqlError> { Ok(splice(owner)(row.read("id", sqlInt())?)) }
+        }
+    }
+}
+''')
+        (driver / 'src/api.ly').write_text('''import std.sql.{Row, SqlError}
+pub trait FromRow { static fn fromRow(row: Row): Result<Self, SqlError> }
+pub fn decodeRow<T: FromRow>(row: Row): Result<T, SqlError> { T.fromRow(row) }
+''')
+        model = self.library('model', dependencies={'driver': self.dependency('driver')}) / 'src/user.ly'
+        self.manifest(dependencies={'driver': self.dependency('driver'), 'model': self.dependency('model')})
+        consumer = '''import driver.{decodeRow}
+import model.{User}
+import std.sql.{Row, Value, Column}
+fn main(): Unit {
+    val row = Row(FrozenList([Column("id")]), FrozenList([Value.Integer(42)]))
+    print(decodeRow<User>(row).unwrap().id)
+}
+'''
+        model.write_text('''import std.sql.{Row, SqlError, sqlInt}
+attached User { pub static fn fromRow(row: Row): Result<Self, SqlError> { Ok(User(row.read("id", sqlInt())?)) } }
+pub struct User(pub val id: Int)
+''')
+        self.native(consumer, ['42'])
+        derived = 'import macro driver.deriveRow\n#deriveRow(public)\npub struct User(pub val id: Int)\n'
+        model.write_text(derived)
+        self.native(consumer, ['42'])
+        model.write_text(derived.replace('(public)', ''))
+        self.diagnostic('LYG0005', 'fromRow')
+        model.write_text(derived.replace('(public)', '') + '''import driver.{FromRow}
+import std.sql.{Row, SqlError}
+fn decodeLocal<T: FromRow>(row: Row): Result<T, SqlError> { T.fromRow(row) }
+pub fn decodeUser(row: Row): Result<User, SqlError> { decodeLocal<User>(row) }
+''')
+        self.native(consumer.replace('driver.{decodeRow}', 'model.{decodeUser}').replace('decodeRow<User>', 'decodeUser'), ['42'])
+        (self.src / 'main.ly').write_text(consumer)
+        model.write_text(derived)
+        code = derive.read_text()
+        derive.write_text(code.replace('fromRow(row: Row): Result<Self, SqlError>', 'fromRow(data: Row): Result<Self, SqlError>').replace('row.read', 'data.read'))
+        error = self.diagnostic('LYG0005', 'static fn fromRow')
+        self.assertEqual(Path(error['file']).resolve(), model.resolve())
+        self.assertEqual(error['range']['start']['line'], 3)
+
+    def test_attached_public_and_named_exports_are_scoped_to_each_expansion(self):
+        model = self.src / 'model'
+        model.mkdir()
+        declarations = model / 'types.ly'
+        main = self.src / 'main.ly'
+        consumer = 'import self.model.{Item}\nfn main(): Unit { print(Item(2).read()); print(Item.make(3).x) }'
+        self.macro(r'"attached Item { pub fn read(): Int { this.x }; pub static fn make(x: Int): Item { Item(x) } }"')
+        for grant in ['public', 'export read, make']:
+            declarations.write_text('#make(' + grant + ')\npub struct Item(pub val x: Int)')
+            self.native(consumer, ['2', '3'])
+        declarations.write_text('#make(export read)\npub struct Item(pub val x: Int)')
+        self.diagnostic('LYN0003', 'make')
+        declarations.write_text('#make(export read, read)\npub struct Item(pub val x: Int)')
+        self.diagnostic('LYM0001', '重复')
+        declarations.write_text('#make(public, export read)\npub struct Item(pub val x: Int)')
+        self.diagnostic('LYM0001', '互斥')
+        declarations.write_text('#make(export missing)\npub struct Item(pub val x: Int)')
+        self.diagnostic('LYM0002', 'missing')
+        main.write_text('fn main(): Unit {}')
+        declarations.write_text('#make(public)\npub struct Item(pub val x: Int)\nstruct Other()')
+        for output, message in [
+            ('attached Item { fn hidden(): Int { 0 } }', 'public'),
+            ('attached Other { pub fn read(): Int { 0 } }', '公开声明'),
+            ('pub fn exported(): Int { 0 }', '公开声明'),
+            ('extern fn external(): Int;', 'extern'),
+            ('pub import std.json.{JsonValue}', '公开声明'),
+            ('#make\nfn generated(): Int { 0 }', '新的宏调用'),
+        ]:
+            with self.subTest(output=output):
+                self.macro(json.dumps(output))
+                self.diagnostic('LYM0002', message)
+        declarations.write_text('#make(export read)\npub struct Item(pub val x: Int)')
+        self.macro(r'"pub fn read(): Int { 0 }\nattached Item { pub fn read(): Int { this.x } }"')
+        self.diagnostic('LYM0002', '同时匹配')
+
     def test_generated_imports_inherit_the_calling_file_without_leaking(self):
         for module, declarations in (
             ('model', 'pub fn value(): Int { 20 }'),
@@ -387,7 +476,7 @@ async fn main(): Unit { val pending = work(); print("cold"); print(await pending
         main.write_text('''#derive(Json)
 struct Item(pub val count: Int = 41 + 1)
 fn main(): Unit {
-    print(match decodeItem("{}") { Ok(item) => item.count, Err(_) => -1 })
+    print(match Item.fromJson("{}") { Ok(item) => item.count, Err(_) => -1 })
 }
 ''')
         result = self.cli('run', self.pkg)
@@ -468,14 +557,14 @@ struct User(pub val id: Int, pub val name: String, pub val active: Bool)
 struct Profile(pub val user: User, pub val note: Option<String?>)
 fn intText(value: Int): Int { value }
 fn render(input: String): String {
-    match decodeProfile(input) { Ok(profile) => encodeProfile(profile), Err(reason) => reason }
+    match Profile.fromJson(input) { Ok(profile) => profile.toJson(), Err(reason) => reason }
 }
 fn main(): Unit {
     val user = User(7, "中\"\0", true)
     val outer = Profile(user, None)
-    print(render(encodeProfile(outer)))
-    print(render(encodeProfile(Profile(user, Some(None)))))
-    print(render(encodeProfile(Profile(user, Some(Some("text"))))))
+    print(render(outer.toJson()))
+    print(render(Profile(user, Some(None)).toJson()))
+    print(render(Profile(user, Some(Some("text"))).toJson()))
     print(render("{\"user\":{\"naem\":0}}"))
     print(render("{\"user\":{\"id\":7,\"name\":false,\"active\":true}}"))
     print(render("{}"))
@@ -493,16 +582,16 @@ fn remember(name: String?): Memo { val text = name ?? "anonymous"; print("memo "
 #derive(Json)
 struct User(pub val name: String? = intText(0), val memo: Memo = remember(name),
             [jsonName("display-name")] pub val label: String = memo.text, pub val note: String? = null)
-fn show(text: String): String { match decodeUser(text) { Ok(user) => encodeUser(user), Err(error) => error } }
+fn show(text: String): String { match User.fromJson(text) { Ok(user) => user.toJson(), Err(error) => error } }
 fn main(): Unit {
-    print(encodeUser(User()))
+    print(User().toJson())
     print(show("{}"))
     print(show(r#"{"name":null}"#))
     print(show(r#"{"name":"Ada","display-name":"A","note":"hello"}"#))
     print(show(r#"{"display-name":false}"#))
     print(show(r#"{"display-name":null}"#))
     print(show(r#"{"memo":"fake"}"#))
-    print(match decodeUserIgnoringUnknownFields(r#"{"name":"Bo","memo":"fake"}"#) {
+    print(match User.fromJsonIgnoringUnknownFields(r#"{"name":"Bo","memo":"fake"}"#) {
         Ok(user) => user.memo.text, Err(error) => error,
     })
 }''', ['default name', 'memo guest', '{"name":"guest","display-name":"guest"}',
@@ -515,7 +604,7 @@ fn main(): Unit {
     def test_json_nested_optional_with_literal_none_keeps_three_states(self):
         self.native(r'''#derive(Json)
 struct Change(pub val note: Option<String?> = None)
-fn show(text: String): String { match decodeChange(text) { Ok(change) => encodeChange(change), Err(error) => error } }
+fn show(text: String): String { match Change.fromJson(text) { Ok(change) => change.toJson(), Err(error) => error } }
 fn main(): Unit {
     print(show("{}")); print(show(r#"{"note":null}"#)); print(show(r#"{"note":"Ada"}"#))
 }''', ['{}', '{"note":null}', '{"note":"Ada"}'])
@@ -528,12 +617,12 @@ fn main(): Unit {
 
     def test_derive_is_opt_in_for_every_type(self):
         main = self.src / 'main.ly'
-        main.write_text('struct Item(pub val id: Int)\nfn main(): Unit { print(encodeItem(Item(7))) }')
-        self.diagnostic('LYN0001', 'encodeItem')
+        main.write_text('struct Item(pub val id: Int)\nfn main(): Unit { print(Item(7).toJson()) }')
+        self.diagnostic('LYN0001', 'toJson')
         main.write_text('struct Item(pub val id: Int)\n#derive(Json)\nstruct Envelope(pub val item: Item)\nfn main(): Unit {}')
-        error = self.diagnostic('LYN0001', 'encodeItem')
+        error = self.diagnostic('LYN0001', 'jsonCodec')
         self.assertEqual(error['range']['start']['line'], 3)
-        self.assertIn('item', error['generated']['source'])
+        self.assertIn('jsonCodec', error['generated']['source'])
 
     def test_resolved_declaration_types_follow_aliases_and_invalidate_cache(self):
         (self.src / '.macros/inspect.ly').write_text('''fn inspect(target: String, argument: String): Syntax {
@@ -574,7 +663,7 @@ fn main(): Unit { print(shape()) }
         maxima = (127, 32767, 2147483647, 9223372036854775807, 255, 65535, 4294967295)
         code = '#derive(Json)\nstruct Widths(' + ', '.join(f'pub val {name}: {kind}' for name, kind in zip(names, types)) + ')\n'
         code += '#derive(Json)\nstruct Packet(pub val rows: List<List<UInt8?>>)\n'
-        code += 'fn show(text: String): String { match decodeWidths(text) { Ok(value) => encodeWidths(value), Err(error) => error } }\nfn main(): Unit {\n'
+        code += 'fn show(text: String): String { match Widths.fromJson(text) { Ok(value) => value.toJson(), Err(error) => error } }\nfn main(): Unit {\n'
         expected = []
 
         def trial(values, error=None):
@@ -592,14 +681,14 @@ fn main(): Unit { print(shape()) }
             values = list(minima)
             values[index] = 1.0
             code += trial(values, f'$.{names[index]}: expected {kind}')
-        code += r'print(match decodePacket("{\"rows\":[[],[0,null,256]]}") { Ok(data) => encodePacket(data), Err(error) => error })'
+        code += r'print(match Packet.fromJson("{\"rows\":[[],[0,null,256]]}") { Ok(data) => data.toJson(), Err(error) => error })'
         self.native(code + '}', expected + ['$.rows[1][2]: out of range for UInt8'])
 
     def test_derive_floats_roundtrip_and_report_nested_failures(self):
         self.native(r'''import std.json.{parseJson}
 #derive(Json)
 struct Measure([jsonName("wide-real")] pub val wide: Float, pub val entries: List<List<Float32?>>, pub val extra: Option<Float64?>)
-fn show(text: String): String { match decodeMeasure(text) { Ok(value) => encodeMeasure(value), Err(error) => error } }
+fn show(text: String): String { match Measure.fromJson(text) { Ok(value) => value.toJson(), Err(error) => error } }
 fn invalid(text: String): String { match parseJson(text) { Ok(_) => "accepted", Err(_) => "parse rejected" } }
 fn main(): Unit {
     print(show("{\"wide-real\":-0.0,\"entries\":[[0.125,null],[2]],\"extra\":null}"))
@@ -611,17 +700,17 @@ fn main(): Unit {
     print(show("{\"wide-real\":0,\"entries\":[[-1e-80]]}"))
     val binary32: Float32 = 0.1
     val sample = Measure(0.12345678901234568, [[Some(binary32)]], None)
-    match decodeMeasure(encodeMeasure(sample)) {
+    match Measure.fromJson(sample.toJson()) {
         Ok(again) => { if again.wide == sample.wide && (again.entries[0][0] ?? 0) == binary32 { print("float roundtrip") } },
         Err(error) => print(error),
     }
     val input = "{\"wide-real\":9007199254740993,\"entries\":[[4611686293305294849]],\"extra\":5e-324}"
-    match decodeMeasure(input) {
+    match Measure.fromJson(input) {
         Ok(value) => {
             val number: Int = 4611686293305294849
             val item: Float32 = value.entries[0][0] ?? 0
             if value.wide == 9007199254740992.0 && item == number.toFloat32() && item > 4611686018427387904.0f32 { print("integer conversion") }
-            match decodeMeasure(encodeMeasure(value)) {
+            match Measure.fromJson(value.toJson()) {
                 Ok(again) => { val tiny: Float = (again.extra ?? None) ?? 0; if tiny > 0 { print("subnormal survives") } },
                 Err(error) => print(error),
             }
@@ -629,9 +718,9 @@ fn main(): Unit {
     }
     val zero: Float = 0
     val infinity = 1.0 / zero
-    print(try { encodeMeasure(Measure(infinity, [], None)) } catch error: Exception { error.message })
-    print(try { encodeMeasure(Measure(0, [[Some((-infinity).toFloat32())]], None)) } catch error: Exception { error.message })
-    print(try { encodeMeasure(Measure(0, [], Some(Some(zero / zero)))) } catch error: Exception { error.message })
+    print(try { Measure(infinity, [], None).toJson() } catch error: Exception { error.message })
+    print(try { Measure(0, [[Some((-infinity).toFloat32())]], None).toJson() } catch error: Exception { error.message })
+    print(try { Measure(0, [], Some(Some(zero / zero))).toJson() } catch error: Exception { error.message })
     print(invalid("18446744073709551616")); print(invalid("1e400")); print(invalid("NaN"))
 }''', ['{"wide-real":-0.0,"entries":[[0.125,null],[2.0]],"extra":null}', '{"wide-real":125.0,"entries":[[]]}',
        '{"wide-real":17.0,"entries":[],"extra":0.12345678901234568}', '$["wide-real"]: expected Float64',
@@ -643,7 +732,7 @@ fn main(): Unit {
     def test_json_uint64_derives_roundtrip_without_rounding(self):
         self.native(r'''#derive(Json)
 struct Packet(pub val sequence: UInt, pub val slots: List<UInt64?>, pub val signed: Int64 = 0)
-fn show(text: String): String { match decodePacket(text) { Ok(value) => encodePacket(value), Err(error) => error } }
+fn show(text: String): String { match Packet.fromJson(text) { Ok(value) => value.toJson(), Err(error) => error } }
 fn main(): Unit {
     print(show(r#"{"sequence":18446744073709551615,"slots":[0,null,9223372036854775808],"signed":-9223372036854775808}"#))
     print(show(r#"{"sequence":0,"slots":[-1]}"#))
@@ -656,48 +745,52 @@ fn main(): Unit {
         expected_char = ': expected Char (a string containing one Unicode scalar)'
         self.native(r'''#derive(Json)
 struct Marks([jsonName("display-mark")] pub val symbol: Char, pub val rows: List<List<Char?>>)
-fn show(text: String): String { match decodeMarks(text) { Ok(value) => encodeMarks(value), Err(error) => error } }
+fn show(text: String): String { match Marks.fromJson(text) { Ok(value) => value.toJson(), Err(error) => error } }
 fn main(): Unit {
     val marks = Marks('🙂', [[Some('中'), None], [Some('\0'), Some('"')]])
-    print(show(encodeMarks(marks)))
+    print(show(marks.toJson()))
     print(show(r#"{"display-mark":"\ud83d\ude42","rows":[["a","é","\\"]]}"#))
     print(show(r#"{"display-mark":"","rows":[]}"#))
     print(show(r#"{"display-mark":"ab","rows":[]}"#))
     print(show(r#"{"display-mark":101,"rows":[]}"#))
     print(show(r#"{"rows":[]}"#))
     print(show(r#"{"display-mark":"é","rows":[[],["e\u0301"]]}"#))
-    print(match decodeMarks(r#"{"display-mark":"\ud800","rows":[]}"#) { Ok(_) => "accepted", Err(_) => "invalid Unicode rejected" })
+    print(match Marks.fromJson(r#"{"display-mark":"\ud800","rows":[]}"#) { Ok(_) => "accepted", Err(_) => "invalid Unicode rejected" })
 }''', [json.dumps({'display-mark': '🙂', 'rows': [['中', None], ['\0', '"']]}, ensure_ascii=False, separators=(',', ':')),
        json.dumps({'display-mark': '🙂', 'rows': [['a', 'é', '\\']]}, ensure_ascii=False, separators=(',', ':')),
        *(['$["display-mark"]' + expected_char] * 4), '$.rows[1][0]' + expected_char, 'invalid Unicode rejected'])
 
     def test_json_ignores_unknown_fields_only_on_the_selected_view(self):
-        self.native(r'''import std.json.{JsonValue}
-import std.json.{parseJson}
+        self.native(r'''import std.json.{JsonCodec, jsonCodec, parseJson}
 #derive(Json)
 struct User([jsonName("user-id")] pub val id: Int)
 struct Tagged(pub val user: User)
-fn encodeTagged(value: Tagged): String { encodeUser(value.user) }
-fn readTaggedJson(value: JsonValue, path: String): Result<Tagged,String> { Ok(Tagged(readUserJson(value, path)?)) }
+attached Tagged {
+    static fn jsonCodec(): JsonCodec<Tagged> {
+        jsonCodec<Tagged>((value) => { value.user.toJson() }, (node, path) => { Ok(Tagged(User.jsonCodec().read(node, path)?)) })
+    }
+}
 #derive(Json)
 struct Batch(pub val items: List<Tagged?>?)
-fn show(text: String, decode: (String) -> Result<Batch,String>): String {
-    match decode(text) { Ok(batch) => encodeBatch(batch), Err(error) => error }
+fn show(text: String, loose: Bool): String {
+    val decoded = if loose { Batch.fromJsonIgnoringUnknownFields(text) } else { Batch.fromJson(text) }
+    match decoded { Ok(batch) => batch.toJson(), Err(error) => error }
 }
 fn readBoth(text: String): Result<String,String> {
     val root = parseJson(text)?
-    val batch = readBatchJson(root.ignoringUnknownFields(), "$")?
-    match readBatchJson(root, "$") { Ok(_) => Ok("unexpected strict success"), Err(error) => Ok(encodeBatch(batch) + " / " + error) }
+    val codec = Batch.jsonCodec()
+    val batch = codec.read(root.ignoringUnknownFields(), "$")?
+    match codec.read(root, "$") { Ok(_) => Ok("unexpected strict success"), Err(error) => Ok(batch.toJson() + " / " + error) }
 }
 fn main(): Unit {
     val top = r#"{"items":[null,{"user-id":7,"future.key":[true]}],"extra":{"name":42}}"#
     val nested = r#"{"items":[null,{"user-id":7,"future.key":[true]}]}"#
-    print(show(top, decodeBatch)); print(show(top, decodeBatchIgnoringUnknownFields))
+    print(show(top, false)); print(show(top, true))
     print(match readBoth(nested) { Ok(message) => message, Err(error) => error })
-    print(show(r#"{"items":[{"id":7}]}"#, decodeBatchIgnoringUnknownFields))
-    print(show(r#"{"items":[{"extra":1,"user-id":false}]}"#, decodeBatchIgnoringUnknownFields))
-    print(show(r#"{"items":{}}"#, decodeBatchIgnoringUnknownFields))
-    print(match decodeBatchIgnoringUnknownFields(r#"{"ignored":{"duplicate":1,"duplicate":2}}"#) { Ok(_) => "accepted", Err(_) => "duplicate rejected" })
+    print(show(r#"{"items":[{"id":7}]}"#, true))
+    print(show(r#"{"items":[{"extra":1,"user-id":false}]}"#, true))
+    print(show(r#"{"items":{}}"#, true))
+    print(match Batch.fromJsonIgnoringUnknownFields(r#"{"ignored":{"duplicate":1,"duplicate":2}}"#) { Ok(_) => "accepted", Err(_) => "duplicate rejected" })
 }''', ['$.extra: unknown field', '{"items":[null,{"user-id":7}]}',
        '{"items":[null,{"user-id":7}]} / $.items[1]["future.key"]: unknown field',
        '$.items[0]["user-id"]: expected Int', '$.items[0]["user-id"]: expected Int',
@@ -706,7 +799,7 @@ fn main(): Unit {
     def test_nested_arrays_track_field_and_element_paths(self):
         self.native(r'''#derive(Json)
 struct Report(pub val rows: List<List<Int?>>, pub val labels: List<String>?)
-fn show(input: String): String { match decodeReport(input) { Ok(report) => encodeReport(report), Err(reason) => reason } }
+fn show(input: String): String { match Report.fromJson(input) { Ok(report) => report.toJson(), Err(reason) => reason } }
 fn main(): Unit {
     print(show("{\"rows\":[[1,null],[],[2]],\"labels\":[\"a\",\"b\"]}"))
     print(show("{\"rows\":[]}"))
@@ -718,9 +811,9 @@ fn main(): Unit {
 struct Person([jsonName("display-name")] pub val name: String, [jsonName("nick.name")] pub val nick: Option<String?>)
 #derive(Json)
 struct Group([jsonName("$people")] pub val members: List<Person>)
-fn show(input: String): String { match decodeGroup(input) { Ok(group) => encodeGroup(group), Err(reason) => reason } }
+fn show(input: String): String { match Group.fromJson(input) { Ok(group) => group.toJson(), Err(reason) => reason } }
 fn main(): Unit {
-    print(show(encodeGroup(Group([Person("Ada", None), Person("Bo", Some(None)), Person("Cy", Some(Some("C")))]))))
+    print(show(Group([Person("Ada", None), Person("Bo", Some(None)), Person("Cy", Some(Some("C")))]).toJson()))
     print(show("{\"$people\":[{\"display-name\":\"Ada\"},{\"display-name\":false}]}"))
     print(show("{\"$people\":[{\"name\":\"Ada\"}]}"))
     print(show("{\"$people\":[{\"odd.key\":5}]}"))
@@ -737,9 +830,9 @@ fn main(): Unit {
         wire = json.dumps(key, ensure_ascii=False)
         self.native(r'''#derive(Json)
 struct Odd([jsonName("\${rate}\\\"\n品")] pub val value: Int)
-fn show(input: String): String { match decodeOdd(input) { Ok(item) => encodeOdd(item), Err(reason) => reason } }
+fn show(input: String): String { match Odd.fromJson(input) { Ok(item) => item.toJson(), Err(reason) => reason } }
 fn main(): Unit {
-    print(show(encodeOdd(Odd(4))))
+    print(show(Odd(4).toJson()))
     print(show("{}"))
     print(show("{\"bad\\\"key\":0}"))
     print(show("{\"\":0}"))

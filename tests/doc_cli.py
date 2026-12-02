@@ -32,6 +32,22 @@ class Reference(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
         return result
 
+    def test_attached_members_and_public_derivation_are_documented_with_the_type(self):
+        self.write('lyra.json', '{"name":"test/models","version":"0.1.0","kind":"lib"}')
+        self.write('src/model.ly', '#derive(Json, public)\npub struct Item(pub val id: Int)\n'
+                   'pub trait Identity { static fn create(id: Int): Self }\n')
+        self.write('src/factory.ly', 'attached Item satisfies Identity {\n'
+                   '    /// Builds an item.\n    pub static fn create(id: Int): Item { Item(id) }\n}\n')
+        reference = json.loads(self.command(self.root).stdout)
+        entries = {entry['qualifiedName']: entry for entry in reference['entries']}
+        item = entries['test/models::Item']
+        self.assertEqual(item['publicExpansions'], {'derive': ['fromJson', 'fromJsonIgnoringUnknownFields', 'jsonCodec', 'toJson']})
+        method = entries['test/models::Item.create']
+        self.assertEqual((method['kind'], method['ownerId'], method['source']['file']), ('staticMethod', item['id'], 'src/factory.ly'))
+        generated = entries['test/models::Item.jsonCodec']
+        self.assertEqual((generated['generated'], generated['ownerId'], generated['source']['line']), (True, item['id'], 1))
+        self.assertEqual(entries['test/models::Identity.create']['signature'], 'static fn create(id: Int): Self')
+
     def test_package_exports_reexports_members_and_generated_api(self):
         self.write('lyra.json', '{"workspace": {"members": ["data", "facade"]}}')
         self.write('data/lyra.json', '{"name":"test/data","version":"0.1.0","kind":"lib"}')

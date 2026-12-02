@@ -20,6 +20,7 @@
 | 原生工具链与 FFI | [native-toolchain.md](native-toolchain.md) | Windows 与 Linux 原生构建和 AOT 交付、GC 演进路线、SQLite 句柄与取消验收 |
 | 编译器与运行时验收 | [compiler-acceptance.md](compiler-acceptance.md) | H 委托设计：先交付源码诊断与最小 AOT 正反例，再验证 GC、异步、FFI 与服务 |
 | 元编程与数据交换 | [metaprogramming-data.md](metaprogramming-data.md) | `[标记]`、`@装饰器`、`#宏` 分写；声明宏与表达式宏、只读输入、独立授权的外部工具和 JSON/TOML 显式派生 |
+| 派生成员与静态 trait 方法 | [attached-members.md](attached-members.md) | 提案（待评审）：`attached` inherent 成员、trait 静态方法、derive 的 `export` / `public` 授权及 JSON/TOML 派生迁移 |
 
 ## 标准库演进
 

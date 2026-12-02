@@ -37,7 +37,7 @@ struct MacroOrigin { std::filesystem::path path; std::string package, name; bool
 using MacroResolver = std::function<MacroOrigin(const Source&, const Identifier&, MacroKind)>;
 using MacroLinker = std::function<std::string(const MacroOrigin&, Module&, std::vector<Source>&)>;
 struct MacroEnvironment { const MacroResolver& resolve; const MacroLinker& link; };
-struct MacroType { std::string kind, name, module; std::vector<MacroType> arguments{}; };
+struct MacroType { std::string kind, name, module; std::vector<MacroType> arguments{}; std::string linked{}; };
 using MacroTypeResolver = std::function<MacroType(std::size_t, const Identifier&, std::span<const Identifier>)>;
 struct TypedMacroUse { Expansion prefix; std::size_t body; };
 using MacroTypeQueries = std::map<std::size_t, MacroTypeQuery>;
@@ -143,6 +143,8 @@ fn syntaxTypeOf(node: Syntax): Syntax? { None }
 fn syntaxResultType(): Syntax { Syntax(0) }
 /// 读取已解析类型节点所属的模块名；没有所属模块时返回空串。
 fn syntaxTypeModule(node: Syntax): String { "" }
+/// 从已解析的具名类型节点生成静态调用的类型名，保留实际绑定。类型实参可由调用推断。
+fn syntaxTypeReference(node: Syntax): Syntax { node }
 /// 构造转义过的 Lyra 字符串字面量节点，不将输入当作源码执行。
 fn syntaxString(text: String): Syntax { Syntax(0) }
 /// 构造表示该整数的十进制节点，可用于生成表达式。
@@ -255,7 +257,7 @@ std::string cacheKey(const Source& source, const Expansion& prefix, const Source
     };
     auto number = [&](std::size_t value) { text(std::to_string(value)); };
     auto span = [&](Span value) { number(value.begin); number(value.end); };
-    text("lyra-macro-cache-3");
+    text("lyra-macro-cache-4");
     text(nativeTriple);
     text(compilerFingerprint());
     text(pathText(code.path));
@@ -272,13 +274,14 @@ std::string cacheKey(const Source& source, const Expansion& prefix, const Source
     if (target) { text(target->text); span(target->span); }
     number(prefix.exports.size());
     for (const auto& name : prefix.exports) { text(name.text); span(name.span); }
+    number(prefix.publicMembers);
     for (auto* previous = &source; previous; previous = previous->previous.get()) {
         text(pathText(previous->path));
         text(previous->moduleId);
         text(previous->text);
         number(previous->pieces.size());
         for (const auto& piece : previous->pieces) {
-            span(piece.output); span(piece.input); number(piece.copied); number(piece.hygiene);
+            span(piece.output); span(piece.input); number(piece.copied); number(piece.hygiene); text(piece.typeReference);
         }
         number(previous->previous != nullptr);
     }
@@ -308,7 +311,9 @@ std::optional<std::vector<SyntaxPiece>> readPieces(const json::Value& value, con
             span = Span{static_cast<std::size_t>(*begin), static_cast<std::size_t>(*end)};
         }
         if (*copied && (!span || llvm::StringRef(source.text).slice(span->begin, span->end) != *text)) return {};
-        pieces.push_back({text->str(), span, *copied});
+        auto reference = piece->getString("typeReference");
+        if (reference && *copied) return {};
+        pieces.push_back({text->str(), span, *copied, reference ? reference->str() : std::string{}});
     }
     return pieces;
 }
@@ -358,6 +363,7 @@ std::optional<json::Array> writePieces(const std::vector<SyntaxPiece>& pieces) {
         if (!json::isUTF8(piece.text)) return {};
         json::Object entry{{"text", piece.text}, {"copied", piece.copied}};
         if (piece.span) entry["span"] = json::Array{piece.span->begin, piece.span->end};
+        if (!piece.typeReference.empty()) entry["typeReference"] = piece.typeReference;
         result.push_back(std::move(entry));
     }
     return result;
@@ -443,7 +449,7 @@ struct MacroContext {
         auto append = [&](auto&& self, const MacroType& type) -> SyntaxRef {
             std::vector<SyntaxRef> arguments;
             for (const auto& part : type.arguments) arguments.push_back(self(self, part));
-            return arena.add({SyntaxForm::Type, type.kind, type.name, std::move(arguments), span, {}, type.module});
+            return arena.add({SyntaxForm::Type, type.kind, type.name, std::move(arguments), span, type.linked, type.module});
         };
         return append(append, (*resolveType)(expansion.file, Identifier{std::move(canonical), span}, parameters));
     }
@@ -558,7 +564,7 @@ struct MacroContext {
                 return arena.input("comment", span);
             }
             if (name == "syntaxResolvedType") {
-                if (!resolveType || node.canonical.empty()) error("已解析类型查询只适用于目标声明的显式类型标注");
+                if (!resolveType || node.form != SyntaxForm::Input || node.canonical.empty()) error("已解析类型查询只适用于目标声明的显式类型标注");
                 return typeNode(node.canonical, *node.span);
             }
             if (name == "syntaxTypeOf") {
@@ -575,6 +581,11 @@ struct MacroContext {
             if (name == "syntaxTypeModule") {
                 if (node.form != SyntaxForm::Type) error("syntaxTypeModule 需要已解析类型节点");
                 return node.module;
+            }
+            if (name == "syntaxTypeReference") {
+                if (node.form != SyntaxForm::Type || (node.kind != "named" && node.kind != "standard"))
+                    error("syntaxTypeReference 需要已解析的具名类型节点");
+                return arena.add({SyntaxForm::TypeReference, "name", '`' + node.text + '`', {}, node.span, node.canonical});
             }
             if (name == "syntaxKind") return node.kind;
             if (name == "syntaxIdentifier") {
@@ -718,7 +729,7 @@ Source generatedSource(const Source& source, const Expansion& prefix, const std:
     auto mark = source.userSite(site).start.offset + 1;
     for (const auto& piece : code) {
         if (piece.text.empty()) continue;
-        pieces.push_back({{text.size(), text.size() + piece.text.size()}, piece.span.value_or(site), piece.copied, mark});
+        pieces.push_back({{text.size(), text.size() + piece.text.size()}, piece.span.value_or(site), piece.copied, mark, {}, piece.typeReference});
         text += piece.text;
     }
     if (pieces.empty()) pieces.push_back({{0, 0}, site, false, mark});
@@ -729,6 +740,7 @@ Source generatedSource(const Source& source, const Expansion& prefix, const std:
     result.pieces = std::move(pieces);
     result.importParent = prefix.file;
     result.macroDefinition = std::move(definition);
+    if (prefix.publicMembers) result.publicMacro = prefix.name.text;
     return result;
 }
 }
@@ -807,6 +819,7 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
         if (use.prefix.kind == ExpansionTarget::Function) typedBodies.emplace(std::pair{use.prefix.file, use.prefix.name.span}, use.body);
     }
     std::vector<std::pair<Expansion, ExpandedMacro>> decorators;
+    std::map<std::pair<std::size_t, Span>, std::map<std::string, bool>> matchedExports;
     std::set<std::pair<std::string, std::string>> reservedFunctions;
     if (queries) for (const auto& function : syntax.functions) if (!function.owner && !function.extensionGroup)
         reservedFunctions.emplace(sources[function.file].moduleId, function.name.text);
@@ -846,6 +859,8 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
             }
         }
         const auto& name = declaration.enumeration ? declaration.enumeration->name : declaration.aggregate ? declaration.aggregate->name : syntax.functions[prefix.target].name;
+        const auto targetName = prefix.kind == ExpansionTarget::Function ? std::optional<std::string>{} : std::optional(name.text);
+        const auto targetSpan = name.span;
         auto kind = declaration.enumeration ? "enum" : declaration.aggregate ? declaration.aggregate->reference ? "class" : "struct" : "fn";
         auto fingerprint = std::string(typeEnvironment);
         if (const auto* types = declaration.checked) {
@@ -863,7 +878,7 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
             if (prefix.kind == ExpansionTarget::Aggregate) {
                 if (generated.output.hooks) throw at(source, prefix.name.span, "LYM0002", "类型装饰器应生成辅助声明，不能返回 syntaxAround");
             } else {
-                if (!prefix.exports.empty()) throw at(source, prefix.name.span, "LYM0002", "函数装饰器不能生成公开声明");
+                if (prefix.publicMembers || !prefix.exports.empty()) throw at(source, prefix.name.span, "LYM0002", "函数装饰器不能生成公开声明");
                 if (declaration.function->owner && !declaration.function->hasReceiver)
                     throw at(source, prefix.name.span, "LYM0002", "成员装饰器只适用于实例方法");
                 if (!generated.output.hooks) throw at(source, prefix.name.span, "LYM0002", "函数装饰器应返回 syntaxAround(before, after, failure)");
@@ -874,6 +889,7 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
         auto output = generatedSource(source, prefix, generated.output.code, generated.definition);
         sources.push_back(std::move(output));
         auto start = syntax.functions.size(), records = syntax.aggregates.size(), imports = syntax.imports.size(), traits = syntax.traits.size(), enums = syntax.enums.size(), extensions = syntax.extensions.size(), exceptions = syntax.exceptions.size(), aliases = syntax.aliases.size();
+        auto attachments = syntax.attachments.size();
         parseFile(syntax, sources.back(), sources.size() - 1);
         std::map<std::string, std::size_t> defaultReferences;
         for (auto field : generated.defaultFields) defaultReferences.emplace(fieldDefaultReference(field), fields[field].defaultValue->function);
@@ -887,16 +903,21 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
         }
         const auto& original = sources[prefix.file];
         auto reject = [&] { throw at(original, prefix.name.span, "LYM0002", "宏不能自行生成公开声明、extern 或新的宏调用"); };
-        std::map<std::string, bool> allowed;
-        for (const auto& request : prefix.exports) allowed.emplace(request.text, false);
-        auto publish = [&](const std::string& name, bool topLevel) {
-            auto candidate = allowed.find(name);
-            if (candidate == allowed.end() || name == "main") reject();
-            if (topLevel) candidate->second = true;
+        auto& matched = matchedExports[{prefix.file, prefix.name.span}];
+        auto requested = [&](const std::string& name) { return std::ranges::find(prefix.exports, name, &Identifier::text) != prefix.exports.end(); };
+        auto matchExport = [&](const std::string& name, bool member) {
+            const auto [previous, inserted] = matched.emplace(name, member);
+            if (!inserted && previous->second != member)
+                throw at(original, prefix.name.span, "LYM0002", "export 同时匹配模块声明与附加成员：" + name);
         };
+        auto publish = [&](const std::string& name, bool declaration) {
+            if (!requested(name) || name == "main") reject();
+            if (declaration) matchExport(name, false);
+        };
+        bool publishedMember = false;
         std::set<std::pair<std::string, std::string>> helpers;
         for (auto index = start; index < syntax.functions.size(); ++index) {
-            const auto& fn = syntax.functions[index];
+            auto& fn = syntax.functions[index];
             if (fn.foreignSymbol || (!fn.owner && !fn.extensionGroup && fn.name.text == "main")) reject();
             if (queries && fn.conversion) throw at(original, prefix.name.span, "LYM0002", "类型宏不能生成影响类型检查的隐式转换");
             if (queries && !fn.owner && !fn.extensionGroup) {
@@ -904,7 +925,12 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
                 if (reservedFunctions.contains(identity)) throw at(original, prefix.name.span, "LYM0002", "类型宏的辅助函数需要新名称，不能添加现有函数的重载：" + fn.name.text);
                 helpers.insert(std::move(identity));
             }
-            if (fn.isPublic) publish(fn.owner ? fn.owner->text : fn.extensionGroup ? fn.extensionGroup->text : fn.name.text, !fn.owner && !fn.extensionGroup);
+            if (!fn.isPublic) continue;
+            if (fn.attached && targetName && fn.owner->text == *targetName) {
+                fn.isPublic = prefix.publicMembers || requested(fn.name.text);
+                publishedMember |= fn.isPublic;
+                if (requested(fn.name.text)) matchExport(fn.name.text, true);
+            } else publish(fn.owner ? fn.owner->text : fn.extensionGroup ? fn.extensionGroup->text : fn.name.text, !fn.owner && !fn.extensionGroup);
         }
         reservedFunctions.merge(helpers);
         auto publishAll = [&](const auto& declarations, std::size_t from) {
@@ -914,11 +940,19 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
         publishAll(syntax.traits, traits); publishAll(syntax.aggregates, records); publishAll(syntax.enums, enums);
         publishAll(syntax.extensions, extensions); publishAll(syntax.exceptions, exceptions); publishAll(syntax.aliases, aliases);
         if (!syntax.expansions.empty() || std::any_of(syntax.imports.begin() + imports, syntax.imports.end(), [](const auto& use) { return use.isPublic || use.kind != ImportKind::Runtime; })) reject();
-        if (queries && syntax.extensions.size() != extensions)
-            throw at(original, prefix.name.span, "LYM0002", "类型宏不能生成影响类型检查的扩展声明");
-        for (const auto& request : prefix.exports) if (!allowed.at(request.text))
-            throw at(original, request.span, "LYM0002", "宏没有生成所请求的公开声明：" + request.text);
+        if (queries && (syntax.extensions.size() != extensions || syntax.attachments.size() != attachments))
+            throw at(original, prefix.name.span, "LYM0002", "类型宏不能生成影响类型检查的 extension 或 attached 声明");
+        if (prefix.publicMembers && !publishedMember)
+            throw at(original, prefix.name.span, "LYM0002", "public 需要宏为被标注类型生成公开成员");
+        for (auto index = attachments; index < syntax.attachments.size(); ++index) {
+            auto& item = syntax.attachments[index];
+            if (targetName && item.name.text == *targetName) item.model = SourceAnchor{prefix.file, targetSpan};
+        }
         storeExpansion(generated);
+    }
+    for (const auto& prefix : prefixes) if (auto found = matchedExports.find({prefix.file, prefix.name.span}); found != matchedExports.end()) {
+        for (const auto& request : prefix.exports) if (!found->second.contains(request.text))
+            throw at(sources[prefix.file], request.span, "LYM0002", "宏没有生成所请求的公开声明：" + request.text);
     }
     for (auto item = decorators.rbegin(); item != decorators.rend(); ++item) {
         auto& [prefix, generated] = *item;

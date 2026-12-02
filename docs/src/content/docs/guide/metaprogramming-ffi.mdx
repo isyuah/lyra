@@ -27,16 +27,16 @@ trace: add
 
 ## #derive(Json) 与 #derive(Toml)
 
-`#derive(Json)` 为当前模块的 `struct` / `enum` 生成 `encode类型名`、`decode类型名` 和 `jsonCodec类型名()`。生成物默认模块私有；需要跨包复用时，用公开工厂返回 `JsonCodec<T>`。
+`#derive(Json)` 为 `struct` 和 `enum` 生成实例方法 `toJson()` 以及静态方法 `fromJson(text)`、`fromJsonIgnoringUnknownFields(text)`、`jsonCodec()`。成员默认在定义模块可见。写 `#derive(Json, public)` 可以公开这些成员，跨包调用方只需导入类型。
 
 ```lyra
 #derive(Json)
 struct User(pub val id: Int, [jsonName("display-name")] pub val name: String)
 
 fn main(): Unit {
-    val text = encodeUser(User(7, "Ada"))
+    val text = User(7, "Ada").toJson()
     print(text)
-    match decodeUser(text) {
+    match User.fromJson(text) {
         Ok(user) => print(user.name),
         Err(reason) => print(reason),
     }
@@ -48,9 +48,9 @@ fn main(): Unit {
 Ada
 ```
 
-`[jsonName("display-name")]` 改变线格式的键名，Lyra 代码仍访问 `user.name`。解码默认拒绝未知键；需要宽松解码时用 `decodeUserIgnoringUnknownFields(text)`。字段默认值、可空字段和嵌套 `Option` 的状态规则见 `std.json` 文档；类身份图需要手写映射。
+`[jsonName("display-name")]` 改变线格式的键名，Lyra 代码仍访问 `user.name`。解码默认拒绝未知键，宽松解码用 `User.fromJsonIgnoringUnknownFields(text)`。字段默认值、可空字段和嵌套 `Option` 的状态规则见 `std.json` 文档。
 
-`#derive(Toml)` 的入口是 `encode类型名`、`decode类型名`，对配置结构同样默认严格：
+`#derive(Toml)` 提供对应的 `toToml()`、`fromToml(text)`、`fromTomlIgnoringUnknownFields(text)` 和 `tomlCodec()`。
 
 ```lyra
 #derive(Toml)
@@ -61,9 +61,9 @@ struct Config(pub val servers: List<Server>, pub val debug: Bool = false)
 
 fn main(): Unit {
     val config = Config([Server("localhost")], true)
-    val text = encodeConfigToml(config)
+    val text = config.toToml()
     print(text)
-    match decodeConfigToml(text) {
+    match Config.fromToml(text) {
         Ok(value) => print(value.servers[0].port),
         Err(reason) => print(reason),
     }
@@ -76,7 +76,7 @@ debug = true
 8080
 ```
 
-派生器本身也是 Lyra 宏；生成代码和手写代码一起接受静态检查。JSON/TOML 格式不能表示的多层空值、对象身份图等仍需显式映射，派生不会静默丢信息。
+派生器由 Lyra 编写，生成的 `attached` 成员和手写代码一起接受静态检查。对泛型类型，可以按类型形参顺序传入 codec，例如 `Page<String>.jsonCodec(jsonCodecString())`。零参 `Page<User>.jsonCodec()` 要求 `User` 满足 `JsonMapped`。TOML 对应 `TomlMapped`。字段可以用 `[jsonCodec("factory")]` 或 `[tomlCodec("factory")]` 选择自定义工厂。
 
 ## 宏的边界
 
@@ -90,6 +90,8 @@ debug = true
 | `src/.decorators/` | 装饰器 | `@name` |
 
 宏可以读取目标声明、函数体、实参文本和授权的外部快照，然后用 `syntaxCode`、`quote` / `splice` 或 `syntaxCall` 等构造生成物。生成物进入正常类型检查，宏不能绕过可见性或类型规则。
+
+模块级公开生成物在调用处逐名授权，例如 `#make(export read, write)`。对被标注类型的附加成员，可用 `#name(public)` 授权宏生成的全部 `pub` 成员，或用 `export` 逐名授权。第三方声明宏通过 `import macro` 导入。派生器可生成 `attached User satisfies FromRow { ... }`，立即检查 `User` 是否满足 `FromRow`。
 
 ```lyra no-check
 pub fn increment(target: String, argument: String): Syntax {

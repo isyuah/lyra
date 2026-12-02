@@ -26,58 +26,56 @@ fn codecArguments(prefix: String): String {
     arguments
 }
 
-fn codecFor(typeNode: Syntax, factory: String, prefix: String, optionMode: String, json: Bool): String {
+fn codecFor(typeNode: Syntax, factory: String, prefix: String, optionMode: String, json: Bool): Syntax {
     val name = syntaxText(typeNode)
     val api = prefix + (if json { "jsonCodec" } else { "tomlCodec" })
     if isType(typeNode, "Option") {
         val inner = syntaxChild(typeNode, 0)
-        if optionMode == "tagged" { return api + "Option(" + codecFor(inner, factory, prefix, optionMode, json) + ")" }
-        if optionMode == "field" { return api + "OptionalField(" + codecFor(inner, factory, prefix, "nullable", json) + ")" }
-        if !json { return macroFail("TOML has no null for nested options or optional array items; use an explicit representation") }
-        if isType(inner, "Option") { return macroFail("JSON array items cannot distinguish nested optional states") }
-        return api + "Nullable(" + codecFor(inner, factory, prefix, optionMode, json) + ")"
+        if !json && optionMode == "nullable" { return syntaxError(typeNode, "TOML has no null for nested options or optional array items; use an explicit representation") }
+        if optionMode == "nullable" && isType(inner, "Option") { return syntaxError(typeNode, "JSON array items cannot distinguish nested optional states") }
+        val suffix = if optionMode == "tagged" { "Option" } else if optionMode == "field" { "OptionalField" } else { "Nullable" }
+        val mode = if optionMode == "field" { "nullable" } else { optionMode }
+        return syntaxCall(syntaxCodeAt(typeNode, api + suffix), codecFor(inner, factory, prefix, mode, json))
     }
-    if isType(typeNode, "List") { return api + "List(" + codecFor(syntaxChild(typeNode, 0), factory, prefix, if optionMode == "field" { "nullable" } else { optionMode }, json) + ")" }
-    if factory != "" { return "`" + factory + "`()" }
+    if isType(typeNode, "List") { return syntaxCall(syntaxCodeAt(typeNode, api + "List"), codecFor(syntaxChild(typeNode, 0), factory, prefix, if optionMode == "field" { "nullable" } else { optionMode }, json)) }
+    if factory != "" { return syntaxCodeAt(typeNode, "`" + factory + "`()") }
     if isType(typeNode, "Result") {
-        return api + "Result(" + codecFor(syntaxChild(typeNode, 0), "", prefix, "tagged", json) + ", " + codecFor(syntaxChild(typeNode, 1), "", prefix, "tagged", json) + ")"
+        return syntaxCall(syntaxCodeAt(typeNode, api + "Result"), syntaxArgs(codecFor(syntaxChild(typeNode, 0), "", prefix, "tagged", json), codecFor(syntaxChild(typeNode, 1), "", prefix, "tagged", json)))
     }
     if name == "HashMap" && syntaxKind(typeNode) == "standard" && syntaxTypeModule(typeNode) == "std.collections" {
-        if !isType(syntaxChild(typeNode, 0), "String") { return macroFail("Map keys must be String; use a custom codec") }
-        return api + "StringMap(" + codecFor(syntaxChild(typeNode, 1), "", prefix, "tagged", json) + ")"
+        if !isType(syntaxChild(typeNode, 0), "String") { return syntaxError(typeNode, "Map keys must be String; use a custom codec") }
+        return syntaxCall(syntaxCodeAt(typeNode, api + "StringMap"), codecFor(syntaxChild(typeNode, 1), "", prefix, "tagged", json))
     }
     if !json && syntaxKind(typeNode) == "standard" && syntaxTypeModule(typeNode) == "std.time" {
-        if name == "Date" || name == "TimeOfDay" || name == "LocalDateTime" || name == "DateTime" { return api + name + "()" }
+        if name == "Date" || name == "TimeOfDay" || name == "LocalDateTime" || name == "DateTime" { return syntaxCodeAt(typeNode, api + name + "()") }
     }
     if syntaxKind(typeNode) == "parameter" {
         var index = 0
         while index < typeParameterCount() {
-            if typeParameterName(index) == name { return prefix + "Type" + index.toString() }
+            if typeParameterName(index) == name { return syntaxCodeAt(typeNode, prefix + "Type" + index.toString()) }
             index += 1
         }
     }
     if syntaxKind(typeNode) == "builtin" {
-        if name == "UInt" || name == "UInt64" {
-            return api + "UInt64()"
-        }
-        if name == "Float" { return api + "Float64()" }
-        if name == "Int64" && !json { return api + "Int()" }
-        if name == "String" || (json && (name == "Char" || name == "Unit")) || name == "Bool" || name == "Float32" || name == "Float64" || name == "Int" || name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32" {
-            return api + name + "()"
+        if name == "UInt" { return syntaxCodeAt(typeNode, api + "UInt64()") }
+        if name == "Float" { return syntaxCodeAt(typeNode, api + "Float64()") }
+        if name == "Int64" && !json { return syntaxCodeAt(typeNode, api + "Int()") }
+        if name == "String" || (json && (name == "Char" || name == "Unit")) || name == "Bool" || name == "Float32" || name == "Float64" || name == "Int" || name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64" || name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64" {
+            return syntaxCodeAt(typeNode, api + name + "()")
         }
     }
     if syntaxKind(typeNode) == "named" || syntaxKind(typeNode) == "standard" {
-        if syntaxChildCount(typeNode) == 0 { return if json { api + "(encode" + name + ", read" + name + "Json)" } else { api + "(write" + name + "Toml, read" + name + "Toml)" } }
-        var arguments = ""
+        var arguments = syntaxCode("")
         var index = 0
         while index < syntaxChildCount(typeNode) {
-            if index != 0 { arguments += ", " }
-            arguments += codecFor(syntaxChild(typeNode, index), "", prefix, "tagged", json)
+            val argument = codecFor(syntaxChild(typeNode, index), "", prefix, "tagged", json)
+            arguments = if index == 0 { argument } else { syntaxArgs(arguments, argument) }
             index += 1
         }
-        return (if json { "jsonCodec" } else { "tomlCodec" }) + name + "(" + arguments + ")"
+        val method = syntaxCodeAt(typeNode, if json { ".jsonCodec" } else { ".tomlCodec" })
+        return syntaxCall(syntaxConcat(syntaxTypeReference(typeNode), method), arguments)
     }
-    macroFail("No codec for " + name + "; supply a custom codec")
+    syntaxError(typeNode, "No codec for " + name + "; supply a custom codec")
 }
 
 fn fieldKey(index: Int, attribute: String): String {
@@ -88,55 +86,80 @@ fn fieldKey(index: Int, attribute: String): String {
 }
 
 fn jsonImports(prefix: String): String {
-    dataImport("JsonValue", prefix, true) + dataImport("JsonCodec", prefix, true) + dataImport("jsonCodec", prefix, true) + dataImport("parseJson", prefix, true) + dataImport("quoteJson", prefix, true) + dataImport("keyPath", prefix, true) + dataImport("checkFields", prefix, true) + dataImport("readTag", prefix, true) + dataImport("readTaggedValue", prefix, true) +
+    dataImport("JsonValue", prefix, true) + dataImport("JsonCodec", prefix, true) + dataImport("JsonMapped", prefix, true) + dataImport("jsonCodec", prefix, true) + dataImport("parseJson", prefix, true) + dataImport("quoteJson", prefix, true) + dataImport("keyPath", prefix, true) + dataImport("checkFields", prefix, true) + dataImport("readTag", prefix, true) + dataImport("readTaggedValue", prefix, true) +
     dataImport("jsonCodecString", prefix, true) + dataImport("jsonCodecChar", prefix, true) + dataImport("jsonCodecBool", prefix, true) + dataImport("jsonCodecUnit", prefix, true) + dataImport("jsonCodecFloat32", prefix, true) + dataImport("jsonCodecFloat64", prefix, true) +
     dataImport("jsonCodecInt", prefix, true) + dataImport("jsonCodecInt8", prefix, true) + dataImport("jsonCodecInt16", prefix, true) + dataImport("jsonCodecInt32", prefix, true) + dataImport("jsonCodecInt64", prefix, true) + dataImport("jsonCodecUInt8", prefix, true) + dataImport("jsonCodecUInt16", prefix, true) + dataImport("jsonCodecUInt32", prefix, true) + dataImport("jsonCodecUInt64", prefix, true) +
     dataImport("jsonCodecList", prefix, true) + dataImport("jsonCodecOptionalField", prefix, true) + dataImport("jsonCodecNullable", prefix, true) + dataImport("jsonCodecOption", prefix, true) + dataImport("jsonCodecResult", prefix, true) + dataImport("jsonCodecStringMap", prefix, true)
 }
 
 fn tomlImports(prefix: String): String {
-    dataImport("TomlValue", prefix, false) + dataImport("TomlCodec", prefix, false) + dataImport("tomlCodec", prefix, false) + dataImport("parseToml", prefix, false) + dataImport("quoteToml", prefix, false) + dataImport("fieldPath", prefix, false) + dataImport("tableKey", prefix, false) + dataImport("tableText", prefix, false) + dataImport("checkFields", prefix, false) + dataImport("readTag", prefix, false) + dataImport("readTaggedValue", prefix, false) + dataImport("writeTagged", prefix, false) +
+    dataImport("TomlValue", prefix, false) + dataImport("TomlCodec", prefix, false) + dataImport("TomlMapped", prefix, false) + dataImport("tomlCodec", prefix, false) + dataImport("parseToml", prefix, false) + dataImport("quoteToml", prefix, false) + dataImport("fieldPath", prefix, false) + dataImport("tableKey", prefix, false) + dataImport("tableText", prefix, false) + dataImport("checkFields", prefix, false) + dataImport("readTag", prefix, false) + dataImport("readTaggedValue", prefix, false) + dataImport("writeTagged", prefix, false) +
     dataImport("tomlCodecString", prefix, false) + dataImport("tomlCodecBool", prefix, false) + dataImport("tomlCodecFloat32", prefix, false) + dataImport("tomlCodecFloat64", prefix, false) +
     dataImport("tomlCodecDate", prefix, false) + dataImport("tomlCodecTimeOfDay", prefix, false) + dataImport("tomlCodecLocalDateTime", prefix, false) + dataImport("tomlCodecDateTime", prefix, false) +
     dataImport("tomlCodecInt", prefix, false) + dataImport("tomlCodecInt8", prefix, false) + dataImport("tomlCodecInt16", prefix, false) + dataImport("tomlCodecInt32", prefix, false) + dataImport("tomlCodecUInt8", prefix, false) + dataImport("tomlCodecUInt16", prefix, false) + dataImport("tomlCodecUInt32", prefix, false) + dataImport("tomlCodecUInt64", prefix, false) +
     dataImport("tomlCodecList", prefix, false) + dataImport("tomlCodecOptionalField", prefix, false) + dataImport("tomlCodecOption", prefix, false) + dataImport("tomlCodecResult", prefix, false) + dataImport("tomlCodecStringMap", prefix, false)
 }
 
-fn wrappers(target: String, prefix: String, format: String): String {
+fn wrappers(typeName: String, prefix: String, format: String, parameters: String, codecs: String): String {
     val json = format == "Json"
-    val declaration = typeParameterDeclarations()
-    val arguments = typeParameterArguments()
-    val typeName = "`" + target + "`" + arguments
+    val moreParams = if parameters == "" { "" } else { ", " + parameters }
+    val more = if codecs == "" { "" } else { ", " + codecs }
+    val write = typeName + "." + prefix + "Write(this" + (if json { "" } else { ", \"$\", false" }) + more + ")"
+    val parse = prefix + "parse" + format + "(text)?"
+    val read = "(text: String" + moreParams + "): Result<Self,String> { " + typeName + "." + prefix + "Read("
+    val tail = ", \"$\"" + more + ") }\n"
+    "pub fn to" + format + "(" + parameters + "): String { " + write + " }\n" +
+    "pub static fn from" + format + read + parse + tail +
+    "pub static fn from" + format + "IgnoringUnknownFields" + read + "(" + parse + ").ignoringUnknownFields()" + tail
+}
+
+fn codecFactories(target: String, prefix: String, format: String): String {
+    val owner = "`" + target + "`"
+    val typeName = owner + typeParameterArguments()
+    val json = format == "Json"
+    val codec = (if json { "json" } else { "toml" }) + "Codec"
     val codecType = prefix + format + "Codec"
+    val mapped = prefix + format + "Mapped"
     val parameters = codecParameters(prefix, codecType)
     val codecs = codecArguments(prefix)
     val more = if codecs == "" { "" } else { ", " + codecs }
-    val moreParams = if parameters == "" { "" } else { ", " + parameters }
-    val reader = "read" + target + format
-    val writer = if json { "encode" + target } else { "write" + target + "Toml" }
-    val codec = (if json { "json" } else { "toml" }) + "Codec"
-    val writerClosure = if json { "(item) => { " + writer + arguments + "(item" + more + ") }" } else { "(item, path, inline) => { " + writer + arguments + "(item, path, inline" + more + ") }" }
-    val pair = if codecs == "" { writer + ", " + reader } else { writerClosure + ", (node, path) => { " + reader + arguments + "(node, path" + more + ") }" }
-    val factory = "fn " + codec + target + declaration + "(" + parameters + "): " + codecType + "<" + typeName + "> { " + prefix + codec + "<" + typeName + ">(" + pair + ") }\n"
-    val suffix = if json { "" } else { "Toml" }
-    val decoder = "fn decode" + target + suffix + declaration + "(text: String" + moreParams + "): Result<" + typeName + ",String> { " + reader + arguments + "(" + prefix + "parse" + format + "(text)?, \"$\"" + more + ") }\n"
-    val loose = "fn decode" + target + suffix + "IgnoringUnknownFields" + declaration + "(text: String" + moreParams + "): Result<" + typeName + ",String> { " + reader + arguments + "((" + prefix + "parse" + format + "(text)?).ignoringUnknownFields(), \"$\"" + more + ") }\n"
-    val encode = if json { "" } else { "fn encode" + target + "Toml" + declaration + "(value: " + typeName + moreParams + "): String { " + writer + arguments + "(value, \"$\", false" + more + ") }\n" }
-    factory + encode + decoder + loose
+    val input = if json { "item" } else { "item, path, inline" }
+    val writer = "(" + input + ") => { " + typeName + "." + prefix + "Write(" + input + more + ") }"
+    val reader = "(node, path) => { " + typeName + "." + prefix + "Read(node, path" + more + ") }"
+    val result = "): " + codecType + "<Self> { "
+    val factory = "pub static fn " + codec + "("
+    val explicit = factory + parameters + result + prefix + codec + "<Self>(" + writer + ", " + reader + ") }\n" + wrappers(typeName, prefix, format, parameters, codecs) + "}\n"
+    if typeParameterCount() == 0 { return explicit }
+    var constraints = ""
+    var defaults = ""
+    var index = 0
+    while index < typeParameterCount() {
+        if index != 0 { constraints += ", "; defaults += ", " }
+        val parameter = "`" + typeParameterName(index) + "`"
+        constraints += parameter + ": " + mapped
+        defaults += parameter + "." + codec + "()"
+        index += 1
+    }
+    explicit + "attached " + owner + "<" + constraints + "> satisfies " + mapped + " {\n" +
+        factory + result + typeName + "." + codec + "(" + defaults + ") }\n" + wrappers(typeName, prefix, format, "", defaults) + "}\n"
+}
+
+fn openAttachment(target: String, prefix: String, format: String): String {
+    val conformance = if typeParameterCount() == 0 { " satisfies " + prefix + format + "Mapped" } else { "" }
+    "attached `" + target + "`" + typeParameterArguments() + conformance + " {\n"
 }
 
 fn deriveStruct(target: String, prefix: String, format: String): Syntax {
     val json = format == "Json"
     val arguments = typeParameterArguments()
-    val declaration = typeParameterDeclarations()
     val typeName = "`" + target + "`" + arguments
     val codecType = prefix + format + "Codec"
     val parameters = codecParameters(prefix, codecType)
     val codecs = codecArguments(prefix)
     val moreParams = if parameters == "" { "" } else { ", " + parameters }
-    var encoding = if json { "fn encode" + target + declaration + "(value: " + typeName + moreParams + "): String {\nvar output = \"{\"\n" }
-        else { "fn write" + target + "Toml" + declaration + "(value: " + typeName + ", path: String, inline: Bool" + moreParams + "): String {\nval entries: List<String> = []\n" }
-    var helpers = syntaxCode(if json { jsonImports(prefix) } else { tomlImports(prefix) })
+    var encoding = "static fn " + prefix + "Write(value: Self" + (if json { "" } else { ", path: String, inline: Bool" }) + moreParams + "): String {\n" +
+        (if json { "var output = \"{\"\n" } else { "val entries: List<String> = []\n" })
+    var helpers = syntaxCode((if json { jsonImports(prefix) } else { tomlImports(prefix) }) + openAttachment(target, prefix, format))
     var decoding = ""
     var defaults = ""
     var keys = ""
@@ -180,11 +203,12 @@ fn deriveStruct(target: String, prefix: String, format: String): Syntax {
                 if factory == "" || macroContains(factory, "`") { return syntaxError(field, attribute + " on " + name + " requires a factory identifier") }
             }
             val originalType = syntaxText(annotation)
-            val helper = prefix + target + "_" + name
+            val helper = prefix + "Field" + index.toString()
             val mode = if nested || (optional && !json) { "field" } else { "nullable" }
             val spec = codecFor(typeNode, factory, prefix, mode, json)
-            helpers = syntaxConcat(helpers, syntaxCodeAt(annotation, "fn " + helper + declaration + "(" + parameters + "): " + codecType + "<" + originalType + "> { " + spec + " }\n"))
-            val use = helper + arguments + "(" + codecs + ")"
+            val header = syntaxCodeAt(annotation, "static fn " + helper + "(" + parameters + "): " + codecType + "<" + originalType + "> { ")
+            helpers = syntaxConcat(helpers, syntaxConcat(header, syntaxConcat(spec, syntaxCode(" }\n"))))
+            val use = typeName + "." + helper + "(" + codecs + ")"
             val member = "value.`" + name + "`"
             val path = if json { "path + " + prefix + "keyPath(" + quoted + ")" } else { prefix + "fieldPath(path, " + quoted + ")" }
             val append = if json { "if output != \"{\" { output += \",\" }; output += " + prefix + "quoteJson(" + quoted + ") + \":\" + " + use + ".encode(" + member + ")" }
@@ -207,26 +231,24 @@ fn deriveStruct(target: String, prefix: String, format: String): Syntax {
         args += slot
         index += 1
     }
-    val head = "fn read" + target + format + declaration + "(value: " + prefix + format + "Value, path: String" + moreParams + "): Result<" + typeName + ",String> {\n" + prefix + "checkFields(value, [" + keys + "], path)?\n"
+    val head = "static fn " + prefix + "Read(value: " + prefix + format + "Value, path: String" + moreParams + "): Result<Self,String> {\n" + prefix + "checkFields(value, [" + keys + "], path)?\n"
     val tail = if json { "output + \"}\"" } else { prefix + "tableText(entries, inline)" }
-    syntaxConcat(helpers, syntaxCode(encoding + tail + "\n}\n" + head + decoding + defaults + "Ok(" + typeName + "(" + args + "))\n}\n" + wrappers(target, prefix, format)))
+    syntaxConcat(helpers, syntaxCode(encoding + tail + "\n}\n" + head + decoding + defaults + "Ok(" + typeName + "(" + args + "))\n}\n" + codecFactories(target, prefix, format)))
 }
 
 fn deriveEnum(target: String, prefix: String, format: String): Syntax {
     val json = format == "Json"
     val arguments = typeParameterArguments()
-    val declaration = typeParameterDeclarations()
     val owner = "`" + target + "`"
     val typeName = owner + arguments
     val codecType = prefix + format + "Codec"
     val parameters = codecParameters(prefix, codecType)
     val codecs = codecArguments(prefix)
     val moreParams = if parameters == "" { "" } else { ", " + parameters }
-    val writer = if json { "encode" + target } else { "write" + target + "Toml" }
     val writeParams = if json { "" } else { ", path: String, inline: Bool" }
-    var encoding = "fn " + writer + declaration + "(value: " + typeName + writeParams + moreParams + "): String {\nmatch value {\n"
-    var decoding = "fn read" + target + format + declaration + "(value: " + prefix + format + "Value, path: String" + moreParams + "): Result<" + typeName + ",String> {\nmatch " + prefix + "readTag(value, path)? {\n"
-    var helpers = syntaxCode(if json { jsonImports(prefix) } else { tomlImports(prefix) })
+    var encoding = "static fn " + prefix + "Write(value: Self" + writeParams + moreParams + "): String {\nmatch value {\n"
+    var decoding = "static fn " + prefix + "Read(value: " + prefix + format + "Value, path: String" + moreParams + "): Result<Self,String> {\nmatch " + prefix + "readTag(value, path)? {\n"
+    var helpers = syntaxCode((if json { jsonImports(prefix) } else { tomlImports(prefix) }) + openAttachment(target, prefix, format))
     val root = syntaxTarget()
     var index = 1
     while index < syntaxChildCount(root) {
@@ -251,10 +273,11 @@ fn deriveEnum(target: String, prefix: String, format: String): Syntax {
                 val annotation = syntaxChild(payload, syntaxChildCount(payload) - 1)
                 val annotationText = syntaxText(annotation)
                 val slot = "slot" + part.toString()
-                val helper = prefix + target + "Case" + index.toString() + "_" + part.toString()
+                val helper = prefix + "Case" + index.toString() + "_" + part.toString()
                 val spec = codecFor(syntaxResolvedType(annotation), "", prefix, "tagged", json)
-                helpers = syntaxConcat(helpers, syntaxCodeAt(annotation, "fn " + helper + declaration + "(" + parameters + "): " + codecType + "<" + annotationText + "> { " + spec + " }\n"))
-                val use = helper + arguments + "(" + codecs + ")"
+                val header = syntaxCodeAt(annotation, "static fn " + helper + "(" + parameters + "): " + codecType + "<" + annotationText + "> { ")
+                helpers = syntaxConcat(helpers, syntaxConcat(header, syntaxConcat(spec, syntaxCode(" }\n"))))
+                val use = typeName + "." + helper + "(" + codecs + ")"
                 if part != 0 { slots += ", "; fields += " + \",\" + " }
                 slots += "`" + slot + "`"
                 val pathSuffix = if count == 1 { "" } else { " + " + macroQuote("[" + part.toString() + "]") }
@@ -272,10 +295,10 @@ fn deriveEnum(target: String, prefix: String, format: String): Syntax {
         index += 1
     }
     decoding += "`tag` => Err(path + \".tag: unknown " + target + " tag \" + " + prefix + "quote" + format + "(tag)),\n}\n}\n"
-    syntaxConcat(helpers, syntaxCode(encoding + "}\n}\n" + decoding + wrappers(target, prefix, format)))
+    syntaxConcat(helpers, syntaxCode(encoding + "}\n}\n" + decoding + codecFactories(target, prefix, format)))
 }
 
-/// 在结构体或枚举前写 `#derive(Json)` 或 `#derive(Toml)`，生成对应的静态编解码实现。
+/// 为结构体或枚举生成 JSON/TOML 编解码成员。用 `public` 或 `export` 授权公开成员。
 fn derive(target: String, argument: String): Syntax {
     if argument != "Json" && argument != "Toml" { return syntaxError(syntaxTarget(), "#derive expects Json or Toml") }
     if targetKind() != "struct" && targetKind() != "enum" { return syntaxError(syntaxTarget(), "#derive(" + argument + ") expects a struct or enum") }

@@ -59,6 +59,88 @@ class Generics(unittest.TestCase):
         ''')
         self.run_native('7\nAda\nyes\n')
 
+    def test_attached_members_share_inherent_lookup_and_dispatch(self):
+        self.program('''
+            trait Maker { static fn make<U>(value: U): Self }
+            trait Label { fn label(): String }
+            attached Box<Item> {
+                pub fn label(): String { name }
+                pub static fn make<U>(value: U): Self { Box("generic") }
+                pub static fn make(value: Int): Self { Box("concrete") }
+            }
+            class Box<T>(pub val name: String, val marker: T? = None)
+            attached Box<T: Eq> { val text: String get() { this.label() } }
+            enum Word { Empty, Text(String); static fn empty(): Self { Word.Empty } }
+            attached Word { fn label(): String { match this { Word.Empty => "empty", Word.Text(value) => value } } }
+            attached Word { val text: String get() { label() } }
+            type IntBox = Box<Int>
+            fn make<T: Maker>(): T { T.make(2) }
+            fn relay<T: Label>(item: T): String { item.label() }
+            fn main(): Unit {
+                val concrete: IntBox = IntBox.make(2)
+                val generic = make<IntBox>()
+                print(concrete.text)
+                print(relay(generic))
+                val erased = generic as dyn Label
+                print(erased.label())
+                val word = Word.empty()
+                print(word.text)
+            }
+        ''')
+        self.run_native('concrete\ngeneric\ngeneric\nempty\n')
+
+    def test_attached_and_static_constraint_diagnostics(self):
+        cases = [
+            ('struct Original()\ntype Alias = Original\nattached Alias {}', 'LYN0003', 'attached'),
+            ('struct Box<T>()\nattached Box {}', 'LYG0001', '类型形参'),
+            ('struct Box() { fn item(): Int { 1 } }\nattached Box { fn item(): Int { 2 } }', 'LYN0002', '重载'),
+            ('enum Case { Item }\nattached Case { static fn Item(): Case { Case.Item } }', 'LYN0002', '枚举分支'),
+            ('struct Box()\nattached Box { val stored: Int }', 'LYP0001', '存储字段'),
+            ('struct Box()\nattached Box { var stored: Int }', 'LYP0001', 'attached'),
+            ('class Box()\nattached Box { init() {} }', 'LYP0001', 'attached'),
+            ('trait Make { static async fn zero(): Int }', 'LYP0001', '同步'),
+            ('trait Make { static fn zero(): Int { 0 } }', 'LYP0001', '默认实现'),
+            ('trait Make { static fn zero(): Int }\nfn anyMaker(value: dyn Make): Unit {}', 'LYG0007', '静态方法'),
+            ('trait Make { static fn zero(): Int }\nfn wrong<T: Make>(value: T): Int { value.zero() }', 'LYN0001', 'zero'),
+            ('''trait A { static fn zero(): Int }
+                trait B { static fn zero(): String }
+                fn wrong<T: A & B>(): Int { T.zero() }''', 'LYG0006', '冲突签名'),
+            ('''trait A { static fn zero(): Int }
+                trait Label { fn label(): String }
+                struct Holder<T>()
+                attached Holder<T: Label> { static fn zero(): Int { 0 } }
+                class Item()
+                fn constrained<T: A>(): Int { T.zero() }
+                fn run(): Int { constrained<Holder<Item>>() }''', 'LYG0005', 'static fn zero'),
+            ('''trait A { fn label(): String }
+                struct Item()
+                extension Labels for Item { fn label(): String { "item" } }
+                fn check<T: A>(value: T): String { value.label() }
+                fn run(): String { check(Item()) }''', 'LYG0005', 'label'),
+        ]
+        for source, code, message in cases:
+            with self.subTest(source=source):
+                self.program(source + '\nfn main(): Unit {}')
+                self.rejects(code, message)
+
+    def test_attached_cannot_extend_an_imported_type(self):
+        (self.package / 'lyra.json').write_text('{"name":"test/attached","version":"0.1.0"}')
+        model = self.package / 'src/model'
+        model.mkdir()
+        (model / 'item.ly').write_text('pub struct Item()')
+        self.program('''
+            import self.model.{Item}
+            attached Item { pub fn read(): Int { 0 } }
+            fn main(): Unit {}
+        ''')
+        self.rejects('LYN0003', '本模块', 'Item')
+        self.program('''
+            import self.model
+            attached model.Item { pub fn read(): Int { 0 } }
+            fn main(): Unit {}
+        ''')
+        self.rejects('LYN0003', '本模块', 'model.Item')
+
     def test_trait_defaults_and_generic_dynamic_slots_across_packages(self):
         (self.package / 'lyra.json').write_text('''{"name":"test/interfaces","version":"0.1.0",
             "dependencies":{"api":{"name":"test/api","version":"^0.1.0","path":"api"}}}''')

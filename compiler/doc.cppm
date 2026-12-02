@@ -277,7 +277,8 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         auto entry = declared("trait", "pub trait ", item.name, source, item.file);
         for (const auto& type : item.associated) entry.members.push_back(declared("associatedType", "type ", type, source, item.file));
         for (const auto& method : item.methods) {
-            auto member = declared("method", method.asynchronous ? "async fn " : "fn ", method.name, source, item.file);
+            auto member = declared(method.staticMember ? "staticMethod" : "method",
+                method.staticMember ? "static fn " : method.asynchronous ? "async fn " : "fn ", method.name, source, item.file);
             if (method.operation) {
                 member.name = member.spelling = "operator " + std::string(operatorSpelling(*method.operation));
                 const std::string shape[] = {operatorName(*method.operation)};
@@ -381,13 +382,24 @@ struct Document {
             }
             add(entry, scope.name, binding.name, binding.alias ? aliasSpelling : entry.spelling, qualified, std::move(place),
                 source.origin.has_value(), {}, binding.alias ? entryId(original, entry) : "", aliasDocs);
+            std::map<std::string, std::set<std::string>> published;
             for (const auto& member : entry.members) {
                 const auto& file = sources[member.anchor->file];
+                if (!file.publicMacro.empty()) published[file.publicMacro].insert(member.name);
                 bool rename = binding.alias && member.kind == "constructor" && member.name == entry.name;
                 const auto& name = rename ? binding.name : member.name;
                 add(member, scope.name, name, rename ? aliasSpelling : member.spelling, qualified + '.' + name,
                     location(file, member.anchor->span, originScope), file.origin.has_value(), entryId(qualified, entry),
                     binding.alias ? entryId(original + '.' + member.name, member) : "");
+            }
+            if (!published.empty()) {
+                json::Object expansions;
+                for (const auto& [name, members] : published) {
+                    json::Array names;
+                    for (const auto& member : members) names.emplace_back(member);
+                    expansions[name] = std::move(names);
+                }
+                entries.at(entryId(qualified, entry))["publicExpansions"] = std::move(expansions);
             }
         }
     }

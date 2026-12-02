@@ -54,14 +54,14 @@ pub struct Reading(pub val station: String, pub val delta: Int)
 #derive(Json)
 struct Summary(pub val rows: Int, pub val total: Int, pub val rejected: Int)
 
-pub fn parseLine(line: String): Result<Reading,String> { decodeReading(line) }
+pub fn parseLine(line: String): Result<Reading,String> { Reading.fromJson(line) }
 
 pub fn summary(rows: Int, total: Int, rejected: Int): String {
-    encodeSummary(Summary(rows, total, rejected))
+    Summary(rows, total, rejected).toJson()
 }
 ```
 
-`Reading` 是公开类型，`Summary` 只在库内部使用；`encodeSummary` / `decodeReading` 是 `#derive(Json)` 生成的模块私有函数。库的公开 API 只有 `parseLine` 和 `summary`，调用方不需要知道 JSON 键名或派生器。
+`Reading` 是公开类型，`Summary` 只在库内部使用。`Reading.fromJson` 和 `Summary.toJson` 是派生的模块私有成员，由库内的 `parseLine` 和 `summary` 调用。
 
 `metrics/tests/readings.ly` 验证解码行为：
 

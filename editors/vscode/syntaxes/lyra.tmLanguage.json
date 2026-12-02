@@ -87,7 +87,7 @@
           }
         },
         {
-          "match": "^[ \\t]*(?:(pub)[ \\t]+)?(extension|exception)[ \\t]+([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)",
+          "match": "^[ \\t]*(?:(pub)[ \\t]+)?(attached|extension|exception)[ \\t]+([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)",
           "captures": {
             "1": { "name": "storage.modifier.lyra" },
             "2": { "name": "storage.type.declaration.lyra" },

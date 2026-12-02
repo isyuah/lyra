@@ -211,8 +211,8 @@ async fn main(): Result<Unit, Error> {
 
     def test_keys_and_signatures(self):
         self.run_lyra(r'''
-import std.crypto.{KeyAlgorithm, PrivateKey, PublicKey, SignatureAlgorithm}
-import std.encoding.{decodeHex}
+import std.crypto.{CryptoErrorKind, KeyAlgorithm, PrivateKey, PublicKey, SignatureAlgorithm}
+import std.encoding.{PemBlock, decodeHex, encodePem}
 
 async fn main(): Result<Unit, Error> {
     val seed = decodeHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
@@ -234,9 +234,29 @@ async fn main(): Result<Unit, Error> {
     if let Ok(accepted) = lowOrder { #assert(match secret.agree(accepted) { Err(_) => true, _ => false }) }
 
     val rsa = PrivateKey.generate(KeyAlgorithm.Rsa, rsaBits: 2048)?
+    val rsaPublic = rsa.publicKey()?
     val pss = rsa.sign(SignatureAlgorithm.RsaPssSha256, b"data")?
-    #assert((rsa.publicKey()?).verify(SignatureAlgorithm.RsaPssSha256, b"data", pss)?)
-    #assert(!((rsa.publicKey()?).verify(SignatureAlgorithm.RsaPssSha256, b"bad", pss)?))
+    #assert(rsaPublic.verify(SignatureAlgorithm.RsaPssSha256, b"data", pss)?)
+    #assert(!(rsaPublic.verify(SignatureAlgorithm.RsaPssSha256, b"bad", pss)?))
+    val privateDer = rsa.toPkcs1Der()?
+    val publicDer = rsaPublic.toPkcs1Der()?
+    val signer = PrivateKey.fromPkcs1Der(privateDer)?
+    val verifier = PublicKey.fromPkcs1Der(publicDer)?
+    #assert((PrivateKey.fromPem(rsa.toPkcs1Pem()?)?).toPkcs1Der()? == privateDer)
+    #assert((PublicKey.fromPem(rsaPublic.toPkcs1Pem()?)?).toPkcs1Der()? == publicDer)
+    val rs256 = SignatureAlgorithm.RsaPkcs1Sha256
+    val signed = signer.sign(rs256, b"data")?
+    #assert(verifier.verify(rs256, b"data", signed)?)
+    #assert(!(verifier.verify(rs256, b"data", pss)?))
+    #assert(!(verifier.verify(rs256, b"data", b"")?))
+    #assert(match public.toPkcs1Der() { Err(error) => error.kind == CryptoErrorKind.Invalid, _ => false })
+    #assert(match PrivateKey.fromPkcs1Der(privateDer + b"\0") { Err(_) => true, _ => false })
+    #assert(match PublicKey.fromPkcs1Der(publicDer + b"\0") { Err(_) => true, _ => false })
+    val wrappedPrivate = encodePem(PemBlock("RSA PRIVATE KEY", rsa.toDer()?))?
+    val wrappedPublic = encodePem(PemBlock("RSA PUBLIC KEY", rsaPublic.toDer()?))?
+    #assert(match PrivateKey.fromPem(wrappedPrivate) { Err(_) => true, _ => false })
+    #assert(match PublicKey.fromPem(wrappedPublic) { Err(_) => true, _ => false })
+
     val ec = PrivateKey.generate(KeyAlgorithm.EcdsaP256)?
     val ecPublic = PublicKey.fromPem((ec.publicKey()?).toPem()?)?
     val ecdsa = ec.sign(SignatureAlgorithm.EcdsaP256Sha256, b"data")?
@@ -245,6 +265,61 @@ async fn main(): Result<Unit, Error> {
     Ok({})
 }
 ''')
+
+    @unittest.skipUnless(OPENSSL, 'requires openssl to produce reference JWS signatures')
+    def test_rsa_jws_interoperability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def openssl(*arguments):
+                result = subprocess.run([OPENSSL, *arguments], cwd=root, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+
+            openssl('genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', 'rsa.pem')
+            openssl('rsa', '-in', 'rsa.pem', '-traditional', '-out', 'rsa-private.pem')
+            openssl('rsa', '-in', 'rsa.pem', '-RSAPublicKey_out', '-out', 'rsa-public.pem')
+            openssl('genpkey', '-algorithm', 'RSA-PSS', '-pkeyopt', 'rsa_keygen_bits:2048',
+                    '-pkeyopt', 'rsa_pss_keygen_md:sha256', '-pkeyopt', 'rsa_pss_keygen_mgf1_md:sha256',
+                    '-pkeyopt', 'rsa_pss_keygen_saltlen:32', '-out', 'rsa-pss.pem')
+            payload = base64.urlsafe_b64encode(b'{"sub":"lyra"}').rstrip(b'=')
+            for bits in (256, 384, 512):
+                header = base64.urlsafe_b64encode(f'{{"alg":"RS{bits}","typ":"JWT"}}'.encode('ascii')).rstrip(b'=')
+                (root / f'input-{bits}').write_bytes(header + b'.' + payload)
+                openssl('dgst', f'-sha{bits}', '-sigopt', 'rsa_padding_mode:pkcs1', '-sign', 'rsa-private.pem',
+                        '-out', f'signature-{bits}', f'input-{bits}')
+
+            self.run_lyra(r'''
+import std.crypto.{CryptoErrorKind, PrivateKey, PublicKey, SignatureAlgorithm}
+import std.io.{readBytes, readFile}
+import std.os.{args}
+
+async fn main(): Result<Unit, Error> {
+    val paths = args()?
+    val directory = paths[0] + "/"
+    val key = PrivateKey.fromPem(readFile(directory + "rsa-private.pem")?)?
+    val public = PublicKey.fromPem(readFile(directory + "rsa-public.pem")?)?
+    val pssKey = PrivateKey.fromPem(readFile(directory + "rsa-pss.pem")?)?
+    val pssPublic = pssKey.publicKey()?
+    val algorithms = [SignatureAlgorithm.RsaPkcs1Sha256, SignatureAlgorithm.RsaPkcs1Sha384, SignatureAlgorithm.RsaPkcs1Sha512]
+    val sizes = [256, 384, 512]
+    for index in 0..<sizes.size {
+        val bits = sizes[index]
+        val algorithm = algorithms[index]
+        val input = readBytes(directory + "input-${bits}")?
+        val signature = readBytes(directory + "signature-${bits}")?
+        #assert(key.sign(algorithm, input)? == signature)
+        #assert(public.verify(algorithm, input, signature)?)
+        #assert(!(public.verify(algorithm, input + b"x", signature)?))
+        #assert(match pssKey.sign(algorithm, input) { Err(error) => error.kind == CryptoErrorKind.Invalid, _ => false })
+        #assert(match pssPublic.verify(algorithm, input, signature) { Err(error) => error.kind == CryptoErrorKind.Invalid, _ => false })
+    }
+    val ps256 = SignatureAlgorithm.RsaPssSha256
+    #assert(pssPublic.verify(ps256, b"data", pssKey.sign(ps256, b"data")?)?)
+    #assert(match pssKey.toPkcs1Der() { Err(error) => error.kind == CryptoErrorKind.Invalid, _ => false })
+    #assert(match pssPublic.toPkcs1Der() { Err(error) => error.kind == CryptoErrorKind.Invalid, _ => false })
+    Ok({})
+}
+''', (root,), root)
 
     @unittest.skipUnless(OPENSSL, 'requires openssl to generate a local CA fixture')
     def test_certificate_round_trip_and_identity(self):

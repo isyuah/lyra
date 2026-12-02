@@ -25,12 +25,15 @@ class JsonCodecs(unittest.TestCase):
         (self.app / 'lyra.json').write_text(json.dumps(dict(name='test/app', version='0.1.0', dependencies={
             'model': dict(name='test/models', version='^0.1.0', path='../models')})))
         (lib / 'src/user.ly').write_text('''import std.json.{JsonCodec}
-#derive(Json)
+pub import self.pages.{Page as WirePage}
+#derive(Json, public)
 pub struct User([jsonName("display-name")] pub val name: String = "guest", val secret: String = "private")
-pub fn wire(): JsonCodec<User> { jsonCodecUser() }
-#derive(Json)
+pub fn wire(): JsonCodec<User> { User.jsonCodec() }
+''', encoding='utf-8')
+        (lib / 'src/pages').mkdir()
+        (lib / 'src/pages/page.ly').write_text('''
+#derive(Json, export toJson, fromJson, jsonCodec)
 pub struct Page<T>(pub val items: List<T>, pub val total: Int = items.size)
-pub fn pageWire<T>(item: JsonCodec<T>): JsonCodec<Page<T>> { jsonCodecPage(item) }
 ''', encoding='utf-8')
 
     def command(self, action, *flags):
@@ -45,7 +48,7 @@ import std.json.{parseJson}
 struct Batch([jsonName("user.rows")][jsonCodec("value")] pub val rows: List<List<JsonValue?>?>? = None,
              [jsonCodec("intText")] pub val delta: Option<JsonValue?>)
 fn show(text: String, loose: Bool): String {
-    val codec = jsonCodecBatch()
+    val codec = Batch.jsonCodec()
     val result = if loose { codec.decodeIgnoringUnknownFields(text) } else { codec.decode(text) }
     match result { Ok(batch) => codec.encode(batch), Err(error) => error }
 }
@@ -85,7 +88,7 @@ fn labelWire(): JsonCodec<Label> {
 #derive(Json)
 struct Card([jsonCodec("labelWire")] pub val labels: List<Label> = [])
 fn main(): Unit {
-    val codec = jsonCodecCard()
+    val codec = Card.jsonCodec()
     print(codec.encode(Card([Label("A")])))
     print(match codec.decode("{}") { Ok(card) => card.labels.size.toString(), Err(error) => error })
     print(match codec.decode(r#"{"labels":["ok",false]}"#) { Ok(_) => "accepted", Err(error) => error })
@@ -156,31 +159,28 @@ fn main(): Unit {
                 self.assertIn(reason, diagnostic['message'])
 
     def test_generic_records_and_enums_roundtrip_across_packages(self):
-        self.main.write_text(r'''import model.{Page as RemotePage}
+        self.main.write_text(r'''import model.{WirePage as RemotePage}
 import model.{User}
-import model.{pageWire as remoteWire}
-import model.{wire as userWire}
 import std.collections.{HashMap as Table}
-import std.json.{jsonCodecString}
-import std.json.{JsonCodec}
-import std.json.{jsonCodecInt}
+import std.json.{jsonCodecString, jsonCodecInt, JsonMapped}
 type Count = Int
 type Owners = RemotePage<User>
 #derive(Json)
 enum State<T> { Active, Banned(T), Pair(id: Count, note: T), `else` }
 #derive(Json)
-struct Batch<T>([jsonCodec("ownersWire")] pub val owners: Owners,
+struct Batch<T>(pub val owners: Owners,
                 pub val statuses: List<State<T>>, pub val outcomes: Table<String,Result<T,String?>>)
-fn ownersWire(): JsonCodec<Owners> { remoteWire(userWire()) }
+
+fn render<T: JsonMapped>(item: T): String { T.jsonCodec().encode(item) }
 
 fn show(text: String, loose: Bool): String {
-    val codec = jsonCodecBatch(jsonCodecString())
+    val codec = Batch.jsonCodec(jsonCodecString())
     val decoded = if loose { codec.decodeIgnoringUnknownFields(text) } else { codec.decode(text) }
     match decoded { Ok(value) => codec.encode(value), Err(error) => error }
 }
 
 fn main(): Unit {
-    val states = jsonCodecState(jsonCodecInt())
+    val states = State.jsonCodec(jsonCodecInt())
     print(states.encode(State<Int>.Active))
     print(states.encode(State<Int>.Banned(7)))
     print(states.encode(State<Int>.`else`))
@@ -190,12 +190,18 @@ fn main(): Unit {
     print(show(r#"{"owners":{"items":[]},"statuses":[{"tag":"Pair","value":[3,true]}],"outcomes":{}}"#, false))
     print(show(r#"{"owners":{"items":[]},"statuses":[{"tag":"Banned"}],"outcomes":{}}"#, false))
     print(show(r#"{"owners":{"items":[]},"statuses":[{"tag":"unknown"}],"outcomes":{}}"#, false))
+    val page = RemotePage<User>.fromJson(r#"{"items":[{}]}"#).unwrap()
+    print(page.toJson())
+    print(render(page))
+    val arbitrary = RemotePage<Bytes>([b"raw"])
+    print(arbitrary.total)
 }''', encoding='utf-8')
         expected = ['{"tag":"Active"}', '{"tag":"Banned","value":7}', '{"tag":"else"}',
                     '{"owners":{"items":[{"display-name":"guest"}],"total":1},"statuses":[{"tag":"Pair","value":[3,"ok"]}],"outcomes":{"build":{"tag":"Err","value":{"tag":"None"}}}}',
                     '$.owners.items[0].extra: unknown field',
                     '{"owners":{"items":[{"display-name":"guest"}],"total":1},"statuses":[],"outcomes":{}}',
-                    '$.statuses[0].value[1]: expected String', '$.statuses[0].value: missing field', '$.statuses[0].tag: unknown State tag "unknown"']
+                    '$.statuses[0].value[1]: expected String', '$.statuses[0].value: missing field', '$.statuses[0].tag: unknown State tag "unknown"',
+                    '{"items":[{"display-name":"guest"}],"total":1}', '{"items":[{"display-name":"guest"}],"total":1}', '1']
         for flags in ([], ['--release', '--locked']):
             with self.subTest(flags=flags):
                 run = self.command('run', *flags)
