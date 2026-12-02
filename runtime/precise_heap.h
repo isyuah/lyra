@@ -43,6 +43,7 @@ public:
         Cache(const Cache&) = delete;
         Cache& operator=(const Cache&) = delete;
         void* take(const Request& request);
+        void* takeSingle(const LyraGcLayout& layout);
     };
 
     class WriteCache {

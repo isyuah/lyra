@@ -123,12 +123,16 @@ struct Span {
     }
     uint64_t valid(size_t block) const { return lowBits(std::min(wordSlots, slotCount - block * wordSlots)); }
 
+    template<bool cached = false>
     void* initialize(size_t index, const PreciseHeap::Request& request) {
         layouts[index] = &request.layout;
-        if (dedicated()) wideCount = request.count;
+        if (!cached && dedicated()) wideCount = request.count;
         else counts[index] = request.layout.size ? static_cast<uint16_t>(request.count) : 0;
         auto* object = address(index);
-        if (&request.layout != &atomicLayout) std::memset(object, 0, request.bytes);
+        if (&request.layout != &atomicLayout) {
+            if (request.sizeClass == 0) std::memset(object, 0, sizeClasses.front());
+            else std::memset(object, 0, request.bytes);
+        }
         return object;
     }
 };
@@ -670,8 +674,10 @@ void* PreciseHeap::Cache::take(const Request& request) {
     if (!batch.unused) return nullptr;
     auto index = batch.word * wordSlots + std::countr_zero(batch.unused);
     batch.unused &= batch.unused - 1;
-    return batch.span->initialize(index, request);
+    return batch.span->initialize<true>(index, request);
 }
+
+void* PreciseHeap::Cache::takeSingle(const LyraGcLayout& layout) { return take({layout, 1}); }
 
 PreciseHeap::PreciseHeap(size_t markThreads) : state(std::make_unique<State>()) {
     if (markThreads > 1) state->parallel = std::make_unique<State::ParallelMark>(*state, markThreads);

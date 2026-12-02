@@ -334,14 +334,14 @@ void collect(bool forceFull) {
     }
 }
 
-void* noteAllocation(Mutator& mutator, const PreciseHeap::Request& request, void* object) {
+void* noteAllocation(Mutator& mutator, size_t bytes, void* object) {
     if (mutator.profiling) {
-        mutator.allocated.store(mutator.allocated.load(std::memory_order_relaxed) + request.bytes, std::memory_order_relaxed);
+        mutator.allocated.store(mutator.allocated.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
         mutator.allocations.store(mutator.allocations.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
-    if (!request.tenured()) {
+    if (bytes < PreciseHeap::largeObjectBytes) {
         mutator.lastYoung = reinterpret_cast<uintptr_t>(object);
-        mutator.lastYoungBytes = request.bytes;
+        mutator.lastYoungBytes = bytes;
     }
     return object;
 }
@@ -354,13 +354,13 @@ void* noteAllocation(Mutator& mutator, const PreciseHeap::Request& request, void
     state.pacer.charge(allocation.chargedBytes, request.tenured());
     if (state.pacer.due(state.heap.spanBytes(), state.stress)) collectionDue.store(true, std::memory_order_relaxed);
     if (state.profileEnabled) ++state.profile.slowAllocations;
-    return noteAllocation(mutator, request, allocation.object);
+    return noteAllocation(mutator, request.bytes, allocation.object);
 }
 
 void* allocate(const PreciseHeap::Request& request) {
     auto& mutator = thread;
     if (mutator.active.load(std::memory_order_relaxed)) {
-        if (auto* object = mutator.cache.take(request)) return noteAllocation(mutator, request, object);
+        if (auto* object = mutator.cache.take(request)) return noteAllocation(mutator, request.bytes, object);
     }
     return refill(mutator, request);
 }
@@ -369,7 +369,13 @@ void* allocate(const PreciseHeap::Request& request) {
 
 void* lyraGcAllocArray(const LyraGcLayout* layout, size_t count) { return allocate({*layout, count}); }
 
-void* lyraGcAllocDescribed(const LyraGcLayout* layout) { return lyraGcAllocArray(layout, 1); }
+void* lyraGcAllocDescribed(const LyraGcLayout* layout) {
+    auto& mutator = thread;
+    if (mutator.active.load(std::memory_order_relaxed)) {
+        if (auto* object = mutator.cache.takeSingle(*layout)) return noteAllocation(mutator, std::max<size_t>(1, layout->size), object);
+    }
+    return refill(mutator, {*layout, 1});
+}
 
 void* lyraGcAllocAtomic(size_t bytes) { return allocate(PreciseHeap::Request::atomic(bytes)); }
 
