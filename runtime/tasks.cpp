@@ -367,16 +367,9 @@ LyraDomain *nextDomain(Executor& executor) {
     return nullptr;
 }
 
-void dispatch(uv_idle_t *idle) {
-    GcCallbackScope gc;
-    TaskLock lock;
-    auto& executor = *static_cast<Executor *>(idle->data);
+bool dispatchStep(TaskLock& lock, Executor& executor) {
     auto *domain = nextDomain(executor);
-    if (!domain) {
-        executor.sleeping = executor.worker;
-        refresh(executor);
-        return;
-    }
+    if (!domain) return false;
     executor.stepping = true;
     domain->running = true;
     auto *task = domain->first;
@@ -406,6 +399,21 @@ void dispatch(uv_idle_t *idle) {
     domain->running = false;
     executor.stepping = false;
     settleDomain(*domain);
+    return true;
+}
+
+void dispatch(uv_idle_t *idle) {
+    GcCallbackScope gc;
+    TaskLock lock;
+    auto& executor = *static_cast<Executor *>(idle->data);
+    constexpr size_t maxSteps = 16;
+    // Bound the batch so libuv can service I/O and timers even while tasks stay ready.
+    for (size_t step = 0; step < maxSteps; ++step) {
+        if (dispatchStep(lock, executor)) continue;
+        executor.sleeping = executor.worker;
+        refresh(executor);
+        return;
+    }
     if (!executor.worker) refresh(executor);
 }
 
