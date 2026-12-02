@@ -152,6 +152,7 @@ import std.os.{args}
 
 async fn main(): Unit {
     #assert(args().unwrap().size == 0)
+    gcCollect()
     await sleepMs(0)
     #assert(branch(CONDITION) == ANSWER)
     #assert(await workers() == 42)

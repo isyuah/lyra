@@ -2969,6 +2969,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
     auto main = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, nativeEntry, *module);
     builder.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", main));
     NativeGcValues entryRoots;
+    if (commandLine) entryRoots.remember(main->getArg(1), gcNoReferences());
     Value registration = nullptr;
     if constexpr (preciseCollectorEnabled) registration = builder.CreateCall(module->getOrInsertFunction("lyraGcEnterWorker", builder.getInt32Ty()));
     Value coverageOutput = nullptr;
@@ -2978,6 +2979,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         coverageLocations = coverage.locations(builder, coverageCount);
         coverageOutput = builder.CreateCall(module->getOrInsertFunction("lyraCoverageOutput", builder.getPtrTy(), builder.getInt32Ty(), builder.getPtrTy()),
             {main->getArg(0), main->getArg(1)});
+        entryRoots.remember(coverageOutput, gcNoReferences());
     }
     auto exit = [&](Value code) {
         if (cover) {
