@@ -2244,7 +2244,8 @@ bool validOptions(const ServerOptions& options) {
         options.keepAliveTimeoutMs >= 0 && options.keepAliveTimeoutMs <= INT_MAX && options.maxRequestsPerConnection >= 0 &&
         (options.maxRequestsPerConnection == 0 || positive(options.maxRequestsPerConnection)) &&
         options.maxLongLived >= 0 && options.maxLongLived <= INT_MAX &&
-        (options.maxConnections == 0 || positive(options.maxConnections)) && positive(options.maxHttp2StreamsPerConnection);
+        (options.maxConnections == 0 || positive(options.maxConnections)) && positive(options.maxHttp2StreamsPerConnection) &&
+        options.handlerParallelism >= 0 && options.handlerParallelism <= 64;
 }
 
 void setLimits(Endpoint& endpoint) {
@@ -2273,11 +2274,12 @@ namespace net = lyraRuntime::net;
 extern "C" const ServerOptions* lyraHttpOptions(int64_t capacity, int64_t requestTimeoutMs, int64_t idleReadTimeoutMs,
     int64_t writeTimeoutMs, int64_t handshakeTimeoutMs, int64_t graceMs, int64_t claimTimeoutMs,
     int64_t maxBodyBytes, int64_t maxRequestBytes, int64_t keepAliveTimeoutMs, int64_t maxRequestsPerConnection,
-    uint8_t streamRequestBody, uint8_t enableHttp2, int64_t maxLongLived, int64_t maxConnections, int64_t maxHttp2StreamsPerConnection) {
+    uint8_t streamRequestBody, uint8_t enableHttp2, int64_t maxLongLived, int64_t maxConnections, int64_t maxHttp2StreamsPerConnection,
+    int64_t handlerParallelism) {
     return ::new (lyraGcAllocAtomic(sizeof(ServerOptions))) ServerOptions{
         capacity, requestTimeoutMs, idleReadTimeoutMs, writeTimeoutMs, handshakeTimeoutMs, graceMs, claimTimeoutMs,
         maxBodyBytes, maxRequestBytes, keepAliveTimeoutMs, maxRequestsPerConnection, streamRequestBody != 0, enableHttp2 != 0,
-        maxLongLived, maxConnections, maxHttp2StreamsPerConnection,
+        maxLongLived, maxConnections, maxHttp2StreamsPerConnection, handlerParallelism,
     };
 }
 
@@ -2384,6 +2386,12 @@ extern "C" const void* lyraHttpStatusDetail(const Endpoint* endpoint) {
 }
 extern "C" int64_t lyraHttpIncomingLimit(const Endpoint* endpoint) { return std::min(endpoint->incomingLimit, endpoint->connectionLimit); }
 extern "C" int64_t lyraHttpAcceptWindow(const Endpoint* endpoint) { return std::min(endpoint->options.capacity, maxPendingServingAccepts); }
+extern "C" int64_t lyraHttpServingParallelism(const Endpoint* endpoint) {
+    const auto& options = endpoint->options;
+    auto limit = options.capacity;
+    if (options.handlerParallelism) limit = std::min(limit, options.handlerParallelism);
+    return limit == 1 ? 1 : std::min(limit, lyraTaskParallelism());
+}
 extern "C" void lyraHttpStop(Endpoint* endpoint) { requestStop(*endpoint, Stop::Close); }
 extern "C" void lyraHttpDrop(Request* request) { closeRequest(*request, true); }
 extern "C" int64_t lyraHttpClaim(Request* request) { return claim(*request); }

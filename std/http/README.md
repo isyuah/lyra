@@ -21,6 +21,8 @@ async fn main(): Unit {
 
 `listen(port, host: "127.0.0.1", options: HttpServerOptions())` 返回 `Result<Listener, HttpError>`。`host` 使用数值 IPv4 或 IPv6 地址。对外监听可显式用 `0.0.0.0` 或 `::`。端口 `0` 让系统分配，`port()` 读取实际值。
 
+`serve`、`Router.serve` 和 `serveTransport` 默认在多个执行域处理请求，域数取 `capacity` 和 CPU Worker 池容量的较小值。`HttpServerOptions(handlerParallelism: Some(n))` 为单个监听器设置额外上限，范围为 `1..64`。有效值为 `1` 时在调用方的执行域处理请求。CPU Worker 池容量按可用逻辑 CPU 数选取，也可通过 `LYRA_PARALLEL_WORKERS` 覆盖。多个请求可能同时访问同一个 handler 捕获的状态，共享可变状态需要同步。
+
 `Router.serve(listener, shutdown: …)` 使用 `capacity` 限制同时接手的短请求，默认 4。流式响应首部或 `101` 写出后，短请求名额立即可供下一条请求使用。`maxLongLived` 独立限制在途的流式响应和升级会话，默认 2048，设为 `0` 可禁用。`maxConnections` 限制底层连接数，默认 `2 * capacity + maxLongLived`。Linux 还根据进程的文件描述符软上限收紧该值，并给其他用途预留描述符。先留出最多 `2 * capacity` 条连接供短请求接入，HTTP/1 长会话使用剩余连接。流式或升级名额用尽时，`serve` 和 `Router.serve` 返回 `503` 与 `Retry-After: 1`。手动调用 `request.respond` 会收到 `HttpErrorKind.LongLivedLimit`，此时可改发普通响应。
 
 不用 Router 时，推荐 `await listener.withAccepted<T>(timeoutMs, handler)`，其中 `handler` 的类型为 `(Request) -> Task<T>`：

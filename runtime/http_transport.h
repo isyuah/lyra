@@ -15,6 +15,7 @@ struct ServerOptions {
     bool streamRequestBody{};
     bool enableHttp2{true};
     int64_t maxLongLived{2048}, maxConnections{}, maxHttp2StreamsPerConnection{128};
+    int64_t handlerParallelism{};
 };
 
 enum class TlsProgress { Done, WantInput, WantOutput, End, Failed };

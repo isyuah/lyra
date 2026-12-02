@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
 #include <uv.h>
 
 using lyraRuntime::GcBlocking;
@@ -27,7 +28,7 @@ struct LyraDomain {
     ReadyDomains *queued;
     LyraDomain *previousReady, *nextReady;
     size_t live, loopUsers;
-    bool pooled, running;
+    bool pooled, fixedWorker, running;
 };
 
 struct ReadyDomains {
@@ -270,7 +271,11 @@ void readParallelWorkerCount() {
     size_t length = sizeof(text);
     auto status = uv_os_getenv("LYRA_PARALLEL_WORKERS", text, &length);
     if (status == UV_ENOENT) {
-        configuredParallelWorkerCount = 2;
+#if UV_VERSION_HEX >= 0x012c00
+        configuredParallelWorkerCount = std::clamp(uv_available_parallelism(), 1u, 64u);
+#else
+        configuredParallelWorkerCount = std::clamp(std::thread::hardware_concurrency(), 1u, 64u);
+#endif
         return;
     }
     require(status == 0 && length > 0, "LYRA_PARALLEL_WORKERS must be an integer from 1 to 64");
@@ -322,7 +327,7 @@ void wakeWorker(Executor& executor) {
 void schedule(LyraDomain& domain) {
     if (domain.running || !domain.first) return;
     auto& executor = *domain.executor;
-    bool stealable = domain.pooled && !domain.loopUsers;
+    bool stealable = domain.pooled && !domain.fixedWorker && !domain.loopUsers;
     auto& queue = stealable ? executor.movable : executor.pinned;
     if (domain.queued == &queue) return;
     if (domain.queued) domain.queued->remove(domain);
@@ -714,6 +719,15 @@ void startChild(LyraTask *owner, LyraTask *child, bool reportToGroup, LyraDomain
     }
     transferLease(owner->domain, domain, true);
     startTask(domain, child);
+}
+
+void startParallelChild(LyraTask *parent, LyraTask *target, Executor& executor, bool fixedWorker) {
+    auto *domain = allocateRuntime<LyraDomain>("cannot allocate parallel execution domain");
+    domain->executor = &executor;
+    domain->cycleErrorType = parent->domain->cycleErrorType;
+    domain->pooled = true;
+    domain->fixedWorker = fixedWorker;
+    startChild(parent, target, true, domain);
 }
 
 void addFailure(Failure *&head, size_t ordinal, const LyraException *cause) {
@@ -1419,12 +1433,24 @@ LyraTask *lyraTaskParallel(LyraTask *parent, LyraTask *target) {
     auto next = [&]() -> Executor* { return &pool.workers[pool.next++ % pool.workerCount]; };
     auto *executor = next();
     if (executor == &host && pool.workerCount > 1) executor = next();
-    auto *domain = allocateRuntime<LyraDomain>("cannot allocate parallel execution domain");
-    domain->executor = executor;
-    domain->cycleErrorType = parent->domain->cycleErrorType;
-    domain->pooled = true;
-    startChild(parent, target, true, domain);
+    startParallelChild(parent, target, *executor, false);
     return target;
+}
+
+extern "C" int64_t lyraTaskReserveWorkerRange(int64_t count) {
+    TaskLock lock;
+    auto& pool = parallelPool(*currentTask->domain->executor);
+    const auto first = pool.next % pool.workerCount;
+    pool.next += static_cast<size_t>(count);
+    return static_cast<int64_t>(first);
+}
+
+extern "C" void lyraTaskSpawnOnWorker(int64_t index, LyraTask *target) {
+    TaskLock lock;
+    auto *parent = currentTask;
+    auto& pool = *parent->domain->executor->pool;
+    // Keep independently accepting service domains on distinct workers.
+    startParallelChild(parent, target, pool.workers[static_cast<size_t>(index) % pool.workerCount], true);
 }
 
 int lyraTaskRunRoot(LyraTask *task, const void *cycleErrorType) {

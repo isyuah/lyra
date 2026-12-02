@@ -6,13 +6,16 @@ import std.text.{StringBuilder, StringOps}
 import std.url.{Url}
 
 extern fn lyraHttpListen(host: String, port: Int, options: ManagedHandle): ManagedHandle;
-extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool, maxLongLived: Int, maxConnections: Int, maxHttp2StreamsPerConnection: Int): ManagedHandle;
+extern fn lyraHttpOptions(capacity: Int, requestTimeoutMs: Int, idleReadTimeoutMs: Int, writeTimeoutMs: Int, handshakeTimeoutMs: Int, graceMs: Int, claimTimeoutMs: Int, maxBodyBytes: Int, maxRequestBytes: Int, keepAliveTimeoutMs: Int, maxRequestsPerConnection: Int, streamRequestBody: Bool, enableHttp2: Bool, maxLongLived: Int, maxConnections: Int, maxHttp2StreamsPerConnection: Int, handlerParallelism: Int): ManagedHandle;
 extern fn lyraHttpStatus(server: ManagedHandle): Int;
 extern fn lyraHttpStatusDetail(server: ManagedHandle): String;
 extern fn lyraHttpErrorKind(status: Int): Int;
 extern fn lyraHttpPort(server: ManagedHandle): Int;
 extern fn lyraHttpIncomingLimit(server: ManagedHandle): Int;
 extern fn lyraHttpAcceptWindow(server: ManagedHandle): Int;
+extern fn lyraHttpServingParallelism(server: ManagedHandle): Int;
+extern fn lyraTaskReserveWorkerRange(count: Int): Int;
+extern fn lyraTaskSpawnOnWorker(index: Int, task: Task<Unit>): Unit;
 extern fn lyraHttpStop(server: ManagedHandle): Unit;
 extern fn lyraHttpListenerCloseAsync(server: ManagedHandle): Task<Unit>;
 extern fn lyraHttpListenerScopeAsync(server: ManagedHandle): Task<Unit>;
@@ -209,6 +212,9 @@ pub struct HttpServerOptions(
     pub val maxConnections: Int? = None,
     /// 单条 HTTP/2 连接可同时承载的流数，包括短请求与长流。
     pub val maxHttp2StreamsPerConnection: Int = 128,
+    /// `serve` 处理请求的执行域数上限。默认按 CPU Worker 池和 `capacity` 选取。
+    /// `Some(n)` 的范围为 `1..64`。有效值仍受池容量和 `capacity` 限制，`Some(1)` 在调用域处理请求。
+    pub val handlerParallelism: Int? = None,
 )
 
 fn serverOptions(options: HttpServerOptions): ManagedHandle {
@@ -221,9 +227,11 @@ fn serverOptions(options: HttpServerOptions): ManagedHandle {
         Some(requests) => requests,
     }
     val maxConnections = match options.maxConnections { None => 0, Some(count) => if count < 1 { -1 } else { count } }
+    val handlerParallelism = match options.handlerParallelism { None => 0, Some(count) => if count < 1 { -1 } else { count } }
     lyraHttpOptions(options.capacity, options.requestTimeoutMs, idle, options.writeTimeoutMs, options.handshakeTimeoutMs,
         options.graceMs, options.claimTimeoutMs, options.maxBodyBytes, options.maxRequestBytes, options.keepAliveTimeoutMs,
-        maxRequests, options.streamRequestBody, options.enableHttp2, options.maxLongLived, maxConnections, options.maxHttp2StreamsPerConnection)
+        maxRequests, options.streamRequestBody, options.enableHttp2, options.maxLongLived, maxConnections,
+        options.maxHttp2StreamsPerConnection, handlerParallelism)
 }
 
 fn acceptResult(request: ManagedHandle): Result<Request, HttpError> {
@@ -799,6 +807,7 @@ pub class Router {
     }
 
     /// 接管监听器，按启动时的路由快照和容量处理请求，断线时取消对应处理任务。
+    /// 处理函数可以跨执行域并行运行，共享可变状态需要同步。
     /// 传入 `Shutdown` 可在宽限期内排空请求；直接取消服务会跳过宽限期。
     pub async fn serve(listener: Listener, shutdown: Shutdown? = None): Unit {
         await serveRequests(listener, handler(), shutdown)
@@ -811,7 +820,7 @@ pub class Router {
     }
 }
 
-/// Serve requests with an ordinary asynchronous function.
+/// 使用异步处理函数服务请求，按监听器配置的并行度和容量调度。
 pub async fn serve(listener: Listener, handler: (Request) -> Task<Response>, shutdown: Shutdown? = None): Unit {
     await serveRequests(listener, handler, shutdown)
 }
@@ -819,7 +828,7 @@ pub async fn serve(listener: Listener, handler: (Request) -> Task<Response>, shu
 async fn serveRequests(listener: Listener, handler: (Request) -> Task<Response>, shutdown: Shutdown?): Unit {
     lyraHttpKeepListener(listener.handle)
     taskGroup {
-        val serving = spawn serveSlots(listener, handler)
+        val serving = spawn serveDomains(listener, handler)
         if let Some(stop) = shutdown {
             val stopping = spawn drainOnShutdown(listener, stop, serving)
             if let Failed(error) = awaitOutcome(serving) { throw error }
@@ -850,9 +859,22 @@ async fn dispatch(request: Request, snapshot: RouterSnapshot): Response {
     Response(response.code, response.contentType, response.body, FrozenList(headers))
 }
 
-async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>): Unit {
+async fn serveDomains(listener: Listener, handle: (Request) -> Task<Response>): Unit {
+    val workers = lyraHttpServingParallelism(listener.handle)
+    if workers == 1 {
+        await serveSlots(listener, handle, lyraHttpAcceptWindow(listener.handle))
+        return
+    }
+
+    // One pending accept per worker lets a burst reach multiple domains.
+    val first = lyraTaskReserveWorkerRange(workers)
+    for index in 0..<workers {
+        lyraTaskSpawnOnWorker(first + index, serveSlots(listener, handle, 1))
+    }
+}
+
+async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>, window: Int): Unit {
     // Pending accepts each own one request through cleanup. Refill when they receive it.
-    val window = lyraHttpAcceptWindow(listener.handle)
     val accepted = Channel<Bool>(window)
     for slot in 0..<window { spawn serveRequest(listener, handle, accepted); }
     while (await accepted.receive()) == Some(true) {
