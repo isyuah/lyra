@@ -159,29 +159,36 @@ extern fn ffiMeet(): Unit;
 extern fn ffiFinish(): Int;
 class Captured(val name: String, val numbers: List<Int>)
 exception CallbackProblem
-fn make(): CCallback {
-    val captured = Captured("saved " + "capture", [30, 11])
+fn make(numbers: List<Int>): CCallback {
+    val captured = Captured("saved " + "capture", numbers)
     unsafe { CCallback.register((amount: Int16, scale: Float64, enabled: Bool): Int => {
         if !enabled { throw CallbackProblem(captured.name + ":" + amount.toString()) }
-        if amount == 7 { ffiMeet(); ffiMeet() }
+        if amount == 7 {
+            ffiMeet()
+            for index in 0..<256 { captured.numbers.add(index) }
+            ffiMeet()
+        }
         gcCollect()
         print(captured.name)
         captured.numbers[0] + amount + (if scale == 0.5 { 5 } else { 0 })
     }, fallback: -9) }
 }
 fn installWithoutLocalRoot(): Unit {
-    val handle = make()
+    val handle = make([30, 11])
     unsafe { ffiSet(handle.function(), handle.context()) }
 }
 fn main(): Unit {
     installWithoutLocalRoot()
     gcCollect()
     print(ffiRun(1, 0.0, true))
-    val callback = make()
+    val numbers = [30, 11]
+    val callback = make(numbers)
     unsafe { ffiSet(callback.function(), callback.context()) }
     ffiStart()
+    for index in 0..<256 { numbers.add(-index) }
     gcCollect()
     print(ffiFinish())
+    print(numbers.size)
     gcCollect()
     print(ffiRun(1, 0.0, false))
     print(match callback.takeError() { Some(error) => error.message, None => "missing" })
@@ -195,7 +202,7 @@ fn main(): Unit {
         print(callback.function().isNull()); print(callback.context().isNull())
     }
 }''',
-            archive, ['saved capture', '31', 'saved capture', '42', '-9', 'saved capture:0', 'true', 'notification', 'true', 'true'],
+            archive, ['saved capture', '31', 'saved capture', '42', '514', '-9', 'saved capture:0', 'true', 'notification', 'true', 'true'],
             debug_symbols=True)
 
     def test_borrowed_native_buffers_stay_live_during_reentrant_collection(self):

@@ -1200,6 +1200,7 @@ struct Emitter {
             auto tail = emit(bodyId());
             if (live()) leave(initializer() ? read(fn.syntax.parameters.size()) : deferred() ? unit() : tail);
         }
+        markExclusiveListAccesses(*native);
         if (!asyncBody()) gcInstrumentRoots(*native, gc, cleanupHead, nullptr, true);
     }
 
@@ -2386,8 +2387,7 @@ struct Emitter {
                 return unit();
             case Callee::ListAdd: lists.add(args[0], args[1], layouts.gcShape(builder, layouts.program.listElements[fn.expressions[*call.receiver].type.id])); return unit();
             case Callee::ListSlice: case Callee::BytesSlice: {
-                auto symbol = info.callee == Callee::BytesSlice ? "lyraBytesSlice" : "lyraListSliceRange";
-                auto slice = lists.sliceRange(symbol, receiver, args[1], layouts.typeToken(builder, boundsError), errorSlot);
+                auto slice = lists.sliceRange(info.callee == Callee::BytesSlice, receiver, args[1], layouts.typeToken(builder, boundsError), errorSlot);
                 guardSlot(call.name.span);
                 return slice;
             }

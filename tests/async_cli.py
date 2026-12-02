@@ -538,6 +538,45 @@ async fn main(): Unit {
 }
 ''', 'caught\n42\n42\n2\n42\ntrue\n4\n')
 
+    def test_local_and_shared_list_aliases_across_workers_and_collections(self):
+        (self.package / 'lyra.json').write_text('{"name":"test/list-ownership","version":"1.0.0"}')
+        self.run_source('''
+import std.sync.{AtomicInt}
+
+class Entry(val number: Int)
+
+async fn append(shared: List<Entry>, start: Int, ready: AtomicInt): Unit {
+    val first = [Entry(-1)]
+    val second = [Entry(-2)]
+    val local = if start == 0 { first } else { second }
+    val alias = local
+    local[0] = Entry(start)
+    await sleepMs(0)
+    gcCollect()
+    #assert(alias[0].number == start)
+
+    val spare: List<Entry> = []
+    val target = if start >= 0 { shared } else { spare }
+    ready.fetchAdd(1)
+    while ready.load() < 2 {}
+    for index in 0..<512 { target.add(Entry(start + index)) }
+}
+
+async fn main(): Unit {
+    val shared: List<Entry> = []
+    val ready = AtomicInt()
+    val left = parallel { await append(shared, 0, ready) }
+    val right = parallel { await append(shared, 512, ready) }
+    await left
+    await right
+    gcCollect()
+    print(shared.size)
+    var sum = 0
+    for entry in shared { sum += entry.number }
+    print(sum)
+}
+''', '1024\n523776\n', env={**os.environ, 'LYRA_PARALLEL_WORKERS': '2', 'LYRA_GC_STRESS': '1', 'LYRA_GC_VERIFY_YOUNG': '1'})
+
     def test_parallel_for_respects_runtime_worker_capacity(self):
         (self.package / "lyra.json").write_text('{"name":"test/parallel-for","version":"1.0.0"}')
         source = '''

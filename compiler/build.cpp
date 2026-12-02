@@ -26,6 +26,7 @@ module;
 module lyra.build;
 import lyra.async;
 import lyra.check;
+import lyra.collections;
 import lyra.lowering;
 import lyra.platform;
 
@@ -292,7 +293,14 @@ std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vec
     auto module = lower(functions, sources, context, machine->createDataLayout(), options.release, symbols, options.coverage);
     llvm::ModuleAnalysisManager analyses;
     llvm::GlobalDCEPass{}.run(*module, analyses);
-    elideUnsharedCopies(*module);
+    const bool oneLyraThread = !hasConcurrentLyraEntry(*module);
+    if (oneLyraThread) elideUnsharedCopies(*module);
+    const bool singleThreadedLists = oneLyraThread && libraries.empty() && std::ranges::none_of(functions.functions, [&](const auto& fn) {
+        if (!fn.syntax.foreignSymbol || sources[fn.syntax.file].moduleId.starts_with("$std/")) return false;
+        const auto* native = module->getFunction(fn.syntax.foreignSymbol->text);
+        return native && !native->use_empty();
+    });
+    specializeListAccesses(*module, singleThreadedLists);
     return emitExecutable(*module, *machine, fs::absolute(output).lexically_normal(), options.release, symbols, libraries);
 }
 

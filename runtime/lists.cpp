@@ -106,8 +106,8 @@ std::int64_t lyraFrozenListSize(const LyraList* list) { return static_cast<std::
 
 const void* lyraFrozenListData(const LyraList* list) { return list->items; }
 
-LyraList* lyraListSlice(const LyraList* source, std::int64_t start) {
-    lyraRuntime::Lock guard(listLocks[stripe(source)]);
+// The compiler selects Local entry points for lists confined to one mutator at a time.
+extern "C" LyraList* lyraListSliceLocal(const LyraList* source, std::int64_t start) {
     if (static_cast<std::uint64_t>(start) > source->count) {
         std::fputs("Lyra runtime: invalid list slice start\n", stderr);
         std::abort();
@@ -116,9 +116,13 @@ LyraList* lyraListSlice(const LyraList* source, std::int64_t start) {
     return copySlice(source, {offset, source->count - offset});
 }
 
-LyraList* lyraListSliceRange(const LyraList* source, std::int64_t start, std::int64_t end, std::uint8_t inclusive,
-                            const void* errorType, const LyraException** error) {
+LyraList* lyraListSlice(const LyraList* source, std::int64_t start) {
     lyraRuntime::Lock guard(listLocks[stripe(source)]);
+    return lyraListSliceLocal(source, start);
+}
+
+extern "C" LyraList* lyraListSliceRangeLocal(const LyraList* source, std::int64_t start, std::int64_t end,
+                                             std::uint8_t inclusive, const void* errorType, const LyraException** error) {
     auto bounds = lyra::listSliceBounds(source->count, start, end, inclusive);
     if (!bounds) {
         char message[128];
@@ -131,14 +135,28 @@ LyraList* lyraListSliceRange(const LyraList* source, std::int64_t start, std::in
     return copySlice(source, *bounds);
 }
 
+LyraList* lyraListSliceRange(const LyraList* source, std::int64_t start, std::int64_t end, std::uint8_t inclusive,
+                            const void* errorType, const LyraException** error) {
+    lyraRuntime::Lock guard(listLocks[stripe(source)]);
+    return lyraListSliceRangeLocal(source, start, end, inclusive, errorType, error);
+}
+
+extern "C" void lyraListCheckIndexLocal(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
+    *error = checkIndex(list, index, errorType);
+}
+
 void lyraListCheckIndex(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    *error = checkIndex(list, index, errorType);
+    lyraListCheckIndexLocal(list, index, errorType, error);
+}
+
+extern "C" void lyraListGetLocal(const LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
+    if (!(*error = checkIndex(list, index, errorType))) read(list, index, output);
 }
 
 void lyraListGet(const LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
-    if (!(*error = checkIndex(list, index, errorType))) read(list, index, output);
+    lyraListGetLocal(list, index, output, errorType, error);
 }
 
 const void* lyraFrozenListGet(const LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
@@ -146,28 +164,40 @@ const void* lyraFrozenListGet(const LyraList* list, std::int64_t index, const vo
     return list->slot(index);
 }
 
-std::uint8_t lyraListGetOrNone(const LyraList* list, std::int64_t index, void* output) {
-    lyraRuntime::Lock guard(listLocks[stripe(list)]);
+extern "C" std::uint8_t lyraListGetOrNoneLocal(const LyraList* list, std::int64_t index, void* output) {
     if (static_cast<std::uint64_t>(index) >= list->count) return false;
     read(list, index, output);
     return true;
 }
 
-std::uint8_t lyraListLastOrNone(const LyraList* list, void* output) {
+std::uint8_t lyraListGetOrNone(const LyraList* list, std::int64_t index, void* output) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    return lyraListGetOrNoneLocal(list, index, output);
+}
+
+extern "C" std::uint8_t lyraListLastOrNoneLocal(const LyraList* list, void* output) {
     if (!list->count) return false;
     read(list, list->count - 1, output);
     return true;
 }
 
-void lyraListSet(LyraList* list, std::int64_t index, std::size_t offset, std::size_t bytes, const void* value,
-                 const void* errorType, const LyraException** error) {
+std::uint8_t lyraListLastOrNone(const LyraList* list, void* output) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    return lyraListLastOrNoneLocal(list, output);
+}
+
+extern "C" void lyraListSetLocal(LyraList* list, std::int64_t index, std::size_t offset, std::size_t bytes, const void* value,
+                                 const void* errorType, const LyraException** error) {
     if (!(*error = checkIndex(list, index, errorType)) && bytes) write(list, list->slot(index) + offset, value, bytes);
 }
 
-void lyraListRemoveAt(LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
+void lyraListSet(LyraList* list, std::int64_t index, std::size_t offset, std::size_t bytes, const void* value,
+                 const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    lyraListSetLocal(list, index, offset, bytes, value, errorType, error);
+}
+
+extern "C" void lyraListRemoveAtLocal(LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
     if ((*error = checkIndex(list, index, errorType))) return;
     read(list, index, output);
     --list->count;
@@ -182,37 +212,50 @@ void lyraListRemoveAt(LyraList* list, std::int64_t index, void* output, const vo
     }
 }
 
-void lyraListAdd(LyraList* list, const void* value) {
+void lyraListRemoveAt(LyraList* list, std::int64_t index, void* output, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    lyraListRemoveAtLocal(list, index, output, errorType, error);
+}
+
+extern "C" void lyraListAddLocal(LyraList* list, const void* value) {
     if (list->count == list->capacity) reserve(list, 1);
     if (auto bytes = list->element->size) write(list, list->slot(list->count), value, bytes);
     ++list->count;
 }
 
+void lyraListAdd(LyraList* list, const void* value) {
+    lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    lyraListAddLocal(list, value);
+}
+
+extern "C" void lyraListExtendLocal(LyraList* list, const LyraList* source) {
+    auto count = source->count;
+    if (!count) return;
+    reserve(list, count);
+    if (auto bytes = count * list->element->size) write(list, list->slot(list->count), source->items, bytes);
+    list->count += count;
+}
+
 void lyraListExtend(LyraList* list, const LyraList* source) {
-    lockedLists(list, source, [&] {
-        auto count = source->count;
-        if (!count) return;
-        reserve(list, count);
-        if (auto bytes = count * list->element->size) write(list, list->slot(list->count), source->items, bytes);
-        list->count += count;
-    });
+    lockedLists(list, source, [&] { lyraListExtendLocal(list, source); });
+}
+
+extern "C" void lyraListExtendAnyLocal(LyraList* list, const LyraList* source, const void* type) {
+    auto count = source->count;
+    if (!count) return;
+    reserve(list, count);
+    auto* destination = list->slot(list->count);
+    lyraRuntime::gcWriteRange(destination, count * sizeof(LyraAnyValue));
+    const auto& element = *source->element;
+    for (std::size_t index = 0; index < count; ++index) {
+        auto* boxed = lyraGcAllocArray(&element, 1);
+        if (element.size) std::memcpy(boxed, source->slot(index), element.size);
+        const LyraAnyValue value{type, boxed};
+        std::memcpy(destination + index * sizeof(value), &value, sizeof(value));
+    }
+    list->count += count;
 }
 
 void lyraListExtendAny(LyraList* list, const LyraList* source, const void* type) {
-    lockedLists(list, source, [&] {
-        auto count = source->count;
-        if (!count) return;
-        reserve(list, count);
-        auto* destination = list->slot(list->count);
-        lyraRuntime::gcWriteRange(destination, count * sizeof(LyraAnyValue));
-        const auto& element = *source->element;
-        for (std::size_t index = 0; index < count; ++index) {
-            auto* boxed = lyraGcAllocArray(&element, 1);
-            if (element.size) std::memcpy(boxed, source->slot(index), element.size);
-            const LyraAnyValue value{type, boxed};
-            std::memcpy(destination + index * sizeof(value), &value, sizeof(value));
-        }
-        list->count += count;
-    });
+    lockedLists(list, source, [&] { lyraListExtendAnyLocal(list, source, type); });
 }

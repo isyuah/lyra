@@ -136,13 +136,17 @@ export void copyShared(llvm::IRBuilder<>& builder, llvm::Value* destination, llv
     copy->addFnAttr(llvm::Attribute::get(builder.getContext(), "lyra.shared.copy"));
 }
 
+export bool hasConcurrentLyraEntry(const llvm::Module& module) {
+    // Reachable worker bodies and native callbacks can access Lyra storage from another thread.
+    for (auto name : {"lyraTaskParallel", "lyraTaskSpawnOnWorker", "lyraTaskBlocking", "lyraCallbackRegister"}) {
+        if (const auto* entry = module.getFunction(name); entry && !entry->use_empty()) return true;
+    }
+    return false;
+}
+
 export void elideUnsharedCopies(llvm::Module& module) {
     auto* copies = module.getFunction("lyraTaskSharedCopy");
     if (!copies || copies->use_empty()) return;
-    // Reachable worker bodies and native callbacks can access Lyra storage from another thread.
-    for (auto name : {"lyraTaskParallel", "lyraTaskSpawnOnWorker", "lyraTaskBlocking", "lyraCallbackRegister"}) {
-        if (const auto* entry = module.getFunction(name); entry && !entry->use_empty()) return;
-    }
     for (auto* user : copies->users()) {
         const auto* copy = llvm::dyn_cast<llvm::CallInst>(user);
         if (!copy || !copy->hasFnAttr("lyra.shared.copy")) return;
