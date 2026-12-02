@@ -204,7 +204,16 @@ struct Operation {
 struct AcceptGroup {
     std::list<Operation*> pending;
     std::list<AcceptGroup*>::iterator turn;
+    const Request* startupRequest{};
+    bool served{};
 };
+
+int64_t servingParallelism(const Endpoint& endpoint) {
+    const auto& options = endpoint.options;
+    auto limit = options.capacity;
+    if (options.handlerParallelism) limit = std::min(limit, options.handlerParallelism);
+    return limit == 1 ? 1 : std::min(limit, lyraTaskParallelism());
+}
 
 // Rotate among executors with pending accepts, preserving FIFO within each executor.
 // Manual accepts share a group for timeouts and ingress errors.
@@ -212,12 +221,15 @@ class AcceptQueue {
     AcceptGroup manualGroup;
     std::unordered_map<uv_loop_t*, AcceptGroup> workers;
     std::list<AcceptGroup*> active, idle;
-    std::size_t count{};
+    std::size_t count{}, unservedWorkers{};
 
-    AcceptGroup& groupFor(uv_loop_t* loop) {
-        if (!loop) return manualGroup;
-        auto [entry, inserted] = workers.try_emplace(loop);
-        if (inserted) entry->second.turn = idle.insert(idle.end(), &entry->second);
+    AcceptGroup& groupFor(const Operation& operation) {
+        if (!operation.acceptingLoop) return manualGroup;
+        auto [entry, inserted] = workers.try_emplace(operation.acceptingLoop);
+        if (inserted) {
+            entry->second.turn = idle.insert(idle.end(), &entry->second);
+            if (workers.size() == 1) unservedWorkers = static_cast<std::size_t>(servingParallelism(*operation.endpoint));
+        }
         return entry->second;
     }
 
@@ -227,14 +239,43 @@ public:
     std::size_t size() const { return count; }
 
     void add(Operation& operation) {
-        auto& group = groupFor(operation.acceptingLoop);
+        auto& group = groupFor(operation);
         if (group.pending.empty()) active.splice(active.end(), idle, group.turn);
         operation.acceptGroup = &group;
         operation.acceptPosition = group.pending.insert(group.pending.end(), &operation);
         ++count;
     }
 
-    Operation& next() { return *active.front()->pending.front(); }
+    Operation& front() { return *active.front()->pending.front(); }
+
+    Operation* dispatchable() {
+        if (!unservedWorkers) return &front();
+        // Give every worker a chance at the first burst while letting ready workers finish requests.
+        for (auto* group : active) {
+            if (!group->startupRequest) return group->pending.front();
+        }
+        return nullptr;
+    }
+
+    void assigned(const Operation& operation, const Request& request) {
+        if (!unservedWorkers || !operation.acceptingLoop) return;
+        auto& group = *operation.acceptGroup;
+        group.startupRequest = &request;
+        if (std::exchange(group.served, true)) return;
+        if (--unservedWorkers == 0) {
+            for (auto& [_, worker] : workers) worker.startupRequest = nullptr;
+        }
+    }
+
+    void released(const Request& request) {
+        if (!unservedWorkers) return;
+        for (auto& [_, group] : workers) {
+            if (group.startupRequest == &request) {
+                group.startupRequest = nullptr;
+                return;
+            }
+        }
+    }
 
     void remove(Operation& operation) {
         auto& group = *operation.acceptGroup;
@@ -243,12 +284,10 @@ public:
         if (group.pending.empty()) idle.splice(idle.end(), active, group.turn);
     }
 
-    void pop() {
-        auto& group = *active.front();
-        group.pending.pop_front();
-        --count;
-        if (group.pending.empty()) idle.splice(idle.end(), active, group.turn);
-        else active.splice(active.end(), active, group.turn);
+    void pop(Operation& operation) {
+        auto& group = *operation.acceptGroup;
+        remove(operation);
+        if (!group.pending.empty()) active.splice(active.end(), active, group.turn);
     }
 
     const std::list<Operation*>& manual() const { return manualGroup.pending; }
@@ -1937,7 +1976,10 @@ bool Server::removeRequest(Request& request, bool handlerFinished) {
     if (slot.managed && !handlerFinished) return true;
     auto delivered = slot.issued;
     if (slot.ready != ready.end()) ready.erase(slot.ready);
-    if (delivered && !slot.promoted) --issued;
+    if (delivered && !slot.promoted) {
+        --issued;
+        accepts.released(request);
+    }
     lyraGcRootDrop(slot.root);
     requests.erase(entry);
     return delivered;
@@ -1955,6 +1997,7 @@ void Server::promoted(Request& request) {
     if (slot.managed) {
         slot.promoted = true;
         --issued;
+        accepts.released(request);
         dispatch();
     } else released(request, true);
 }
@@ -1984,9 +2027,11 @@ void Server::dispatch() {
     if (endpoint.requested.load() != Stop::Open) { applyStop(endpoint); return; }
     expire(now());
     while (accepts.size() && !ready.empty() && issued < static_cast<std::size_t>(endpoint.options.capacity)) {
+        auto* waiter = accepts.dispatchable();
+        if (!waiter) break;
+        auto& operation = *waiter;
         auto& request = *ready.front();
         auto& slot = requests.at(&request);
-        auto& operation = accepts.next();
         const auto delivery = operation.scoped ? Delivery::Claimed : Delivery::Offered;
         auto pending = Delivery::Pending;
         if (!request.delivery.compare_exchange_strong(pending, delivery)) {
@@ -1994,7 +2039,7 @@ void Server::dispatch() {
             slot.ready = ready.end();
             continue;
         }
-        accepts.pop();
+        accepts.pop(operation);
         auto* cleanup = operation.scoped ? requestCloseTask(request, operation.managedAccept) : nullptr;
         GcNativeRoots keepCleanup(cleanup);
         if (!lyraNativeTryComplete(operation.task, box(&request), cleanup)) {
@@ -2009,6 +2054,7 @@ void Server::dispatch() {
         slot.issued = true;
         slot.managed = operation.managedAccept;
         ++issued;
+        accepts.assigned(operation, request);
         if (delivery == Delivery::Offered) {
             request.offerExpires = deadline(endpoint.options.claimTimeoutMs);
             request.session->reactor->post<[](Request& request) {
@@ -2089,8 +2135,8 @@ void Server::stop(Stop mode, int error) {
             });
         }
         while (accepts.size()) {
-            auto& operation = accepts.next();
-            accepts.pop();
+            auto& operation = accepts.front();
+            accepts.pop(operation);
             finish(operation, error);
         }
         for (auto* operation : pendingWires) finish(*operation, error);
@@ -2456,10 +2502,7 @@ extern "C" int64_t lyraHttpAcceptWindow(const Endpoint* endpoint, int64_t worker
     return std::min(endpoint->options.capacity, std::max(maxPendingServingAccepts, 2 * workers));
 }
 extern "C" int64_t lyraHttpServingParallelism(const Endpoint* endpoint) {
-    const auto& options = endpoint->options;
-    auto limit = options.capacity;
-    if (options.handlerParallelism) limit = std::min(limit, options.handlerParallelism);
-    return limit == 1 ? 1 : std::min(limit, lyraTaskParallelism());
+    return servingParallelism(*endpoint);
 }
 extern "C" void lyraHttpStop(Endpoint* endpoint) { requestStop(*endpoint, Stop::Close); }
 extern "C" void lyraHttpDrop(Request* request) { closeRequest(*request, true); }

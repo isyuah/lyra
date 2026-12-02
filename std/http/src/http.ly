@@ -697,20 +697,29 @@ pub struct RouteInfo(
     pub val name: String?
 )
 
-/// A method and path associated with an application value.
-pub struct RouteEntry<T>(pub val info: RouteInfo, pub val value: T)
+/// 将 HTTP 方法和路径模板关联到应用值。
+pub struct RouteEntry<T>(
+    /// 路由的方法、路径模板和元数据。
+    pub val info: RouteInfo,
+    /// 命中此路由时返回的应用值。
+    pub val value: T,
+)
 
+/// 请求按路径和方法查找后的结果。
 pub enum RouteMatch<T> {
+    /// 请求命中了路由，携带其关联值。
     Matched(T),
+    /// 请求路径未命中路由。
     NotFound,
-    /// The comma-separated methods for the Allow header.
+    /// 路径命中但方法不匹配，携带用于 `Allow` 首部的逗号分隔方法列表。
     MethodNotAllowed(String),
 }
 
-/// An immutable route index for adapters that provide their own request context.
+/// 供自行管理请求上下文的框架使用的不可变路由索引。
 pub class RouteMatcher<T> {
     val index: ManagedHandle
     val values: FrozenList<T>
+    /// 按注册顺序排列的路由元数据。
     pub val routes: FrozenList<RouteInfo>
 
     init(index: ManagedHandle, values: FrozenList<T>, routes: FrozenList<RouteInfo>) {
@@ -719,7 +728,7 @@ pub class RouteMatcher<T> {
         this.routes = routes
     }
 
-    /// Match a request and make its path parameters and route metadata available.
+    /// 查找请求对应的路由。命中后可从请求读取路径参数和路由元数据。
     pub fn resolve(request: Request): RouteMatch<T> {
         val id = lyraHttpRouteDispatch(index, request.handle)
         if id >= 0 { return RouteMatch<T>.Matched(values[id]) }
@@ -728,7 +737,7 @@ pub class RouteMatcher<T> {
     }
 }
 
-/// Validate the entries and build an immutable route index.
+/// 校验路由条目并构建不可变索引。
 pub fn routeMatcher<T>(entries: List<RouteEntry<T>>): RouteMatcher<T> {
     val table = RouteTable<T>()
     table.mount("", entries)
