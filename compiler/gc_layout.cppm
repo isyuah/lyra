@@ -9,9 +9,11 @@ module;
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <optional>
 #include <string>
 #include <utility>
@@ -376,17 +378,31 @@ export void setGcFrameRunning(llvm::IRBuilder<>& builder, llvm::Value* pc) {
     if constexpr (preciseRootsEnabled) builder.CreateStore(builder.getInt32(LYRA_GC_FRAME_RUNNING), pc);
 }
 
-export void gcSafePoint(llvm::IRBuilder<>& builder) {
+export llvm::CallInst* gcSafePoint(llvm::IRBuilder<>& builder) {
     if constexpr (preciseCollectorEnabled) {
         auto& module = *builder.GetInsertBlock()->getModule();
-        builder.CreateCall(module.getOrInsertFunction("lyraGcPoll", builder.getVoidTy()));
+        return builder.CreateCall(module.getOrInsertFunction("lyraGcPoll", builder.getVoidTy()));
+    }
+    return nullptr;
+}
+
+export void gcWriteBarrier(llvm::IRBuilder<>& builder, llvm::Value* address, llvm::Value* bytes) {
+    if constexpr (preciseCollectorEnabled) {
+        auto& module = *builder.GetInsertBlock()->getModule();
+        if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(bytes); constant && constant->equalsInt(sizeof(void*)))
+            builder.CreateCall(module.getOrInsertFunction("lyraGcWriteBarrier", builder.getVoidTy(), builder.getPtrTy()), {address});
+        else {
+            bytes = builder.CreateZExtOrTrunc(bytes, builder.getInt64Ty());
+            builder.CreateCall(module.getOrInsertFunction("lyraGcWriteRange", builder.getVoidTy(), builder.getPtrTy(), builder.getInt64Ty()),
+                {address, bytes});
+        }
     }
 }
 
-export void gcWriteBarrier(llvm::IRBuilder<>& builder, llvm::Value* address) {
+export void gcWriteObject(llvm::IRBuilder<>& builder, llvm::Value* object) {
     if constexpr (preciseCollectorEnabled) {
         auto& module = *builder.GetInsertBlock()->getModule();
-        builder.CreateCall(module.getOrInsertFunction("lyraGcWriteBarrier", builder.getVoidTy(), builder.getPtrTy()), {address});
+        builder.CreateCall(module.getOrInsertFunction("lyraGcWriteObject", builder.getVoidTy(), builder.getPtrTy()), {object});
     }
 }
 
@@ -401,10 +417,14 @@ export bool gcRuntimeNoSafepoint(const llvm::CallBase& call) {
     if (!callee || !callee->isDeclaration() || call.hasFnAttr("lyra.gc.blocking")) return false;
     if (gcDescribedAllocation(call)) return true;
     return llvm::StringSwitch<bool>(callee->getName())
-        .Cases("lyraGcDescribeStatic", "lyraGcWriteBarrier", "lyraGcPushRoots", "lyraGcPopRoots", true)
+        .Cases("lyraGcDescribeStatic", "lyraGcWriteBarrier", "lyraGcWriteRange", "lyraGcWriteObject", true)
+        .Cases("lyraGcPushRoots", "lyraGcPopRoots", "lyraGcPollNeeded", true)
         .Cases("lyraTaskCreateDescribed", "lyraTaskSetCleanupOffset", "lyraTaskCreatedAt", "lyraTaskSharedCopy", true)
         .Cases("lyraTaskOutcome", "lyraTaskException", "lyraTaskState", true)
         .Cases("lyraStringEqual", "lyraStringLength", "lyraListSize", "lyraFrozenListItem", true)
+        .Cases("lyraListGet", "lyraListGetOrNone", "lyraListLastOrNone", "lyraFrozenListGet", true)
+        .Cases("lyraListCreate", "lyraListAdd", "lyraListSet", "lyraListRemoveAt", true)
+        .Cases("lyraListExtend", "lyraListExtendAny", "lyraListSlice", "lyraListSliceRange", true)
         .Cases("lyraHttpMethod", "lyraHttpDisconnected", "lyraHttpRouteDispatch", true)
         .Default(false);
 }
@@ -434,19 +454,22 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
         bool pollAllocations = false) {
     if constexpr (preciseRootsEnabled) {
         if (function.empty()) return;
-        struct Site { llvm::CallInst* call; std::vector<GcLocation> roots; bool poll, blocked; };
+        enum class Safepoint { Call, Allocation, Poll, Blocking };
+        struct Site { llvm::CallInst* call; std::vector<GcLocation> roots; Safepoint kind; };
         std::vector<Site> sites;
         std::size_t capacity = 0;
         GcLiveness{function, values}.atCalls(cleanup, [&](llvm::CallInst& call, std::vector<GcLocation> roots) {
-            bool poll = false, blocked = false;
+            auto kind = Safepoint::Call;
             if constexpr (preciseCollectorEnabled) {
-                poll = pollAllocations && gcDescribedAllocation(call);
-                blocked = call.hasFnAttr("lyra.gc.blocking");
-                if (!poll && !blocked && gcRuntimeNoSafepoint(call)) return;
+                const auto* callee = call.getCalledFunction();
+                if (call.hasFnAttr("lyra.gc.blocking")) kind = Safepoint::Blocking;
+                else if (pollAllocations && gcDescribedAllocation(call)) kind = Safepoint::Allocation;
+                else if (gcRuntimeNoSafepoint(call)) return;
+                else if (callee && callee->getName() == "lyraGcPoll") kind = Safepoint::Poll;
             }
-            if (roots.empty() && !poll && !blocked) return;
+            if (roots.empty() && kind != Safepoint::Allocation && kind != Safepoint::Blocking) return;
             capacity = std::max(capacity, roots.size());
-            sites.push_back({&call, std::move(roots), poll, blocked});
+            sites.push_back({&call, std::move(roots), kind});
         });
         if (sites.empty()) return;
 
@@ -459,13 +482,28 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
         auto* frame = entry.CreateAlloca(frameType, nullptr, "gc.roots");
         auto* array = llvm::ArrayType::get(pointer, capacity);
         auto* addresses = entry.CreateAlloca(array, nullptr, "gc.addresses");
+        // Keep spill allocations in the entry block when an original instruction moves to a continuation.
+        entry.SetInsertPoint(frame);
         auto push = module.getOrInsertFunction("lyraGcPushRoots", entry.getVoidTy(), pointer, pointer, size, pointer, pointer);
         auto pop = module.getOrInsertFunction("lyraGcPopRoots", entry.getVoidTy(), pointer);
         auto* null = llvm::ConstantPointerNull::get(pointer);
         llvm::DenseMap<llvm::Value*, llvm::AllocaInst*> spills;
         llvm::DenseSet<llvm::AllocaInst*> initialized;
         for (const auto& site : sites) {
-            llvm::IRBuilder<> builder(site.call);
+            auto* call = site.call;
+            llvm::IRBuilder<> builder(call);
+            if (site.kind == Safepoint::Allocation || site.kind == Safepoint::Poll) {
+                if (site.roots.empty()) { gcSafePoint(builder); continue; }
+                // The slow branch registers roots before a mutator can park.
+                auto pending = module.getOrInsertFunction("lyraGcPollNeeded", builder.getInt32Ty());
+                auto* condition = builder.CreateIsNotNull(builder.CreateCall(pending));
+                auto* resume = llvm::SplitBlockAndInsertIfThen(condition, call, false,
+                    llvm::MDBuilder(module.getContext()).createBranchWeights(1, 1024));
+                builder.SetInsertPoint(resume);
+                if (site.kind == Safepoint::Allocation) call = gcSafePoint(builder);
+                else call->moveBefore(resume);
+                builder.SetInsertPoint(call);
+            }
             llvm::DenseSet<llvm::Value*> saved;
             unsigned index = 0;
             llvm::Value* unclassified = null;
@@ -497,10 +535,9 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
                 builder.CreateStore(address, builder.CreateConstInBoundsGEP2_64(array, addresses, 0, index++));
             }
             if (!site.roots.empty()) builder.CreateCall(push, {frame, addresses, builder.getInt64(site.roots.size()), pc ? pc : null, unclassified});
-            if (site.poll) gcSafePoint(builder);
             llvm::Value* suspended = nullptr;
-            if (site.blocked) suspended = builder.CreateCall(module.getOrInsertFunction("lyraGcBlockEnter", entry.getInt32Ty()));
-            builder.SetInsertPoint(site.call->getNextNode());
+            if (site.kind == Safepoint::Blocking) suspended = builder.CreateCall(module.getOrInsertFunction("lyraGcBlockEnter", entry.getInt32Ty()));
+            builder.SetInsertPoint(call->getNextNode());
             if (suspended) builder.CreateCall(module.getOrInsertFunction("lyraGcBlockLeave", entry.getVoidTy(), entry.getInt32Ty()), {suspended});
             if (!site.roots.empty()) builder.CreateCall(pop, {frame});
         }

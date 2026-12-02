@@ -120,7 +120,7 @@ const void* lyraFrozenListItem(const LyraList* list, std::uint64_t index) { retu
 void lyraListSet(LyraList* list, std::int64_t index, const void* boxed, const void* errorType, const LyraException** error) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
     *error = checkIndex(list, index, errorType);
-    if (!*error) { lyraRuntime::gcWrite(list->items); list->items[index] = boxed; }
+    if (!*error) { lyraRuntime::gcWrite(list->items + index); list->items[index] = boxed; }
 }
 
 const void* lyraListRemoveAt(LyraList* list, std::int64_t index, const void* errorType, const LyraException** error) {
@@ -129,7 +129,9 @@ const void* lyraListRemoveAt(LyraList* list, std::int64_t index, const void* err
     auto slot = list->items + index;
     auto removed = *slot;
     --list->count;
-    std::memmove(slot, slot + 1, (list->count - static_cast<std::size_t>(index)) * sizeof(*slot));
+    auto bytes = (list->count - static_cast<std::size_t>(index)) * sizeof(*slot);
+    lyraRuntime::gcWriteRange(slot, bytes);
+    std::memmove(slot, slot + 1, bytes);
     list->items[list->count] = nullptr;
     return removed;
 }
@@ -137,7 +139,7 @@ const void* lyraListRemoveAt(LyraList* list, std::int64_t index, const void* err
 void lyraListAdd(LyraList* list, const void* boxed) {
     lyraRuntime::Lock guard(listLocks[stripe(list)]);
     reserve(list, 1);
-    lyraRuntime::gcWrite(list->items);
+    lyraRuntime::gcWrite(list->items + list->count);
     list->items[list->count++] = boxed;
 }
 
@@ -146,8 +148,10 @@ void lyraListExtend(LyraList* list, const LyraList* source) {
         auto count = source->count;
         if (!count) return;
         reserve(list, count);
-        lyraRuntime::gcWrite(list->items);
-        std::memcpy(list->items + list->count, source->items, count * sizeof(*list->items));
+        auto* destination = list->items + list->count;
+        auto bytes = count * sizeof(*destination);
+        lyraRuntime::gcWriteRange(destination, bytes);
+        std::memcpy(destination, source->items, bytes);
         list->count += count;
     });
 }
@@ -157,7 +161,7 @@ void lyraListExtendAny(LyraList* list, const LyraList* source, const void* type)
     lockedLists(list, source, [&] {
         auto count = source->count;
         reserve(list, count);
-        if (count) lyraRuntime::gcWrite(list->items);
+        if (count) lyraRuntime::gcWriteRange(list->items + list->count, count * sizeof(*list->items));
         for (std::size_t index = 0; index < count; ++index) {
             auto value = ::new (lyraGcAllocTyped<AnyValue, offsetof(AnyValue, data)>()) AnyValue{type, source->items[index]};
             list->items[list->count++] = value;

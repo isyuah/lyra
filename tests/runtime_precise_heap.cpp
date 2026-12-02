@@ -1,7 +1,10 @@
 #include "precise_heap.h"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
 
 namespace {
 
@@ -81,8 +84,46 @@ void largeObjectsStartTenured() {
     check(heap.collect(Full, {}).reclaimedBytes == sizeof(Node) * (count + 1), "major collection did not reclaim a large object");
 }
 
+void bulkWritesSpanMultipleCardBlocks() {
+    PreciseHeap heap;
+    constexpr size_t count = PreciseHeap::largeObjectBytes / sizeof(Node);
+    constexpr size_t start = count / 2 - 1;
+    auto* array = static_cast<Node*>(heap.allocate(nodeLayout, count));
+    const void* roots[]{array};
+    heap.collect(Young, roots, true);
+
+    std::array<Node, PreciseHeap::cardBytes / sizeof(Node) + 3> source{};
+    source.front().child = static_cast<Node*>(heap.allocate(nodeLayout));
+    source.back().child = static_cast<Node*>(heap.allocate(nodeLayout));
+    source.front().child->number = 17;
+    source.back().child->number = 42;
+    heap.writeRange(array + start, sizeof(source));
+    std::memcpy(array + start, source.data(), sizeof(source));
+
+    check(heap.collect(Young, roots, true).reclaimedBytes == 0, "a cross-block write lost its young references");
+    check(heap.collect(Young, roots, true).promotedBytes == 2 * sizeof(Node), "untouched cards lost their young references");
+    check(array[start].child->number == 17 && array[start + source.size() - 1].child->number == 42,
+        "the cross-block copy did not survive promotion");
+}
+
+void dirtyRangeIncludesOverlappingReference() {
+    PreciseHeap heap;
+    constexpr size_t boundary = PreciseHeap::largeObjectBytes / 2;
+    constexpr static size_t offsets[]{boundary - sizeof(void*) / 2};
+    constexpr static LyraGcLayout layout{PreciseHeap::largeObjectBytes, 1, offsets, "unaligned", LYRA_GC_LAYOUT_OBJECT, nullptr};
+    auto* object = static_cast<unsigned char*>(heap.allocate(layout));
+    const void* roots[]{object};
+    heap.collect(Young, roots, true);
+
+    auto* child = static_cast<Node*>(heap.allocate(nodeLayout));
+    heap.writeBarrier(object + offsets[0]);
+    std::memcpy(object + offsets[0], &child, sizeof(child));
+    check(heap.collect(Young, roots, true).reclaimedBytes == 0, "dirty cards lost a reference spanning two card blocks");
+    check(heap.collect(Young, roots, true).promotedBytes == sizeof(Node), "an overlapping reference was not retained");
+}
+
 void asyncLayoutFollowsOnlyCurrentState() {
-    struct Frame { uint32_t pc; Node* initial; Node* resumed; };
+    struct Frame { uint32_t pc; Node* initial; char padding[PreciseHeap::cardBytes]; Node* resumed; };
     constexpr static size_t initialOffsets[]{offsetof(Frame, initial)};
     constexpr static size_t resumedOffsets[]{offsetof(Frame, resumed)};
     constexpr static LyraGcLayout initial{sizeof(Frame), 1, initialOffsets, "initial", LYRA_GC_LAYOUT_OBJECT, nullptr};
@@ -99,8 +140,9 @@ void asyncLayoutFollowsOnlyCurrentState() {
     heap.collect(Young, roots, true);
     heap.collect(Young, roots, true);
     frame->resumed = static_cast<Node*>(heap.allocate(nodeLayout));
+    heap.writeObject(frame);
     frame->pc = 1;
-    heap.writeBarrier(&frame->pc);
+    check(heap.collect(Young, roots, true).reclaimedBytes == 0, "a frame switch lost a reference on a later card");
     check(heap.collect(Full, roots).reclaimedBytes == sizeof(Node), "dead async state retained its temporaries");
     frame->pc = LYRA_GC_FRAME_CLEANUP;
     check(heap.collect(Young, roots, true).reclaimedBytes == sizeof(Node), "cleanup scanned the normal continuation");
@@ -165,14 +207,50 @@ void parallelFullCollectionPreservesSharedGraphsAndYoungEdges() {
         "parallel mark retained an unreachable graph");
 }
 
+void concurrentWritesAreVisibleToParallelYoungCollection() {
+    PreciseHeap heap(4);
+    constexpr size_t cards = 1024, nodesPerCard = PreciseHeap::cardBytes / sizeof(Node);
+    auto* array = static_cast<Node*>(heap.allocate(nodeLayout, cards * nodesPerCard));
+    const void* roots[]{array};
+    heap.collect(Young, roots, true);
+
+    auto* shared = static_cast<Node*>(heap.allocate(nodeLayout));
+    for (size_t card = 0; card < cards; ++card) {
+        auto* child = static_cast<Node*>(heap.allocate(nodeLayout));
+        child->number = card;
+        child->child = shared;
+        array[card * nodesPerCard].number = reinterpret_cast<uintptr_t>(child);
+    }
+    std::array<std::thread, 4> workers;
+    for (size_t index = 0; index < workers.size(); ++index) {
+        workers[index] = std::thread([&, index] {
+            PreciseHeap::WriteCache cache;
+            for (size_t card = index; card < cards; card += workers.size()) {
+                auto& node = array[card * nodesPerCard];
+                heap.writeBarrier(&node.child, &cache);
+                node.child = reinterpret_cast<Node*>(node.number);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    heap.allocate(nodeLayout);
+
+    check(heap.collect(Young, roots, true).reclaimedBytes == sizeof(Node), "parallel young mark lost a concurrent write");
+    check(heap.collect(Young, roots, true).promotedBytes == (cards + 1) * sizeof(Node),
+        "parallel young mark failed to retain cards or their descendants");
+}
+
 }
 
 int main() {
     fullCollectionUsesOnlyDeclaredReferences();
     promotionAndInteriorWritesKeepYoungObjects();
     largeObjectsStartTenured();
+    bulkWritesSpanMultipleCardBlocks();
+    dirtyRangeIncludesOverlappingReference();
     asyncLayoutFollowsOnlyCurrentState();
     finalizerRunsOnceAndCanResurrect(1);
     finalizerRunsOnceAndCanResurrect(4);
     parallelFullCollectionPreservesSharedGraphsAndYoungEdges();
+    concurrentWritesAreVisibleToParallelYoungCollection();
 }

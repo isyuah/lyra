@@ -183,7 +183,9 @@ void require(bool condition, const char *error) {
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
 void finishDescribedFrame(LyraTask *task) {
     if (!task->describedFrame) return;
-    gcWrite(task->frame);
+#ifdef LYRA_PRECISE_GC
+    lyraGcWriteObject(task->frame);
+#endif
     auto pc = uint32_t{LYRA_GC_FRAME_CLEANUP};
     memcpy(task->frame, &pc, sizeof(pc));
 }
@@ -484,8 +486,9 @@ void pushMessage(LyraChannel& channel, void *value) {
         channel.allocated = slots;
         channel.head = 0;
     }
-    gcWrite(channel.items);
-    channel.items[(channel.head + channel.count++) % channel.allocated] = value;
+    auto* slot = channel.items + (channel.head + channel.count++) % channel.allocated;
+    gcWrite(slot);
+    *slot = value;
 }
 
 void *popMessage(LyraChannel& channel) {
@@ -1392,7 +1395,6 @@ LyraTask *lyraTaskWithLocal(const void *key, void *boxed, LyraTask *body) {
 void lyraTaskSharedCopy(void *destination, const void *source, size_t bytes) {
     uv_once(&sharedInitialized, [] { lyraRuntime::initMutex(sharedAccess); });
     lyraRuntime::Lock lock(sharedAccess);
-    gcWrite(destination);
     memcpy(destination, source, bytes);
 }
 

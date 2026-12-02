@@ -276,7 +276,7 @@ extern "C" RoutePattern* lyraHttpRoutePattern(const void* method, const void* pa
             lyraRuntime::gcWrite(pattern);
             pattern->rest = managed;
         } else {
-            lyraRuntime::gcWrite(segments);
+            lyraRuntime::gcWrite(segments + pattern->count);
             segments[pattern->count++] = {managed, kind == SegmentKind::Parameter};
         }
     });
@@ -304,7 +304,7 @@ extern "C" RouteSnapshot* lyraHttpRouteFreeze(const RouteIndex* index) {
 }
 
 extern "C" void lyraHttpRouteSnapshotSet(RouteSnapshot* snapshot, int64_t route, const RoutePattern* pattern) {
-    lyraRuntime::gcWrite(snapshot->patterns);
+    lyraRuntime::gcWrite(snapshot->patterns + route);
     snapshot->patterns[route] = pattern;
 }
 

@@ -42,6 +42,7 @@ python3 tests/benchmarks/managed_gc.py build/release/bin/lyra --output build/ben
 - `lists`：反复构造、读取并丢弃 `List<Int>`，默认 400 批，每批 4096 个整数。用 `--list-batches` 和 `--list-size` 调节。
 - `tasks`：每批启动一组 Task，每个 Task 持有一个在挂起后才读取的对象。收到所有 Task 的就绪信号后才放行，不依赖睡眠。默认 5 批，每批 2000 个 Task；用 `--task-batches` 和 `--tasks-per-batch` 调节。
 - `cache`：用 `--workloads cache` 运行，保留固定大小的缓存，不断替换其中的引用并验证读回的校验和。扩大 `--cache-batches` 可以在缓存大小不变的情况下观察稳态回收，`--cache-size` 控制同时存活的条目数。
+- `cache-sparse`：保留一个大的引用列表，每批只替换末尾 64 项并校验读回结果。用 `--sparse-cache-size` 和 `--sparse-cache-batches` 控制列表长度和刷新批数，默认 250000 项、24000 批。
 - `mixed`：用 `--workloads mixed` 运行，每批改写同一个缓存，并用临时列表和挂起任务计算并核对同一结果；缓存需要跨 `await` 保活。用 `--mixed-batches` 和 `--mixed-size` 控制批数和同时存活的条目数。
 
 也可以直接给编译好的 Lyra 应用设置 `LYRA_GC_STATS=1`。应用用到 GC 时，会在正常退出时向 stderr 写一行以 `LYRA_GC_STATS ` 开头的 JSON；未开启时不采样。这个开关不主动触发收集，也不改变收集策略。
@@ -49,7 +50,7 @@ python3 tests/benchmarks/managed_gc.py build/release/bin/lyra --output build/ben
 - `allocatedBytes` 是累计分配字节数；`heapBytes` 和 `heapFreeBytes` 是退出时的 GC 堆快照，不含已归还给系统的页。BDWGC 按自己的分配大小记账，精确后端按对象实际大小记账。`heapFreeBytes` 不用来推算存活对象大小。
 - `minorCollections`、`majorCollections`、`promotedBytes` 和 `reclaimedBytes` 由精确后端报告，分别统计小回收、整堆回收、晋升和回收字节。
 - `collections` 是初始化后的收集周期数。`pauseNs` 单独统计从开始暂停线程到恢复线程的窗口，记总耗时、最长停顿以及最近至多 4096 窗口的 p50/p95/p99。没有停顿时样本数为 0。
-- 精确后端的 `allocation` 统计总分配次数、缓存命中和共享堆慢路径。`pausePhaseNs` 累计等待线程到达安全点、准备缓存和根、执行年轻代和整堆回收的耗时；`pacing` 记录退出时两代分配预算、页与元数据容量和堆软目标。
+- 精确后端的 `allocation` 统计总分配次数、缓存命中和共享堆慢路径。`pausePhaseNs` 累计等待线程到达安全点、准备缓存和根、执行年轻代和整堆回收的耗时。`rememberedScanNs` 是年轻代回收耗时中用于扫描老代脏卡的部分。`pacing` 记录退出时两代分配预算、页与元数据容量和堆软目标。
 - `peakRssBytes` 是整个应用进程的峰值常驻内存（Windows 为峰值 Working Set），与 GC 堆快照是不同指标。
 
 ## 多包 LSP

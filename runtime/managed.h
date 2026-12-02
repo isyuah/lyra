@@ -28,10 +28,13 @@ const LyraException *lyraCleanupUntil(LyraCleanup **stack, const LyraCleanup *ma
 int lyraGcEnterWorker(void);
 void lyraGcLeaveWorker(int registration);
 #ifdef LYRA_PRECISE_GC
+int lyraGcPollNeeded(void);
 void lyraGcPoll(void);
 int lyraGcBlockEnter(void);
 void lyraGcBlockLeave(int suspended);
 void lyraGcWriteBarrier(const void *address);
+void lyraGcWriteRange(const void *address, size_t bytes);
+void lyraGcWriteObject(const void *object);
 #endif
 void lyraCancellationShieldEnter(void);
 void lyraCancellationShieldLeave(void);
@@ -94,9 +97,20 @@ private:
 #endif
 };
 
-inline void gcWrite(const void* address) {
+inline void gcWriteRange(const void* address, size_t bytes) {
 #ifdef LYRA_PRECISE_GC
-    lyraGcWriteBarrier(address);
+    lyraGcWriteRange(address, bytes);
+#else
+    (void)address;
+    (void)bytes;
+#endif
+}
+
+template<class Value>
+inline void gcWrite(const Value* address) {
+#ifdef LYRA_PRECISE_GC
+    if constexpr (sizeof(Value) == sizeof(void*)) lyraGcWriteBarrier(address);
+    else lyraGcWriteRange(address, sizeof(Value));
 #else
     (void)address;
 #endif

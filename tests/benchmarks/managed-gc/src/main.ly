@@ -25,6 +25,14 @@ fn refreshCache(cache: List<CacheSlot>, start: Int): Int {
     total
 }
 
+fn refreshCacheTail(cache: List<RetainedValue>, start: Int): Int {
+    val tail = cache.size - 64
+    for index in 0..<64 { cache[tail + index] = RetainedValue(start + index) }
+    var total = 0
+    for index in 0..<64 { total += cache[tail + index].number }
+    total
+}
+
 async fn waitForRelease(number: Int, ready: Channel<Int>, gate: Channel<Int>): Int {
     val value = RetainedValue(number)
     if ready.trySend(number) != ChannelSendResult.Sent { throw Exception("could not signal readiness") }
@@ -46,12 +54,17 @@ async fn sumTasks(start: Int, count: Int): Int {
 
 async fn main(): Unit {
     val parameters = args().expect("could not read benchmark arguments")
-    if parameters.size != 3 { throw Exception("expected <lists|tasks|cache|mixed> <batches> <size>") }
+    if parameters.size != 3 { throw Exception("expected <lists|tasks|cache|cache-sparse|mixed> <batches> <size>") }
     val workload = parameters[0]
     val batches = parameters[1].parseInt().expect("invalid batch count")
     val size = parameters[2].parseInt().expect("invalid batch size")
     if batches < 1 || size < 1 { throw Exception("batch dimensions must be positive") }
     val cache = makeCache(if workload == "cache" || workload == "mixed" { size } else { 0 })
+    val sparseCache: List<RetainedValue> = []
+    if workload == "cache-sparse" {
+        if size < 64 { throw Exception("sparse cache needs at least 64 entries") }
+        for index in 0..<size { sparseCache.add(RetainedValue(index)) }
+    }
     var total = 0
     for batch in 0..<batches {
         val start = batch * size
@@ -59,6 +72,7 @@ async fn main(): Unit {
             "lists" => sumList(start, size),
             "tasks" => await sumTasks(start, size),
             "cache" => refreshCache(cache, start),
+            "cache-sparse" => refreshCacheTail(sparseCache, batch * 64),
             "mixed" => {
                 val expected = refreshCache(cache, start)
                 val lists = sumList(start, size)
@@ -66,7 +80,7 @@ async fn main(): Unit {
                 if lists != expected || tasks != expected { throw Exception("mixed workload checksums differ") }
                 expected
             },
-            _ => throw Exception("expected lists, tasks, cache or mixed"),
+            _ => throw Exception("expected lists, tasks, cache, cache-sparse or mixed"),
         }
     }
     print(total)

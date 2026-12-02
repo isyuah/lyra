@@ -66,7 +66,7 @@ extern "C" const void** lyraTextParts(int64_t count) {
 }
 
 extern "C" void lyraTextPart(const void** parts, int64_t index, const void* text) {
-    lyraRuntime::gcWrite(parts);
+    lyraRuntime::gcWrite(parts + index);
     parts[index] = text;
 }
 

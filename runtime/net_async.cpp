@@ -1048,7 +1048,7 @@ extern "C" const Interfaces* lyraNetInterfaces() {
         }
         if (result->status) break;
         const auto name = lyraStringFromBytes(item.name, std::strlen(item.name));
-        lyraRuntime::gcWrite(entries);
+        lyraRuntime::gcWrite(entries + result->count);
         entries[result->count++] = {name, Address::copy(ip), prefix, item.is_internal != 0};
     }
     uv_free_interface_addresses(raw, count);

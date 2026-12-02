@@ -2886,23 +2886,38 @@ void keepRecursivePolls(llvm::Module& module, const std::vector<llvm::CallInst*>
 
 void gcInstrumentWrites(llvm::Module& module) {
     if constexpr (preciseCollectorEnabled) for (auto& function : module) for (auto& block : function) {
-        llvm::SmallPtrSet<const llvm::Value*, 8> fresh;
+        llvm::SmallPtrSet<const llvm::Value*, 8> covered;
         for (auto& instruction : llvm::make_early_inc_range(block)) {
-            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
-                if (!llvm::isa<llvm::IntrinsicInst>(call) && !gcRuntimeNoSafepoint(*call)) fresh.clear();
-                if (gcDescribedAllocation(*call)) fresh.insert(call);
-            }
             Value address = nullptr;
+            Value bytes = nullptr;
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+                if (!llvm::isa<llvm::IntrinsicInst>(call) && !gcRuntimeNoSafepoint(*call)) covered.clear();
+                if (gcDescribedAllocation(*call)) covered.insert(call);
+                if (const auto* callee = call->getCalledFunction(); callee && callee->isDeclaration()) {
+                    if (callee->getName() == "lyraGcWriteObject") covered.insert(llvm::getUnderlyingObject(call->getArgOperand(0)));
+                    if (callee->getName() == "lyraTaskSharedCopy") {
+                        address = call->getArgOperand(0);
+                        bytes = call->getArgOperand(2);
+                    }
+                }
+            }
             if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction)) {
                 auto* value = store->getValueOperand();
                 auto* constant = llvm::dyn_cast<llvm::Constant>(value);
-                if (gcMayContainReference(value->getType()) && (!constant || !constant->isNullValue())) address = store->getPointerOperand();
-            } else if (auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(&instruction)) address = copy->getRawDest();
+                if (gcMayContainReference(value->getType()) && (!constant || !constant->isNullValue())) {
+                    address = store->getPointerOperand();
+                    bytes = llvm::ConstantInt::get(llvm::Type::getInt64Ty(module.getContext()),
+                        module.getDataLayout().getTypeStoreSize(value->getType()).getFixedValue());
+                }
+            } else if (auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(&instruction)) {
+                address = copy->getRawDest();
+                bytes = copy->getLength();
+            }
             if (!address) continue;
             auto* base = llvm::getUnderlyingObject(address);
-            if (!llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(base) && !fresh.contains(base)) {
+            if (!llvm::isa<llvm::AllocaInst, llvm::GlobalValue>(base) && !covered.contains(base)) {
                 Builder builder(&instruction);
-                gcWriteBarrier(builder, address);
+                gcWriteBarrier(builder, address, bytes);
             }
         }
     }

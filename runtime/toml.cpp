@@ -80,7 +80,7 @@ const Node* copy(const toml_datum_t& item, unsigned depth) {
                 child = copy(table ? item.u.tab.value[index] : item.u.arr.elem[index], depth + 1);
                 if (child->kind == Kind::Error) return child;
                 auto key = table ? lyraStringFromBytes(item.u.tab.key[index], item.u.tab.len[index]) : nullptr;
-                lyraRuntime::gcWrite(value->data.entries);
+                lyraRuntime::gcWrite(value->data.entries + index);
                 value->data.entries[index] = {key, child};
             }
             return value;

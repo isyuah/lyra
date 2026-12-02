@@ -132,7 +132,7 @@ private:
             gcWrite(this);
             frames = storage;
         }
-        gcWrite(frames);
+        gcWrite(frames + level);
         frames[level++] = {value, length, start, 0};
         keys.emplace_back();
         return true;

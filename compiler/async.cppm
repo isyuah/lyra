@@ -425,7 +425,7 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
         builder.SetInsertPoint(wait);
         auto* index = builder.getInt32(++state);
         branch->addCase(index, restore);
-        gcWriteBarrier(builder, pc);
+        gcWriteObject(builder, frame);
         builder.CreateStore(index, pc);
         for (std::size_t slot = 0; slot < stackSlots.size(); ++slot) {
             auto* type = stackSlots[slot]->getAllocatedType();

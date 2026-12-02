@@ -16,6 +16,7 @@ class PreciseHeap {
 
 public:
     static constexpr size_t pageBytes = 4 * 1024;
+    static constexpr size_t cardBytes = 512;
     static constexpr size_t largeObjectBytes = 64 * 1024;
 
     enum class Collection { Young, Full };
@@ -44,6 +45,14 @@ public:
         void* take(const Request& request);
     };
 
+    class WriteCache {
+        friend class PreciseHeap;
+        struct Page { uintptr_t number{}; gc::Span* span{}; };
+        std::array<Page, 64> pages{};
+    public:
+        void clear() { pages.fill({}); }
+    };
+
     struct Allocation {
         void* object;
         size_t chargedBytes;
@@ -56,6 +65,7 @@ public:
 
     struct Cycle {
         size_t reclaimedBytes{}, promotedBytes{}, promotedCharge{}, youngSurvivorCharge{}, oldLiveCharge{};
+        uint64_t rememberedNs{};
         std::vector<Finalizer> finalizers;
     };
 
@@ -68,9 +78,10 @@ public:
     Allocation allocate(const Request& request, Cache* cache, size_t batchBytes);
     size_t release(Cache& cache);
     void describeStatic(const void* object, const LyraGcLayout& layout);
-    // Requires an active mutator so collection cannot unlink the page during lookup.
-    bool isYoungPage(uintptr_t page) const;
-    void writeBarrier(const void* address);
+    // Active mutators can record writes concurrently. Clear their caches before sweeping.
+    void writeBarrier(const void* address, WriteCache* cache = nullptr);
+    void writeRange(const void* address, size_t bytes, WriteCache* cache = nullptr);
+    void writeObject(const void* object, WriteCache* cache = nullptr);
     void finalizeUnordered(void* object, LyraGcFinalizer call);
     void finishFinalizer(void* object);
     Cycle collect(Collection kind, std::span<const void* const> roots, bool verifyYoung = false, bool profile = true);
@@ -78,6 +89,7 @@ public:
     size_t spanBytes() const;
 
 private:
+    gc::Span* writeSpan(uintptr_t address, WriteCache* cache) const;
     struct State;
     std::unique_ptr<State> state;
 };

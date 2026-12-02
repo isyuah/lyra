@@ -136,7 +136,7 @@ private:
             gcWrite(container);
             container->entries = expanded;
         }
-        gcWrite(container->entries);
+        gcWrite(container->entries + container->size);
         container->entries[container->size++] = {frame.key, child};
         frame.key = nullptr;
         frame.position = Position::Next;
@@ -151,7 +151,7 @@ private:
             gcWrite(this);
             frames = storage;
         }
-        gcWrite(frames);
+        gcWrite(frames + level);
         frames[level++] = {container, nullptr, 0, Position::First};
         keys.emplace_back();
     }
@@ -177,7 +177,7 @@ private:
             auto& seen = keys.back();
             if (seen.contains(token)) return fail("duplicate object key");
             const auto* key = lyraStringFromBytes(token.data(), token.size());
-            gcWrite(frames);
+            gcWrite(&frames[level - 1].key);
             frames[level - 1].key = key;
             frames[level - 1].position = Position::Colon;
             seen.insert(textView(key));

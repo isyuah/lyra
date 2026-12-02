@@ -160,7 +160,7 @@ bool pathParts(RequestPath& result, std::string_view input) {
     return split(input, '/', [&](std::string_view part) {
         auto value = decoded(part, false);
         if (!value) return false;
-        gcWrite(result.segments);
+        gcWrite(result.segments + result.count);
         result.segments[result.count++] = value;
         return true;
     });
@@ -318,7 +318,7 @@ void storeHeader(Field* fields, std::size_t index, std::string_view name, std::s
     const auto* savedName = lyraStringFromBytes(name.data(), name.size());
     lyraRuntime::GcNativeRoots roots(savedName);
     const auto* savedValue = lyraStringFromBytes(value.data(), value.size());
-    gcWrite(fields);
+    gcWrite(fields + index);
     fields[index] = {savedName, savedValue};
 }
 
@@ -448,7 +448,7 @@ extern "C" int64_t lyraHttpResponseHeaderSet(ResponseFields* headers, int64_t in
     constexpr std::size_t delimiters = 4;
     if (remaining < delimiters || name.size() > remaining - delimiters || value.size() > remaining - delimiters - name.size()) return EMSGSIZE;
     headers->wireSize += name.size() + value.size() + delimiters;
-    gcWrite(headers->fields);
+    gcWrite(headers->fields + index);
     headers->fields[index] = {fieldName, fieldValue};
     return 0;
 }

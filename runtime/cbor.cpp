@@ -36,7 +36,7 @@ Node* error(Error kind, const char* message, std::size_t offset) {
 const Node** allocateChildren(std::size_t count) { return lyraGcAllocRefs<const Node*>(count); }
 
 void setChild(Node* value, std::size_t index, const Node* child) {
-    gcWrite(value->children);
+    gcWrite(value->children + index);
     value->children[index] = child;
     value->depth = std::max(value->depth, std::min(maxDepthCap + 1, child->depth + 1));
 }

@@ -13,6 +13,7 @@ from time import perf_counter
 
 PACKAGE = Path(__file__).with_name('managed-gc')
 PROFILE_PREFIX = b'LYRA_GC_STATS '
+SPARSE_UPDATES = 64
 
 
 def read_gc_profile(stderr):
@@ -49,17 +50,23 @@ def main():
     parser.add_argument('--tasks-per-batch', type=positive, default=2000)
     parser.add_argument('--cache-batches', type=positive, default=400)
     parser.add_argument('--cache-size', type=positive, default=4096)
+    parser.add_argument('--sparse-cache-batches', type=positive, default=24000)
+    parser.add_argument('--sparse-cache-size', type=positive, default=250000)
     parser.add_argument('--mixed-batches', type=positive, default=300)
     parser.add_argument('--mixed-size', type=positive, default=256)
-    parser.add_argument('--workloads', nargs='+', choices=('lists', 'tasks', 'cache', 'mixed'), default=('lists', 'tasks'))
+    parser.add_argument('--workloads', nargs='+', choices=('lists', 'tasks', 'cache', 'cache-sparse', 'mixed'), default=('lists', 'tasks'))
     parser.add_argument('--runs', type=positive, default=5)
     parser.add_argument('--timeout', type=positive, default=120, help='seconds allowed per build or run')
     parser.add_argument('--output', type=Path, help='write the JSON report to this file')
     options = parser.parse_args()
     sizes = {'lists': (options.list_batches, options.list_size), 'tasks': (options.task_batches, options.tasks_per_batch),
-             'cache': (options.cache_batches, options.cache_size), 'mixed': (options.mixed_batches, options.mixed_size)}
+             'cache': (options.cache_batches, options.cache_size), 'cache-sparse': (options.sparse_cache_batches, options.sparse_cache_size),
+             'mixed': (options.mixed_batches, options.mixed_size)}
     workloads = {workload: sizes[workload] for workload in options.workloads}
-    if any(batches * size > 2**32 for batches, size in workloads.values()):
+    if 'cache-sparse' in workloads and options.sparse_cache_size < SPARSE_UPDATES:
+        parser.error(f'the sparse cache must have at least {SPARSE_UPDATES} entries')
+    if any(batches * (SPARSE_UPDATES if workload == 'cache-sparse' else size) > 2**32
+           for workload, (batches, size) in workloads.items()):
         parser.error('each workload checksum must fit in an Int')
 
     compiler = options.compiler.resolve()
@@ -80,12 +87,15 @@ def main():
             with executable.open('rb') as binary:
                 report['applicationSha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
             for workload, (batches, size) in workloads.items():
-                count = batches * size
+                updates = SPARSE_UPDATES if workload == 'cache-sparse' else size
+                count = batches * updates
                 expected = count * (count - 1) // 2
                 samples = [measure(executable, workload, batches, size, expected, options.timeout, environment)
                            for _ in range(options.runs)]
                 report['workloads'][workload] = {'batches': batches, 'batchSize': size, 'checksum': expected,
                                                  'medianWallMs': median(sample['wallMs'] for sample in samples), 'runs': samples}
+                if workload == 'cache-sparse':
+                    report['workloads'][workload]['updatesPerBatch'] = updates
         text = json.dumps(report, ensure_ascii=False, indent=2) + '\n'
         if options.output:
             options.output.parent.mkdir(parents=True, exist_ok=True)

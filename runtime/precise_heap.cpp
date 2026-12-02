@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <condition_variable>
 #include <mutex>
@@ -19,6 +20,8 @@ namespace {
 constexpr size_t spanSize = 32 * 1024;
 constexpr auto spanAlignment = std::align_val_t(PreciseHeap::pageBytes);
 constexpr size_t wordSlots = 64;
+constexpr size_t cardBytes = PreciseHeap::cardBytes;
+static_assert(spanSize == wordSlots * cardBytes && PreciseHeap::pageBytes % cardBytes == 0);
 constexpr std::array<size_t, 32> sizeClasses{
     16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
     640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
@@ -61,46 +64,71 @@ bool traces(const LyraGcLayout& layout) {
     return layout.referenceCount || layout.kind == LYRA_GC_LAYOUT_FRAME || layout.kind == LYRA_GC_LAYOUT_OPAQUE;
 }
 
+constexpr LyraGcLayout atomicLayout{1, 0, nullptr, "atomic", LYRA_GC_LAYOUT_OBJECT, nullptr};
+
 }
 
 namespace gc {
 
 struct Span {
-    struct Slot { const LyraGcLayout* layout{}; uint16_t count{}; };
-    struct Word { uint64_t used{}, young{}, aged{}, marked{}, checked{}, remembered{}, pending{}; };
+    struct Word { uint64_t used{}, young{}, aged{}, marked{}, checked{}, pending{}; };
+    struct Cards {
+        std::atomic<uint64_t> bits{};
+        Cards* next{};
+        Span* span{};
+        size_t offset{};
+    };
 
     std::byte* memory;
-    size_t bytes, stride;
+    size_t bytes, stride, slotCount;
     uint32_t bucket, reciprocal;
     size_t position{}, availableIndex = SIZE_MAX, freeWord{}, used{}, young{}, wideCount{};
-    uint32_t pendingWords{}, rememberedWords{};
-    bool listedYoung{}, listedRemembered{}, hasOld{};
-    std::vector<Slot> slots;
+    uint32_t pendingWords{};
+    bool listedYoung{}, hasOld{};
+    size_t cardBlockCount;
+    Cards firstCards;
+    std::unique_ptr<Cards[]> extraCards;
+    std::unique_ptr<const LyraGcLayout*[]> layouts;
+    std::unique_ptr<uint16_t[]> counts;
     std::vector<Word> words;
 
-    Span(size_t bytes, size_t stride, size_t bucket)
+    Span(size_t bytes, size_t stride, size_t bucket, bool hasOld, bool hasReferences)
         : memory(static_cast<std::byte*>(::operator new(bytes, spanAlignment, std::nothrow))),
-          bytes(bytes), stride(stride), bucket(static_cast<uint32_t>(bucket)),
+          bytes(bytes), stride(stride), slotCount(bytes / stride), bucket(static_cast<uint32_t>(bucket)),
           reciprocal(bucket == sizeClasses.size() ? 0 : strideReciprocals[bucket]),
-          slots(bytes / stride), words((slots.size() + wordSlots - 1) / wordSlots) {
+          hasOld(hasOld), cardBlockCount(hasReferences ? 1 + (bytes - 1) / spanSize : 0), firstCards{0, nullptr, this, 0},
+          extraCards(cardBlockCount > 1 ? std::make_unique<Cards[]>(cardBlockCount - 1) : nullptr),
+          layouts(std::make_unique_for_overwrite<const LyraGcLayout*[]>(slotCount)),
+          counts(dedicated() ? nullptr : std::make_unique_for_overwrite<uint16_t[]>(slotCount)),
+          words((slotCount + wordSlots - 1) / wordSlots) {
         if (!memory) reject("managed allocation failed", "heap");
+        for (size_t index = 1; index < cardBlockCount; ++index) {
+            auto& block = cards(index);
+            block.span = this;
+            block.offset = index * spanSize;
+        }
     }
 
     ~Span() { ::operator delete(memory, spanAlignment); }
     bool dedicated() const { return bucket == sizeClasses.size(); }
     uintptr_t base() const { return reinterpret_cast<uintptr_t>(memory); }
+    size_t indexOf(size_t offset) const { return (static_cast<uint64_t>(offset) * reciprocal) >> strideShift; }
+    Cards& cards(size_t index) { return index ? extraCards[index - 1] : firstCards; }
     void* address(size_t index) const { return memory + index * stride; }
-    size_t count(size_t index) const { return dedicated() ? wideCount : slots[index].count; }
-    size_t payload(size_t index) const { return std::max<size_t>(1, slots[index].layout->size * count(index)); }
-    size_t footprint() const { return bytes + sizeof(Span) + slots.size() * sizeof(Slot) + words.size() * sizeof(Word); }
-    uint64_t valid(size_t block) const { return lowBits(std::min(wordSlots, slots.size() - block * wordSlots)); }
+    size_t count(size_t index) const { return dedicated() ? wideCount : counts[index]; }
+    size_t payload(size_t index) const { return std::max<size_t>(1, layouts[index]->size * count(index)); }
+    size_t footprint() const {
+        return bytes + sizeof(Span) + (cardBlockCount > 1 ? (cardBlockCount - 1) * sizeof(Cards) : 0) +
+            slotCount * sizeof(const LyraGcLayout*) + (dedicated() ? 0 : slotCount * sizeof(uint16_t)) + words.size() * sizeof(Word);
+    }
+    uint64_t valid(size_t block) const { return lowBits(std::min(wordSlots, slotCount - block * wordSlots)); }
 
     void* initialize(size_t index, const PreciseHeap::Request& request) {
-        slots[index].layout = &request.layout;
+        layouts[index] = &request.layout;
         if (dedicated()) wideCount = request.count;
-        else slots[index].count = request.layout.size ? static_cast<uint16_t>(request.count) : 0;
+        else counts[index] = request.layout.size ? static_cast<uint16_t>(request.count) : 0;
         auto* object = address(index);
-        std::memset(object, 0, request.bytes);
+        if (&request.layout != &atomicLayout) std::memset(object, 0, request.bytes);
         return object;
     }
 };
@@ -203,13 +231,14 @@ struct Object {
     uint64_t bit() const { return uint64_t{1} << (index % wordSlots); }
     Span::Word& word() const { return span->words[block()]; }
     bool young() const { return word().young & bit(); }
-    const LyraGcLayout& layout() const { return *span->slots[index].layout; }
+    const LyraGcLayout& layout() const { return *span->layouts[index]; }
     void* address() const { return span->address(index); }
 };
 
 }
 
 struct PreciseHeap::State {
+    struct CardScan { Span::Cards* block; uint64_t bits; };
     std::vector<std::unique_ptr<Span>> spans;
     std::array<std::vector<Span*>, sizeClassCount> available;
     std::array<Span*, sizeClassCount> spares{};
@@ -217,19 +246,29 @@ struct PreciseHeap::State {
     std::unordered_map<const void*, const LyraGcLayout*> statics;
     std::unordered_map<void*, LyraGcFinalizer> finalizers;
     std::unordered_set<void*> finalizing;
-    std::vector<Span*> nursery, remembered, work, empty;
+    std::vector<Span*> nursery, work, empty;
+    std::atomic<Span::Cards*> dirtyCards{};
+    std::vector<CardScan> cardsToScan;
     std::vector<Span::Word*> checked;
     size_t reserved{}, footprint{};
 
-    Object find(const void* address) const {
-        auto raw = reinterpret_cast<uintptr_t>(address);
-        auto* span = pages.find(raw / pageBytes);
+    static Object findInSpan(uintptr_t raw, Span* span) {
         if (!span) return {};
-        auto offset = static_cast<uint64_t>(raw - span->base());
-        auto index = static_cast<size_t>((offset * span->reciprocal) >> strideShift);
-        if (index >= span->slots.size()) return {};
+        auto index = span->indexOf(raw - span->base());
+        if (index >= span->slotCount) return {};
         Object object{span, index};
         return object.word().used & object.bit() ? object : Object{};
+    }
+
+    Object find(const void* address) const {
+        auto raw = reinterpret_cast<uintptr_t>(address);
+        return findInSpan(raw, pages.find(raw / pageBytes));
+    }
+
+    Object find(const void* address, Span*& recent) const {
+        auto raw = reinterpret_cast<uintptr_t>(address);
+        if (!recent || raw - recent->base() >= recent->bytes) recent = pages.find(raw / pageBytes);
+        return findInSpan(raw, recent);
     }
 
     Object base(const void* address, const char* from) {
@@ -252,11 +291,12 @@ struct PreciseHeap::State {
         span.availableIndex = SIZE_MAX;
     }
 
-    Span& addSpan(size_t bucket, size_t size) {
+    Span& addSpan(size_t bucket, size_t size, bool tenured = false, bool hasReferences = true) {
         bool dedicated = bucket == sizeClasses.size();
         if (size > SIZE_MAX - (pageBytes - 1)) gc::reject("managed allocation is too large", "heap");
         auto bytes = dedicated ? ((size + pageBytes - 1) / pageBytes) * pageBytes : spanSize;
-        auto& span = *spans.emplace_back(std::make_unique<Span>(bytes, dedicated ? bytes : sizeClasses[bucket], bucket));
+        auto& span = *spans.emplace_back(std::make_unique<Span>(bytes, dedicated ? bytes : sizeClasses[bucket], bucket,
+            tenured, hasReferences));
         span.position = spans.size() - 1;
         auto first = span.base() / pageBytes;
         for (size_t offset = 0; offset < bytes / pageBytes; ++offset) pages.add(first + offset, span);
@@ -293,31 +333,92 @@ struct PreciseHeap::State {
         spans.pop_back();
     }
 
-    void remember(Object object, bool needed) {
-        auto& span = *object.span;
-        auto& word = object.word();
-        auto blockBit = uint32_t{1} << object.block();
-        if (needed) {
-            word.remembered |= object.bit();
-            span.rememberedWords |= blockBit;
-            if (!span.listedRemembered) {
-                span.listedRemembered = true;
-                remembered.push_back(&span);
-            }
-        } else {
-            word.remembered &= ~object.bit();
-            if (!word.remembered) span.rememberedWords &= ~blockBit;
+    void dirty(Span::Cards& block, uint64_t bits) {
+        if ((block.bits.load(std::memory_order_relaxed) & bits) == bits) return;
+        // The first writer links the block. It cannot park until the link is published.
+        if (block.bits.fetch_or(bits, std::memory_order_relaxed)) return;
+        auto* head = dirtyCards.load(std::memory_order_relaxed);
+        do { block.next = head; }
+        while (!dirtyCards.compare_exchange_weak(head, &block, std::memory_order_release, std::memory_order_relaxed));
+    }
+
+    void dirtyRange(Span& span, size_t begin, size_t bytes) {
+        auto first = begin / cardBytes;
+        auto last = (begin + bytes - 1) / cardBytes;
+        auto block = first / wordSlots;
+        if (block == last / wordSlots) {
+            dirty(span.cards(block), lowBits(last - first + 1) << (first % wordSlots));
+            return;
         }
+        dirty(span.cards(block), UINT64_MAX << (first % wordSlots));
+        while (++block < last / wordSlots) dirty(span.cards(block), UINT64_MAX);
+        dirty(span.cards(block), lowBits(last % wordSlots + 1));
+    }
+
+    void remember(Span& span, const void* slot) {
+        dirtyRange(span, reinterpret_cast<uintptr_t>(slot) - span.base(), sizeof(void*));
+    }
+
+    size_t takeCards(bool onlyYoung) {
+        cardsToScan.clear();
+        size_t count = 0;
+        auto* block = dirtyCards.exchange(nullptr, std::memory_order_acquire);
+        while (block) {
+            auto bits = block->bits.exchange(0, std::memory_order_relaxed);
+            if (onlyYoung) {
+                cardsToScan.push_back({block, bits});
+                count += std::popcount(bits);
+            }
+            block = block->next;
+        }
+        return count;
+    }
+
+    void scanCards(const CardScan& entry, const auto& visit) {
+        auto& span = *entry.block->span;
+        auto bits = entry.bits;
+        uint64_t retained = 0;
+        while (bits) {
+            auto firstCard = std::countr_zero(bits);
+            auto count = std::countr_one(bits >> firstCard);
+            bits &= ~(lowBits(count) << firstCard);
+            auto begin = entry.block->offset + firstCard * cardBytes;
+            auto end = std::min(span.bytes, begin + count * cardBytes);
+            auto first = span.indexOf(begin);
+            auto last = std::min(span.indexOf(end - 1) + 1, span.slotCount);
+            for (auto block = first / wordSlots; first < last; ++block) {
+                auto upper = std::min(last, (block + 1) * wordSlots);
+                auto range = lowBits(upper - first) << (first % wordSlots);
+                auto& word = span.words[block];
+                eachBit(word.used & ~word.young & range, [&](size_t offset, uint64_t) {
+                    auto index = block * wordSlots + offset;
+                    auto base = index * span.stride;
+                    auto trace = [&](const void* slot, const char* name) {
+                        if (!visit(gc::loadReference(slot), name)) return;
+                        auto offset = reinterpret_cast<uintptr_t>(slot) - span.base();
+                        // Keep the card that found the reference, including one that shares a slot with its neighbor.
+                        auto card = (std::max(offset, begin) - entry.block->offset) / cardBytes;
+                        retained |= uint64_t{1} << card;
+                    };
+                    if (begin <= base && span.stride <= end - base)
+                        gc::traceSlots(span.address(index), span.layouts[index], span.count(index), trace);
+                    else gc::traceSlotsInRange(span.address(index), span.layouts[index], span.count(index),
+                        begin > base ? begin - base : 0, end - base, trace);
+                });
+                first = upper;
+            }
+        }
+        if (retained) dirty(*entry.block, retained);
     }
 
     struct Marking {
         State& heap;
         bool onlyYoung, verify = false;
-        Span* scanning{};
+        Span* scanning{}, *recent{};
 
         bool push(const void* address, const char* from) {
             if (!address) return false;
-            auto object = heap.find(address);
+            auto object = heap.find(address, recent);
             if (!object.span) {
                 if (heap.statics.contains(address)) return false;
                 gc::reject("unregistered object layout", from);
@@ -343,13 +444,15 @@ struct PreciseHeap::State {
             return staysYoung;
         }
 
-        bool scan(const void* address, const LyraGcLayout& layout, size_t count) {
-            bool keepsYoung = false;
-            gc::traceObject(address, &layout, count, [&](const void* child, const char* from) { keepsYoung |= push(child, from); });
-            return keepsYoung;
+        void scan(const void* address, const LyraGcLayout& layout, size_t count, Span* remember = nullptr) {
+            gc::traceSlots(address, &layout, count, [&](const void* slot, const char* name) {
+                if (push(gc::loadReference(slot), name) && remember) heap.remember(*remember, slot);
+            });
         }
 
-        bool scan(Object object) { return scan(object.address(), object.layout(), object.span->count(object.index)); }
+        void scan(Object object, bool remember) {
+            scan(object.address(), object.layout(), object.span->count(object.index), remember ? object.span : nullptr);
+        }
 
         void roots(std::span<const void* const> roots) {
             for (auto* root : roots) push(root, "heap root");
@@ -358,12 +461,8 @@ struct PreciseHeap::State {
         }
 
         void scanRemembered() {
-            for (auto* span : heap.remembered) eachBit(span->rememberedWords, [&](size_t block, uint64_t) {
-                eachBit(span->words[block].remembered, [&](size_t offset, uint64_t) {
-                    Object object{span, block * wordSlots + offset};
-                    heap.remember(object, scan(object));
-                });
-            });
+            for (const auto& entry : heap.cardsToScan)
+                heap.scanCards(entry, [&](const void* child, const char* name) { return push(child, name); });
         }
 
         void drain() {
@@ -376,8 +475,7 @@ struct PreciseHeap::State {
                     auto& word = scanning->words[block];
                     eachBit(std::exchange(word.pending, 0), [&](size_t offset, uint64_t bit) {
                         Object object{scanning, block * wordSlots + offset};
-                        bool keepsYoung = scan(object);
-                        if (!verify && (onlyYoung ? (word.aged & bit) != 0 : !object.young())) heap.remember(object, keepsYoung);
+                        scan(object, !verify && (onlyYoung ? (word.aged & bit) != 0 : !object.young()));
                     });
                 }
             }
@@ -387,8 +485,11 @@ struct PreciseHeap::State {
 
     struct ParallelMark {
         struct Job {
-            std::vector<Object> work, next, remembered;
+            std::vector<Object> work, next;
+            Span* recent{};
         };
+
+        enum class Work { Cards, Graph };
 
         State& heap;
         std::vector<Job> jobs;
@@ -397,7 +498,8 @@ struct PreciseHeap::State {
         std::mutex mutex;
         std::condition_variable workReady, workDone;
         size_t phase{}, finished{};
-        bool stopping = false;
+        Work work = Work::Graph;
+        bool onlyYoung{}, stopping{};
 
         ParallelMark(State& heap, size_t threads) : heap(heap), jobs(threads) {}
 
@@ -421,7 +523,7 @@ struct PreciseHeap::State {
                     if (stopping) return;
                     seen = phase;
                     lock.unlock();
-                    scan(jobs[worker]);
+                    run(jobs[worker]);
                     lock.lock();
                     if (++finished == helpers.size()) workDone.notify_one();
                 }
@@ -430,17 +532,20 @@ struct PreciseHeap::State {
 
         bool push(Job& job, const void* address, const char* from) {
             if (!address) return false;
-            auto object = heap.find(address);
+            auto object = heap.find(address, job.recent);
             if (!object.span) {
                 if (std::as_const(heap.statics).contains(address)) return false;
                 gc::reject("unregistered object layout", from);
             }
             if (object.address() != address) gc::reject("unregistered object layout", from);
             const auto bit = object.bit();
+            const auto& word = object.word();
+            const bool young = word.young & bit;
+            if (onlyYoung && !young) return false;
             auto marked = std::atomic_ref(object.word().marked);
             if (!(marked.load(std::memory_order_relaxed) & bit) && !(marked.fetch_or(bit, std::memory_order_relaxed) & bit) &&
                 traces(object.layout())) job.next.push_back(object);
-            return object.young();
+            return young && (!onlyYoung || !(word.aged & bit));
         }
 
         void roots(std::span<const void* const> roots) {
@@ -451,7 +556,7 @@ struct PreciseHeap::State {
                 gc::traceObject(address, layout, 1, [&](const void* child, const char* from) { push(main, child, from); });
         }
 
-        void scan(Job& job) {
+        void scanGraph(Job& job) {
             constexpr size_t batch = 32;
             while (true) {
                 size_t begin = cursor.fetch_add(batch, std::memory_order_relaxed);
@@ -460,10 +565,11 @@ struct PreciseHeap::State {
                     if (begin >= source.work.size()) { begin -= source.work.size(); continue; }
                     auto count = std::min(remaining, source.work.size() - begin);
                     for (const auto& object : std::span(source.work).subspan(begin, count)) {
-                        bool keepsYoung = false;
-                        gc::traceObject(object.address(), &object.layout(), object.span->count(object.index),
-                            [&](const void* child, const char* from) { keepsYoung |= push(job, child, from); });
-                        if (keepsYoung && !object.young()) job.remembered.push_back(object);
+                        bool remember = onlyYoung ? (object.word().aged & object.bit()) != 0 : !object.young();
+                        gc::traceSlots(object.address(), &object.layout(), object.span->count(object.index),
+                            [&](const void* slot, const char* name) {
+                                if (push(job, gc::loadReference(slot), name) && remember) heap.remember(*object.span, slot);
+                            });
                     }
                     remaining -= count;
                     if (!remaining) break;
@@ -471,6 +577,34 @@ struct PreciseHeap::State {
                 }
                 if (remaining == batch) return;
             }
+        }
+
+        void run(Job& job) {
+            if (work == Work::Graph) { scanGraph(job); return; }
+            constexpr size_t batch = 4;
+            for (;;) {
+                auto first = cursor.fetch_add(batch, std::memory_order_relaxed);
+                if (first >= heap.cardsToScan.size()) return;
+                auto last = std::min(first + batch, heap.cardsToScan.size());
+                for (auto index = first; index < last; ++index)
+                    heap.scanCards(heap.cardsToScan[index], [&](const void* child, const char* name) { return push(job, child, name); });
+            }
+        }
+
+        void dispatch(Work task, bool split) {
+            work = task;
+            cursor.store(0, std::memory_order_relaxed);
+            if (!split) { run(jobs.front()); return; }
+            start();
+            {
+                std::lock_guard lock(mutex);
+                finished = 0;
+                ++phase;
+            }
+            workReady.notify_all();
+            run(jobs.front());
+            std::unique_lock lock(mutex);
+            workDone.wait(lock, [&] { return finished == helpers.size(); });
         }
 
         void drain() {
@@ -482,41 +616,15 @@ struct PreciseHeap::State {
                     ready += job.work.size();
                 }
                 if (!ready) break;
-                cursor.store(0, std::memory_order_relaxed);
-                if (ready < 256) scan(jobs.front());
-                else {
-                    start();
-                    {
-                        std::lock_guard lock(mutex);
-                        finished = 0;
-                        ++phase;
-                    }
-                    workReady.notify_all();
-                    scan(jobs.front());
-                    std::unique_lock lock(mutex);
-                    workDone.wait(lock, [&] { return finished == helpers.size(); });
-                }
-            }
-            for (auto& job : jobs) {
-                for (auto object : job.remembered) heap.remember(object, true);
-                job.remembered.clear();
+                dispatch(Work::Graph, ready >= 512);
             }
         }
     };
 
     std::unique_ptr<ParallelMark> parallel;
 
-    void clearRemembered() {
-        for (auto* span : remembered) {
-            eachBit(span->rememberedWords, [&](size_t index, uint64_t) { span->words[index].remembered = 0; });
-            span->rememberedWords = 0;
-            span->listedRemembered = false;
-        }
-        remembered.clear();
-    }
-
     void sweep(Span& span, bool onlyYoung, bool profile, Cycle& cycle) {
-        bool wasFull = span.used == span.slots.size();
+        bool wasFull = span.used == span.slotCount;
         for (size_t block = 0; block < span.words.size(); ++block) {
             auto& word = span.words[block];
             auto liveYoung = word.marked & word.young;
@@ -534,14 +642,12 @@ struct PreciseHeap::State {
                 span.used -= std::popcount(dead);
                 span.freeWord = std::min(span.freeWord, block);
                 word.used &= ~dead;
-                word.remembered &= ~dead;
-                if (!word.remembered) span.rememberedWords &= ~(uint32_t{1} << block);
             }
             word.young = liveYoung & ~promoted;
             word.aged = onlyYoung ? word.young : word.aged & liveYoung;
             word.marked = 0;
         }
-        if (wasFull && span.used != span.slots.size() && !span.dedicated()) makeAvailable(span);
+        if (wasFull && span.used != span.slotCount && !span.dedicated()) makeAvailable(span);
         span.hasOld = span.used != span.young;
         if (!span.used) empty.push_back(&span);
     }
@@ -556,10 +662,7 @@ PreciseHeap::Request::Request(const LyraGcLayout& layout, size_t count) : layout
     sizeClass = bytes > sizeClasses.back() ? sizeClassCount : classesBySize[(bytes - 1) / 16];
 }
 
-PreciseHeap::Request PreciseHeap::Request::atomic(size_t bytes) {
-    static constexpr LyraGcLayout atomic{1, 0, nullptr, "atomic", LYRA_GC_LAYOUT_OBJECT, nullptr};
-    return {atomic, bytes};
-}
+PreciseHeap::Request PreciseHeap::Request::atomic(size_t bytes) { return {atomicLayout, bytes}; }
 
 void* PreciseHeap::Cache::take(const Request& request) {
     if (request.sizeClass == sizeClassCount) return nullptr;
@@ -578,7 +681,8 @@ PreciseHeap::~PreciseHeap() = default;
 void* PreciseHeap::allocate(const LyraGcLayout& layout, size_t count) { return allocate({layout, count}, nullptr, 0).object; }
 
 PreciseHeap::Allocation PreciseHeap::allocate(const Request& request, Cache* cache, size_t batchBytes) {
-    auto& span = request.sizeClass == sizeClassCount ? state->addSpan(sizeClassCount, request.bytes) : state->availableSpan(request.sizeClass);
+    auto& span = request.sizeClass == sizeClassCount ?
+        state->addSpan(sizeClassCount, request.bytes, request.tenured(), traces(request.layout)) : state->availableSpan(request.sizeClass);
     auto block = span.freeWord;
     auto& word = span.words[block];
     auto free = span.valid(block) & ~word.used;
@@ -588,7 +692,7 @@ PreciseHeap::Allocation PreciseHeap::allocate(const Request& request, Cache* cac
     auto count = static_cast<size_t>(std::popcount(slots));
     word.used |= slots;
     span.used += count;
-    if (!span.dedicated() && span.used == span.slots.size()) state->removeAvailable(span);
+    if (!span.dedicated() && span.used == span.slotCount) state->removeAvailable(span);
     while (span.freeWord < span.words.size() && span.words[span.freeWord].used == span.valid(span.freeWord)) ++span.freeWord;
     if (!request.tenured()) {
         word.young |= slots;
@@ -601,7 +705,7 @@ PreciseHeap::Allocation PreciseHeap::allocate(const Request& request, Cache* cac
     if (cache && !span.dedicated()) cache->batches[request.sizeClass] = {&span, block, slots & (slots - 1)};
     auto index = block * wordSlots + offset;
     auto* object = span.initialize(index, request);
-    if (request.tenured() && traces(request.layout)) state->remember({&span, index}, true);
+    if (request.tenured() && span.cardBlockCount) state->dirtyRange(span, 0, request.bytes);
     return {object, count * span.stride};
 }
 
@@ -611,7 +715,7 @@ size_t PreciseHeap::release(Cache& cache) {
         if (!batch.unused) continue;
         auto& span = *batch.span;
         auto& word = span.words[batch.word];
-        if (span.used == span.slots.size()) state->makeAvailable(span);
+        if (span.used == span.slotCount) state->makeAvailable(span);
         auto count = static_cast<size_t>(std::popcount(batch.unused));
         span.used -= count;
         span.young -= count;
@@ -626,16 +730,38 @@ size_t PreciseHeap::release(Cache& cache) {
 
 void PreciseHeap::describeStatic(const void* object, const LyraGcLayout& layout) { state->statics.insert_or_assign(object, &layout); }
 
-bool PreciseHeap::isYoungPage(uintptr_t page) const {
+gc::Span* PreciseHeap::writeSpan(uintptr_t address, WriteCache* cache) const {
+    auto page = address / pageBytes;
+    if (cache) {
+        auto& entry = cache->pages[page % cache->pages.size()];
+        if (entry.number == page + 1) return entry.span;
+        auto* span = state->pages.find(page);
+        // Only a page already in the heap has stable ownership and generation until collection.
+        if (!span) return nullptr;
+        entry = {page + 1, span->hasOld && span->cardBlockCount ? span : nullptr};
+        return entry.span;
+    }
     auto* span = state->pages.find(page);
-    return span && !span->dedicated() && !span->hasOld;
+    return span && span->hasOld && span->cardBlockCount ? span : nullptr;
 }
 
-void PreciseHeap::writeBarrier(const void* address) {
-    auto object = state->find(address);
-    if (object.span && !object.young() && !(object.word().remembered & object.bit()) && traces(object.layout()) &&
-        reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(object.address()) < object.span->payload(object.index))
-        state->remember(object, true);
+void PreciseHeap::writeBarrier(const void* address, WriteCache* cache) {
+    auto raw = reinterpret_cast<uintptr_t>(address);
+    if (auto* span = writeSpan(raw, cache)) state->dirtyRange(*span, raw - span->base(), sizeof(void*));
+}
+
+void PreciseHeap::writeRange(const void* address, size_t bytes, WriteCache* cache) {
+    if (!bytes) return;
+    auto raw = reinterpret_cast<uintptr_t>(address);
+    if (auto* span = writeSpan(raw, cache)) state->dirtyRange(*span, raw - span->base(), bytes);
+}
+
+void PreciseHeap::writeObject(const void* object, WriteCache* cache) {
+    auto raw = reinterpret_cast<uintptr_t>(object);
+    if (auto* span = writeSpan(raw, cache)) {
+        auto offset = raw - span->base();
+        state->dirtyRange(*span, offset, span->payload(span->indexOf(offset)));
+    }
 }
 
 void PreciseHeap::finalizeUnordered(void* object, LyraGcFinalizer call) {
@@ -652,6 +778,7 @@ void PreciseHeap::finishFinalizer(void* object) {
 PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* const> roots, bool verifyYoung, bool profile) {
     bool onlyYoung = kind == Collection::Young;
     Cycle cycle;
+    auto dirtyCount = state->takeCards(onlyYoung);
     auto finalizers = [&](const auto& mark) {
         std::erase_if(state->finalizers, [&](const auto& entry) {
             const auto& [object, call] = entry;
@@ -663,17 +790,26 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
             return true;
         });
     };
-    if (!onlyYoung && state->parallel) {
+    auto scanRemembered = [&](const auto& scan) {
+        if (!dirtyCount) return;
+        const auto start = std::chrono::steady_clock::now();
+        scan();
+        cycle.rememberedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    };
+    bool splitCards = dirtyCount >= 512 && state->cardsToScan.size() >= 8;
+    if (state->parallel && (!onlyYoung || splitCards || roots.size() >= 512)) {
         auto& mark = *state->parallel;
-        state->clearRemembered();
+        mark.onlyYoung = onlyYoung;
+        for (auto& job : mark.jobs) job.recent = nullptr;
         mark.roots(roots);
+        scanRemembered([&] { mark.dispatch(State::ParallelMark::Work::Cards, splitCards); });
         mark.drain();
         finalizers([&](const void* root) { mark.push(mark.jobs.front(), root, "new finalizer"); });
         mark.drain();
     } else {
         State::Marking mark{*state, onlyYoung};
         mark.roots(roots);
-        if (onlyYoung) mark.scanRemembered();
+        scanRemembered([&] { mark.scanRemembered(); });
         mark.drain();
         finalizers([&](const void* root) { mark.push(root, "new finalizer"); });
         mark.drain();
@@ -689,7 +825,6 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
     if (onlyYoung) for (auto* span : state->nursery) state->sweep(*span, true, profile, cycle);
     else for (auto& span : state->spans) state->sweep(*span, false, profile, cycle);
     std::erase_if(state->nursery, [](Span* span) { return !(span->listedYoung = span->young != 0); });
-    std::erase_if(state->remembered, [](Span* span) { return !(span->listedRemembered = span->rememberedWords != 0); });
     for (auto* span : state->empty) {
         if (onlyYoung && !span->dedicated() && !state->spares[span->bucket]) state->spares[span->bucket] = span;
         else state->discard(*span);

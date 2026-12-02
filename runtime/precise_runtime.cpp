@@ -26,6 +26,7 @@ using namespace lyraRuntime::gc;
 constexpr size_t mebibyte = 1024 * 1024;
 constexpr size_t allocationBatchBytes = 4 * 1024;
 constexpr size_t stressBudgetBytes = 4096, stressBatchBytes = stressBudgetBytes / 8;
+constinit std::atomic<bool> collectionRequested{}, collectionDue{};
 
 bool enabled(const char* setting) {
     auto* value = std::getenv(setting);
@@ -34,7 +35,7 @@ bool enabled(const char* setting) {
 
 size_t markThreads() {
     auto* value = std::getenv("LYRA_GC_MARK_THREADS");
-    if (!value) return 1;
+    if (!value) return std::clamp(uv_available_parallelism(), 1u, 4u);
     std::string_view setting(value);
     size_t threads;
     const auto [end, error] = std::from_chars(setting.data(), setting.data() + setting.size(), threads);
@@ -76,7 +77,7 @@ struct Pacer {
         return majorDue(heapBytes) || (stress ? spentYoung + spentOld >= stressBudgetBytes : spentYoung >= nurseryBudget);
     }
 
-    void finish(const PreciseHeap::Cycle& cycle, bool full, size_t heapBytes, uint64_t start, uint64_t end) {
+    void finish(const PreciseHeap::Cycle& cycle, bool full, size_t heapBytes, uint64_t start, uint64_t prepared, uint64_t end) {
         if (full) {
             oldGrowth = 0;
             oldGrowthBudget = std::max(minimumOldGrowth, cycle.oldLiveCharge / 2);
@@ -90,9 +91,13 @@ struct Pacer {
         auto headroom = heapBytes < heapTarget ? (heapTarget - heapBytes) / 2 : 0;
         auto limit = std::clamp(headroom, nurseryMin, nurseryMax);
         auto desired = std::clamp(allocationRate * youngInterval, static_cast<double>(nurseryMin), static_cast<double>(limit));
-        if (!full && end - start > pauseTarget && spentYoung) {
+        // Root preparation and dirty card scanning can dominate a pause even with a small nursery.
+        auto fixed = std::min(prepared - start + cycle.rememberedNs, end - start);
+        auto youngTime = end - start - fixed;
+        auto youngTarget = std::max(pauseTarget / 2, pauseTarget - std::min(pauseTarget, fixed));
+        if (!full && youngTime > youngTarget && spentYoung) {
             auto survivors = static_cast<double>(cycle.youngSurvivorCharge);
-            auto pauseBound = (spentYoung + survivors) * pauseTarget / (end - start) - survivors;
+            auto pauseBound = (spentYoung + survivors) * youngTarget / youngTime - survivors;
             desired = std::min(desired, std::max(static_cast<double>(nurseryMin), pauseBound));
         }
         nurseryBudget = std::min(static_cast<size_t>(desired), nurseryBudget + nurseryBudget / 2);
@@ -103,27 +108,30 @@ struct Pacer {
 
 struct Mutator {
     LyraGcStackFrame* roots{};
+    PreciseHeap* barrierHeap{};
     PreciseHeap::Cache cache;
     std::array<std::pair<const void*, const LyraGcLayout*>, 128> recentStatics{};
-    std::array<const void*, 128> dirty{};
-    std::array<uintptr_t, 64> youngPages{};
-    size_t dirtyCount{};
+    PreciseHeap::WriteCache writes;
     uintptr_t lastYoung{};
     size_t lastYoungBytes{};
     std::atomic<uint64_t> allocated{}, allocations{};
     std::atomic<bool> active{};
-    bool enrolled{}, profiling{}, generations = true;
-    ~Mutator();
+    bool enrolled{}, profiling{};
 
     void clearYoungCache() {
         lastYoungBytes = 0;
-        youngPages.fill(0);
+        writes.clear();
+    }
+
+    bool needsBarrier(const void* address) const {
+        return barrierHeap && active.load(std::memory_order_relaxed) &&
+            reinterpret_cast<uintptr_t>(address) - lastYoung >= lastYoungBytes;
     }
 };
 
 struct Profile {
     uint64_t allocated{}, reclaimed{}, promoted{}, minor{}, major{}, totalPause{}, maxPause{};
-    uint64_t allocations{}, slowAllocations{}, rendezvousNs{}, prepareNs{}, youngHeapNs{}, fullHeapNs{};
+    uint64_t allocations{}, slowAllocations{}, rendezvousNs{}, prepareNs{}, youngHeapNs{}, fullHeapNs{}, rememberedNs{};
     size_t pauses{};
     std::array<uint64_t, 4096> samples{};
 };
@@ -136,7 +144,6 @@ struct World {
     std::mutex rootsMutex;
     LyraGcRoot* roots{};
     std::vector<const void*> stackRoots;
-    std::atomic<bool> requested{}, due{};
     Pacer pacer;
     const bool stress = enabled("LYRA_GC_STRESS");
     const bool verify = enabled("LYRA_GC_VERIFY_YOUNG");
@@ -160,7 +167,7 @@ World& world() {
     return *state;
 }
 
-thread_local Mutator thread;
+constinit thread_local Mutator thread;
 
 void report() {
     auto& state = world();
@@ -185,30 +192,26 @@ void report() {
         ",\"p50\":%" PRIu64 ",\"p95\":%" PRIu64 ",\"p99\":%" PRIu64 "}"
         ",\"allocation\":{\"count\":%" PRIu64 ",\"cached\":%" PRIu64 ",\"slow\":%" PRIu64 "}"
         ",\"pausePhaseNs\":{\"rendezvous\":%" PRIu64 ",\"prepare\":%" PRIu64 ",\"youngHeap\":%" PRIu64 ",\"fullHeap\":%" PRIu64 "}"
+        ",\"rememberedScanNs\":%" PRIu64
         ",\"pacing\":{\"nurseryBudgetBytes\":%zu,\"oldGrowthBudgetBytes\":%zu,\"spanBytes\":%zu,\"heapTargetBytes\":%zu}}\n",
         allocated, state.heap.reservedBytes(), state.heap.reservedBytes() - (allocated - profile.reclaimed),
         profile.pauses, profile.minor, profile.major, profile.promoted, profile.reclaimed, peakRss,
         profile.pauses, count, profile.totalPause, profile.maxPause, percentile(50), percentile(95), percentile(99),
         allocations, allocations - profile.slowAllocations, profile.slowAllocations, profile.rendezvousNs,
-        profile.prepareNs, profile.youngHeapNs, profile.fullHeapNs, state.pacer.nurseryBudget, state.pacer.oldGrowthBudget,
+        profile.prepareNs, profile.youngHeapNs, profile.fullHeapNs, profile.rememberedNs, state.pacer.nurseryBudget, state.pacer.oldGrowthBudget,
         state.heap.spanBytes(), state.pacer.heapTarget);
-}
-
-void flushWrites(World& state, Mutator& mutator) {
-    for (size_t index = 0; index < mutator.dirtyCount; ++index) state.heap.writeBarrier(mutator.dirty[index]);
-    mutator.dirtyCount = 0;
 }
 
 void park() { thread.active.store(false); }
 
 void activate(World& state, std::unique_lock<std::mutex>& lock) {
-    state.changed.wait(lock, [&] { return !state.requested.load(std::memory_order_relaxed); });
+    state.changed.wait(lock, [] { return !collectionRequested.load(std::memory_order_relaxed); });
     thread.active.store(true);
 }
 
 void deactivate(World& state) {
     park();
-    if (state.requested.load()) {
+    if (collectionRequested.load()) {
         std::lock_guard lock(state.mutex);
         state.changed.notify_all();
     }
@@ -216,29 +219,15 @@ void deactivate(World& state) {
 
 void activate(World& state) {
     thread.active.store(true);
-    if (!state.requested.load()) return;
+    if (!collectionRequested.load()) return;
     std::unique_lock lock(state.mutex);
     park();
     state.changed.notify_all();
     activate(state, lock);
 }
 
-void enroll(World& state, std::unique_lock<std::mutex>& lock) {
-    state.mutators.push_back(&thread);
-    thread.profiling = state.profileEnabled;
-    thread.generations = state.generations;
-    thread.enrolled = true;
-    activate(state, lock);
-}
-
-void requireActive(World& state, std::unique_lock<std::mutex>& lock) {
-    if (!thread.enrolled) enroll(state, lock);
-    else if (!thread.active.load(std::memory_order_relaxed)) reject("managed access from a blocked thread", "runtime");
-}
-
 void detach(World& state, Mutator& mutator) {
     if (mutator.roots) reject("unbalanced root frame", "thread exit");
-    flushWrites(state, mutator);
     state.pacer.spentYoung -= state.heap.release(mutator.cache);
     if (state.profileEnabled) {
         state.profile.allocated += mutator.allocated.exchange(0, std::memory_order_relaxed);
@@ -251,26 +240,43 @@ void detach(World& state, Mutator& mutator) {
     state.changed.notify_all();
 }
 
-Mutator::~Mutator() {
-    if (!enrolled) return;
-    auto& state = world();
-    std::lock_guard lock(state.mutex);
-    detach(state, *this);
+struct MutatorCleanup {
+    ~MutatorCleanup() {
+        if (!thread.enrolled) return;
+        auto& state = world();
+        std::lock_guard lock(state.mutex);
+        detach(state, thread);
+    }
+};
+
+void enroll(World& state, std::unique_lock<std::mutex>& lock) {
+    // Register a TLS destructor only on enrollment. The common paths use constant-initialized TLS.
+    static thread_local MutatorCleanup cleanup;
+    state.mutators.push_back(&thread);
+    thread.profiling = state.profileEnabled;
+    thread.barrierHeap = state.generations ? &state.heap : nullptr;
+    thread.enrolled = true;
+    activate(state, lock);
+}
+
+void requireActive(World& state, std::unique_lock<std::mutex>& lock) {
+    if (!thread.enrolled) enroll(state, lock);
+    else if (!thread.active.load(std::memory_order_relaxed)) reject("managed access from a blocked thread", "runtime");
 }
 
 void collect(bool forceFull) {
     auto& state = world();
     std::unique_lock lock(state.mutex);
     requireActive(state, lock);
-    while (state.requested.load(std::memory_order_relaxed)) {
+    while (collectionRequested.load(std::memory_order_relaxed)) {
         park();
         state.changed.notify_all();
         activate(state, lock);
-        if (!forceFull && !state.due.load(std::memory_order_relaxed)) return;
+        if (!forceFull && !collectionDue.load(std::memory_order_relaxed)) return;
     }
-    if (!forceFull && !state.due.load(std::memory_order_relaxed)) return;
+    if (!forceFull && !collectionDue.load(std::memory_order_relaxed)) return;
     auto start = uv_hrtime();
-    state.requested.store(true);
+    collectionRequested.store(true);
     park();
     state.changed.wait(lock, [&] { return state.stopped(); });
 
@@ -284,20 +290,18 @@ void collect(bool forceFull) {
     for (auto* mutator : state.mutators) {
         mutator->clearYoungCache();
         state.pacer.spentYoung -= state.heap.release(mutator->cache);
-        if (full) mutator->dirtyCount = 0;
-        else flushWrites(state, *mutator);
         traceStack(mutator->roots, visit);
     }
 
-    auto prepared = state.profileEnabled ? uv_hrtime() : 0;
+    auto prepared = uv_hrtime();
     auto cycle = state.heap.collect(full ? PreciseHeap::Collection::Full : PreciseHeap::Collection::Young, roots,
         state.verify, state.profileEnabled);
     rootsLock.unlock();
     auto finished = uv_hrtime();
-    state.pacer.finish(cycle, full, state.heap.spanBytes(), start, finished);
-    state.due.store(false, std::memory_order_relaxed);
+    state.pacer.finish(cycle, full, state.heap.spanBytes(), start, prepared, finished);
+    collectionDue.store(false, std::memory_order_relaxed);
     thread.active.store(true);
-    state.requested.store(false);
+    collectionRequested.store(false);
     state.changed.notify_all();
 
     if (state.profileEnabled) {
@@ -311,6 +315,7 @@ void collect(bool forceFull) {
         profile.rendezvousNs += stopped - start;
         profile.prepareNs += prepared - stopped;
         (full ? profile.fullHeapNs : profile.youngHeapNs) += finished - prepared;
+        profile.rememberedNs += cycle.rememberedNs;
         if (full) ++profile.major; else ++profile.minor;
     }
     lock.unlock();
@@ -340,7 +345,7 @@ void* noteAllocation(Mutator& mutator, const PreciseHeap::Request& request, void
     requireActive(state, lock);
     auto allocation = state.heap.allocate(request, &mutator.cache, state.stress ? stressBatchBytes : allocationBatchBytes);
     state.pacer.charge(allocation.chargedBytes, request.tenured());
-    if (state.pacer.due(state.heap.spanBytes(), state.stress)) state.due.store(true, std::memory_order_relaxed);
+    if (state.pacer.due(state.heap.spanBytes(), state.stress)) collectionDue.store(true, std::memory_order_relaxed);
     if (state.profileEnabled) ++state.profile.slowAllocations;
     return noteAllocation(mutator, request, allocation.object);
 }
@@ -413,9 +418,12 @@ void lyraGcBlockLeave(int suspended) {
     if (suspended) activate(world());
 }
 
+int lyraGcPollNeeded() {
+    return collectionRequested.load(std::memory_order_acquire) || collectionDue.load(std::memory_order_relaxed);
+}
+
 void lyraGcPoll() {
-    auto& state = world();
-    if (state.requested.load(std::memory_order_acquire) || state.due.load(std::memory_order_relaxed)) collect(false);
+    if (lyraGcPollNeeded()) collect(false);
 }
 
 void lyraGcCollect() { collect(true); }
@@ -452,25 +460,13 @@ void lyraGcRootDrop(LyraGcRoot* root) {
 }
 
 void lyraGcWriteBarrier(const void* address) {
-    auto& mutator = thread;
-    if (!mutator.generations) return;
-    auto raw = reinterpret_cast<uintptr_t>(address);
-    bool active = mutator.active.load(std::memory_order_relaxed);
-    if (active && raw - mutator.lastYoung < mutator.lastYoungBytes) return;
-    if (mutator.dirtyCount && mutator.dirty[mutator.dirtyCount - 1] == address) return;
-    if (active) {
-        auto page = raw / PreciseHeap::pageBytes;
-        auto& cached = mutator.youngPages[page % mutator.youngPages.size()];
-        if (cached == page + 1) return;
-        if (world().heap.isYoungPage(page)) {
-            cached = page + 1;
-            return;
-        }
-    }
-    if (mutator.dirtyCount == mutator.dirty.size()) {
-        auto& state = world();
-        std::lock_guard lock(state.mutex);
-        flushWrites(state, mutator);
-    }
-    mutator.dirty[mutator.dirtyCount++] = address;
+    if (thread.needsBarrier(address)) thread.barrierHeap->writeBarrier(address, &thread.writes);
+}
+
+void lyraGcWriteRange(const void* address, size_t bytes) {
+    if (thread.needsBarrier(address)) thread.barrierHeap->writeRange(address, bytes, &thread.writes);
+}
+
+void lyraGcWriteObject(const void* object) {
+    if (thread.needsBarrier(object)) thread.barrierHeap->writeObject(object, &thread.writes);
 }

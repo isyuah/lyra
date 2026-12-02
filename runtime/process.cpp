@@ -317,7 +317,7 @@ extern "C" const void** lyraProcessArgs(std::int64_t count) {
 }
 
 extern "C" void lyraProcessArg(const void** args, std::int64_t index, const void* value) {
-    lyraRuntime::gcWrite(args);
+    lyraRuntime::gcWrite(args + index);
     args[index] = value;
 }
 

@@ -118,7 +118,7 @@ const AclResult* snapshot(PACL acl, BOOL present, SECURITY_DESCRIPTOR_CONTROL co
         ACE_HEADER header{};
         std::memcpy(&header, current, sizeof(header));
         auto* value = lyraStringFromBytes(current, header.AceSize);
-        lyraRuntime::gcWrite(entries);
+        lyraRuntime::gcWrite(entries + index);
         entries[index] = value;
         current += header.AceSize;
     }
@@ -220,7 +220,7 @@ extern "C" const void* lyraOsWindowsDaclEntry(const AclResult* result, std::int6
 extern "C" const void** lyraOsWindowsAclEntries(std::int64_t count) { return lyraGcAllocRefs<const void*>(count); }
 
 extern "C" void lyraOsWindowsAclEntryAt(const void** entries, std::int64_t index, const void* entry) {
-    lyraRuntime::gcWrite(entries);
+    lyraRuntime::gcWrite(entries + index);
     entries[index] = entry;
 }
 

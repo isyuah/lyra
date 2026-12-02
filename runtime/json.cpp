@@ -77,7 +77,7 @@ Node* lyraJsonContainer(std::int64_t size, std::uint8_t object) {
 }
 
 void lyraJsonSetEntry(Node* container, std::int64_t index, const void* key, const Node* value) {
-    lyraRuntime::gcWrite(container->entries);
+    lyraRuntime::gcWrite(container->entries + index);
     container->entries[index] = {key, value};
 }
 

@@ -84,7 +84,7 @@ struct Decoder {
             fields = lyraGcAllocRefs<const void*>(count);
             for (std::size_t index = 0; index < count; ++index) {
                 const auto* value = lyraStringFromBytes(row[index].data(), row[index].size());
-                lyraRuntime::gcWrite(fields);
+                lyraRuntime::gcWrite(fields + index);
                 fields[index] = value;
             }
             row.clear();

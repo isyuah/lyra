@@ -482,7 +482,7 @@ Field* copyFields(const std::vector<std::pair<std::string, std::string>>& input)
         const auto* nativeName = lyraBytes(name);
         lyraRuntime::GcNativeRoots keepName(nativeName);
         const auto* nativeValue = lyraBytes(value);
-        lyraRuntime::gcWrite(fields);
+        lyraRuntime::gcWrite(fields + index);
         fields[index] = Field{nativeName, nativeValue};
     }
     return fields;
@@ -1024,7 +1024,7 @@ extern "C" LyraTask* lyraHttpClientUploadAsync(const Request* request, const voi
 }
 
 extern "C" void lyraHttpClientSetHeader(Request* request, int64_t index, const void* name, const void* value) {
-    lyraRuntime::gcWrite(request->headers);
+    lyraRuntime::gcWrite(request->headers + index);
     request->headers[index] = {name, value};
 }
 
