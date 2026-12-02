@@ -113,7 +113,7 @@ async fn main(): Unit {
 10
 ```
 
-`parallelFor` 的并发上限取传入值与 `std.task.parallelism()` 的较小值；Worker 数由 `LYRA_PARALLEL_WORKERS` 配置，默认是 2。遍历期间不要经别名修改输入列表；需要更新数据时，把结果写到独立结构，遍历结束后再合并。
+`parallelFor` 的并发上限取传入值与 `std.task.parallelism()` 的较小值。Worker 数默认按可用逻辑 CPU 数选取并限制在 `1..64`，可用 `LYRA_PARALLEL_WORKERS` 覆盖。遍历期间不要经别名修改输入列表；需要更新数据时，把结果写到独立结构，遍历结束后再合并。
 
 ## Channel 与 select
 

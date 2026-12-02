@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import http.client
 import json
@@ -84,6 +85,126 @@ class HTTP(unittest.TestCase):
                 result = subprocess.run([COMPILER, "check", package, "--diagnostics=json"], capture_output=True, timeout=20)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("LYF0001", [diagnostic["code"] for diagnostic in json.loads(result.stderr)])
+
+    def test_serve_runs_handlers_in_parallel_with_configured_limits(self):
+        package = self.root / 'handler-parallelism'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/http-handler-parallelism","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+import std.http.{Request, Router, Shutdown}
+import std.io.{readLine}
+import std.os.{args}
+import std.sync.{AtomicInt}
+import std.text.{StringOps}
+
+async fn main(): Unit {
+    for value in [-1, 0, 65] {
+        #assert(failed(listen(0, options: HttpServerOptions(handlerParallelism: Some(value))), HttpErrorKind.Invalid))
+    }
+    val arguments = args().unwrap()
+    val capacity = arguments[0].parseInt().unwrap()
+    val limit = if arguments[1] == "auto" { None } else { Some(arguments[1].parseInt().unwrap()) }
+    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: capacity, handlerParallelism: limit)))
+    val shutdown = Shutdown()
+    val released = AtomicInt()
+    val marker = TaskLocal<Int>()
+    val router = Router()
+    router.get("/probe", async (request: Request) => {
+        print(marker.get().unwrap())
+        while released.load() == 0 {}
+        Response.text(200, "ok")
+    })
+    router.get("/stop", async (request: Request) => {
+        shutdown.request()
+        Response.text(200, "stopping")
+    })
+    spawn blocking { val _ = readLine(); released.store(1) };
+    print(listener.port())
+    await withLocal(marker, 1, router.serve(listener, Some(shutdown)))
+}
+''', encoding='utf-8')
+        cases = ((8, 'auto', 4, 4), (8, '2', 4, 2), (8, '1', 4, 1), (2, 'auto', 4, 2), (8, '4', 1, 1))
+        for profile, app in self.profiles(package):
+            for capacity, limit, workers, expected in cases:
+                with self.subTest(profile=profile, capacity=capacity, limit=limit, workers=workers):
+                    env = {**os.environ, 'LYRA_PARALLEL_WORKERS': str(workers)}
+                    with running([app, str(capacity), limit], env=env) as (process, output), contextlib.ExitStack() as clients:
+                        port = int(output.line())
+                        connections = [clients.enter_context(socket.create_connection(('127.0.0.1', port), timeout=5))
+                                       for _ in range(4)]
+                        for connection in connections:
+                            connection.sendall(b'GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+                        for _ in range(expected):
+                            self.assertEqual(output.line(), b'1\n')
+                        if expected < len(connections):
+                            with self.assertRaises(TimeoutError):
+                                output.line(timeout=0.2)
+                        process.stdin.write(b'continue\n')
+                        process.stdin.flush()
+                        for connection in connections:
+                            with contextlib.closing(http.client.HTTPResponse(connection)) as response:
+                                response.begin()
+                                self.assertEqual((response.status, response.read()), (200, b'ok'))
+                        self.assertEqual(exchange(port, 'GET', '/stop'), (200, 'text/plain', b'stopping'))
+                        self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
+
+    def test_parallel_handlers_read_consistent_shared_records(self):
+        package = self.root / 'handler-shared-records'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/http-handler-shared-records","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(HTTP_HELPERS + '''
+import std.http.{Request, Router, Shutdown}
+import std.sync.{AtomicInt}
+
+struct Snapshot(val a: Int, val b: Int, val c: Int, val d: Int, val e: Int, val f: Int)
+
+fn rendezvous(entered: AtomicInt): Unit {
+    entered.fetchAdd(1)
+    while entered.load() < 2 {}
+}
+
+async fn main(): Unit {
+    val listener = requireHttp(listen(0, options: HttpServerOptions(handlerParallelism: Some(2))))
+    val shutdown = Shutdown()
+    val router = Router()
+    val entered = AtomicInt()
+    val first = Snapshot(1, 1, 1, 1, 1, 1)
+    val second = Snapshot(2, 2, 2, 2, 2, 2)
+    var shared = first
+    router.get("/write", async (request: Request) => {
+        rendezvous(entered)
+        for index in 0..<100000 {
+            shared = if index % 2 == 0 { second } else { first }
+        }
+        Response.text(200, "written")
+    })
+    router.get("/read", async (request: Request) => {
+        rendezvous(entered)
+        for index in 0..<100000 {
+            val saved = shared
+            if saved.a != saved.c || saved.c != saved.f { return Response.text(500, "torn record") }
+        }
+        Response.text(200, "consistent")
+    })
+    router.get("/stop", async (request: Request) => {
+        shutdown.request()
+        Response.text(200, "stopping")
+    })
+    print(listener.port())
+    await router.serve(listener, Some(shutdown))
+}
+''', encoding='utf-8')
+        env = {**os.environ, 'LYRA_PARALLEL_WORKERS': '2'}
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile), running([app], env=env) as (process, output):
+                port = int(output.line())
+                with ThreadPoolExecutor(max_workers=2) as clients:
+                    writer = clients.submit(exchange, port, 'GET', '/write')
+                    reader = clients.submit(exchange, port, 'GET', '/read')
+                    self.assertEqual(writer.result(), (200, 'text/plain', b'written'))
+                    self.assertEqual(reader.result(), (200, 'text/plain', b'consistent'))
+                self.assertEqual(exchange(port, 'GET', '/stop'), (200, 'text/plain', b'stopping'))
+                self.assertEqual(process.wait(timeout=5), 0, process.stderr.read())
 
     def test_router_capacity_releases_after_disconnect(self):
         package = self.root / "capacity"
@@ -646,7 +767,7 @@ async fn main(): Unit {
     val shutdown = Shutdown()
     val service = spawn router.serve(listener, Some(shutdown))
     print(listener.port())
-    await parallel { #assert(match readLine() { Ok(Some(line)) => line == "stop", _ => false }) }
+    await blocking { #assert(match readLine() { Ok(Some(line)) => line == "stop", _ => false }) }
     shutdown.request()
     await service
     print("server-stopped")

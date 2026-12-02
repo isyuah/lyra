@@ -25,7 +25,7 @@ async fn main(): Unit {
 
 `withResources` 给回调一个 `ResourceScope`。用 `scope.adopt(value, release)` 登记异步清理，随后可以在回调及其子任务中使用资源。作用域等子任务停止使用资源后，倒序等待清理。清理可以用自己的 `withTimeout`，失败附在已有异常或取消上。`blocking` 获取的资源应在取得它的同一个 `blocking` 块中登记。
 
-`parallelism()` 返回并行 Worker 池容量。进程首次查询或启动并行池时读取 `LYRA_PARALLEL_WORKERS`；未设置时为 `2`，有效范围为 `1`–`64`，无效值会报告 Runtime 配置错误。该值表示并行 Worker 数，不包括调用 `main` 的根执行线程；配置在进程生命周期内固定。
+`parallelism()` 返回并行 Worker 池容量。进程首次查询或启动并行池时读取 `LYRA_PARALLEL_WORKERS`，有效范围为 `1..64`，无效值会报告运行时配置错误。未设置时按可用逻辑 CPU 数选取，并限制在同一范围内。该值不包括调用 `main` 的根执行线程，配置在进程生命周期内固定。
 
 ## 通道与等待结果
 

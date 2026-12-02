@@ -140,7 +140,7 @@ export void elideUnsharedCopies(llvm::Module& module) {
     auto* copies = module.getFunction("lyraTaskSharedCopy");
     if (!copies || copies->use_empty()) return;
     // Reachable worker bodies and native callbacks can access Lyra storage from another thread.
-    for (auto name : {"lyraTaskParallel", "lyraTaskBlocking", "lyraCallbackRegister"}) {
+    for (auto name : {"lyraTaskParallel", "lyraTaskSpawnOnWorker", "lyraTaskBlocking", "lyraCallbackRegister"}) {
         if (const auto* entry = module.getFunction(name); entry && !entry->use_empty()) return;
     }
     for (auto* user : copies->users()) {

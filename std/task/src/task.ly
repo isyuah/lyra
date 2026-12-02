@@ -13,7 +13,7 @@ extern fn lyraTaskParallelism(): Int;
 pub fn trace(): String { lyraContextTrace(lyraContextCurrent()) }
 /// 返回有效截止时间剩余的单调时钟毫秒数；无截止时间返回 `-1`，已到期返回 `0`。
 pub fn remainingMs(): Int { lyraContextRemaining(lyraContextCurrent()) }
-/// 返回并行工作线程池容量，不含根执行线程；由 `LYRA_PARALLEL_WORKERS` 配置，默认 `2`。
+/// 返回并行工作线程池容量，不含根执行线程。默认取可用逻辑 CPU 数并限制在 `1..64`，可用 `LYRA_PARALLEL_WORKERS` 覆盖。
 pub fn parallelism(): Int { lyraTaskParallelism() }
 
 /// 在带有 `label` 的子上下文中等待 `body`；返回冷任务，不改写调用方的追踪标识。

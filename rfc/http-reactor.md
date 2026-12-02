@@ -8,6 +8,7 @@
 - 监听 socket 只用 `uv_poll_t` 等待可接受事件，由所属 Reactor 分批取得原生 socket。新 socket 分配给当前在途连接最少的 Reactor，平局轮转；在目标 loop 首次 `uv_tcp_open`，之后不迁移。Linux 的流由 libuv 使用 epoll，Windows 使用 IOCP，不依赖 `SO_REUSEPORT` 或跨 loop `uv_accept`。
 - listener 的接入、派发和计数在其所属 Reactor 上串行；每条连接的流、计时器、llhttp 和 TLS 状态只在其目标 Reactor 上变更。跨线程用带显式 GC roots 的 `uv_async_t` 命令传递。队列限制新操作的提交，取消、释放和关闭通知不丢弃；批量推进时将控制权交还 loop，让其他连接有机会运行。
 - Reactor 不执行 Lyra handler、用户 codec、日志 sink 或阻塞数据库工作。它只把完成值交给 Task runtime，等待者在自己的执行域恢复。进程正常退出时停止接入并等待句柄关闭，再加入 Reactor 线程；入站 TLS 的清理先于 OpenSSL 全局退出。
+- `serve` 在 CPU Worker 池为每个监听器启动长期运行的服务域，默认域数取 `capacity` 和池容量的较小值，可用 `handlerParallelism` 进一步限制。有效值为 1 时使用调用域。各服务域预先登记接收，监听器在有挂起接收的服务域之间轮转分发。接到请求的域运行 handler、响应回调和请求清理。短请求名额和长会话名额由监听器统一管理。共享可变状态需要同步。
 
 ## 接入、超时与背压
 
@@ -16,6 +17,7 @@
 | 选项 | 默认值 | 作用 |
 | --- | ---: | --- |
 | `capacity` | 4 | 同时接手的短请求数，范围 `1..2147483647` |
+| `handlerParallelism` | `None` | `serve` 处理请求的执行域数上限，`Some(n)` 取 `1..64`，还受 `capacity` 和 CPU Worker 池容量限制 |
 | `maxLongLived` | 2048 | 正在开始及运行中的流式响应和升级会话，范围 `0..2147483647` |
 | `maxConnections` | `None` | 普通底层连接上限。`None` 使用 `2 × capacity + maxLongLived` |
 | `maxHttp2StreamsPerConnection` | 128 | HTTP/2 单连接上的活跃流上限，范围 `1..2147483647` |
@@ -49,7 +51,7 @@ llhttp 增量解析请求行、首部和正文，检查 UTF-8、`Host` 和 `Expe
 ## Task、连接与停机
 
 - `accept`、`respond`、`waitDisconnect` 和 `closeAndWait` 都创建冷 Task。`accept` 的 `timeoutMs` 控制等待已解析请求，`-1` 无期限、`0` 只取当前就绪项；只取消这个等待不会取消别的接收。裸结果是有期限的发放，调用 `claim()` 或开始写有效响应后认领。`withAccepted` 在发布请求前登记作用域清理，回调及子任务退出后，等当前请求释放再结束。响应成功后可复用连接，未响应或失败时关闭物理连接。
-- 完整请求后的明文 TCP FIN 只代表读侧结束，仍允许响应。不完整请求 EOF、reset 和没有 `close_notify` 的 TLS 截断是对端断线。`waitDisconnect` 观察当前请求的连接事件，超时、本地关闭或当前响应完成返回 `false`；取消观察不关闭连接。Router 用独立子 Task 观察断线，取消所属请求及其子任务，不影响其他请求。
+- 完整请求后的明文 TCP FIN 只代表读侧结束，仍允许响应。不完整请求 EOF、reset 和没有 `close_notify` 的 TLS 截断是对端断线。`waitDisconnect` 观察当前请求的连接事件，超时、本地关闭或当前响应完成返回 `false`；取消观察不关闭连接。`serve` 为当前请求登记任务作用域，Reactor 在断线时取消该作用域及其子任务。
 - 每条连接最多一个挂起的 `uv_write`；大响应分块，正文直接借用保活的 `Bytes`。写入竞争只有一个胜者。取消写入或显式关闭会停止读写并关闭句柄，等 write callback 和 close callback 回收缓冲、TLS 状态及 roots 后才完成相关 Task。SDK 私有桥接在投递前登记等待和执行器保活；普通 `extern` 仍不接受 `Task`。
 - `Response.stream` 在响应头完成后于 handler 域运行生产函数。`ResponseWriter.write` 逐块等待同一 Reactor 的原生写入，未完成时拒绝第二次写入。HTTP/1.1 用 chunked 定界，HTTP/1.0 用关闭定界。正常返回时由库结束正文；生产失败、断线或取消终止传输。`HEAD` 不执行生产函数，旧 writer 不能用于后续请求。
 - `Response.upgrade` 校验 HTTP/1.1 客户端提出的协议并写出 `101`，随后在独立作用域内提供双向 `Transport`。接管时保留首部之后已读取的字节。TCP 或 TLS 上的读写各自允许一个挂起操作，支持写侧关闭。升级回调及其结构化子任务退出时关闭传输。

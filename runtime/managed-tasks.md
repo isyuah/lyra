@@ -121,7 +121,7 @@ SDK 内部的 [`native_async.h`](native_async.h) 为外部事件源创建冷 Tas
 
 ### 显式 CPU 并行
 
-原生 `lyraTaskParallel` 懒建一个与 libuv 阻塞池分开的有界池。默认启动两个 Worker，可用 `LYRA_PARALLEL_WORKERS` 配置 1–64 个；每个 Worker 驱动自己的 libuv 循环，复用给多个逻辑域。挂起的域不独占 Worker，因此嵌套启动和等待不需要再创建线程。分配时避开调用者所在的执行器。就绪且没有活动 libuv 句柄的域进入可迁移队列，Worker 空闲时从其他 Worker 窃取最旧的可迁移域；运行中或仍持有定时器、断连监听、阻塞池工作等 loop 资源的域不会被并发迁移。任务域串行性不变：只有显式换域会带来同时执行的用户代码，同域的 `spawn` 仍串行。
+并行任务懒建一个与 libuv 阻塞池分开的有界池。Worker 数默认按可用逻辑 CPU 数取 `1..64`，可用 `LYRA_PARALLEL_WORKERS` 覆盖。每个 Worker 驱动自己的 libuv 循环，复用给多个逻辑域。挂起的域不独占 Worker，因此嵌套启动和等待不需要再创建线程。`lyraTaskParallel` 分配时避开调用者所在的执行器。就绪且没有活动 libuv 句柄的可迁移域可被其他 Worker 窃取，运行中或仍持有 loop 资源的域留在本 Worker。HTTP 的多个服务域分别固定在不同 Worker 上，持续接收请求。同一域始终串行执行 `spawn` 的子任务。
 
 跨线程发布只同步任务状态、父子关系和就绪队列，再通过 `uv_async_send` 唤醒目标执行器。运行用户步骤和执行 `defer` 时不持调度锁；父任务清理由它自己的执行器执行。loop 句柄的 pin 覆盖到 libuv 关闭回调完成，避免句柄关闭期间逻辑域提前迁移。根执行器等待已启动的 Worker 子任务及其句柄收尾后再销毁，Worker 退出前清完 libuv 句柄并注销 GC 栈。
 

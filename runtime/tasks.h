@@ -33,6 +33,7 @@ size_t lyraDomainRun(LyraDomain *domain);
 void lyraDomainDestroy(LyraDomain *domain);
 
 LyraTask *lyraTaskCreate(LyraTaskStep step, void *frame);
+// Initialize metadata on a cold task before sharing or starting it.
 void lyraTaskCreatedAt(LyraTask *task, const char *file, uint64_t line, uint64_t column);
 void lyraTaskSetCleanupOffset(LyraTask *task, size_t offset);
 LyraTask *lyraTaskBlocking(LyraBlockingBody body, void *environment);

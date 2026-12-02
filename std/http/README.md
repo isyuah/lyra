@@ -21,6 +21,8 @@ async fn main(): Unit {
 
 `listen(port, host: "127.0.0.1", options: HttpServerOptions())` 返回 `Result<Listener, HttpError>`。`host` 使用数值 IPv4 或 IPv6 地址。对外监听可显式用 `0.0.0.0` 或 `::`。端口 `0` 让系统分配，`port()` 读取实际值。
 
+`serve`、`Router.serve` 和 `serveTransport` 默认在多个执行域处理请求，域数取 `capacity` 和 CPU Worker 池容量的较小值。`HttpServerOptions(handlerParallelism: Some(n))` 为单个监听器设置额外上限，范围为 `1..64`。有效值为 `1` 时在调用方的执行域处理请求。CPU Worker 池容量按可用逻辑 CPU 数选取，也可通过 `LYRA_PARALLEL_WORKERS` 覆盖。多个请求可能同时访问同一个 handler 捕获的状态，共享可变状态需要同步。
+
 `Router.serve(listener, shutdown: …)` 使用 `capacity` 限制同时接手的短请求，默认 4。流式响应首部或 `101` 写出后，短请求名额立即可供下一条请求使用。`maxLongLived` 独立限制在途的流式响应和升级会话，默认 2048，设为 `0` 可禁用。`maxConnections` 限制底层连接数，默认 `2 * capacity + maxLongLived`。Linux 还根据进程的文件描述符软上限收紧该值，并给其他用途预留描述符。先留出最多 `2 * capacity` 条连接供短请求接入，HTTP/1 长会话使用剩余连接。流式或升级名额用尽时，`serve` 和 `Router.serve` 返回 `503` 与 `Retry-After: 1`。手动调用 `request.respond` 会收到 `HttpErrorKind.LongLivedLimit`，此时可改发普通响应。
 
 不用 Router 时，推荐 `await listener.withAccepted<T>(timeoutMs, handler)`，其中 `handler` 的类型为 `(Request) -> Task<T>`：
@@ -44,6 +46,7 @@ val handled = await server.withAccepted<Unit>(5000, async (request: Request) => 
 - `body()` 提供原始 `Bytes`，保留 NUL 和非 UTF-8 字节；`text()` 显式验证 UTF-8，`json(codec)` 在此基础上按 codec 解码，两者都返回 `Result`。用 `Response.text`、`Response.bytes` 或 `Response.json` 创建响应；`withHeader` 返回带新增字段的独立响应。响应写出时验证字段名和值，`Content-Length`、`Content-Type`、`Connection` 等由库维护。
 - `Router.get/post/put/delete/patch/options/head(pattern, handler)` 都调用 `route(method, pattern, handler)`；方法区分大小写。同方法的路径同时匹配时，从左往右比较，首个有区别的段按字面量、`{name}`、`{*name}` 的顺序选择。`{name}` 匹配一个非空段，`{*name}` 只允许出现在末尾。`/assets/{*rest}` 匹配 `/assets/`，此时 `request.pathRest("rest")` 返回空列表。`%2F` 解码后留在原段内。显式 `HEAD` 优先于回退到 `GET`，两者都只发送响应头。
 - `Router.mount` 原子安装一批路由，按解码后的路径段建立索引。`mount("/api/{team}", registrations)` 将路由挂载到绝对前缀下，子路由 `/` 挂载为 `/api/{team}/`。同方法同路径形状构成冲突，诊断列出两条路由。外部包可以提供 `RouteRegistration` 列表。注册时可指定 `name`，`router.routes()` 按注册顺序返回元数据，`request.routeInfo()` 返回当前命中的模板和名称。 [HTTP 服务示例](../../examples/http-service/README.md)
+- 框架可以用 `routeMatcher(entries)` 建立同样的索引，将路由关联到自己的 handler 或其他值。`matcher.resolve(request)` 返回命中值、未命中或允许的方法。命中后可从 `request` 读取路径参数和路由元数据。
 - 路径无匹配时默认返回 `404`，仅方法不符时默认返回 `405` 和 `Allow`。用 `router.notFound(handler)` 和 `router.methodNotAllowed(handler)` 定制响应。后者接收允许的方法，返回 `405` 时 Router 将这些方法写入唯一的 `Allow` 首部。`handler()` 和已启动的 `serve` 持有不可变的路由及回调快照。
 
 `Request.mediaType()`、`ClientResponse.mediaType()` 和 `ClientStream.mediaType()` 解析单个 `Content-Type` 字段。`MediaType` 按原顺序保留参数，支持带引号的值和原始字节，并通过 `toHeader()` 生成字段。`SetCookie` 解析或创建单个 `Set-Cookie` 字段。`CookieJar` 逐个保存响应字段，依照域、路径、过期时间、`Secure` 和 `SameSite` 生成下一次请求的 `Cookie`。调用方逐跳传入响应与对应 URL，可用 `allowDomain` 接入公共后缀策略来启用跨子域 cookie。
