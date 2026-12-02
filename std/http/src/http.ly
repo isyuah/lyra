@@ -12,7 +12,7 @@ extern fn lyraHttpStatusDetail(server: ManagedHandle): String;
 extern fn lyraHttpErrorKind(status: Int): Int;
 extern fn lyraHttpPort(server: ManagedHandle): Int;
 extern fn lyraHttpIncomingLimit(server: ManagedHandle): Int;
-extern fn lyraHttpAcceptWindow(server: ManagedHandle): Int;
+extern fn lyraHttpAcceptWindow(server: ManagedHandle, workers: Int): Int;
 extern fn lyraHttpServingParallelism(server: ManagedHandle): Int;
 extern fn lyraTaskReserveWorkerRange(count: Int): Int;
 extern fn lyraTaskSpawnOnWorker(index: Int, task: Task<Unit>): Unit;
@@ -861,15 +861,16 @@ async fn dispatch(request: Request, snapshot: RouterSnapshot): Response {
 
 async fn serveDomains(listener: Listener, handle: (Request) -> Task<Response>): Unit {
     val workers = lyraHttpServingParallelism(listener.handle)
+    val window = lyraHttpAcceptWindow(listener.handle, workers)
     if workers == 1 {
-        await serveSlots(listener, handle, lyraHttpAcceptWindow(listener.handle))
+        await serveSlots(listener, handle, window)
         return
     }
 
-    // One pending accept per worker lets a burst reach multiple domains.
     val first = lyraTaskReserveWorkerRange(workers)
     for index in 0..<workers {
-        lyraTaskSpawnOnWorker(first + index, serveSlots(listener, handle, 1))
+        val slots = window / workers + (if index < window % workers { 1 } else { 0 })
+        lyraTaskSpawnOnWorker(first + index, serveSlots(listener, handle, slots))
     }
 }
 

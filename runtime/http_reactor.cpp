@@ -80,6 +80,7 @@ int statusCode(int uvStatus) {
 
 struct Server;
 struct Operation;
+struct AcceptGroup;
 struct Pool;
 
 struct Command {
@@ -192,9 +193,65 @@ struct Operation {
     LyraTask* scope{};
     int64_t peerPort{}, peerScope{};
     bool managedAccept{};
+    uv_loop_t* acceptingLoop{};
+    AcceptGroup* acceptGroup{};
+    std::list<Operation*>::iterator acceptPosition{};
 
     void start();
     void cancel();
+};
+
+struct AcceptGroup {
+    std::list<Operation*> pending;
+    std::list<AcceptGroup*>::iterator turn;
+};
+
+// Rotate among executors with pending accepts, preserving FIFO within each executor.
+// Manual accepts share a group for timeouts and ingress errors.
+class AcceptQueue {
+    AcceptGroup manualGroup;
+    std::unordered_map<uv_loop_t*, AcceptGroup> workers;
+    std::list<AcceptGroup*> active, idle;
+    std::size_t count{};
+
+    AcceptGroup& groupFor(uv_loop_t* loop) {
+        if (!loop) return manualGroup;
+        auto [entry, inserted] = workers.try_emplace(loop);
+        if (inserted) entry->second.turn = idle.insert(idle.end(), &entry->second);
+        return entry->second;
+    }
+
+public:
+    AcceptQueue() { manualGroup.turn = idle.insert(idle.end(), &manualGroup); }
+
+    std::size_t size() const { return count; }
+
+    void add(Operation& operation) {
+        auto& group = groupFor(operation.acceptingLoop);
+        if (group.pending.empty()) active.splice(active.end(), idle, group.turn);
+        operation.acceptGroup = &group;
+        operation.acceptPosition = group.pending.insert(group.pending.end(), &operation);
+        ++count;
+    }
+
+    Operation& next() { return *active.front()->pending.front(); }
+
+    void remove(Operation& operation) {
+        auto& group = *operation.acceptGroup;
+        group.pending.erase(operation.acceptPosition);
+        --count;
+        if (group.pending.empty()) idle.splice(idle.end(), active, group.turn);
+    }
+
+    void pop() {
+        auto& group = *active.front();
+        group.pending.pop_front();
+        --count;
+        if (group.pending.empty()) idle.splice(idle.end(), active, group.turn);
+        else active.splice(active.end(), active, group.turn);
+    }
+
+    const std::list<Operation*>& manual() const { return manualGroup.pending; }
 };
 
 struct Slot {
@@ -218,7 +275,8 @@ struct Server {
     std::unordered_map<Session*, LyraGcRoot*> connections;
     std::unordered_map<Request*, Slot> requests;
     std::list<Request*> ready;
-    std::list<Operation*> accepts, closeWaiters, drainWaiters, pendingWires;
+    AcceptQueue accepts;
+    std::list<Operation*> closeWaiters, drainWaiters, pendingWires;
 
     Server(Endpoint& endpoint, net::Socket socket) : endpoint(endpoint), root(lyraGcRootCreate(&endpoint)), socket(socket) {}
     int start();
@@ -362,6 +420,7 @@ LyraTask* nativeTask(Operation input) {
         }
         if (operation.kind == OperationKind::Accept || operation.kind == OperationKind::Observe)
             operation.expires = validWait(operation.argument) ? deadline(operation.argument) : forever;
+        if (operation.managedAccept) operation.acceptingLoop = lyraNativeLoop(task);
         const bool limited = operation.kind == OperationKind::ReadBody || operation.kind == OperationKind::Respond ||
             operation.kind == OperationKind::StartStream || operation.kind == OperationKind::WriteStream || operation.kind == OperationKind::Observe ||
             operation.kind == OperationKind::Upgrade || operation.kind == OperationKind::UpgradeRead || operation.kind == OperationKind::UpgradeWrite ||
@@ -1921,10 +1980,10 @@ void Server::closed(Session& session) {
 void Server::dispatch() {
     if (endpoint.requested.load() != Stop::Open) { applyStop(endpoint); return; }
     expire(now());
-    while (!accepts.empty() && !ready.empty() && issued < static_cast<std::size_t>(endpoint.options.capacity)) {
+    while (accepts.size() && !ready.empty() && issued < static_cast<std::size_t>(endpoint.options.capacity)) {
         auto& request = *ready.front();
         auto& slot = requests.at(&request);
-        auto& operation = *accepts.front();
+        auto& operation = accepts.next();
         const auto delivery = operation.scoped ? Delivery::Claimed : Delivery::Offered;
         auto pending = Delivery::Pending;
         if (!request.delivery.compare_exchange_strong(pending, delivery)) {
@@ -1932,7 +1991,7 @@ void Server::dispatch() {
             slot.ready = ready.end();
             continue;
         }
-        accepts.pop_front();
+        accepts.pop();
         auto* cleanup = operation.scoped ? requestCloseTask(request, operation.managedAccept) : nullptr;
         GcNativeRoots keepCleanup(cleanup);
         if (!lyraNativeTryComplete(operation.task, box(&request), cleanup)) {
@@ -1966,19 +2025,20 @@ void Server::registerAccept(Operation& operation) {
     if (!validWait(operation.argument)) { finish(operation, EINVAL); return; }
     if (accepts.size() >= static_cast<std::size_t>(endpoint.options.capacity)) { finish(operation, EBUSY); return; }
     if (!operation.argument) operation.expires = forever;
-    accepts.push_back(&operation);
+    accepts.add(operation);
     dispatch();
     if (!operation.argument && operation.task) {
-        accepts.remove(&operation);
+        accepts.remove(operation);
         finish(operation, ETIMEDOUT);
     }
 }
 
 void Server::expire(int64_t time) {
-    for (auto iterator = accepts.begin(); iterator != accepts.end();) {
-        auto& operation = **iterator;
-        if (operation.expires > time) { ++iterator; continue; }
-        iterator = accepts.erase(iterator);
+    const auto& manual = accepts.manual();
+    for (auto iterator = manual.begin(); iterator != manual.end();) {
+        auto& operation = **iterator++;
+        if (operation.expires > time) continue;
+        accepts.remove(operation);
         finish(operation, ETIMEDOUT);
     }
 }
@@ -1986,7 +2046,7 @@ void Server::expire(int64_t time) {
 void Server::refreshTimer() {
     if (stopping != Stop::Open) return;
     auto due = retryAt;
-    for (auto* operation : accepts) due = std::min(due, operation->expires);
+    for (auto* operation : accepts.manual()) due = std::min(due, operation->expires);
     arm(timer, [](uv_timer_t* timer) {
         GcCallbackScope gc;
         auto& server = *static_cast<Server*>(timer->data);
@@ -2000,10 +2060,11 @@ void Server::refreshTimer() {
 
 void Server::reportRejected(int status) {
     expire(now());
-    auto waiter = std::ranges::find_if(accepts, [](const Operation* operation) { return operation->reportRejections; });
-    if (waiter == accepts.end()) return;
+    const auto& manual = accepts.manual();
+    auto waiter = std::ranges::find_if(manual, [](const Operation* operation) { return operation->reportRejections; });
+    if (waiter == manual.end()) return;
     auto* operation = *waiter;
-    accepts.erase(waiter);
+    accepts.remove(*operation);
     finish(*operation, status);
 }
 
@@ -2024,8 +2085,11 @@ void Server::stop(Stop mode, int error) {
                 server.maybeFinish();
             });
         }
-        for (auto* operation : accepts) finish(*operation, error);
-        accepts.clear();
+        while (accepts.size()) {
+            auto& operation = accepts.next();
+            accepts.pop();
+            finish(operation, error);
+        }
         for (auto* operation : pendingWires) finish(*operation, error);
         pendingWires.clear();
     }
@@ -2191,7 +2255,7 @@ void Operation::cancel() {
     switch (kind) {
         case OperationKind::Accept: {
             auto& server = *endpoint->server;
-            server.accepts.remove(this);
+            server.accepts.remove(*this);
             server.refreshTimer();
             finish(*this, ECANCELED);
             break;
@@ -2385,7 +2449,9 @@ extern "C" const void* lyraHttpStatusDetail(const Endpoint* endpoint) {
     return endpoint->detail ? endpoint->detail : lyraStringFromBytes(nullptr, 0);
 }
 extern "C" int64_t lyraHttpIncomingLimit(const Endpoint* endpoint) { return std::min(endpoint->incomingLimit, endpoint->connectionLimit); }
-extern "C" int64_t lyraHttpAcceptWindow(const Endpoint* endpoint) { return std::min(endpoint->options.capacity, maxPendingServingAccepts); }
+extern "C" int64_t lyraHttpAcceptWindow(const Endpoint* endpoint, int64_t workers) {
+    return std::min(endpoint->options.capacity, std::max(maxPendingServingAccepts, 2 * workers));
+}
 extern "C" int64_t lyraHttpServingParallelism(const Endpoint* endpoint) {
     const auto& options = endpoint->options;
     auto limit = options.capacity;

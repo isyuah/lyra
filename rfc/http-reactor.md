@@ -8,7 +8,7 @@
 - 监听 socket 只用 `uv_poll_t` 等待可接受事件，由所属 Reactor 分批取得原生 socket。新 socket 分配给当前在途连接最少的 Reactor，平局轮转；在目标 loop 首次 `uv_tcp_open`，之后不迁移。Linux 的流由 libuv 使用 epoll，Windows 使用 IOCP，不依赖 `SO_REUSEPORT` 或跨 loop `uv_accept`。
 - listener 的接入、派发和计数在其所属 Reactor 上串行；每条连接的流、计时器、llhttp 和 TLS 状态只在其目标 Reactor 上变更。跨线程用带显式 GC roots 的 `uv_async_t` 命令传递。队列限制新操作的提交，取消、释放和关闭通知不丢弃；批量推进时将控制权交还 loop，让其他连接有机会运行。
 - Reactor 不执行 Lyra handler、用户 codec、日志 sink 或阻塞数据库工作。它只把完成值交给 Task runtime，等待者在自己的执行域恢复。进程正常退出时停止接入并等待句柄关闭，再加入 Reactor 线程；入站 TLS 的清理先于 OpenSSL 全局退出。
-- `serve` 在 CPU Worker 池为每个监听器启动长期运行的服务域，默认域数取 `capacity` 和池容量的较小值，可用 `handlerParallelism` 进一步限制。有效值为 1 时使用调用域。服务域各自登记接收，得到请求后在该域运行 handler 和响应回调，并接续请求清理。短请求名额和长会话名额由监听器统一管理。共享可变状态需要同步。
+- `serve` 在 CPU Worker 池为每个监听器启动长期运行的服务域，默认域数取 `capacity` 和池容量的较小值，可用 `handlerParallelism` 进一步限制。有效值为 1 时使用调用域。各服务域预先登记接收，监听器在有挂起接收的服务域之间轮转分发。接到请求的域运行 handler、响应回调和请求清理。短请求名额和长会话名额由监听器统一管理。共享可变状态需要同步。
 
 ## 接入、超时与背压
 

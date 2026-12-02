@@ -219,6 +219,8 @@ bool isTerminal(const LyraTask *task) {
 void dispatch(uv_idle_t *idle);
 void publish(TaskLock& lock, LyraTask *task);
 void requestCancel(LyraTask *task);
+void waitStep(TaskLock& lock, LyraTask *task);
+void nativeStep(TaskLock& lock, LyraTask *task);
 
 void refresh(Executor& executor) {
     if (executor.pinned.first || (executor.worker && !executor.sleeping))
@@ -396,10 +398,14 @@ bool dispatchStep(TaskLock& lock, Executor& executor) {
         } else {
             auto *previous = currentTask;
             currentTask = task;
-            lock.unlock();
-            task->step(task, task->frame);
+            if (task->native) nativeStep(lock, task);
+            else if (task->wait) waitStep(lock, task);
+            else {
+                lock.unlock();
+                task->step(task, task->frame);
+                lock.lock();
+            }
             currentTask = previous;
-            lock.lock();
             require(task->state != LYRA_TASK_RUNNING, "step returned without completing or suspending");
         }
     }
@@ -592,9 +598,8 @@ void stopTimer(WaitTimer *timer) {
 
 void finish(TaskLock& lock, LyraTask *task, LyraTaskState state, void *outcome);
 
-void waitStep(LyraTask *task, void *storage) {
-    TaskLock lock;
-    auto& set = *static_cast<WaitSet *>(storage);
+void waitStep(TaskLock& lock, LyraTask *task) {
+    auto& set = *task->wait;
     if (!set.winner && !cancelled(task)) {
         auto now = lyraContextClock();
         set.deadline = -1;
@@ -639,7 +644,7 @@ WaitSet& makeWait(size_t count, bool selecting) {
     set->selecting = selecting;
     set->choices = lyraGcAllocTyped<WaitChoice, offsetof(WaitChoice, channel), offsetof(WaitChoice, boxed),
         offsetof(WaitChoice, source), offsetof(WaitChoice, set)>(count);
-    set->task = lyraTaskCreate(waitStep, set);
+    set->task = lyraTaskCreate(nullptr, set);
     set->task->wait = set;
     return *set;
 }
@@ -997,9 +1002,8 @@ void readyNative(LyraNativeAsync& operation, void *boxed) {
     enqueue(task);
 }
 
-void nativeStep(LyraTask *self, void *storage) {
-    auto& operation = *static_cast<LyraNativeAsync *>(storage);
-    TaskLock lock;
+void nativeStep(TaskLock& lock, LyraTask *self) {
+    auto& operation = *self->native;
     if (cancelled(self)) { finish(lock, self, LYRA_TASK_CANCELLED, nullptr); return; }
     if (operation.state == LyraNativeAsync::State::Done) {
         finish(lock, self, LYRA_TASK_COMPLETED, self->outcome);
@@ -1220,7 +1224,7 @@ int64_t lyraTestGcTrace(uint64_t decoy) {
 LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void *data, void *rejected) {
     auto *memory = lyraGcAllocTyped<LyraNativeAsync, offsetof(LyraNativeAsync, data), offsetof(LyraNativeAsync, rejected), offsetof(LyraNativeAsync, task)>();
     auto *operation = ::new (memory) LyraNativeAsync{submit, cancel, data, rejected, nullptr, LyraNativeAsync::State::Cold};
-    auto *task = lyraTaskCreate(nativeStep, operation);
+    auto *task = lyraTaskCreate(nullptr, operation);
     task->native = operation;
     operation->task = task;
     return task;
