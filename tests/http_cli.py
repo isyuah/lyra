@@ -122,9 +122,13 @@ async fn main(): Unit {
                 reset_on_close(first)
                 first.close()
                 second.settimeout(5)
-                response = http.client.HTTPResponse(second)
-                response.begin()
-                self.assertEqual((response.status, response.read()), (200, b"ready"))
+                with contextlib.closing(http.client.HTTPResponse(second)) as response:
+                    response.begin()
+                    self.assertEqual((response.status, response.read()), (200, b"ready"))
+                second.sendall(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                with contextlib.closing(http.client.HTTPResponse(second)) as response:
+                    response.begin()
+                    self.assertEqual((response.status, response.read()), (200, b"ready"))
 
     def test_router_cancels_handler_after_disconnect(self):
         package = self.root / "router-disconnect"
@@ -611,7 +615,7 @@ import std.http.{Shutdown}
 import std.io.{readLine}
 
 async fn main(): Unit {
-    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 1, graceMs: 1000)))
+    val listener = requireHttp(listen(0, options: HttpServerOptions(capacity: 4, graceMs: 1000)))
     val router = Router()
     router.get("/delayed", async (request: Request) => {
         print("handler-started")

@@ -12,6 +12,7 @@ extern fn lyraHttpStatusDetail(server: ManagedHandle): String;
 extern fn lyraHttpErrorKind(status: Int): Int;
 extern fn lyraHttpPort(server: ManagedHandle): Int;
 extern fn lyraHttpIncomingLimit(server: ManagedHandle): Int;
+extern fn lyraHttpAcceptWindow(server: ManagedHandle): Int;
 extern fn lyraHttpStop(server: ManagedHandle): Unit;
 extern fn lyraHttpListenerCloseAsync(server: ManagedHandle): Task<Unit>;
 extern fn lyraHttpListenerScopeAsync(server: ManagedHandle): Task<Unit>;
@@ -875,10 +876,12 @@ async fn respond(request: Request, handler: (Request) -> Task<Response>): Unit {
 }
 
 async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>): Unit {
-    while true {
-        val accepted = Channel<Bool>(1)
+    // Pending accepts each own one request through cleanup. Refill when they receive it.
+    val window = lyraHttpAcceptWindow(listener.handle)
+    val accepted = Channel<Bool>(window)
+    for slot in 0..<window { spawn serveRequest(listener, handle, accepted); }
+    while (await accepted.receive()) == Some(true) {
         spawn serveRequest(listener, handle, accepted);
-        if (await accepted.receive()) != Some(true) { return }
     }
 }
 

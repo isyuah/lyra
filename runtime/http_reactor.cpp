@@ -37,6 +37,7 @@ constexpr int64_t forever = INT64_MAX;
 constexpr std::size_t readChunk = 8192, writeChunk = 16 * 1024;
 constexpr std::size_t http2DrainLimit = 64 * 1024;
 constexpr std::size_t ingressBatch = 32, commandBatch = 64, maxSubmissions = 4096;
+constexpr int64_t maxPendingServingAccepts = 16;
 constexpr int64_t rejectionTimeoutMs = 1000, tcpDrainTimeoutMs = 1000;
 constexpr std::string_view overloadResponse = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n";
 
@@ -286,6 +287,10 @@ void finishUpgradeTransfer(Operation& operation, int status, int64_t count = 0, 
 
 uint8_t unit{};
 
+void releaseServing(Request& request) {
+    if (auto* server = request.session->endpoint->server) server->released(request, true);
+}
+
 void finish(Operation& operation, int status = 0) {
     if (operation.kind == OperationKind::UpgradeRead || operation.kind == OperationKind::UpgradeWrite) {
         finishUpgradeTransfer(operation, status);
@@ -293,11 +298,8 @@ void finish(Operation& operation, int status = 0) {
     }
     auto* task = operation.task;
     operation.task = nullptr;
-    if (operation.kind == OperationKind::CloseServing) {
-        operation.endpoint->reactor->post<[](Request& request) {
-            if (auto* server = request.session->endpoint->server) server->released(request, true);
-        }>(*operation.request);
-    }
+    if (operation.kind == OperationKind::CloseServing)
+        operation.endpoint->reactor->post<&releaseServing>(*operation.request);
     switch (operation.kind) {
         case OperationKind::Accept: lyraNativeComplete(task, box(acceptError(status))); break;
         case OperationKind::ReadBody: lyraNativeComplete(task, box(box(BodyRead{status, nullptr}))); break;
@@ -340,6 +342,13 @@ LyraTask* nativeTask(Operation input) {
             return false;
         gcWrite(&operation);
         operation.task = task;
+        if (operation.kind == OperationKind::CloseServing && operation.request->delivery.load() == Delivery::Closed) {
+            operation.reactor = operation.endpoint->reactor;
+            return operation.reactor->post<[](Operation& operation) {
+                releaseServing(*operation.request);
+                lyraNativeComplete(std::exchange(operation.task, nullptr), &unit);
+            }>(operation);
+        }
         if (operation.kind == OperationKind::Accept || operation.kind == OperationKind::Observe)
             operation.expires = validWait(operation.argument) ? deadline(operation.argument) : forever;
         const bool limited = operation.kind == OperationKind::ReadBody || operation.kind == OperationKind::Respond ||
@@ -2341,6 +2350,7 @@ extern "C" const void* lyraHttpStatusDetail(const Endpoint* endpoint) {
     return endpoint->detail ? endpoint->detail : lyraStringFromBytes(nullptr, 0);
 }
 extern "C" int64_t lyraHttpIncomingLimit(const Endpoint* endpoint) { return std::min(endpoint->incomingLimit, endpoint->connectionLimit); }
+extern "C" int64_t lyraHttpAcceptWindow(const Endpoint* endpoint) { return std::min(endpoint->options.capacity, maxPendingServingAccepts); }
 extern "C" void lyraHttpStop(Endpoint* endpoint) { requestStop(*endpoint, Stop::Close); }
 extern "C" void lyraHttpDrop(Request* request) { closeRequest(*request, true); }
 extern "C" int64_t lyraHttpClaim(Request* request) { return claim(*request); }
