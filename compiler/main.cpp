@@ -16,6 +16,7 @@
 #include <vector>
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/JSON.h>
+#include <llvm/Support/raw_ostream.h>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -77,7 +78,7 @@ struct Options {
     NativeBuildOptions native{};
     std::vector<std::string_view> arguments{};
     std::vector<fs::path> libraries{};
-    bool listTests{}, testJson{}, rebuild{};
+    bool listTests{}, testJson{}, rebuild{}, buildProgress{};
     std::optional<std::string_view> testFilter{};
     std::vector<std::string_view> testCases{};
     unsigned testTimeout{};
@@ -95,11 +96,12 @@ std::uint64_t decimalArgument(std::string_view value, std::string_view option) {
     return number;
 }
 
-Options options(const std::vector<std::string_view>& args, const std::vector<std::string_view>& arguments, bool separator) {
+Options options(const std::vector<std::string_view>& args, const std::vector<std::string_view>& arguments, bool separator, bool json) {
     auto command = args.front();
     if (command != "check" && command != "build" && command != "run" && command != "test") throw Diagnostic{"LYC0001", usage};
     if (separator && command != "run") throw Diagnostic{"LYC0001", usage};
     Options result{command, {}, {}, {}, {}, arguments};
+    result.buildProgress = command == "build" && !json;
     for (std::size_t index = 1; index < args.size(); ++index) {
         auto arg = args[index];
         if (arg == "--locked" && !result.packages.locked) result.packages.locked = true;
@@ -160,12 +162,14 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
 
 std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bool library, const fs::path& output, std::vector<Diagnostic>& warnings,
     const PackageGraph* graph = nullptr, std::string_view entry = {}) {
+    if (opts.buildProgress) llvm::errs() << "==> 正在进行类型检查…\n";
     auto module = check(std::move(program.syntax), program.sources, !library);
     warnings.insert(warnings.end(), module.warnings.begin(), module.warnings.end());
     if (library) throw Diagnostic{"LYC0002", "库没有可执行入口；使用 lyra check 或 lyra test 检查库"};
     if (fs::exists(output)) for (const auto& input : program.readOnlyInputs) {
         if (fs::equivalent(input, output)) throw Diagnostic{"LYI0001", "输出路径不能覆盖编译期只读输入：" + pathText(output)};
     }
+    if (opts.buildProgress) llvm::errs() << "==> 正在生成并链接原生产物…\n";
     auto native = graph ? buildNativePackages(*graph, entry, output, opts.native) : NativeLibraries{};
     auto libraries = opts.libraries;
     libraries.insert(libraries.end(), native.libraries.begin(), native.libraries.end());
@@ -174,13 +178,19 @@ std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bo
 
 void compileCached(const Options& opts, const fs::path& directory, const PackageGraph* graph, std::string_view entry,
     const fs::path& output, bool library, std::vector<Diagnostic>& warnings, auto&& load, const fs::path& test = {}) {
+    if (opts.buildProgress && !opts.rebuild) llvm::errs() << "==> 正在检查构建缓存…\n";
     BuildCache cache(directory, graph, entry, output, opts.native, opts.libraries, test, opts.rebuild);
-    if (!opts.rebuild && cache.reuse(warnings)) return;
+    if (!opts.rebuild && cache.reuse(warnings)) {
+        if (opts.buildProgress) llvm::errs() << "==> 已复用构建产物 " << pathText(output) << '\n';
+        return;
+    }
     auto firstWarning = warnings.size();
+    if (opts.buildProgress) llvm::errs() << "==> 正在加载源码…\n";
     auto program = load();
     auto inputs = std::move(program.embeddedInputs);
     auto artifacts = compile(opts, std::move(program), library, output, warnings, graph, entry);
     cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs);
+    if (opts.buildProgress) llvm::errs() << "==> 构建完成 " << pathText(output) << '\n';
 }
 
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
@@ -388,6 +398,7 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
         });
         return opts.command == "build" ? 0 : execute(output, opts.arguments);
     }
+    if (opts.buildProgress) llvm::errs() << "==> 正在解析包依赖…\n";
     auto graph = resolvePackages(opts.directory, opts.packages);
     diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
@@ -459,7 +470,7 @@ int run(std::vector<std::string_view> args) {
         } else if (isPackageCommand(args[0])) {
             if (forwards) throw Diagnostic{"LYC0001", usage};
             code = packageCommand(args, diagnostics);
-        } else code = project(options(args, arguments, forwards), diagnostics);
+        } else code = project(options(args, arguments, forwards, json), diagnostics);
         diagnostics.sort();
         reportDiagnostics(diagnostics.warnings, diagnostics.errors, json);
         return code;
