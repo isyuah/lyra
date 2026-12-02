@@ -97,8 +97,11 @@ void bulkWritesSpanMultipleCardBlocks() {
     source.back().child = static_cast<Node*>(heap.allocate(nodeLayout));
     source.front().child->number = 17;
     source.back().child->number = 42;
-    heap.writeRange(array + start, sizeof(source));
+    PreciseHeap::WriteCache cache;
+    heap.writeBarrier(&array[start].child, &cache);
+    heap.writeRange(array + start, sizeof(source), &cache);
     std::memcpy(array + start, source.data(), sizeof(source));
+    cache.clear();
 
     check(heap.collect(Young, roots, true).reclaimedBytes == 0, "a cross-block write lost its young references");
     check(heap.collect(Young, roots, true).promotedBytes == 2 * sizeof(Node), "untouched cards lost their young references");

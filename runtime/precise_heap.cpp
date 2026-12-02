@@ -752,14 +752,18 @@ gc::Span* PreciseHeap::writeSpan(uintptr_t address, WriteCache* cache) const {
 }
 
 void PreciseHeap::writeBarrier(const void* address, WriteCache* cache) {
-    auto raw = reinterpret_cast<uintptr_t>(address);
-    if (auto* span = writeSpan(raw, cache)) state->dirtyRange(*span, raw - span->base(), sizeof(void*));
+    writeRange(address, sizeof(void*), cache);
 }
 
 void PreciseHeap::writeRange(const void* address, size_t bytes, WriteCache* cache) {
     if (!bytes) return;
     auto raw = reinterpret_cast<uintptr_t>(address);
-    if (auto* span = writeSpan(raw, cache)) state->dirtyRange(*span, raw - span->base(), bytes);
+    // Mutators clear their caches before the collector consumes the dirty cards.
+    if (cache && cache->covers(raw, bytes)) return;
+    if (auto* span = writeSpan(raw, cache)) {
+        state->dirtyRange(*span, raw - span->base(), bytes);
+        if (cache) cache->remember(raw, bytes);
+    }
 }
 
 void PreciseHeap::writeObject(const void* object, WriteCache* cache) {

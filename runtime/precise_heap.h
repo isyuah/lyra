@@ -50,8 +50,20 @@ public:
         friend class PreciseHeap;
         struct Page { uintptr_t number{}; gc::Span* span{}; };
         std::array<Page, 64> pages{};
+        uintptr_t dirtyStart{};
+        size_t dirtyBytes{};
+
+        bool covers(uintptr_t address, size_t bytes) const {
+            auto offset = address - dirtyStart;
+            return offset < dirtyBytes && bytes <= dirtyBytes - offset;
+        }
+
+        void remember(uintptr_t address, size_t bytes) {
+            dirtyStart = address / cardBytes * cardBytes;
+            dirtyBytes = ((address + bytes - 1) / cardBytes + 1) * cardBytes - dirtyStart;
+        }
     public:
-        void clear() { pages.fill({}); }
+        void clear() { pages.fill({}); dirtyBytes = 0; }
     };
 
     struct Allocation {
