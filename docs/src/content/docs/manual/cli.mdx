@@ -144,7 +144,7 @@ lyra check examples/compiler-smoke/fail --diagnostics=json
 | `LYRA_CACHE` | 指定共享缓存根。包缓存默认在 Windows 的 `%LOCALAPPDATA%\Lyra\cache`、Linux 的 `$XDG_CACHE_HOME/lyra` 或 `~/.cache/lyra`；构建记录和目标文件缓存默认在输出目录的 `.lyra-cache/` 下，设置后改到 `<LYRA_CACHE>/compiler/`。 |
 | `LYRA_PARALLEL_WORKERS` | 运行时 CPU 并行 Worker 数，范围 1 至 64，默认 2；不包含调用 `main` 的根线程。首次使用时读取，进程内固定，非法值会报运行时配置错误。 |
 | `LYRA_NATIVE_BACKTRACE` | 设为 `1` 时，未捕获异常在 Lyra 源码链后打印原生帧；其他值不启用。 |
-| `LYRA_GC_MARK_THREADS` | 精确 GC 构建（`-DLYRA_PRECISE_GC=ON`）的标记线程数，范围 1 至 64，包含触发回收的线程。默认按可用 CPU 选取 1 至 4 个。年轻代和整堆回收按工作量启用辅助线程。 |
+| `LYRA_GC_MARK_THREADS` | 精确 GC 的标记线程数，范围 1 至 64，包含触发回收的线程。默认按可用 CPU 选取 1 至 4 个。年轻代和整堆回收按工作量启用辅助线程。 |
 
 依赖缓存还读取 `LYRA_REGISTRY_SOURCE`、`LYRA_REGISTRY_TOKEN`（CI 登录）和 `LYRA_REGISTRY_CA_FILE`（自定义 PEM 信任链）。
 

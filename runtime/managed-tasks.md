@@ -5,7 +5,7 @@
 ## M2：谁保活对象？
 
 - `lyraGcAllocTyped<T, Offsets...>(count)` 为原生对象或连续数组登记托管引用字段的偏移，`lyraGcAllocRefs<Pointer>(count)` 专用于引用数组。`lyraGcAlloc(bytes)` 是 BDWGC 的无布局分配入口；`lyraGcAllocAtomic(bytes)` 用于不含托管引用的对象和字节区。带布局的分配清零，原子分配不保证清零。零字节对象仍有独立身份。普通分配失败是致命错误。
-- 默认构建第一次在主线程分配时初始化 BDWGC。阻塞池、并行执行器和 `CCallback` 入口登记调用线程；`CCallback.close()` 前，调用方须停止并等待该登记的原生调用。两种后端都不搬移对象。
+- 精确 GC 从已注册线程的显式根和堆布局追踪引用，托管对象地址保持稳定。阻塞池、并行执行器和 `CCallback` 入口登记调用线程。`CCallback.close()` 前，调用方须停止并等待该登记的原生调用。
 - 普通 C `malloc` 区域不是 GC 根。要在原生容器内长期持有对象，用 `lyraGcRootCreate(value)` 创建被扫描的强根；`lyraGcRootGet(root)` 取回对象，`lyraGcRootDrop(root)` 解除保活。丢弃根不表示立即回收，更不负责关闭外部资源。
 - 原生模块通过 `lyraGcKeepAlive` 保活借用期的所有者，通过 `lyraGcFinalizeUnordered` 登记无序终结器；收集器头文件只在 `managed.cpp` 使用。
 
@@ -20,24 +20,26 @@
 在 Linux 使用 `dev`，在 Windows 使用 `windows-dev`，按平常方式设置工具链，但使用独立的构建目录：
 
 ```sh
-cmake --preset dev -B build/precise-roots -DLYRA_TEST_PRECISE_ROOTS=ON
+cmake --preset dev -B build/precise-roots -DLYRA_PRECISE_GC=OFF -DLYRA_TEST_PRECISE_ROOTS=ON
 cmake --build build/precise-roots --target lyra
 ctest --test-dir build/precise-roots -R '^precise-roots$' --output-on-failure
 ```
 
 [探针用例](../tests/precise_roots_cli.py)使用隔离的 `LYRA_CACHE`，分别以 Debug、`--release` 和 `--release --debug-info` 构建 Lyra 程序。用例核对同步调用和异步恢复点的可达对象数、读写槽与地址重建、`defer` 收尾，以及等于真实对象地址的整数不被访问。探针构建不用于发版。
 
-### 非移动精确分代 GC（实验性）
+### 非移动精确分代 GC
 
-用单独的构建目录启用 `LYRA_PRECISE_GC=ON`，不要同时启用 `LYRA_TEST_PRECISE_ROOTS`。这个构建收集真实对象，不链接或打包 BDWGC，也不扫描 C/C++ 栈。发布构建仍默认使用 BDWGC。
+源码构建和发布 SDK 默认使用精确分代 GC。生成代码和原生运行时通过显式根保活引用。要构建 BDWGC 对照版本，在独立目录配置 `-DLYRA_PRECISE_GC=OFF`。Linux 需要 `libgc-dev`，Windows 在安装 vcpkg 依赖时加 `--x-feature=bdwgc`。精确根探针也使用这一组依赖。
 
 ```sh
-cmake --preset dev -B build/precise-gc -DLYRA_PRECISE_GC=ON
-cmake --build build/precise-gc
-ctest --test-dir build/precise-gc --output-on-failure
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev
 ```
 
-Windows 用 `windows-dev` preset。小对象从线程缓存领取同尺寸空槽，补货时才访问共享堆。存活两次小回收后原地晋升；达到 64 KiB 的对象直接进老代。小回收从显式根和老代脏卡标记年轻对象，按页位图清扫。每张卡覆盖 512 B，扫描范围由卡和对象布局共同确定。`gcCollect()` 扫描整堆。终结器在停顿外执行，完成前对象及其引用图继续保活。
+Windows 用 `windows-dev` preset。已有构建目录会保留 CMake 缓存值，重新配置时加 `-U LYRA_PRECISE_GC` 可采用新默认值。
+
+小对象从线程缓存领取同尺寸空槽，补货时才访问共享堆。存活两次小回收后原地晋升；达到 64 KiB 的对象直接进老代。小回收从显式根和老代脏卡标记年轻对象，按页位图清扫。每张卡覆盖 512 B，扫描范围由卡和对象布局共同确定。`gcCollect()` 扫描整堆。终结器在停顿外执行，完成前对象及其引用图继续保活。
 
 - 编译器在显式安全点检查回收请求，有请求才登记栈根并进入慢路径。原生分配可在短临界区内使用，不会在分配中停车。线程阻塞时可以保留未用的缓存槽，回收开始和线程注销时退回未用的槽。
 - 原生代码写入托管引用前，用 `gcWrite` 登记字段地址，或用 `gcWriteRange` 登记批量复制的目标范围。写屏障利用线程本地页缓存跳过纯年轻页，首次标脏的卡块用原子操作加入扫描队列。小回收保留仍指向下一轮年轻对象的卡。对象晋升和整堆标记重建涉及的卡，直接进老代的引用数组在分配时登记初始化范围。
@@ -48,6 +50,8 @@ Windows 用 `windows-dev` preset。小对象从线程缓存领取同尺寸空槽
 - `LYRA_GC_MARK_THREADS` 指定标记线程数，包含触发回收的线程。默认按可用 CPU 选取 1 至 4 个。大量脏卡和足够宽的对象图才启用辅助线程，年轻代与整堆回收都可用。清扫由触发回收的线程执行。
 
 运行时用顺序一致的 `active` / `collectionRequested` 握手。线程先声明自己已进入，再确认没有回收请求。收集器先发布请求，等所有线程让出后再收回空槽、清理页缓存、取走脏卡和读取根。已完成的异步帧切换到清理布局。
+
+CTest 的 `precise-gc` 和 `http-transport` 组合使用分配压力和整堆校验，覆盖异步结果、栈根、写屏障、明文流和 TLS。用常规 GC 配置运行 `http-capacity`，验证长连接在配置的宽限期内完成关闭。整堆校验的工作量随存活图增长，性能对照使用默认回收设置。
 
 ## M5：生成的状态机怎样挂起和恢复？
 

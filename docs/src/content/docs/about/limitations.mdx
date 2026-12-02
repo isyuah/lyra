@@ -15,7 +15,7 @@ Lyra 当前支持三个目标：Windows x64、Linux x86-64 和 Linux AArch64。L
 | 需要的宿主工具 | 解压即用，不需要 Clang、LLVM、CMake | Clang/LLVM 18.1、CMake 3.28+、Ninja 1.11+、Python 3 和原生开发库 |
 | Windows 额外要求 | 无 | VS Build Tools、LLVM-MinGW UCRT 目标库 |
 | Linux AArch64 额外要求 | 无 | `libclang-rt-18-dev` |
-| GC | BDWGC | 默认 BDWGC，可另建目录启用实验性的精确分代 GC |
+| GC | 非移动精确分代 GC | 支持显式强根，可从源码构建 BDWGC 对照版本 |
 | 部署 | 只分发应用可执行文件，不需要 SDK 或 LLVM | 可用 `cmake --install` 生成可搬迁的 SDK 前缀 |
 
 发布 SDK 目录本身可以整体搬迁，应用运行时只需要系统库和随产物静态链接进去的运行时。源码构建则要求构建机和目标平台一致：Windows 上构建 Windows 程序，Linux 程序在 Linux 或同架构的 WSL 2 中构建。项目需要额外的 C/C++ 库时，仍按包清单的 `native` 节或 `--link` 接入；普通构建不会自动查找第三方库。
@@ -23,7 +23,7 @@ Lyra 当前支持三个目标：Windows x64、Linux x86-64 和 Linux AArch64。L
 ## 语言与运行时
 
 - **0.1 Alpha 不是完整语言规范。** 当前文档对应 `0.1.0-alpha.4`，语言和包格式仍在演进。文档与编译器输出不一致时，以编译器输出和仓库示例为准。
-- **精确 GC 是实验性选项。** 发布 SDK 和默认发布构建都使用 BDWGC。只有从源码构建时才能用 `-DLYRA_PRECISE_GC=ON` 打开非移动精确分代 GC；它不扫描 C/C++ 栈，原生代码与托管对象交互时要额外遵守运行时的规则。测试探针 `LYRA_TEST_PRECISE_ROOTS` 也只用于测试构建，不用于发版。
+- **精确 GC 通过显式根追踪引用。** 跨原生回调或异步操作持有的托管值需要由运行时登记保活。从源码构建时可用 `-DLYRA_PRECISE_GC=OFF` 选择 BDWGC。
 - **取消是协作式的，不是强停。** 运行时在 Lyra 循环回边和递归调用处检查取消，`Task.checkCancellation()` 可以显式加检查点。已经进入的同步 C 调用不会被打断，必须让它安全返回；取消会跳过普通 `catch`，但仍执行已登记的 `defer`。
 - **C ABI 是受信任的底层边界。** `extern fn` 声明的 `Int` 是 `int64_t`，`Bool` 是 `uint8_t`；`String` 和 `Bytes` 是带长度的运行时句柄，不是 `char*`。普通 `class` 和内联 `struct` 不能直接出入 C ABI，Lyra 异常也不能未经适配越过 C 帧。作者需要自己对照 C 头文件保证 ABI、线程和生命周期一致。
 - **反射是只读的。** `std.reflect` 只读取 `Any` 的类型名和公开字段，不提供动态写入、构造、私有字段访问或 Class 身份图遍历。JSON/TOML 编解码仍应使用静态派生，反射不是自动兜底。

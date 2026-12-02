@@ -3,11 +3,16 @@
   "version-string": "0.1.0-alpha.1",
   "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
   "dependencies": [
-    "bdwgc",
     { "name": "curl", "default-features": false, "features": ["c-ares", "http2", "openssl"] },
     "jansson",
     "libuv",
     "nghttp2",
     "zlib"
-  ]
+  ],
+  "features": {
+    "bdwgc": {
+      "description": "BDWGC backend for collector comparisons and the root probe",
+      "dependencies": ["bdwgc"]
+    }
+  }
 }

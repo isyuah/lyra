@@ -9,6 +9,7 @@
 #include <cinttypes>
 #include <mutex>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <uv.h>
 
@@ -35,7 +36,13 @@ bool enabled(const char* setting) {
 
 size_t markThreads() {
     auto* value = std::getenv("LYRA_GC_MARK_THREADS");
-    if (!value) return std::clamp(uv_available_parallelism(), 1u, 4u);
+    if (!value) {
+#if UV_VERSION_HEX >= 0x012c00
+        return std::clamp(uv_available_parallelism(), 1u, 4u);
+#else
+        return std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+#endif
+    }
     std::string_view setting(value);
     size_t threads;
     const auto [end, error] = std::from_chars(setting.data(), setting.data() + setting.size(), threads);

@@ -97,11 +97,11 @@ examples/compiler-smoke/pass/build/release/app
 
 `check .../fail` 预期非零退出，在 `;` 处报告 `LYT0001`；最后一条命令应打印 `3` 并正常退出。要构建优化版编译器，把三个 preset 命令中的 `dev` 换成 `release`。用 `cmake --install build/dev --prefix <目录>` 安装工具链，搬迁时整体复制前缀，包含 `bin/`、`lib/`、`libexec/`、`share/` 和给 C 适配器使用的 `include/`。
 
-源码构建需要 `libgc-dev`、`libuv1-dev`、`libjansson-dev`、`zlib1g-dev` 和 `libssl-dev`（OpenSSL 3），完整 HTTPS 测试另用 `openssl` 命令。CMake 下载并校验固定版本的 llhttp、tomlc17、curl、c-ares、RE2 和 nghttp2。离线配置可分别传 `-DLYRA_LLHTTP_SOURCE_DIR=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CURL=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CARES=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_RE2=...` 和 `-DFETCHCONTENT_SOURCE_DIR_LYRA_NGHTTP2=...`，指向已准备的源码。nghttp2 固定为 1.70.0。部署**编译好的应用**不用带工具链或这些开发库。
+源码构建需要 `libuv1-dev`、`libjansson-dev`、`zlib1g-dev` 和 `libssl-dev`（OpenSSL 3），完整 HTTPS 测试另用 `openssl` 命令。CMake 下载并校验固定版本的 llhttp、tomlc17、curl、c-ares、RE2 和 nghttp2。离线配置可分别传 `-DLYRA_LLHTTP_SOURCE_DIR=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_TOMLC17=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CURL=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_CARES=...`、`-DFETCHCONTENT_SOURCE_DIR_LYRA_RE2=...` 和 `-DFETCHCONTENT_SOURCE_DIR_LYRA_NGHTTP2=...`，指向已准备的源码。nghttp2 固定为 1.70.0。部署**编译好的应用**不用带工具链或这些开发库。
 
 维护者可用 `python tools/package_sdk.py build/windows-release` 或 `python3 tools/package_sdk.py build/release` 打包已构建的 SDK。脚本安装到新的临时前缀，校验文件清单，在 `build/dist/` 生成带目标和 Git 版本的制品，并附文件 SHA-256 清单；同名制品已存在时不会覆盖。Linux 的 Ubuntu 22.04 发行包应在 Ubuntu 22.04 环境构建。
 
-预编译 SDK 默认使用 BDWGC。从源码构建时可启用 `-DLYRA_PRECISE_GC=ON`，选择实验性的非移动精确分代 GC。配置和验证命令见[运行时文档](runtime/managed-tasks.md#非移动精确分代-gc实验性)。
+SDK 默认使用非移动精确分代 GC。要做 BDWGC 对照，用独立目录从源码构建并设 `-DLYRA_PRECISE_GC=OFF`。依赖和验证命令见[运行时文档](runtime/managed-tasks.md#非移动精确分代-gc)。
 
 ### 试跑一个完整项目
 
@@ -166,7 +166,7 @@ lyra fmt [--check] <文件.ly>...
 - Struct、Class 和 Enum 可用 `fn operator +` 等实例声明重载，也可在类型定义模块声明顶层运算符。索引可读写并参与复合赋值。可全序比较的字段或载荷让值类型自动获得 `Ord`。[运算符重载与全序](rfc/operator-overloading.md)
 - 支持具名形参、按源码顺序求值的命名实参、`val` / `var`、嵌套作用域、短路 `&&` / `||`、`if` / `else`、`while`、`break`、`continue` 和 `return`。普通块以末表达式为值，空块或带末尾分号的块取 `Unit`。
 - [文本与字节](rfc/language-core.md#文本与字节)：`String` 支持 UTF-8、拼接和 `"Hello, ${name}"` 插值；单引号给出 Unicode `Char`，`b"\xFF"` 给出不可变 `Bytes`，可显式检查和转换为文本。
-- `struct` 按值复制，`class` 保留对象身份，可定义字段、主构造和方法。`gcCollect()` 可主动收集。对象由 BDWGC 管理；编译器安装目录带静态 GC 和 libuv 归档，部署应用不需要安装这两个库。见[对象验收程序](tests/fixtures/objects/src/main.ly)。
+- `struct` 按值复制，`class` 保留对象身份，可定义字段、主构造和方法。对象由精确 GC 管理，`gcCollect()` 可主动收集整堆。GC 和 libuv 随应用静态链接。见[对象验收程序](tests/fixtures/objects/src/main.ly)。
 - [实例方法](rfc/language-core.md#实例方法与静态方法)不用声明接收者：`fn label(): String { name }` 可直接读字段，同名参数遮蔽时写 `this.name`。类函数声明为 `static fn`，用 `User.make(...)` 调用，无需对象实例。
 - 字段可以写 `pub val name: String? = "guest"`。省略构造实参或解码缺少该键的 JSON 对象时都会求同一个默认值。显式传入 `None` 或解码 JSON 的 `null` 都会保留空值。
 - 泛型函数 `fn identity<T>(value: T): T { value }` 可写 `identity(42)` 或 `identity<String>("Ada")`。Struct、Class 和方法也可带类型形参，例如 `class Cell<Item>(var value: Item)` 与 `Cell("Ada")`。未调用的泛型也检查函数体，具体类型组合各自生成原生实现。

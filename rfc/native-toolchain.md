@@ -1,6 +1,6 @@
 # Lyra RFC：原生工具链、GC 与 C ABI
 
-**状态：LLVM AOT 支持 Windows x64 及 Linux x86-64、AArch64/glibc 原生构建。发布 SDK 默认使用 BDWGC，源码构建可选择实验性精确分代 GC。**
+**状态：LLVM AOT 支持 Windows x64 及 Linux x86-64、AArch64/glibc 原生构建。发布 SDK 默认使用非移动精确分代 GC。**
 
 **范围：** 原生编译与运行、发布目标、GC 和 C ABI。
 
@@ -110,7 +110,7 @@ Windows 的解包验收可加 `--deployment-bundle build/dist/windows-apps`，�
 
    ```sh
    sudo apt update
-   sudo apt install build-essential clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 cmake ninja-build python3 libgc-dev libuv1-dev libjansson-dev zlib1g-dev libssl-dev openssl curl
+   sudo apt install build-essential clang-18 clang-tools-18 llvm-18-dev libclang-18-dev lld-18 cmake ninja-build python3 libuv1-dev libjansson-dev zlib1g-dev libssl-dev openssl curl
    ```
 
    AArch64 构建还需要安装 `libclang-rt-18-dev`，SDK 会携带其中的 compiler-rt 静态库。
@@ -136,7 +136,7 @@ Windows 的解包验收可加 `--deployment-bundle build/dist/windows-apps`，�
 
 LLVM 是代码生成后端，不是语言运行时或 GC。Lyra Runtime 实现任务调度、异常/诊断支持、对象布局与外部运行时协作；GC 算法优先选用维护成熟的现成实现，不自建第一版收集器。
 
-发布 SDK 使用非移动保守 GC（BDWGC）。用 `-DLYRA_PRECISE_GC=ON` 从源码构建 SDK 可选择非移动精确分代 GC，应用会链接所用 SDK 的 GC 后端。[任务与对象用例](../runtime/managed-tasks.md)覆盖异步帧保活、优化构建和原生工作线程注册。异步 Task Frame、闭包、全局状态和已注册的 C 句柄中的存活引用都必须保活。普通 C `malloc` 区域不得成为唯一活引用的无追踪存储位置。
+发布 SDK 使用非移动精确分代 GC，应用静态链接所用 SDK 的 GC 后端。异步 Task Frame、闭包、全局状态和已注册的 C 句柄中的存活引用都必须保活。普通 C `malloc` 区域不得成为唯一活引用的无追踪存储位置。用 `-DLYRA_PRECISE_GC=OFF` 从源码构建 BDWGC 对照版本。依赖及异步帧保活、优化构建和原生工作线程注册的用例见[运行时文档](../runtime/managed-tasks.md#非移动精确分代-gc)。
 
 语言不保证对象物理地址稳定，也不依赖终结器及时关闭外部资源。精确根追踪是后端目标，不等于必须采用移动式 GC。Safepoint、对象 ABI、FFI pin/handle 及 LLVM lowering 方案由后续原型确定。编译器和 Runtime 还须满足[跨域竞争时的内存安全底线](async-execution.md)；不能直接把语言允许的竞争降低为 LLVM 中可导致任意行为的普通并发读写。
 
