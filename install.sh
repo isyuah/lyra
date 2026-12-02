@@ -21,9 +21,25 @@ fail() {
     exit 1
 }
 
-download() {
-    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+phase() {
+    printf '==> %s\n' "$1" >&2
+}
+
+curl_common() {
+    curl -q --fail --show-error --location --proto '=https' --proto-redir '=https' \
         --user-agent Lyra-SDK-Installer --connect-timeout 15 "$@"
+}
+
+download() {
+    curl_common --silent "$@"
+}
+
+download_with_progress() {
+    if [ -t 2 ]; then
+        curl_common --progress-bar "$@"
+    else
+        curl_common --silent "$@"
+    fi
 }
 
 while [ "$#" -gt 0 ]; do
@@ -106,9 +122,11 @@ if [ -n "$archive_path" ]; then
     case "$expected_sha256" in *[!0-9A-Fa-f]*|'') fail 'expected a 64-character SHA-256 hash.' ;; esac
     [ "${#expected_sha256}" -eq 64 ] || fail 'expected a 64-character SHA-256 hash.'
     archive_path=$(cd "$(dirname "$archive_path")" && pwd -P)/$(basename "$archive_path")
+    phase "Using local archive: $archive_path"
 else
     [ -z "$expected_sha256" ] || fail '--sha256 is only used with --archive.'
     if [ -z "$tag" ]; then
+        phase 'Fetching the latest Lyra release...'
         release_json=$(mktemp "${TMPDIR:-/tmp}/lyra-release.XXXXXX") || fail 'could not create a temporary file.'
         if ! download --max-time 30 -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/$repository/releases?per_page=1" -o "$release_json"; then
@@ -152,6 +170,7 @@ assert_install_target() {
     fi
 }
 assert_install_target
+phase "Install directory: $install_dir"
 
 work=$(mktemp -d "$install_parent/.lyra-install.XXXXXX") || fail 'could not create a staging directory beside the install path.'
 stage=$work/extracted
@@ -175,17 +194,20 @@ if [ -z "$archive_path" ]; then
     base_uri="https://github.com/$repository/releases/download/$tag"
     archive_path=$work/$asset_name
     sums=$work/SHA256SUMS
+    phase "Downloading Lyra $version..."
     download --max-time 30 --max-filesize 1048576 "$base_uri/SHA256SUMS" -o "$sums" || fail 'could not download SHA256SUMS.'
     expected_sha256=$(awk -v name="$asset_name" '$2 == name || $2 == "*" name { hash = $1; ++count } END { if (count != 1) exit 1; print hash }' "$sums") \
         || fail "SHA256SUMS must contain exactly one entry for $asset_name."
-    download --max-time 1200 --max-filesize 1073741824 "$base_uri/$asset_name" -o "$archive_path" || fail "could not download $asset_name."
+    download_with_progress --max-time 1200 --max-filesize 1073741824 "$base_uri/$asset_name" -o "$archive_path" || fail "could not download $asset_name."
 fi
 
 case "$expected_sha256" in *[!0-9A-Fa-f]*|'') fail 'invalid SHA-256 hash.' ;; esac
 [ "${#expected_sha256}" -eq 64 ] || fail 'invalid SHA-256 hash.'
+phase 'Verifying the SDK archive SHA-256...'
 printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum -c --status || fail 'the SDK archive failed its SHA-256 check.'
 
 expected_root=${asset_name%.tar.gz}
+phase 'Extracting the SDK archive...'
 tar -tzf "$archive_path" > "$work/archive-files" || fail 'the SDK archive is invalid.'
 awk -v root="$expected_root/" '
     index($0, root) != 1 || /(^|\/)\.\.?(\/|$)|[\\[:cntrl:]]/ || seen[$0]++ { exit 1 }
@@ -219,8 +241,10 @@ sdk_files_match() (
 )
 
 binary=$payload/bin/lyra
+phase 'Verifying the SDK file manifest...'
 sdk_files_match "$payload" || fail 'the SDK files failed manifest verification.'
 
+phase 'Checking the SDK executable version...'
 actual_version=$("$binary" --version) || fail 'the SDK executable could not run.'
 [ "$actual_version" = "lyra $version" ] || fail "expected 'lyra $version', got '$actual_version'."
 
@@ -234,6 +258,7 @@ if [ -n "$expected_version" ]; then
     [ "$actual_version" = "lyra $expected_version" ] || fail 'the installed SDK changed while preparing the update; retry the update.'
 fi
 
+phase "Installing Lyra $version to $install_dir..."
 if [ -e "$install_dir" ]; then
     backup=$install_parent/.lyra-backup-$install_name-$$
     [ ! -e "$backup" ] || fail "backup path already exists: $backup"

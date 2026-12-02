@@ -76,6 +76,8 @@ std::optional<SemVer> latestRelease(const Installer& installer, const SemVer& cu
     std::optional<SemVer> latest;
     for (unsigned page = 1;; ++page) {
         auto number = std::to_string(page);
+        if (page == 1) std::cout << "正在获取 SDK 发布列表…\n" << std::flush;
+        else std::cout << "正在获取 SDK 发布列表（第 " << page << " 页）…\n" << std::flush;
         if constexpr (windows) installer.run({"-ReleasePage", number, "-ReleaseOutput", output}, 40, "获取 SDK 发布列表");
         else installer.run({"--release-page", number, "--release-output", output}, 40, "获取 SDK 发布列表");
 
