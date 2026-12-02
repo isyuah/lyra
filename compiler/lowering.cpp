@@ -1550,8 +1550,10 @@ struct Emitter {
         builder.SetInsertPoint(invalid);
         builder.CreateUnreachable();
         builder.SetInsertPoint(completed);
-        auto payload = layouts.native(builder, layouts.program.enums[type.id].arguments.front());
-        auto value = makeVariant(type, 0, {builder.CreateLoad(payload, pointerCall("lyraTaskOutcome", {task}))});
+        auto payload = layouts.program.enums[type.id].arguments.front();
+        auto* box = pointerCall("lyraTaskOutcome", {task});
+        auto* resultValue = track(builder.CreateLoad(layouts.native(builder, payload), box), payload);
+        auto value = makeVariant(type, 0, {resultValue});
         builder.CreateBr(merge);
         builder.SetInsertPoint(failed);
         auto exception = makeVariant(type, 1, {pointerCall("lyraTaskException", {task})});

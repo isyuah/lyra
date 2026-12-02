@@ -52,8 +52,22 @@ async fn waitForCancellation(ready: Channel<Unit>, gate: Channel<Unit>): Unit {
     await gate.receive();
 }
 
+async fn completeCell(index: Int): Result<Cell, String> {
+    Ok(Cell(None, "outcome " + index.toString()))
+}
+
+async fn checkCompletedOutcomes(): Unit {
+    for index in 0..<128 {
+        match awaitOutcome(completeCell(index)) {
+            Completed(Ok(cell)) => { #assert(cell.text == "outcome " + index.toString()) },
+            _ => throw Exception("expected completed task with a cell"),
+        }
+    }
+}
+
 async fn main(): Unit {
     print(await measureText(ByteMeasure() as dyn TextMeasure))
+    await checkCompletedOutcomes()
     print(DelayedInit().child.text)
     val holder = Cell(None, "parent")
     val list = [holder]
