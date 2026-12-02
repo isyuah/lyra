@@ -393,6 +393,16 @@ pub struct Response(
         Response(code, contentType, body, FrozenList(fields))
     }
 
+    /// Set the sole Allow field on a 405 response using the route match's method list.
+    pub fn withAllowedMethods(methods: String): Response {
+        if code != 405 { return this }
+        val fields: List<Header> = []
+        for field in headers {
+            if !field.matches("Allow") { fields.add(field) }
+        }
+        fields.add(Header.text("Allow", methods))
+        Response(code, contentType, body, FrozenList(fields))
+    }
 }
 
 fn outgoingFields(fields: FrozenList<Header>, operation: String, announcesTrailers: Bool = false): Result<ManagedHandle, HttpError> {
@@ -687,32 +697,70 @@ pub struct RouteInfo(
     pub val name: String?
 )
 
-struct Route(val info: RouteInfo, val handler: (Request) -> Task<Response>, val pattern: ManagedHandle)
-struct StagedRoute(val method: Int, val route: Route)
-struct RouteSnapshot(val index: ManagedHandle, val definitions: FrozenList<Route>, val info: FrozenList<RouteInfo>)
+/// A method and path associated with an application value.
+pub struct RouteEntry<T>(pub val info: RouteInfo, pub val value: T)
+
+pub enum RouteMatch<T> {
+    Matched(T),
+    NotFound,
+    /// The comma-separated methods for the Allow header.
+    MethodNotAllowed(String),
+}
+
+/// An immutable route index for adapters that provide their own request context.
+pub class RouteMatcher<T> {
+    val index: ManagedHandle
+    val values: FrozenList<T>
+    pub val routes: FrozenList<RouteInfo>
+
+    init(index: ManagedHandle, values: FrozenList<T>, routes: FrozenList<RouteInfo>) {
+        this.index = index
+        this.values = values
+        this.routes = routes
+    }
+
+    /// Match a request and make its path parameters and route metadata available.
+    pub fn resolve(request: Request): RouteMatch<T> {
+        val id = lyraHttpRouteDispatch(index, request.handle)
+        if id >= 0 { return RouteMatch<T>.Matched(values[id]) }
+        if id == -1 { return RouteMatch<T>.NotFound }
+        RouteMatch<T>.MethodNotAllowed(lyraHttpRouteAllow(index, request.handle))
+    }
+}
+
+/// Validate the entries and build an immutable route index.
+pub fn routeMatcher<T>(entries: List<RouteEntry<T>>): RouteMatcher<T> {
+    val table = RouteTable<T>()
+    table.mount("", entries)
+    table.freeze()
+}
+
+struct Route<T>(val entry: RouteEntry<T>, val pattern: ManagedHandle)
+struct StagedRoute<T>(val method: Int, val route: Route<T>)
+type RequestHandler = (Request) -> Task<Response>
 struct RouterSnapshot(
-    val routes: RouteSnapshot,
-    val missing: ((Request) -> Task<Response>)?,
+    val routes: RouteMatcher<RequestHandler>,
+    val missing: RequestHandler?,
     val wrongMethod: ((Request, FrozenList<String>) -> Task<Response>)?
 )
 
 fn describeRoute(route: RouteInfo): String { "${route.method} ${route.path} (${route.origin})" }
 
-class RouteTable {
-    val definitions: List<Route> = []
+class RouteTable<T> {
+    val definitions: List<Route<T>> = []
     val index: ManagedHandle = lyraHttpRouteIndexNew()
-    var snapshot: RouteSnapshot? = None
+    var snapshot: RouteMatcher<T>? = None
 
-    fn mount(prefix: String, registrations: List<RouteRegistration>): Unit {
+    fn mount(prefix: String, registrations: List<RouteEntry<T>>): Unit {
         val pendingIndex = lyraHttpRouteIndexNew()
-        val pending: List<StagedRoute> = []
+        val pending: List<StagedRoute<T>> = []
         for registration in registrations {
-            if !registration.path.startsWith("/") {
-                val info = RouteInfo(registration.method, registration.path, registration.origin, registration.name)
-                throw Exception("invalid HTTP route: " + describeRoute(info))
+            val source = registration.info
+            if !source.path.startsWith("/") {
+                throw Exception("invalid HTTP route: " + describeRoute(source))
             }
-            val path = if prefix == "" { registration.path } else { prefix + registration.path }
-            val info = RouteInfo(registration.method, path, registration.origin, registration.name)
+            val path = if prefix == "" { source.path } else { prefix + source.path }
+            val info = RouteInfo(source.method, path, source.origin, source.name)
             val method = lyraHttpRouteMethodId(info.method)
             if method == -1 { throw Exception("unsupported HTTP method: " + describeRoute(info)) }
             val pattern = lyraHttpRoutePattern(info.method, info.path, info.origin, info.name ?? "", info.name != None)
@@ -723,10 +771,10 @@ class RouteTable {
                 if staged == -1 { None } else { Some(pending[staged].route) }
             }
             if let Some(existing) = duplicate {
-                throw Exception("conflicting HTTP routes: " + describeRoute(existing.info) + " and " + describeRoute(info))
+                throw Exception("conflicting HTTP routes: " + describeRoute(existing.entry.info) + " and " + describeRoute(info))
             }
             lyraHttpRouteIndexAdd(pendingIndex, method, pattern)
-            pending.add(StagedRoute(method, Route(info, registration.handler, pattern)))
+            pending.add(StagedRoute(method, Route(RouteEntry(info, registration.value), pattern)))
         }
 
         for staged in pending {
@@ -736,15 +784,17 @@ class RouteTable {
         snapshot = None
     }
 
-    fn freeze(): RouteSnapshot {
+    fn freeze(): RouteMatcher<T> {
         if let Some(published) = snapshot { return published }
         val native = lyraHttpRouteFreeze(index)
         val info: List<RouteInfo> = []
+        val values: List<T> = []
         for route in definitions {
             lyraHttpRouteSnapshotSet(native, info.size, route.pattern)
-            info.add(route.info)
+            info.add(route.entry.info)
+            values.add(route.entry.value)
         }
-        val published = RouteSnapshot(native, FrozenList(definitions), FrozenList(info))
+        val published = RouteMatcher<T>(native, FrozenList(values), FrozenList(info))
         snapshot = Some(published)
         published
     }
@@ -761,7 +811,7 @@ pub class Shutdown {
 /// 按方法与路径分派请求。路径不匹配返回 `404`，仅方法不匹配返回 `405` 和 `Allow`。
 pub class Router {
     val mutex: Mutex = Mutex()
-    val table: RouteTable = RouteTable()
+    val table: RouteTable<RequestHandler> = RouteTable<RequestHandler>()
     var missing: ((Request) -> Task<Response>)? = None
     var wrongMethod: ((Request, FrozenList<String>) -> Task<Response>)? = None
 
@@ -793,11 +843,16 @@ pub class Router {
         if !prefix.startsWith("/") { throw Exception("invalid HTTP route prefix: " + prefix) }
         if registrations.size == 0 { return }
         val base = if prefix.endsWith("/") { prefix.substring(0, prefix.size - 1) } else { prefix }
-        withLock(mutex) { table.mount(base, registrations) }
+        val entries: List<RouteEntry<RequestHandler>> = []
+        for registration in registrations {
+            val info = RouteInfo(registration.method, registration.path, registration.origin, registration.name)
+            entries.add(RouteEntry(info, registration.handler))
+        }
+        withLock(mutex) { table.mount(base, entries) }
     }
 
     /// 返回当前路由按注册顺序排列的元数据快照。
-    pub fn routes(): FrozenList<RouteInfo> { withLock(mutex) { table.freeze().info } }
+    pub fn routes(): FrozenList<RouteInfo> { withLock(mutex) { table.freeze().routes } }
 
     /// 自定义路径无匹配时的响应。随后取得的 handler 和启动的服务使用此回调。
     pub fn notFound(handler: (Request) -> Task<Response>): Unit {
@@ -842,24 +897,18 @@ async fn serveRequests(listener: Listener, handler: (Request) -> Task<Response>,
 }
 
 async fn dispatch(request: Request, snapshot: RouterSnapshot): Response {
-    val routes = snapshot.routes
-    val routeId = lyraHttpRouteDispatch(routes.index, request.handle)
-    if routeId >= 0 { return await routes.definitions[routeId].handler(request) }
-    if routeId == -1 {
-        if let Some(handle) = snapshot.missing { return await handle(request) }
-        return Response.text(404, "not found")
+    val methods = match snapshot.routes.resolve(request) {
+        Matched(handler) => return await handler(request),
+        NotFound => {
+            if let Some(handle) = snapshot.missing { return await handle(request) }
+            return Response.text(404, "not found")
+        },
+        MethodNotAllowed(allow) => allow,
     }
-    val methods = lyraHttpRouteAllow(routes.index, request.handle)
     val response = if let Some(handle) = snapshot.wrongMethod {
         await handle(request, FrozenList(methods.split(", ")))
     } else { Response.text(405, "method not allowed") }
-    if response.code != 405 { return response }
-    val headers: List<Header> = []
-    for field in response.headers {
-        if !lyraHttpHeaderNameEqual(field.name, "Allow") { headers.add(field) }
-    }
-    headers.add(Header("Allow", methods.toBytes()))
-    Response(response.code, response.contentType, response.body, FrozenList(headers))
+    response.withAllowedMethods(methods)
 }
 
 async fn serveDomains(listener: Listener, handle: (Request) -> Task<Response>): Unit {
