@@ -16,6 +16,7 @@ extern fn lyraHttpAcceptWindow(server: ManagedHandle, workers: Int): Int;
 extern fn lyraHttpServingParallelism(server: ManagedHandle): Int;
 extern fn lyraTaskReserveWorkerRange(count: Int): Int;
 extern fn lyraTaskSpawnOnWorker(index: Int, task: Task<Unit>): Unit;
+extern fn lyraTaskSpawnSibling(task: Task<Unit>): Unit;
 extern fn lyraHttpStop(server: ManagedHandle): Unit;
 extern fn lyraHttpListenerCloseAsync(server: ManagedHandle): Task<Unit>;
 extern fn lyraHttpListenerScopeAsync(server: ManagedHandle): Task<Unit>;
@@ -42,7 +43,7 @@ extern fn lyraHttpPeerScope(request: ManagedHandle): Int;
 extern fn lyraHttpClaim(request: ManagedHandle): Int;
 extern fn lyraHttpDrop(request: ManagedHandle): Unit;
 extern fn lyraHttpRequestCloseAsync(request: ManagedHandle): Task<Unit>;
-extern fn lyraHttpResponseHeaders(count: Int): ManagedHandle;
+extern fn lyraHttpResponseHeaders(count: Int, announcesTrailers: Bool): ManagedHandle;
 extern fn lyraHttpResponseHeaderSet(headers: ManagedHandle, index: Int, name: String, value: Bytes): Int;
 extern fn lyraHttpResponseTrailerNames(headers: ManagedHandle, names: String): Int;
 extern fn lyraHttpRespondAsync(request: ManagedHandle, code: Int, mediaType: String, body: Bytes, headers: ManagedHandle): Task<Int>;
@@ -391,10 +392,11 @@ pub struct Response(
         fields.add(Header(name, value))
         Response(code, contentType, body, FrozenList(fields))
     }
+
 }
 
-fn outgoingFields(fields: FrozenList<Header>, operation: String): Result<ManagedHandle, HttpError> {
-    val headers = lyraHttpResponseHeaders(fields.size)
+fn outgoingFields(fields: FrozenList<Header>, operation: String, announcesTrailers: Bool = false): Result<ManagedHandle, HttpError> {
+    val headers = lyraHttpResponseHeaders(fields.size, announcesTrailers)
     if headers.isNull() { return Err(HttpError(HttpErrorKind.TooLarge, operation)) }
     for index in 0..<fields.size {
         val field = fields[index]
@@ -602,7 +604,8 @@ pub class Request {
     /// 校验并发送响应，成功后释放请求；并发响应至多一个成功，写前校验失败时可修正重试。
     /// 协议升级会等待传输回调及其子任务结束，并关闭升级后的连接。
     pub async fn respond(response: Response): Result<Unit, HttpError> {
-        val headers = outgoingFields(response.headers, "respond")?
+        val announcesTrailers = match response.body { StreamingWithTrailers(_, _) => true, _ => false }
+        val headers = outgoingFields(response.headers, "respond", announcesTrailers)?
         val status = match response.body {
             Buffered(content) => await lyraHttpRespondAsync(handle, response.code, response.contentType, content, headers),
             Streaming(produce) => {
@@ -875,24 +878,19 @@ async fn serveDomains(listener: Listener, handle: (Request) -> Task<Response>): 
 }
 
 async fn serveSlots(listener: Listener, handle: (Request) -> Task<Response>, window: Int): Unit {
-    // Pending accepts each own one request through cleanup. Refill when they receive it.
-    val accepted = Channel<Bool>(window)
-    for slot in 0..<window { spawn serveRequest(listener, handle, accepted); }
-    while (await accepted.receive()) == Some(true) {
-        spawn serveRequest(listener, handle, accepted);
-    }
+    for slot in 0..<window { spawn serveRequest(listener, handle); }
 }
 
-async fn serveRequest(listener: Listener, handler: (Request) -> Task<Response>, accepted: Channel<Bool>): Unit {
+async fn serveRequest(listener: Listener, handler: (Request) -> Task<Response>): Unit {
     val request = match acceptResult(await lyraHttpAcceptServingAsync(listener.handle)) {
         Ok(value) => value,
         Err(error) => {
-            val _ = accepted.trySend(false)
             if error.kind == HttpErrorKind.Closed { return }
             throw Exception(error.message())
         },
     }
-    val _ = accepted.trySend(true)
+    // Refill the accept slot as a sibling so the new task belongs to the serving scope.
+    lyraTaskSpawnSibling(serveRequest(listener, handler))
     lyraHttpCancelServingOnDisconnect(request.handle)
     val response = try { await handler(request) } catch {
         val _ = writeError("HTTP handler raised an exception\n")

@@ -82,6 +82,25 @@ int main() {
     { lyraRuntime::GcBlocking blocked; cancel.join(); }
     check(lyraTaskState(cancelled) == LYRA_TASK_CANCELLED, "native acknowledgement did not resume its domain");
 
+    Gate completed;
+    auto* successful = completed.task();
+    lyraRuntime::GcNativeRoots successRoot(successful);
+    lyraTaskStart(domain, successful);
+    std::thread produce([&] {
+        auto registration = lyraGcEnterWorker();
+        auto* operation = completed.wait();
+        auto* value = static_cast<int*>(lyraGcAllocAtomic(sizeof(int)));
+        *value = 42;
+        check(lyraNativeTryComplete(operation, value), "native completion was not accepted");
+        lyraTaskRequestCancel(successful);
+        lyraGcCollect();
+        lyraGcLeaveWorker(registration);
+    });
+    lyraDomainRun(domain);
+    { lyraRuntime::GcBlocking blocked; produce.join(); }
+    check(lyraTaskState(successful) == LYRA_TASK_COMPLETED && *static_cast<int*>(lyraTaskOutcome(successful)) == 42,
+        "a completed root operation lost its result on cancellation or collection");
+
     Gate acquire, release;
     auto* acquisition = acquire.task();
     auto* owner = lyraTaskCreate(awaitAcquisition, acquisition);

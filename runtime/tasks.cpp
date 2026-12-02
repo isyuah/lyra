@@ -112,6 +112,7 @@ struct LyraTask {
     LyraTaskState state;
     LyraTaskState pendingState;
     std::atomic<bool> cancelRequested;
+    std::atomic<bool> outcomeReady;
     std::atomic<int64_t> deadline{-1};
     BlockingRequest *blocking;
     LyraNativeAsync *native;
@@ -903,6 +904,7 @@ void publish(TaskLock& lock, LyraTask *task) {
     --domain->live;
     auto *root = task->activeRoot;
     task->activeRoot = nullptr;
+    if (terminal == LYRA_TASK_COMPLETED) task->outcomeReady.store(true, std::memory_order_release);
     lyraGcRootDrop(root);
 }
 
@@ -989,17 +991,36 @@ bool attachCleanup(LyraTask *owner, LyraTask *cleanup) {
     return true;
 }
 
-void readyNative(LyraNativeAsync& operation, void *boxed) {
+LyraTask *acknowledgeNative(LyraNativeAsync& operation) {
     auto *task = operation.task;
     require(operation.state == LyraNativeAsync::State::Pending && task->state == LYRA_TASK_SUSPENDED,
         "native operation already completed");
     operation.state = LyraNativeAsync::State::Done;
-    gcWrite(task);
-    task->outcome = boxed;
     auto& domain = *task->domain;
     --domain.loopUsers;
     if (!domain.pooled) --domain.executor->leases;
+    return task;
+}
+
+void readyNative(LyraNativeAsync& operation, void *boxed) {
+    // Semaphore cancellation can acknowledge while walking the task tree.
+    auto *task = acknowledgeNative(operation);
+    gcWrite(task);
+    task->outcome = boxed;
     enqueue(task);
+}
+
+void completeNative(TaskLock& lock, LyraNativeAsync& operation, void *boxed) {
+    auto *task = acknowledgeNative(operation);
+    auto& domain = *task->domain;
+    // Native operations have no user frame to resume. Their waiters run on their own domains.
+    require(!task->firstChild && !task->nativeCleanups && !task->deadlineWatch && task->cleanupOffset == SIZE_MAX,
+        "native operation owns task cleanup");
+    task->state = LYRA_TASK_RUNNING;
+    const auto stopped = task->cancelRequested.load();
+    finish(lock, task, stopped ? LYRA_TASK_CANCELLED : LYRA_TASK_COMPLETED, stopped ? nullptr : boxed);
+    if (!domain.pooled && !domain.first) notify(*domain.executor);
+    settleDomain(domain);
 }
 
 void nativeStep(TaskLock& lock, LyraTask *self) {
@@ -1018,7 +1039,7 @@ void nativeStep(TaskLock& lock, LyraTask *self) {
     }
     self->state = LYRA_TASK_SUSPENDED;
     operation.state = LyraNativeAsync::State::Pending;
-    if (!operation.submit(&operation, operation.data)) readyNative(operation, operation.rejected);
+    if (!operation.submit(&operation, operation.data)) completeNative(lock, operation, operation.rejected);
 }
 
 struct PermitWait;
@@ -1241,7 +1262,7 @@ bool lyraNativeTryComplete(LyraNativeAsync *operation, void *boxed, LyraTask *cl
         }
         require(scope && attachCleanup(scope, cleanup), "invalid native cleanup task");
     }
-    readyNative(*operation, boxed);
+    completeNative(lock, *operation, boxed);
     return true;
 }
 
@@ -1249,7 +1270,7 @@ bool lyraNativeTryCompleteTransfer(LyraNativeAsync *operation, void *boxed, void
     TaskLock lock;
     if (cancelled(operation->task)) return false;
     prepare(data);
-    readyNative(*operation, boxed);
+    completeNative(lock, *operation, boxed);
     return true;
 }
 
@@ -1262,7 +1283,7 @@ uv_loop_t* lyraNativeLoop(LyraNativeAsync *operation) { return &operation->task-
 
 void lyraNativeComplete(LyraNativeAsync *operation, void *boxed) {
     TaskLock lock;
-    readyNative(*operation, boxed);
+    completeNative(lock, *operation, boxed);
 }
 
 void lyraNativeKeepCleanup(LyraTask *cleanup) {
@@ -1391,7 +1412,6 @@ void lyraTaskSetCleanupOffset(LyraTask *task, size_t offset) {
 }
 
 void lyraTaskCreatedAt(LyraTask *task, const char *file, uint64_t line, uint64_t column) {
-    TaskLock lock;
     task->createdFile = file;
     task->createdLine = line;
     task->createdColumn = column;
@@ -1457,6 +1477,12 @@ extern "C" void lyraTaskSpawnOnWorker(int64_t index, LyraTask *target) {
     startParallelChild(parent, target, pool.workers[static_cast<size_t>(index) % pool.workerCount], true);
 }
 
+extern "C" void lyraTaskSpawnSibling(LyraTask *target) {
+    TaskLock lock;
+    auto *owner = currentTask->owner;
+    startChild(owner, target, true, currentTask->domain);
+}
+
 int lyraTaskRunRoot(LyraTask *task, const void *cycleErrorType) {
     lyraRuntime::GcNativeRoots roots(task);
     auto *domain = lyraDomainCreate();
@@ -1472,8 +1498,11 @@ int lyraTaskRunRoot(LyraTask *task, const void *cycleErrorType) {
 }
 
 LyraAwaitStatus lyraTaskAwaitValue(LyraTask *waiter, LyraTask *target, const LyraException **error) {
-    TaskLock lock;
     *error = nullptr;
+    // A completed target needs no changes to the wait graph.
+    if (target->outcomeReady.load(std::memory_order_acquire) && !waiter->cancelRequested.load(std::memory_order_acquire))
+        return LYRA_AWAIT_VALUE;
+    TaskLock lock;
     auto status = awaitTask(waiter, target);
     if (status == LYRA_AWAIT_CYCLE) {
         *error = cycleError(waiter, "await would create a task wait cycle");
@@ -1597,8 +1626,8 @@ LyraTaskState lyraTaskState(const LyraTask *task) {
 }
 
 void *lyraTaskOutcome(const LyraTask *task) {
-    TaskLock lock;
-    require(task->state == LYRA_TASK_COMPLETED, "task has no successful outcome");
+    // The result is immutable once publish has released it to observers.
+    require(task->outcomeReady.load(std::memory_order_acquire), "task has no successful outcome");
     return task->outcome;
 }
 

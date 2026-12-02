@@ -1287,7 +1287,10 @@ void Connection::finishResponse() {
     auto* operation = std::exchange(response, nullptr);
     completed->connection = nullptr;
     completed->delivery.store(Delivery::Closed);
-    completed->session->endpoint->reactor->post<[](Request& request) { request.session->endpoint->server->released(request); }>(*completed);
+    if (!completed->servingScope.load()) {
+        // A managed request releases its slot when the serving task finishes cleanup.
+        endpoint.reactor->post<[](Request& request) { request.session->endpoint->server->released(request); }>(*completed);
+    }
     releaseLongLived(*completed);
     auto pendingObservers = std::move(observers);
     for (auto* observer : pendingObservers) finish(*observer);

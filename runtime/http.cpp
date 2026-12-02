@@ -12,8 +12,8 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <string>
 #include <string_view>
@@ -293,7 +293,7 @@ int setRequestHead(const llhttp_t& parser, const RequestParser& parsed) {
     return 0;
 }
 
-const char* reason(int64_t status) {
+std::string_view reason(int64_t status) {
     switch (status) {
         case 200: return "OK"; case 201: return "Created"; case 202: return "Accepted"; case 204: return "No Content";
         case 206: return "Partial Content"; case 301: return "Moved Permanently"; case 302: return "Found";
@@ -429,8 +429,13 @@ extern "C" PathInteger* lyraHttpParseInt(const void* value) {
 }
 extern "C" uint8_t lyraHttpIntegerValid(const PathInteger* parsed) { return parsed->valid; }
 extern "C" int64_t lyraHttpIntegerValue(const PathInteger* parsed) { return parsed->value; }
-extern "C" ResponseFields* lyraHttpResponseHeaders(int64_t count) {
+extern "C" const ResponseFields* lyraHttpResponseHeaders(int64_t count, uint8_t announcesTrailers) {
     if (count < 0 || count > static_cast<int64_t>(maxHeaderFields)) return nullptr;
+    static constexpr ResponseFields empty{};
+    if (!count && !announcesTrailers) {
+        lyraGcImmortal(&empty);
+        return &empty;
+    }
     auto* fields = count ? fieldArray(count) : nullptr;
     lyraRuntime::GcNativeRoots roots(fields);
     return ::new (lyraGcAllocTyped<ResponseFields, offsetof(ResponseFields, fields), offsetof(ResponseFields, trailerNames)>())
@@ -509,15 +514,16 @@ int lyraRuntime::http::formatResponse(std::string& wire, int64_t status, const v
     if (status < 200 || status > 599 || type.empty() || type.size() > 200 || (!streaming && headers.trailerNames) ||
         ((noBody || status == 205) && (length || streaming)) ||
         !std::ranges::all_of(type, [](unsigned char byte) { return byte >= 0x20 && byte <= 0x7e; })) return EINVAL;
-    char basic[512];
-    auto count = std::snprintf(basic, sizeof(basic), "HTTP/1.1 %lld %s\r\nContent-Type: %.*s\r\nConnection: %s\r\n",
-        static_cast<long long>(status), reason(status), static_cast<int>(type.size()), type.data(), keepAlive ? "keep-alive" : "close");
-    wire.assign(basic, count);
+    char number[std::numeric_limits<std::size_t>::digits10 + 1];
+    const auto statusEnd = std::to_chars(number, number + sizeof(number), status).ptr;
+    wire.assign("HTTP/1.1 ").append(number, statusEnd).append(" ").append(reason(status));
+    wire.append("\r\nContent-Type: ").append(type).append("\r\nConnection: ");
+    wire.append(keepAlive ? "keep-alive\r\n" : "close\r\n");
     wire.reserve(wire.size() + 40 + headers.wireSize);
     if (chunked) wire.append("Transfer-Encoding: chunked\r\n");
     else if (!streaming && !noBody) {
-        auto fieldSize = std::snprintf(basic, sizeof(basic), "Content-Length: %zu\r\n", length);
-        wire.append(basic, fieldSize);
+        const auto lengthEnd = std::to_chars(number, number + sizeof(number), length).ptr;
+        wire.append("Content-Length: ").append(number, lengthEnd).append("\r\n");
     }
     if (headers.trailerNames) wire.append("Trailer: ").append(text(headers.trailerNames)).append("\r\n");
     appendResponseFields(wire, headers);
