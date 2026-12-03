@@ -802,6 +802,8 @@ int documentReference(std::span<const std::string_view> args, std::string_view v
         diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
         auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
         for (const auto& id : entries) {
+            selectPackageInputs(graph, id);
+            if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
             ReferenceCatalog catalog;
             auto program = loadProgram(graph, id, {}, nullptr, nullptr, false, nullptr, nullptr, &catalog);
             collect(program, catalog);

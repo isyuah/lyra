@@ -20,6 +20,8 @@ module;
 
 export module lyra.build_cache;
 import lyra.build;
+import lyra.generation;
+import lyra.macros;
 import lyra.packages;
 import lyra.platform;
 import lyra.resources;
@@ -156,6 +158,8 @@ public:
         if (object->getString("inputs") != *key) return false;
         auto* embedded = object->getArray("embedded");
         if (!embedded || !std::ranges::all_of(*embedded, [&](const auto& input) { return unchangedEmbed(input); })) return false;
+        auto* macros = object->getArray("macroInputs");
+        if (!macros || !std::ranges::all_of(*macros, [&](const auto& input) { return unchangedMacro(input); })) return false;
         auto savedNative = object->getString("native");
         if (!savedNative) return false;
         auto native = nativeInputs();
@@ -189,11 +193,11 @@ public:
     }
 
     void store(const std::vector<NativeArtifact>& files, std::span<const Diagnostic> warnings, std::span<const EmbedInput> embeds,
-        const std::optional<std::string>& native) {
+        std::span<const MacroReadInput> macroReads, const std::optional<std::string>& native) {
         const bool unchanged = key && native && fingerprint() == key;
         saveSdkDigests();
         if (!unchanged) return;
-        json::Array artifacts, messages, embedded;
+        json::Array artifacts, messages, embedded, macros;
         for (const auto& [file, hash] : files) {
             if (!hash) return;
             artifacts.push_back(json::Object{{"file", pathText(file)}, {"hash", *hash}});
@@ -211,8 +215,14 @@ public:
             embedded.emplace_back(std::move(input));
         }
         for (const auto& warning : warnings) messages.push_back(warningRecord(warning));
+        std::set<std::pair<std::string, fs::path>> used;
+        for (const auto& macro : macroReads) {
+            json::Object read{{"package", macro.package}, {"path", pathText(macro.relative)}, {"hash", macro.digest}};
+            if (!unchangedMacro(read)) return;
+            if (used.emplace(macro.package, macro.relative).second) macros.emplace_back(std::move(read));
+        }
         writeRecord(record, json::Object{{"format", 1}, {"inputs", *key}, {"native", *native}, {"artifacts", std::move(artifacts)},
-            {"warnings", std::move(messages)}, {"embedded", std::move(embedded)}});
+            {"warnings", std::move(messages)}, {"embedded", std::move(embedded)}, {"macroInputs", std::move(macros)}});
     }
 
     std::optional<std::string> nativeToolFingerprint(NativePackageTool tool) {
@@ -261,6 +271,24 @@ private:
     bool sdkChanged{};
     std::optional<std::string> key;
 
+    bool unchangedMacro(const json::Object& read) const {
+        auto owner = read.getString("package"), path = read.getString("path"), hash = read.getString("hash");
+        if (!graph || !owner || !path || !hash) return false;
+        auto package = std::ranges::find(graph->packages, owner->str(), &ResolvedPackage::id);
+        if (package == graph->packages.end()) return false;
+        auto relative = fromUtf8(*path);
+        if (inactiveGeneratedPath(package->generation.get(), path->str()) ||
+            std::ranges::none_of(package->macroInputs, [&](const auto& macro) {
+                return std::ranges::any_of(macro.second, [&](const auto& grant) { return grant.second == relative; });
+            })) return false;
+        return currentMacroInputDigest(package->root, relative) == hash->str();
+    }
+
+    bool unchangedMacro(const json::Value& value) const {
+        auto* object = value.getAsObject();
+        return object && unchangedMacro(*object);
+    }
+
     bool unchangedEmbed(const json::Value& value) const {
         const auto* input = value.getAsObject();
         if (!input || !graph) return false;
@@ -282,15 +310,17 @@ private:
         if (!read("include", request.include) || !read("exclude", request.exclude)) return false;
         fs::path root;
         const ResourceTree* archive = nullptr;
+        ResourceExclusion exclude;
         if (auto owner = std::ranges::find(graph->packages, package->str(), &ResolvedPackage::id); owner != graph->packages.end()) {
             root = owner->root;
             archive = owner->resources.get();
+            exclude = packageResourceExclusion(*owner);
         } else if (package->starts_with("$std/")) {
             auto name = package->drop_front(5);
             if (!resourcePath(name) || name.contains('/')) return false;
             root = sdkRoot() / "share/lyra/std" / fromUtf8(name);
         } else return false;
-        try { return resourceDigest(selectResources(root, archive, sourceText(root / manifestFile, {}, {}), request)) == *hash; }
+        try { return resourceDigest(selectResources(root, archive, sourceText(root / manifestFile, {}, {}), request, exclude)) == *hash; }
         catch (const Diagnostic&) { return false; }
     }
 
@@ -330,10 +360,14 @@ private:
         try {
             std::set<fs::path> files;
             auto add = [&](const fs::path& path) { files.insert(fs::absolute(path).lexically_normal()); };
-            auto tree = [&](const fs::path& path, bool sourceOnly, bool recursive = true) {
+            auto tree = [&](const fs::path& path, bool sourceOnly, bool recursive = true, const ResolvedPackage* package = nullptr) {
                 add(path);
                 if (!fs::is_directory(path)) return;
                 for (auto iterator = fs::recursive_directory_iterator(path); iterator != fs::recursive_directory_iterator{}; ++iterator) {
+                    if (package && package->generation && inactiveGeneratedPath(package->generation.get(), pathText(iterator->path().lexically_relative(package->root)))) {
+                        iterator.disable_recursion_pending();
+                        continue;
+                    }
                     if (!recursive && iterator->is_directory()) iterator.disable_recursion_pending();
                     if (iterator->is_symlink() || (iterator->is_regular_file() && (!sourceOnly || iterator->path().extension() == ".ly"))) add(iterator->path());
                 }
@@ -352,9 +386,8 @@ private:
                     if (!visited.insert(id).second) continue;
                     const auto& package = *packages.at(id);
                     add(package.root / manifestFile);
-                    tree(package.root / "src", true);
+                    tree(package.root / "src", true, true, &package);
                     for (const auto& [alias, target] : package.dependencies) pending.push_back(target);
-                    for (const auto& [macro, inputs] : package.macroInputs) for (const auto& [name, file] : inputs) add(package.root / file);
                     for (const auto& file : package.native.sources) add(package.root / file);
                     for (const auto& file : package.native.headers) add(package.root / file);
                     if (auto archive = package.native.archives.find(nativePackageTarget); archive != package.native.archives.end())
@@ -383,7 +416,7 @@ private:
             tree(sdk / "share/lyra/std", true);
             llvm::BLAKE3 digest;
             auto text = [&](llvm::StringRef value) { digest.update(std::to_string(value.size())); digest.update(":"); digest.update(value); };
-            text("lyra-build-v1"); text(entry); text(pathText(directory)); text(pathText(output)); text(nativeTriple);
+            text("lyra-build-v2"); text(entry); text(pathText(directory)); text(pathText(output)); text(nativeTriple);
             if (graph) text(graph->configurationKey());
             text(options.release ? "release" : "debug"); text(options.debugInfo ? "symbols" : "default-symbols");
             if (options.coverage) text("line-coverage");

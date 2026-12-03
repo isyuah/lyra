@@ -3,6 +3,7 @@ module;
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringRef.h>
@@ -27,6 +28,7 @@ export namespace lyra {
 
 // A null value identifies a directory. A zero-byte file still owns a string.
 using ResourceTree = std::map<std::string, std::shared_ptr<const std::string>, std::less<>>;
+using ResourceExclusion = std::function<std::optional<std::string>(std::string_view)>;
 
 struct EmbedInput {
     std::string package;
@@ -37,7 +39,7 @@ struct EmbedInput {
 bool resourcePath(std::string_view path);
 std::filesystem::path resourceLocation(const std::filesystem::path& root, const Source& source, const EmbedExpression& request);
 ResourceTree selectResources(const std::filesystem::path& root, const ResourceTree* archive,
-    const Source& source, const EmbedExpression& request);
+    const Source& source, const EmbedExpression& request, const ResourceExclusion& exclude = {});
 std::string resourceDigest(const ResourceTree& tree);
 std::shared_ptr<const EmbedData> embeddedData(const ResourceTree& tree, const Source& source, const EmbedExpression& request);
 
@@ -135,6 +137,7 @@ struct Selection {
     const EmbedExpression& request;
     Filters filters;
     ResourceTree tree;
+    const ResourceExclusion& exclude;
 
     [[noreturn]] void error(std::string message) const { throw at(source, request.path.span, "LYEM0002", std::move(message)); }
 
@@ -189,9 +192,9 @@ struct Selection {
             auto relative = pathText(path.lexically_relative(base));
             if (!resourcePath(relative)) error("嵌入目录中有无效的资源路径：" + relative);
             auto parts = components(relative);
-            if (Filters::match(filters.exclude, parts)) { it.disable_recursion_pending(); continue; }
-            auto kind = it->symlink_status();
             auto name = request.path.text + '/' + relative;
+            if (Filters::match(filters.exclude, parts) || (exclude && exclude(name))) { it.disable_recursion_pending(); continue; }
+            auto kind = it->symlink_status();
             auto selected = filters.all || Filters::match(filters.include, parts);
             if (linked(path, kind)) {
                 it.disable_recursion_pending();
@@ -214,6 +217,7 @@ struct Selection {
         auto prefix = request.path.text + '/';
         for (auto it = archive.lower_bound(prefix); it != archive.end() && it->first.starts_with(prefix); ++it) {
             checkAnalysisCancellation();
+            if (exclude && exclude(it->first)) continue;
             auto relative = std::string_view(it->first).substr(prefix.size());
             bool excluded = false;
             for (auto ancestor = relative; !ancestor.empty(); ancestor = parentPath(ancestor)) {
@@ -235,13 +239,15 @@ bool resourcePath(std::string_view path) {
 fs::path resourceLocation(const fs::path& root, const Source& source, const EmbedExpression& request) {
     if (!resourcePath(request.path.text))
         throw at(source, request.path.span, "LYEM0001", "#embed 需要以 / 分隔的包内相对路径");
-    return Selection{source, request, {}, {}}.locate(root);
+    return Selection{source, request, {}, {}, {}}.locate(root);
 }
 
-ResourceTree selectResources(const fs::path& root, const ResourceTree* archive, const Source& source, const EmbedExpression& request) {
+ResourceTree selectResources(const fs::path& root, const ResourceTree* archive, const Source& source, const EmbedExpression& request,
+    const ResourceExclusion& exclude) {
     if (!resourcePath(request.path.text))
         throw at(source, request.path.span, "LYEM0001", "#embed 需要以 / 分隔的包内相对路径");
-    Selection selected{source, request, { !request.include, Filters::parse(source, request.include), Filters::parse(source, request.exclude) }, {}};
+    if (exclude) if (auto reason = exclude(request.path.text)) throw at(source, request.path.span, "LYGEN0001", std::move(*reason));
+    Selection selected{source, request, { !request.include, Filters::parse(source, request.include), Filters::parse(source, request.exclude) }, {}, exclude};
     try {
         if (archive) selected.packed(*archive);
         else selected.disk(root);

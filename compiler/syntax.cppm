@@ -108,7 +108,7 @@ struct RangeValue { ExprId start, end; bool inclusive; Span site{}; };
 enum class TypeOperator { Is, CheckedCast, InterfaceCast };
 struct TypeOperation { TypeOperator op; ExprId value; Identifier type; Span site; };
 struct Statement { ExprId expression; std::optional<Span> semicolon; };
-struct Block { std::vector<Statement> statements; Span end; std::optional<Span> cfgWithoutElse{}; };
+struct Block { std::vector<Statement> statements; Span end; std::optional<Span> cfgWithoutElse{}; bool cfgBranch{}; };
 struct Binding { Identifier name; bool writable; std::optional<Identifier> annotation; ExprId value; bool constant{}; };
 struct Conditional { ExprId condition, yes; std::optional<ExprId> no; };
 struct Return { std::optional<ExprId> value; };
@@ -285,7 +285,7 @@ struct ConfigurationSyntax {
     std::vector<ConfigurationExpression> expressions;
 };
 struct ConfigurationRegion { SourceAnchor range; Span predicate; bool value, active; std::string configuration; };
-struct InactiveDeclaration { SourceAnchor name; Span predicate; std::string spelling; bool isPublic{}; };
+struct InactiveDeclaration { SourceAnchor name; Span predicate; std::string spelling, owner; bool isPublic{}, fileLocal{}; };
 struct Module {
     std::vector<Function> functions;
     std::vector<Aggregate> aggregates;

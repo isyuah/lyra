@@ -86,6 +86,40 @@ fn main(): Unit { print(result()) }
         self.cli('generate', 'api', *authorization)
         self.assertEqual(self.cli('run', self.package).stdout.strip(), 'twicetwice')
 
+    def test_conditional_tasks_hide_stale_outputs_and_select_cached_inputs(self):
+        self.manifest['cfg'] = {'generatedApi': False}
+        self.manifest['generate']['api']['cfg'] = 'generatedApi'
+        self.write_manifest()
+        self.source.write_text('''[cfg(generatedApi)] import generated("api") self.generated.api.{generatedValue}
+fn main(): Unit {
+    print(#if(generatedApi) { generatedValue() } else { "off" })
+}
+''', encoding='utf-8')
+        self.assertEqual(self.plan(), [])
+        self.assertEqual(self.cli('run', self.package).stdout.strip(), 'off')
+        enabled = ['--cfg', 'generatedApi=true']
+        self.assertIn('LYGEN0002', self.cli('build', self.package, *enabled, good=False).stderr)
+        self.cli('generate', *enabled, *self.plan(*enabled))
+        self.assertEqual(self.cli('run', self.package, *enabled).stdout.strip(), 'once')
+        self.output.write_text('invalid stale source', encoding='utf-8')
+        self.assertEqual(self.cli('run', self.package).stdout.strip(), 'off')
+        self.assertIn('LYGEN0002', self.cli('run', self.package, *enabled, good=False).stderr)
+        self.source.write_text('''const content: String = #embed("site/content.txt")
+fn main(): Unit { print(content) }
+''', encoding='utf-8')
+        error = self.cli('check', self.package, good=False).stderr
+        self.assertIn('LYGEN0001', error)
+        self.assertIn('cfg: generatedApi', error)
+
+        api = self.manifest['generate']['api']
+        self.manifest['generate']['consumer'] = {
+            'tool': api['tool'], 'inputs': ['site/content.txt'], 'outputs': ['site/consumer.txt'],
+        }
+        self.write_manifest()
+        error = self.cli('generate', '--plan', good=False).stderr
+        self.assertIn('consumer', error)
+        self.assertIn('cfg: generatedApi', error)
+
     def test_import_marker_and_published_source_work_without_a_generator(self):
         self.cli('generate', *self.plan())
         original = self.source.read_text(encoding='utf-8')

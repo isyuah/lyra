@@ -465,11 +465,11 @@ async fn main(): Unit { val pending = work(); print("cold"); print(await pending
         run(15)
         implementation.write_text(macro.replace(' + 1', ' + 2'))
         run(16)
-        self.assertEqual(len(list(cache.glob('*.expansion'))), 4)
+        self.assertEqual(len(list(cache.glob('*.expansion'))), 3)
 
         snapshot.unlink()
         self.diagnostic('LYM0002', '不存在')
-        self.assertEqual(len(list(cache.glob('*.expansion'))), 4)
+        self.assertEqual(len(list(cache.glob('*.expansion'))), 3)
 
     def test_cached_field_defaults_are_resolved_again_for_the_current_module(self):
         main = self.src / 'main.ly'
@@ -497,11 +497,11 @@ fn main(): Unit {
         self.manifest(macroInputs={'make': {'unused': 'missing.txt'}})
         result = self.cli('check', self.pkg)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertFalse((self.root / 'cache/compiler/macros').exists())
+        self.assertEqual(len(list((self.root / 'cache/compiler/macros').glob('*.expansion'))), 1)
 
         self.manifest()
-        (self.root / 'cache').mkdir(exist_ok=True)
-        (self.root / 'cache/compiler').write_text('not a directory')
+        (self.root / 'cache/compiler/macros').rename(self.root / 'available-expansions')
+        (self.root / 'cache/compiler/macros').write_text('not a directory')
         result = self.cli('check', self.pkg)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 

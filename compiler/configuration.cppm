@@ -5,7 +5,6 @@ module;
 #include <set>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 export module lyra.configuration;
@@ -24,14 +23,16 @@ struct ConfigurationOptions {
     std::vector<ConfigurationOverride> overrides{};
 };
 
-struct ConfigurationEnum { std::set<std::string> values; std::string initial; };
-using ConfigurationOption = std::variant<bool, ConfigurationEnum>;
+struct ConfigurationOption {
+    std::set<std::string> values;
+    std::string initial;
+    bool boolean() const { return values.empty(); }
+};
 using ConfigurationSchema = std::map<std::string, ConfigurationOption, std::less<>>;
-using ConfigurationValue = std::variant<bool, std::string>;
 
 struct ConfiguredPackage {
     ConfigurationSchema options;
-    std::map<std::string, ConfigurationValue, std::less<>> overrides{};
+    std::map<std::string, std::string, std::less<>> overrides{};
 };
 
 struct Configuration {
@@ -56,7 +57,7 @@ struct ConfigurationPredicate {
 const TargetDefinition& configurationTarget(std::string_view name);
 ConfigurationOverride parseConfigurationOverride(std::string_view text);
 bool customConfigurationKey(std::string_view name);
-ConfigurationValue configurationOverrideValue(const ConfigurationSchema& schema, const ConfigurationOverride& input);
+std::string configurationOverrideValue(const ConfigurationSchema& schema, const ConfigurationOverride& input);
 bool evaluateConfiguration(const ConfigurationPredicate& predicate, const Source& source, const Configuration& context);
 
 }
@@ -105,25 +106,17 @@ ConfigurationOverride parseConfigurationOverride(std::string_view text) {
     return {std::string(package), std::string(key), std::string(value)};
 }
 
-ConfigurationValue configurationOverrideValue(const ConfigurationSchema& schema, const ConfigurationOverride& input) {
+std::string configurationOverrideValue(const ConfigurationSchema& schema, const ConfigurationOverride& input) {
     auto option = schema.find(input.key);
     if (option == schema.end()) throw Diagnostic{"LYCFG0001", "包未声明 cfg 键：" + input.key};
-    if (auto* values = std::get_if<ConfigurationEnum>(&option->second)) {
-        if (values->values.contains(input.value)) return input.value;
-    } else {
-        if (input.value == "true") return true;
-        if (input.value == "false") return false;
-    }
+    const auto& value = option->second;
+    if (value.boolean() ? input.value == "true" || input.value == "false" : value.values.contains(input.value)) return input.value;
     throw Diagnostic{"LYCFG0001", "无效的 cfg 覆写：" + input.key + '=' + input.value};
 }
 
 static std::string_view configurationText(const ConfiguredPackage& package, const std::string& key, const ConfigurationOption& option) {
-    if (auto input = package.overrides.find(key); input != package.overrides.end()) {
-        if (const auto* flag = std::get_if<bool>(&input->second)) return *flag ? "true" : "false";
-        return std::get<std::string>(input->second);
-    }
-    if (const auto* flag = std::get_if<bool>(&option)) return *flag ? "true" : "false";
-    return std::get<ConfigurationEnum>(option).initial;
+    auto input = package.overrides.find(key);
+    return input == package.overrides.end() ? option.initial : input->second;
 }
 
 std::string Configuration::describe() const {
@@ -143,7 +136,7 @@ std::string Configuration::key() const {
     result += test ? 't' : 'f';
     if (package) for (const auto& [key, option] : package->options) {
         field(key);
-        result += std::holds_alternative<bool>(option) ? 'b' : 'e';
+        result += option.boolean() ? 'b' : 'e';
         field(configurationText(*package, key, option));
     }
     return result;
@@ -189,13 +182,11 @@ bool evaluateConfiguration(const ConfigurationPredicate& p, const Source& source
     if (context.package) {
         const auto& package = *context.package;
         if (auto option = package.options.find(p.key); option != package.options.end()) {
-            auto input = package.overrides.find(p.key);
-            if (const auto* flag = std::get_if<bool>(&option->second))
-                return boolean(input == package.overrides.end() ? *flag : std::get<bool>(input->second));
+            auto value = configurationText(package, p.key, option->second);
+            if (option->second.boolean()) return boolean(value == "true");
             enumeration();
-            const auto& values = std::get<ConfigurationEnum>(option->second);
-            if (!values.values.contains(p.value)) return invalidValue();
-            return p.value == (input == package.overrides.end() ? values.initial : std::get<std::string>(input->second));
+            if (!option->second.values.contains(p.value)) return invalidValue();
+            return p.value == value;
         }
     }
     return fail({p.span.begin, p.span.begin + p.key.size()}, "未知的 cfg 键：" + p.key);

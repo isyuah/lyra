@@ -110,6 +110,8 @@ lyra registry yank acme/config@0.1.0
 
 四项都可省略。仅随包编译源码时可省去 `archives`。声明目标静态库时，构建选择当前目标对应的列表。Linux 归档须包含当前架构的 ELF 目标文件，Windows 须包含 x64 COFF 目标文件。预编译 C++ 库需匹配 SDK 的目标 ABI 和标准库。Windows x64 使用 LLVM-MinGW UCRT 与 `libc++`，Linux x64 和 ARM64 使用 `libstdc++`。
 
+`native.when` 可追加条件原生输入，例如 `[{"cfg":"windows","sources":["native/win.c"]},{"cfg":"unix","sources":["native/posix.c"]}]`。每个命中的对象按清单顺序在公共项之后叠加，重复路径只取首次出现的位置。条件读取当前包的 `cfg`，目标共用同一份依赖图和锁文件。发布时，源码包收录公共项及所有条件项声明的原生文件。
+
 `build`、`run`、`test` 使用 SDK 自带的 Clang、目标头文件和归档器。`.c` 按 C17 编译，`.cpp`、`.cc` 和 `.cxx` 按 C++23 编译。同一个包可以混用两类源码。可用的标准库设施取决于 SDK 随附的 `libc++` 或 `libstdc++` 版本。编译器默认搜索包自己的 `native/` 和显式声明的头目录，下游构建会自动链接传递依赖的原生库。
 
 `--release` 对 Lyra 代码和包内 C/C++ 源码按函数和数据分节，链接器回收未引用的节。Release SDK 同样为 runtime 和随 SDK 从源码编译的依赖分节。预编译静态库的回收粒度取决于其已有的节布局。
@@ -150,7 +152,9 @@ import generated("openapi") self.generated.api.{Client}
 
 工具在独立暂存目录运行，相对路径沿用包内拼写。工具获得声明输入的副本。Windows 使用 AppContainer，Linux 使用 Landlock 与 seccomp。`network: true` 声明网络需求，`--offline` 关闭网络并使用对应的授权摘要。工具成功并校验产物后，Lyra 一起发布任务的输出及 `lyra.generated.json`。进程中断留下的发布事务由下次生成恢复。将生成源码和来源记录一同提交，可以在无需安装生成工具的环境构建。
 
-`check`、`build` 和 `pack` 对本地任务的声明、输入、产物和记录做摘要校验。源码包包含生成源码、产物和记录。`publishInputs` 中的输入也随包交付，其他仅供重新生成的输入可保留在作者工程中。已发布依赖可以在缺少这些输入和工具的环境构建。
+任务可声明 `"cfg": "all(windows, profile = \"release\")"`。构建和检查校验当前启用的任务。即使旧的生成产物还在磁盘，停用任务的输出也会从源码、资源和原生输入中排除。活跃任务的输入依赖停用产物时，诊断会指出产物和生产任务的条件。`lyra generate --target <目标> --release --cfg <键=值> --plan` 可以查看其他配置的任务计划，生成工具由宿主执行。为 `test` 条件生成时加 `--test`。
+
+`pack` 会校验所有声明任务的输入、输出和来源记录。源码包包含生成源码、产物和记录。`publishInputs` 中的输入也随包交付，其他仅供重新生成的输入可保留在作者工程中。
 
 任务可将 `sourceMap` 指向其声明的 JSON 产物。映射按行记录，行号从 1 开始。省略 `lineCount` 时映射一行。
 

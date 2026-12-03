@@ -26,11 +26,23 @@ import lyra.check;
 import lyra.configured_syntax;
 import lyra.macro_syntax;
 import lyra.platform;
+import lyra.resources;
 
 export namespace lyra {
 inline constexpr std::size_t macroInputByteLimit = 1024 * 1024;
+struct MacroReadInput { std::string package; std::filesystem::path relative; std::string digest; };
+struct MacroCompileInputs { std::vector<std::filesystem::path>& paths; std::vector<MacroReadInput>& reads; };
+std::optional<std::string> currentMacroInputDigest(const std::filesystem::path& root, const std::filesystem::path& grant);
 using MacroFiles = std::map<std::string, std::map<std::string, std::filesystem::path>>;
-struct MacroPackage { std::filesystem::path root; std::string id; MacroFiles inputs; const SourceOverlay* overlays{}; std::filesystem::path cache{}; Configuration configuration{}; };
+struct MacroPackage {
+    std::filesystem::path root;
+    std::string id;
+    MacroFiles inputs;
+    const SourceOverlay* overlays{};
+    std::filesystem::path cache{};
+    Configuration configuration{};
+    ResourceExclusion excluded{};
+};
 enum class MacroKind { Declaration, TypedDeclaration, Expression, Decorator };
 constexpr MacroKind macroUseKind(MacroKind kind) { return kind == MacroKind::TypedDeclaration ? MacroKind::Declaration : kind; }
 inline constexpr MacroKind macroKinds[] = {MacroKind::Declaration, MacroKind::TypedDeclaration, MacroKind::Expression, MacroKind::Decorator};
@@ -44,9 +56,9 @@ using MacroTypeResolver = std::function<MacroType(std::size_t, const Identifier&
 struct TypedMacroUse { Expansion prefix; std::size_t body; };
 using MacroTypeQueries = std::map<std::size_t, MacroTypeQuery>;
 void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<std::string, MacroPackage>& packages,
-    std::vector<std::filesystem::path>& inputs, const MacroTypeResolver& resolveType, std::string_view typeEnvironment, const MacroEnvironment& environment,
+    MacroCompileInputs inputs, const MacroTypeResolver& resolveType, std::string_view typeEnvironment, const MacroEnvironment& environment,
     std::vector<TypedMacroUse>& typed, const MacroTypeQueries* queries = nullptr);
-void expandExpressions(Source& source, std::size_t file, const MacroPackage& package, std::vector<std::filesystem::path>& inputs,
+void expandExpressions(Source& source, std::size_t file, const MacroPackage& package, MacroCompileInputs inputs,
     const MacroEnvironment& environment, bool recovering = false);
 std::string_view macroDirectory(MacroKind kind);
 Source macroPreludeSource();
@@ -188,19 +200,21 @@ fn macroFail(message: String): String { "" }
 struct ExpandedMacro {
     SyntaxOutput output;
     std::set<std::size_t> defaultFields;
-    std::vector<std::string> inputKeys;
+    std::map<std::string, std::string> inputDigests;
     fs::path pendingCache{};
     std::shared_ptr<const Site> definition{};
 };
 
 struct MacroInput { fs::path path; std::string text; };
-using InputSnapshot = std::map<std::string, MacroInput>;
+
 
 std::string fieldDefaultReference(std::size_t field) {
     return "__lyraFieldDefault" + std::to_string(field);
 }
 
 MacroInput readInput(const Source& source, const Expansion& prefix, const MacroPackage& package, const std::string& key, const fs::path& grant) {
+    if (package.excluded) if (auto reason = package.excluded(pathText(grant)))
+        throw at(source, prefix.name.span, "LYGEN0001", std::move(*reason));
     auto path = package.root / grant;
     auto relative = fs::weakly_canonical(path).lexically_relative(fs::canonical(package.root));
     auto overlaid = package.overlays && package.overlays->contains(path);
@@ -210,23 +224,6 @@ MacroInput readInput(const Source& source, const Expansion& prefix, const MacroP
     auto text = loadSource(path, {}, overlaid ? package.overlays : nullptr).text;
     if (text.size() > byteLimit) throw at(source, prefix.name.span, "LYM0002", "只读宏输入不存在、越界或过大：" + key);
     return {std::move(path), std::move(text)};
-}
-
-std::optional<InputSnapshot> snapshotInputs(const Source& source, const Expansion& prefix, const MacroPackage& package) {
-    InputSnapshot inputs;
-    std::size_t size = 0;
-    try {
-        if (auto grants = package.inputs.find(prefix.name.text); grants != package.inputs.end()) {
-            for (const auto& [key, grant] : grants->second) {
-                auto input = readInput(source, prefix, package, key, grant);
-                size += input.text.size();
-                if (size > cacheByteLimit) return {};
-                inputs.emplace(key, std::move(input));
-            }
-        }
-    } catch (const Diagnostic&) { return {}; }
-    catch (const fs::filesystem_error&) { return {}; }
-    return inputs;
 }
 
 std::string checksum(std::string_view key, std::string_view text) {
@@ -250,7 +247,7 @@ const std::string& compilerFingerprint() {
 }
 
 std::string cacheKey(const Source& source, const Expansion& prefix, const Source& code, const Identifier* target,
-                     std::string_view kind, const InputSnapshot& inputs, std::string_view typeEnvironment, std::string_view dependencies) {
+                     std::string_view kind, const MacroPackage& package, std::string_view typeEnvironment, std::string_view dependencies) {
     llvm::SHA256 hash;
     auto text = [&](std::string_view value) {
         hash.update(std::to_string(value.size()));
@@ -259,7 +256,7 @@ std::string cacheKey(const Source& source, const Expansion& prefix, const Source
     };
     auto number = [&](std::size_t value) { text(std::to_string(value)); };
     auto span = [&](Span value) { number(value.begin); number(value.end); };
-    text("lyra-macro-cache-4");
+    text("lyra-macro-cache-5");
     text(nativeTriple);
     text(compilerFingerprint());
     text(pathText(code.path));
@@ -287,8 +284,9 @@ std::string cacheKey(const Source& source, const Expansion& prefix, const Source
         }
         number(previous->previous != nullptr);
     }
-    number(inputs.size());
-    for (const auto& [key, input] : inputs) { text(key); text(pathText(input.path)); text(input.text); }
+    auto grants = package.inputs.find(prefix.name.text);
+    number(grants == package.inputs.end() ? 0 : grants->second.size());
+    if (grants != package.inputs.end()) for (const auto& [key, path] : grants->second) { text(key); text(pathText(path)); }
     return llvm::toHex(hash.final(), true);
 }
 
@@ -320,8 +318,8 @@ std::optional<std::vector<SyntaxPiece>> readPieces(const json::Value& value, con
     return pieces;
 }
 
-std::optional<ExpandedMacro> loadExpansion(const fs::path& path, const Source& source, const std::vector<Field>& fields,
-                                           const InputSnapshot& inputs) {
+std::optional<ExpandedMacro> loadExpansion(const fs::path& path, const Source& source, const Expansion& prefix,
+    const std::vector<Field>& fields, const MacroPackage& package, const MacroCompileInputs& inputs) {
     std::error_code error;
     if (!fs::is_regular_file(path, error)) return {};
     auto size = fs::file_size(path, error);
@@ -337,7 +335,7 @@ std::optional<ExpandedMacro> loadExpansion(const fs::path& path, const Source& s
     if (!object) return {};
     auto* bodies = object->getArray("bodies");
     auto* defaults = object->getArray("defaults");
-    auto* used = object->getArray("inputs");
+    auto* used = object->getObject("inputs");
     if (!bodies || (bodies->size() != 1 && bodies->size() != 3) || !defaults || !used) return {};
     ExpandedMacro result;
     if (bodies->size() == 3) result.output.hooks.emplace();
@@ -351,10 +349,20 @@ std::optional<ExpandedMacro> loadExpansion(const fs::path& path, const Source& s
         auto field = item.getAsUINT64();
         if (!field || *field >= fields.size() || !fields[*field].defaultValue || !result.defaultFields.insert(*field).second) return {};
     }
-    for (const auto& item : *used) {
-        auto key = item.getAsString();
-        if (!key || !inputs.contains(key->str())) return {};
-        result.inputKeys.push_back(key->str());
+    std::vector<MacroReadInput> verified;
+    auto grants = package.inputs.find(prefix.name.text);
+    for (const auto& [key, saved] : *used) {
+        auto digest = saved.getAsString();
+        if (!digest || grants == package.inputs.end()) return {};
+        auto granted = grants->second.find(key.str());
+        if (granted == grants->second.end() || (package.excluded && package.excluded(pathText(granted->second)))) return {};
+        auto current = currentMacroInputDigest(package.root, granted->second);
+        if (!current || *current != *digest) return {};
+        verified.push_back({package.id, granted->second, std::move(*current)});
+    }
+    for (auto& input : verified) {
+        inputs.paths.push_back(package.root / input.relative);
+        inputs.reads.push_back(std::move(input));
     }
     return result;
 }
@@ -374,7 +382,8 @@ std::optional<json::Array> writePieces(const std::vector<SyntaxPiece>& pieces) {
 void storeExpansion(const ExpandedMacro& expansion) {
     const auto& path = expansion.pendingCache;
     if (path.empty()) return;
-    json::Array bodies, defaults, inputs;
+    json::Array bodies, defaults;
+    json::Object inputs;
     if (expansion.output.hooks) {
         for (const auto& hook : *expansion.output.hooks) {
             auto body = writePieces(hook);
@@ -387,7 +396,7 @@ void storeExpansion(const ExpandedMacro& expansion) {
         bodies.push_back(std::move(*body));
     }
     for (auto field : expansion.defaultFields) defaults.push_back(field);
-    for (const auto& key : expansion.inputKeys) inputs.push_back(key);
+    for (const auto& [key, digest] : expansion.inputDigests) inputs[key] = digest;
     auto payload = llvm::formatv("{0}", json::Value(json::Object{{"bodies", std::move(bodies)}, {"defaults", std::move(defaults)}, {"inputs", std::move(inputs)}})).str();
     if (payload.size() > cacheByteLimit - checksumLength) return;
     try {
@@ -397,8 +406,7 @@ void storeExpansion(const ExpandedMacro& expansion) {
         file << checksum(pathText(path.stem()), payload) << payload;
         file.close();
         if (!file) return;
-        std::error_code ignored;
-        fs::rename(temp, path, ignored);
+        publishExecutable(temp, path);
     } catch (const fs::filesystem_error&) { return; }
 }
 
@@ -423,15 +431,14 @@ struct MacroContext {
     const std::vector<Field>& fields;
     const std::string& kind;
     const MacroPackage& package;
-    std::vector<fs::path>& files;
+    MacroCompileInputs dependencies;
     const ExpressionExpansion* expression;
     SyntaxArena arena;
-    const InputSnapshot* prepared;
     const MacroTypeResolver* resolveType{};
     std::span<const Identifier> parameters{};
     std::span<const Bound> bounds{};
     std::optional<SyntaxRef> target{}, body{};
-    std::map<std::string, std::string> inputs{};
+    std::map<std::string, std::string> inputs{}, inputDigests{};
     std::set<std::size_t> defaultFields{};
     bool typePhase{};
     const MacroTypeQuery* checked{};
@@ -442,8 +449,12 @@ struct MacroContext {
         if (auto saved = inputs.find(key); saved != inputs.end()) return saved->second;
         auto grants = package.inputs.find(expansion.name.text);
         if (grants == package.inputs.end() || !grants->second.contains(key)) error("宏未获得只读输入：" + key);
-        auto value = prepared ? prepared->at(key) : readInput(use, expansion, package, key, grants->second.at(key));
-        files.push_back(std::move(value.path));
+        const auto& grant = grants->second.at(key);
+        auto value = readInput(use, expansion, package, key, grant);
+        auto digest = checksum({}, value.text);
+        dependencies.paths.push_back(std::move(value.path));
+        dependencies.reads.push_back({package.id, grant, digest});
+        inputDigests.emplace(key, std::move(digest));
         return inputs.emplace(key, std::move(value.text)).first->second;
     }
 
@@ -647,12 +658,12 @@ struct MacroDeclaration {
 };
 
 ExpandedMacro expand(const Source& source, const Expansion& prefix, const MacroPackage& package, const Identifier* target,
-    const std::vector<Field>& fields, const std::string& kind, std::vector<fs::path>& files, const MacroEnvironment& environment,
+    const std::vector<Field>& fields, const std::string& kind, MacroCompileInputs inputs, const MacroEnvironment& environment,
     const MacroOrigin& origin, const ExpressionExpansion* expression = nullptr, MacroDeclaration declaration = {}) {
     const auto& path = origin.path;
     auto overlaid = package.overlays && package.overlays->contains(path);
     if ((overlaid ? package.overlays->at(path).size() : fs::file_size(path)) > byteLimit) throw at(source, prefix.name.span, "LYM0002", "宏实现超过大小限制");
-    files.push_back(path);
+    inputs.paths.push_back(path);
     std::vector<Source> code{macroPreludeSource(), loadSource(path, "$macroImplementation", overlaid ? package.overlays : nullptr)};
     Module parsed;
     parseMacroPrelude(parsed, code[0]);
@@ -677,20 +688,17 @@ ExpandedMacro expand(const Source& source, const Expansion& prefix, const MacroP
         throw at(source, prefix.name.span, "LYM0001", "导入的宏或装饰器入口必须是 pub fn：" + origin.name);
     auto definition = std::make_shared<const Site>(code[1].site(parsed.functions[*entry].name.span));
     auto dependencies = environment.link(origin, parsed, code);
-    std::optional<InputSnapshot> prepared;
     fs::path cache;
-    if (!package.cache.empty() && !compilerFingerprint().empty()) prepared = snapshotInputs(source, prefix, package);
-    if (prepared) {
+    if (!package.cache.empty() && !compilerFingerprint().empty()) {
         dependencies.append(environment.key);
-        cache = package.cache / fromUtf8(cacheKey(source, prefix, code[1], target, kind, *prepared, declaration.typeEnvironment, dependencies) + ".expansion");
-        if (auto hit = loadExpansion(cache, source, fields, *prepared)) {
-            for (const auto& key : hit->inputKeys) files.push_back(prepared->at(key).path);
+        cache = package.cache / fromUtf8(cacheKey(source, prefix, code[1], target, kind, package, declaration.typeEnvironment, dependencies) + ".expansion");
+        if (auto hit = loadExpansion(cache, source, prefix, fields, package, inputs)) {
             hit->definition = definition;
             return std::move(*hit);
         }
     }
     auto [function, aggregate, enumeration, resolveType, typeEnvironment, checked] = declaration;
-    MacroContext machine{source, prefix, fields, kind, package, files, expression, {source, prefix.name.span}, prepared ? &*prepared : nullptr, resolveType};
+    MacroContext machine{source, prefix, fields, kind, package, inputs, expression, {source, prefix.name.span}, resolveType};
     machine.typePhase = origin.typed;
     machine.checked = checked;
     auto generics = [&](const auto& item) { machine.parameters = item.typeParameters; machine.bounds = item.bounds; };
@@ -714,8 +722,7 @@ ExpandedMacro expand(const Source& source, const Expansion& prefix, const MacroP
         throw diagnostic;
     }
     auto output = execution.output;
-    ExpandedMacro result{{}, std::move(machine.defaultFields), {}, std::move(cache), std::move(definition)};
-    for (const auto& [key, text] : machine.inputs) result.inputKeys.push_back(key);
+    ExpandedMacro result{{}, std::move(machine.defaultFields), std::move(machine.inputDigests), std::move(cache), std::move(definition)};
     if (machine.arena.get(output).form != SyntaxForm::Around) result.output.code = machine.arena.render(output);
     else {
         if (!prefix.decorator) machine.error("syntaxAround 只能在装饰器中使用");
@@ -748,6 +755,18 @@ Source generatedSource(const Source& source, const Expansion& prefix, const std:
 }
 }
 
+std::optional<std::string> currentMacroInputDigest(const fs::path& root, const fs::path& grant) {
+    try {
+        auto path = root / grant;
+        auto relative = fs::weakly_canonical(path).lexically_relative(fs::canonical(root));
+        if (relative.empty() || *relative.begin() == ".." || !fs::is_regular_file(path) || fs::file_size(path) > byteLimit) return {};
+        auto content = loadSource(path, {}).text;
+        if (content.size() > byteLimit) return {};
+        return checksum({}, content);
+    } catch (const Diagnostic&) { return {}; }
+    catch (const fs::filesystem_error&) { return {}; }
+}
+
 Source macroPreludeSource() { return sourceText("<macro-prelude>", prelude, "$macroPrelude"); }
 
 void parseMacroPrelude(Module& module, const Source& source) {
@@ -758,7 +777,7 @@ void parseMacroPrelude(Module& module, const Source& source) {
     }
 }
 
-void expandExpressions(Source& source, std::size_t file, const MacroPackage& package, std::vector<fs::path>& inputs,
+void expandExpressions(Source& source, std::size_t file, const MacroPackage& package, MacroCompileInputs inputs,
     const MacroEnvironment& environment, bool recovering) {
     const auto limit = source.text.size() + 4 * byteLimit;
     for (unsigned depth = 0; source.text.find('#') != std::string::npos; ++depth) {
@@ -788,15 +807,12 @@ void expandExpressions(Source& source, std::size_t file, const MacroPackage& pac
             Expansion prefix{file, call.name, Identifier{std::string(original.substr(argument.begin, argument.end - argument.begin)), argument}, false, ExpansionTarget::Function, 0};
             auto origin = environment.resolve(source, call.name, MacroKind::Expression);
             auto generated = expand(source, prefix, package, nullptr, {}, "expression", inputs, environment, origin, &call);
-            std::string skeleton;
-            for (const auto& piece : generated.output.code) skeleton += piece.copied && piece.text.contains('#') ? "0" : piece.text;
-            auto output = sourceText(fromUtf8(pathText(source.path) + "(#" + call.name.text + ")"), std::move(skeleton), source.moduleId);
-            output.origin = source.site(site);
-            output.macroDefinition = generated.definition;
+            auto output = generatedSource(source, prefix, generated.output.code, generated.definition);
             std::vector<ExpressionExpansion> nested;
             auto expression = parseMacroExpression(output, nested);
             configureSyntax(expression, output, 0, package.configuration, nested);
-            if (!nested.empty()) throw at(output, nested.front().name.span, "LYM0002", "表达式宏不能生成新的宏调用");
+            for (const auto& generatedCall : nested) if (!output.authoredSpan(generatedCall.span))
+                throw at(output, generatedCall.name.span, "LYM0002", "表达式宏不能生成新的宏调用");
             auto mark = output.origin->start.offset + 1;
             append("(", wrapper, false, mark, generated.definition);
             for (const auto& piece : generated.output.code) append(piece.text, piece.span.value_or(site), piece.copied, mark, generated.definition);
@@ -817,7 +833,7 @@ void expandExpressions(Source& source, std::size_t file, const MacroPackage& pac
 }
 
 void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<std::string, MacroPackage>& packages,
-    std::vector<fs::path>& inputs, const MacroTypeResolver& resolveType, std::string_view typeEnvironment, const MacroEnvironment& environment,
+    MacroCompileInputs inputs, const MacroTypeResolver& resolveType, std::string_view typeEnvironment, const MacroEnvironment& environment,
     std::vector<TypedMacroUse>& typed, const MacroTypeQueries* queries) {
     auto prefixes = std::exchange(syntax.expansions, {});
     std::map<std::pair<std::size_t, Span>, std::size_t> typedBodies;

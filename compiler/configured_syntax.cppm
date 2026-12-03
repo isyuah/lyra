@@ -13,6 +13,7 @@ module;
 #include <vector>
 
 export module lyra.configured_syntax;
+import lyra.platform;
 import lyra.syntax;
 
 export namespace lyra {
@@ -23,8 +24,9 @@ Module parseConfiguredFile(const Source& source, std::size_t file, const Configu
     std::vector<ExpressionExpansion>* calls = nullptr, bool macroImplementation = false);
 void appendFileSyntax(Module& target, const Module& fileSyntax, std::size_t file);
 void noteInactiveDeclaration(Diagnostic& error, std::span<const Source> sources, const Module& syntax,
-    std::string_view module, std::string_view name, bool publicOnly = false);
+    std::string_view module, std::string_view name, bool publicOnly = false, std::string_view owner = {});
 void noteMissingConfiguration(Diagnostic& error, std::span<const Source> sources, const Module& syntax);
+std::vector<EmbedExpression> publicationEmbeds(const Module& syntax, const Source& source, const ConfigurationSchema& schema);
 
 }
 
@@ -32,6 +34,72 @@ namespace lyra {
 namespace {
 
 struct InactiveRange { Span span, predicate; };
+
+struct ResourceGuard { Span span; PredicateId predicate; const std::vector<PredicateId>* when; bool expected; };
+
+bool possibleResource(const Source& source, const ConfigurationSyntax& syntax, ConfiguredPackage& package,
+    const std::vector<const ResourceGuard*>& guards) {
+    if (guards.empty()) return true;
+    Configuration context{&nativeTarget, false, false, &package};
+    // A partial assignment prunes impossible alternatives before considering the remaining cfg keys.
+    const std::string* unknown = nullptr;
+    auto evaluate = [&](auto&& self, const ConfigurationPredicate& p) -> std::optional<bool> {
+        using enum ConfigurationPredicate::Kind;
+        if ((p.kind == Key || p.kind == Equal) && package.options.contains(p.key) && !package.overrides.contains(p.key)) {
+            if (!unknown) unknown = &p.key;
+            return {};
+        }
+        if (p.kind == Not) {
+            if (auto value = self(self, p.operands.front())) return !*value;
+            return {};
+        }
+        if (p.kind != All && p.kind != Any) return evaluateConfiguration(p, source, context);
+        auto result = p.kind == All;
+        bool incomplete = false;
+        for (const auto& child : p.operands) {
+            auto value = self(self, child);
+            if (value && *value != result) return !result;
+            incomplete |= !value;
+        }
+        return incomplete ? std::nullopt : std::optional(result);
+    };
+    auto test = [&](PredicateId id) { return evaluate(evaluate, syntax.predicates[id]); };
+    auto possible = [&](auto&& self) -> bool {
+        checkAnalysisCancellation();
+        unknown = nullptr;
+        bool incomplete = false;
+        for (auto* guard : guards) {
+            const auto* prior = unknown;
+            auto result = test(guard->predicate);
+            if (result && *result == guard->expected) { unknown = prior; continue; }
+            auto enabled = std::optional(true);
+            if (guard->when) for (auto condition : *guard->when) {
+                auto value = test(condition);
+                if (value == false) { enabled = false; break; }
+                if (!value) enabled.reset();
+            }
+            if (enabled == false) { unknown = prior; continue; }
+            if (enabled == true && result) return false;
+            incomplete = true;
+        }
+        if (!incomplete) return true;
+        const auto& key = *unknown;
+        const auto& option = package.options.at(key);
+        auto tryValue = [&](std::string_view value) {
+            auto entry = package.overrides.emplace(key, value).first;
+            auto match = self(self);
+            package.overrides.erase(entry);
+            return match;
+        };
+        if (option.boolean()) return tryValue("false") || tryValue("true");
+        return std::ranges::any_of(option.values, tryValue);
+    };
+    for (const auto& target : supportedTargets) for (auto release : {false, true}) for (auto testPackage : {false, true}) {
+        context = {&target, release, testPackage, &package};
+        if (possible(possible)) return true;
+    }
+    return false;
+}
 
 struct Selection {
     const Source& source;
@@ -72,6 +140,15 @@ struct Selection {
             region(fn.expressions[conditional.yes].span, setting.predicate, takeFirst);
             if (conditional.no) region(fn.expressions[*conditional.no].span, setting.predicate, !takeFirst);
         }
+        auto prefix = [&](Span where, const std::vector<PredicateId>& when) {
+            auto disabled = std::ranges::find_if(when, [&](auto condition) { return !values[condition]; });
+            if (disabled != when.end()) region(where, *disabled, false);
+        };
+        for (const auto& expansion : syntax.expansions) prefix(expansion.name.span, expansion.when);
+        for (const auto& fn : syntax.functions) for (const auto& param : fn.parameters)
+            for (const auto& mark : param.attributes) prefix(mark.name.span, mark.when);
+        for (const auto& record : syntax.aggregates) for (const auto& field : record.fields)
+            for (const auto& mark : field.attributes) prefix(mark.name.span, mark.when);
         std::ranges::sort(inactive, [](const auto& a, const auto& b) {
             return a.span.begin == b.span.begin ? a.span.end > b.span.end : a.span.begin < b.span.begin;
         });
@@ -90,10 +167,10 @@ struct Selection {
         return where.begin < prior->span.end ? &*prior : nullptr;
     }
 
-    bool keep(const Identifier& name, bool isPublic) {
+    bool keep(const Identifier& name, bool isPublic, std::string_view owner = {}, bool fileLocal = false) {
         auto range = excluded(name.span);
         if (!range) return true;
-        if (!name.text.contains('$')) syntax.inactiveDeclarations.push_back({{file, name.span}, range->predicate, name.text, isPublic});
+        if (!name.text.contains('$')) syntax.inactiveDeclarations.push_back({{file, name.span}, range->predicate, name.text, std::string(owner), isPublic, fileLocal});
         return false;
     }
 
@@ -149,7 +226,9 @@ void configureExpressions(Function& fn, const Selection& selected) {
     if (fn.expressions.empty() || selected.values.empty()) return;
     // The parser uses local expression indices. Rebuild from the body and parameter defaults so
     // passes that iterate the arena never encounter a removed expression.
-    auto raw = std::exchange(fn.expressions, {});
+    auto raw = std::move(fn.expressions);
+    fn.expressions.clear();
+    fn.expressions.reserve(raw.size());
     constexpr auto unvisited = std::numeric_limits<ExprId>::max();
     std::vector<ExprId> relocated(raw.size(), unvisited);
     auto retain = [&](auto&& self, ExprId old) -> ExprId {
@@ -163,7 +242,9 @@ void configureExpressions(Function& fn, const Selection& selected) {
                 auto child = value ? std::optional(branches.yes) : branches.no;
                 if (child) {
                     auto live = self(self, *child);
-                    if (!setting.hasElse) std::get<Block>(fn.expressions[live].node).cfgWithoutElse = setting.span;
+                    auto& block = std::get<Block>(fn.expressions[live].node);
+                    block.cfgBranch = true;
+                    if (!setting.hasElse) block.cfgWithoutElse = setting.span;
                     return relocated[old] = live;
                 }
                 expr.node = Block{{}, {setting.span.end, setting.span.end}, setting.span};
@@ -176,14 +257,38 @@ void configureExpressions(Function& fn, const Selection& selected) {
             std::erase_if(match->arms, [&](const auto& arm) { return selected.excluded(arm.pattern.span); });
         }
         mapChildren(expr, [&](auto child) { return self(self, child); });
-        if (auto* match = std::get_if<Match>(&expr.node); match && match->arms.empty())
-            throw at(selected.source, expr.span, "LYCFG0002", "当前配置下 match 没有活跃分支");
+        if (auto* match = std::get_if<Match>(&expr.node); match && match->arms.empty()) {
+            auto error = at(selected.source, expr.span, "LYCFG0002", "当前配置下 match 没有活跃分支");
+            error.actual = selected.context.describe();
+            throw error;
+        }
         auto id = fn.expressions.size();
         fn.expressions.push_back(std::move(expr));
         return relocated[old] = id;
     };
     for (auto& parameter : fn.parameters) if (parameter.defaultValue) *parameter.defaultValue = retain(retain, *parameter.defaultValue);
     fn.body = retain(retain, fn.body);
+}
+
+void validateEmbeds(const Function& fn, const Source& source, bool macroImplementation) {
+    std::set<ExprId> allowed;
+    auto initializer = [&](ExprId id) {
+        while (auto* block = std::get_if<Block>(&fn.expressions[id].node)) {
+            if (!block->cfgBranch || block->cfgWithoutElse || block->statements.size() != 1 || block->statements.front().semicolon) return;
+            id = block->statements.front().expression;
+        }
+        if (std::holds_alternative<EmbedExpression>(fn.expressions[id].node)) allowed.insert(id);
+    };
+    if (fn.constant == ConstKind::Value) initializer(fn.body);
+    for (const auto& expr : fn.expressions) if (const auto* binding = std::get_if<Binding>(&expr.node); binding && binding->constant)
+        initializer(binding->value);
+    for (ExprId id = 0; id < fn.expressions.size(); ++id) {
+        const auto& expr = fn.expressions[id];
+        if (!std::holds_alternative<EmbedExpression>(expr.node)) continue;
+        if (!allowed.contains(id)) throw at(source, expr.span, "LYEM0001", "#embed 只能直接初始化带类型的 const");
+        if (macroImplementation || !source.authoredSpan(expr.span))
+            throw at(source, expr.span, "LYEM0001", "#embed 必须直接声明在 Lyra 源文件中");
+    }
 }
 
 void bindFieldDefaults(Module& module, const Aggregate& record, Function* init) {
@@ -231,7 +336,10 @@ void configureSyntax(Module& syntax, const Source& source, std::size_t file, con
     Selection selected{source, context, syntax, file};
     selected.evaluate();
     auto visible = [&](const auto& item) { return selected.keep(item.name, item.isPublic); };
-    auto functions = filterItems(syntax.functions, visible);
+    auto functions = filterItems(syntax.functions, [&](const auto& fn) {
+        auto owner = fn.owner ? &*fn.owner : fn.extensionGroup ? &*fn.extensionGroup : nullptr;
+        return selected.keep(fn.name, fn.isPublic, owner ? std::string_view(owner->text) : std::string_view{});
+    });
     auto aggregates = filterItems(syntax.aggregates, visible);
     auto enums = filterItems(syntax.enums, visible);
     std::erase_if(syntax.traits, [&](const auto& item) { return !visible(item); });
@@ -239,7 +347,7 @@ void configureSyntax(Module& syntax, const Source& source, std::size_t file, con
     std::erase_if(syntax.exceptions, [&](const auto& item) { return !visible(item); });
     std::erase_if(syntax.aliases, [&](const auto& item) { return !visible(item); });
     std::erase_if(syntax.attachments, [&](const auto& item) { return selected.excluded(item.name.span); });
-    std::erase_if(syntax.imports, [&](const auto& item) { return !selected.keep(item.alias, item.isPublic); });
+    std::erase_if(syntax.imports, [&](const auto& item) { return !selected.keep(item.alias, item.isPublic, {}, !item.isPublic); });
     std::erase_if(calls, [&](const auto& call) { return selected.excluded(call.span); });
 
     std::map<Span, Function*> initializers;
@@ -248,10 +356,7 @@ void configureSyntax(Module& syntax, const Source& source, std::size_t file, con
             throw at(source, fn.name.span, "LYP0001", "class 只能声明一个活跃的 init 构造函数");
         for (auto& parameter : fn.parameters) selected.marks(parameter.attributes);
         configureExpressions(fn, selected);
-        for (const auto& expr : fn.expressions) if (std::holds_alternative<EmbedExpression>(expr.node)) {
-            if (macroImplementation || !source.authoredSpan(expr.span))
-                throw at(source, expr.span, "LYEM0001", "#embed 必须直接声明在 Lyra 源文件中");
-        }
+        validateEmbeds(fn, source, macroImplementation);
         if (fn.pendingExpansion && selected.excluded(*fn.pendingExpansion)) {
             fn.pendingExpansion.reset();
             auto begin = fn.name.span.begin, end = fn.expressions[fn.body].span.end;
@@ -260,8 +365,8 @@ void configureSyntax(Module& syntax, const Source& source, std::size_t file, con
         }
     }
     for (auto& record : syntax.aggregates) {
-        std::erase_if(record.fields, [&](const auto& item) { return !visible(item); });
-        std::erase_if(record.associated, [&](const auto& item) { return !visible(item); });
+        std::erase_if(record.fields, [&](const auto& item) { return !selected.keep(item.name, item.isPublic, record.name.text); });
+        std::erase_if(record.associated, [&](const auto& item) { return !selected.keep(item.name, item.isPublic, record.name.text); });
         for (auto& field : record.fields) {
             selected.marks(field.attributes);
             if (field.defaultValue) {
@@ -274,15 +379,19 @@ void configureSyntax(Module& syntax, const Source& source, std::size_t file, con
         bindFieldDefaults(syntax, record, init == initializers.end() ? nullptr : init->second);
     }
     for (auto& item : syntax.enums) {
-        std::erase_if(item.cases, [&](const auto& entry) { return !selected.keep(entry.name, item.isPublic); });
-        if (item.cases.empty()) throw at(source, item.name.span, "LYCFG0002", "当前配置下 enum 没有活跃分支");
+        std::erase_if(item.cases, [&](const auto& entry) { return !selected.keep(entry.name, item.isPublic, item.name.text); });
+        if (item.cases.empty()) {
+            auto error = at(source, item.name.span, "LYCFG0002", "当前配置下 enum 没有活跃分支");
+            error.actual = context.describe();
+            throw error;
+        }
     }
     for (auto& item : syntax.traits) {
-        std::erase_if(item.methods, [&](const auto& method) { return !selected.keep(method.name, item.isPublic); });
-        std::erase_if(item.associated, [&](const auto& member) { return !selected.keep(member, item.isPublic); });
+        std::erase_if(item.methods, [&](const auto& method) { return !selected.keep(method.name, item.isPublic, item.name.text); });
+        std::erase_if(item.associated, [&](const auto& member) { return !selected.keep(member, item.isPublic, item.name.text); });
     }
     for (auto& group : syntax.extensions) {
-        std::erase_if(group.properties, [&](const auto& prop) { return !selected.keep(prop.name, group.isPublic); });
+        std::erase_if(group.properties, [&](const auto& prop) { return !selected.keep(prop.name, group.isPublic, group.name.text); });
         std::set<std::string_view> names;
         for (auto& prop : group.properties) {
             prop.getter = *functions[prop.getter];
@@ -357,12 +466,14 @@ void appendFileSyntax(Module& target, const Module& parsed, std::size_t file) {
 }
 
 void noteInactiveDeclaration(Diagnostic& error, std::span<const Source> sources, const Module& syntax,
-    std::string_view module, std::string_view name, bool publicOnly) {
+    std::string_view module, std::string_view name, bool publicOnly, std::string_view owner) {
     for (const auto& item : syntax.inactiveDeclarations) {
         const auto& source = sources[item.name.file];
-        if (item.spelling != name || source.moduleId != module || (publicOnly && !item.isPublic)) continue;
+        if (item.spelling != name || item.owner != owner || source.moduleId != module || (publicOnly && !item.isPublic)) continue;
+        auto site = source.userSite(item.name.span);
+        if (item.fileLocal && (!error.site || error.site->file != site.file)) continue;
         auto predicate = std::string_view(source.text).substr(item.predicate.begin, item.predicate.end - item.predicate.begin);
-        error.notes.push_back({source.userSite(item.name.span), "该声明受 cfg 条件控制：" + std::string(predicate)});
+        error.notes.push_back({std::move(site), "该声明受 cfg 条件控制：" + std::string(predicate)});
     }
 }
 
@@ -372,6 +483,39 @@ void noteMissingConfiguration(Diagnostic& error, std::span<const Source> sources
         return source.site({0, 0}).file == error.site->file;
     });
     if (file != sources.end()) noteInactiveDeclaration(error, sources, syntax, file->moduleId, error.missingName->name);
+}
+
+std::vector<EmbedExpression> publicationEmbeds(const Module& syntax, const Source& source, const ConfigurationSchema& schema) {
+    const auto& configuration = syntax.configuration;
+    ConfiguredPackage package{schema};
+    for (const auto& predicate : configuration.predicates) evaluateConfiguration(predicate, source, {&nativeTarget, false, false, &package});
+    std::vector<ResourceGuard> guards;
+    for (const auto& item : configuration.items)
+        for (const auto& guard : item.guards) guards.push_back({item.span, guard.predicate, &guard.when, true});
+    std::vector<const Expr*> requests;
+    for (const auto& fn : syntax.functions) for (const auto& expr : fn.expressions) {
+        if (std::holds_alternative<EmbedExpression>(expr.node)) requests.push_back(&expr);
+        if (!expr.configuration) continue;
+        const auto& setting = configuration.expressions[*expr.configuration];
+        if (!setting.branch) continue;
+        const auto& branch = std::get<Conditional>(expr.node);
+        guards.push_back({fn.expressions[branch.yes].span, setting.predicate, nullptr, true});
+        if (branch.no) guards.push_back({fn.expressions[*branch.no].span, setting.predicate, nullptr, false});
+    }
+    std::ranges::sort(guards, {}, [](const auto& guard) { return guard.span.begin; });
+    std::ranges::sort(requests, {}, [](const auto* expr) { return expr->span.begin; });
+    std::vector<EmbedExpression> result;
+    std::vector<const ResourceGuard*> scopes;
+    auto next = guards.begin();
+    for (const auto* expr : requests) {
+        std::erase_if(scopes, [&](const auto* guard) { return guard->span.end <= expr->span.begin; });
+        while (next != guards.end() && next->span.begin <= expr->span.begin) {
+            if (expr->span.begin < next->span.end) scopes.push_back(&*next);
+            ++next;
+        }
+        if (possibleResource(source, configuration, package, scopes)) result.push_back(std::get<EmbedExpression>(expr->node));
+    }
+    return result;
 }
 
 }

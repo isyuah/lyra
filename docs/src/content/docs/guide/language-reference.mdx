@@ -230,6 +230,40 @@ fn main(): Unit {
 - 浮点遵循 IEEE 关系比较，含 `NaN` 的比较为假，因此浮点不满足 `Ord`。
 - Class 的 `==` / `!=` 始终是对象身份比较。给 Class 写 `compareTo` 可以做排序，但必须遵守「返回零当且仅当身份相等」的契约。
 
+## 条件编译
+
+`[cfg(条件)]` 筛选导入、声明、类型成员、字段、枚举分支、块内语句和 `match` 分支。同一项上的多个条件都成立时，该项才进入名称解析和类型检查。关闭的代码仍须符合语法，其中的条件键和值也会检查。用 `[cfgAttr(条件, #derive(Json))]` 条件性添加宏前缀，也可以添加 `[标记]`、`@装饰器`、`[cfg]` 或另一层 `[cfgAttr]`。
+
+`#cfg(条件)` 是编译期布尔值，普通 `if #cfg(条件)` 的两边都参加类型检查。`#if(条件)` 只保留选中的块，分支内仍有自己的作用域。可以用 `else #if(...)` 连接更多分支。在语句位置或类型明确为 `Unit` 时可以省略 `else`。
+
+```lyra
+[cfg(windows)]
+fn systemName(): String { "Windows" }
+
+[cfg(unix)]
+fn systemName(): String { "Linux" }
+
+const isArm: Bool = #cfg(target_arch = "aarch64")
+
+fn main(): Unit {
+    print(systemName())
+    print(isArm)
+    print(#if(profile = "debug") { "debug" } else { "release" })
+}
+```
+
+条件支持 `true`、`false`、布尔键、`key = "value"`、`all(...)`、`any(...)` 和 `not(...)`。三个目标分别是 `windows-x64`、`linux-x64` 和 `linux-arm64`。系统相关键包括 `windows`、`unix`、`target_os`、`target_arch`、`target_env`、`target_endian` 和 `target_pointer_width`。`profile` 的值为 `"debug"` 或 `"release"`，`test` 只在本次测试入口所属的包启用。
+
+包在 `lyra.json` 的 `cfg` 中声明自定义键，例如 `{"telemetry": false, "backend": {"values": ["auto", "epoll"], "default": "auto"}}`。源码读取所属包的值。`--cfg telemetry=true` 覆写入口包，`--cfg acme/storage:backend=epoll` 覆写具名包。多个入口的工作区使用限定包名。
+
+```sh
+lyra check . --target linux-arm64 --release
+lyra test . --list --target linux-arm64
+lyra check . --target linux-arm64 --test tests/network.ly
+```
+
+`check`、文档和测试列表可以选择其他目标。原生编译、链接和实际运行使用对应的 SDK。
+
 ## 编译期：宏、派生、嵌入、生成与常量
 
 宏用 Lyra 编写，入口返回 `Syntax`，在编译期展开；运行程序时不加载宏实现。普通声明宏放在 `src/.macros/`，类型宏放在 `src/.typedMacros/`，表达式宏放在 `src/.expressions/`，装饰器放在 `src/.decorators/`。声明处写 `#name` 或 `@name`，表达式位置写 `#name(...)`。生成物仍要经过名称解析、可见性和类型检查，不能绕过语言规则。

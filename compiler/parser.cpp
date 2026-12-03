@@ -429,7 +429,7 @@ private:
                     auto annotation = type();
                     require("=");
                     auto failures = bodyFailures;
-                    auto initializer = constInitializer();
+                    auto initializer = synchronousWorkerExpression();
                     if (is(";")) consume();
                     else if (token.kind != Kind::End && !token.newlineBefore) throw at(source, token.span, "LYP0001", "常量声明后需要换行或分号");
                     Function constant{file, std::move(name), {}, std::move(annotation), std::exchange(nodes, {}), initializer, {}, pub};
@@ -683,7 +683,7 @@ private:
         auto site = token.span;
         if (depth == 128) throw at(source, site, "LYCFG0001", "cfg 条件嵌套超过 128 层");
         if (is("true") || is("false")) return {Literal, site, std::string(text(consume()))};
-        if (token.kind != Kind::Name) throw at(source, site, "LYCFG0001", "此处需要 cfg 键或条件");
+        if (token.kind != Kind::Name && token.kind != Kind::Keyword) throw at(source, site, "LYCFG0001", "此处需要 cfg 键或条件");
         auto key = std::string(text(consume()));
         if (key == "all" || key == "any" || key == "not") {
             ConfigurationPredicate result{key == "all" ? All : key == "any" ? Any : Not, site, key};
@@ -1573,7 +1573,7 @@ private:
             require(":");
             auto annotation = type();
             require("=");
-            auto value = constInitializer();
+            auto value = synchronousWorkerExpression();
             return add({start, nodes[value].span.end}, Binding{std::move(name), false, std::move(annotation), value, true});
         }
         if (is("defer")) {
@@ -2058,8 +2058,7 @@ private:
         return add({start, end}, QualifiedMember{std::move(owner), std::move(member)});
     }
 
-    ExprId constInitializer() {
-        if (!is("#") || (text(next) != "embed" && text(next) != "`embed`")) return synchronousWorkerExpression();
+    ExprId embedExpression() {
         auto start = consume().span.begin;
         identifier();
         require("(");
@@ -2122,7 +2121,6 @@ private:
         auto begin = require("#").span.begin;
         completeAt(CompletionPlace::ExpressionMacro);
         auto name = identifier();
-        if (name.text == "embed") throw at(source, name.span, "LYEM0001", "#embed 只能直接初始化带类型的 const");
         if (!macros) throw at(source, name.span, "LYM0001", "此处不能调用表达式宏 #" + name.text);
         auto open = require("(").span;
         ExpressionExpansion expansion{std::move(name), {begin, begin}, {open.end, open.end}, {}};
@@ -2218,7 +2216,12 @@ private:
             if (!is("(") || token.newlineBefore) throw at(source, token.span, "LYP0001", "标签后需要同行的 lambda");
             return lambda(async, std::move(label));
         }
-        if (is("#")) return text(next) == "cfg" || text(next) == "if" ? configurationExpression() : macroExpression();
+        if (is("#")) {
+            auto name = text(next);
+            if (name == "cfg" || name == "if") return configurationExpression();
+            if (name == "embed" || name == "`embed`") return embedExpression();
+            return macroExpression();
+        }
         if (macroImplementation && is(Contextual::Quote) && text(next) == "{") return quotedSyntax();
         if (is("async")) {
             auto site = consume().span;
@@ -2536,14 +2539,14 @@ Module indexFileSyntax(const Source& source, std::vector<ExpressionExpansion>* e
 
 std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syntax) {
     std::vector<OutlineSymbol> result;
-    std::map<std::string, std::size_t> owners;
+    std::map<Span, std::size_t> owners;
     std::map<Span, std::size_t> attachments;
     auto symbol = [&](const Identifier& name, EditorKind kind, Span extent) -> OutlineSymbol {
         return {editorSpelling(source, name), kind, name.span,
             {std::min(extent.begin, name.span.begin), std::max(extent.end, name.span.end)}, {}, name.documentation};
     };
     auto container = [&](const auto& declaration, EditorKind kind) -> OutlineSymbol& {
-        owners.try_emplace(declaration.name.text, result.size());
+        owners.try_emplace(declaration.name.span, result.size());
         return result.emplace_back(symbol(declaration.name, kind, declaration.span));
     };
     for (const auto& record : syntax.aggregates) {
@@ -2587,7 +2590,7 @@ std::vector<OutlineSymbol> editorOutline(const Source& source, const Module& syn
         auto declaration = operatorLabel(symbol(fn.name, kind, where), fn.operation);
         if (!owner) result.push_back(std::move(declaration));
         else if (fn.attached) result[attachments.at(owner->span)].children.push_back(std::move(declaration));
-        else if (auto found = owners.find(owner->text); found != owners.end())
+        else if (auto found = owners.find(owner->span); found != owners.end())
             result[found->second].children.push_back(std::move(declaration));
     }
     for (auto& item : result) std::ranges::stable_sort(item.children, {}, &OutlineSymbol::selection);

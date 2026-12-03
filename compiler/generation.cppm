@@ -56,6 +56,7 @@ struct GenerationTask {
     std::map<std::string, std::string> toolDigests;
     std::optional<std::string> sourceMap;
     bool network{};
+    std::optional<std::string> condition{};
 };
 
 using GenerationTasks = std::map<std::string, GenerationTask, std::less<>>;
@@ -66,7 +67,13 @@ struct GenerationRecord {
 };
 
 using GenerationRecords = std::map<std::string, GenerationRecord, std::less<>>;
-struct GenerationState { GenerationTasks tasks; GenerationRecords records; };
+struct GenerationState {
+    GenerationTasks tasks;
+    GenerationRecords records;
+    std::optional<std::set<std::string, std::less<>>> active{};
+
+    bool enabled(std::string_view name) const { return !active || active->contains(name); }
+};
 struct GenerationMapping { std::string generated, input; std::int64_t generatedLine, inputLine, lineCount; };
 
 struct GenerationLock;
@@ -75,16 +82,18 @@ std::shared_ptr<GenerationLock> lockGeneration(const std::filesystem::path& root
 bool generationDigest(std::string_view value);
 bool generationOutputContains(const GenerationPath& output, std::string_view path);
 std::optional<std::string_view> generationOwner(const GenerationTasks& tasks, std::string_view path);
+std::optional<std::string> inactiveGeneratedPath(const GenerationState* generation, std::string_view path);
+void selectGeneration(GenerationState& generation, const std::filesystem::path& root, const Configuration& context);
 void validateGenerationTasks(const GenerationTasks& tasks);
-GenerationRecords generationRecords(std::string_view text, std::string_view label);
-GenerationRecords loadGenerationRecords(const std::filesystem::path& root);
+GenerationRecords generationRecords(std::string_view text, std::string_view label, const GenerationState* selection = nullptr);
+GenerationRecords loadGenerationRecords(const std::filesystem::path& root, const GenerationState* selection = nullptr);
 std::vector<GenerationMapping> generationMappings(const GenerationTask& task, std::string_view text);
 ResourceTree verifyGeneration(const GenerationState& generation, const std::filesystem::path& root,
     const ResourceTree* archive = nullptr, bool preparingPublication = false);
 
 struct GenerationOptions { std::string task; bool offline{}, plan{}; std::set<std::string> grants; };
 void generate(const std::filesystem::path& root, std::string_view package, std::string_view version,
-    std::string_view manifest, const GenerationTasks& tasks, const GenerationOptions& options);
+    std::string_view manifest, GenerationState state, const GenerationOptions& options);
 
 }
 
@@ -165,6 +174,7 @@ string declarationDigest(const GenerationTask& task) {
     hash.add(std::to_string(task.publishInputs.size()));
     for (const auto& path : task.publishInputs) hash.add(path);
     for (const auto& [target, digest] : task.toolDigests) { hash.add(target); hash.add(digest); }
+    if (task.condition) { hash.add("cfg"); hash.add(*task.condition); }
     return hash.finish();
 }
 
@@ -174,15 +184,24 @@ bool intersects(const GenerationPath& first, const GenerationPath& second) {
 
 using TaskOrder = std::vector<GenerationTasks::const_iterator>;
 
-TaskOrder order(const GenerationTasks& tasks, std::optional<string_view> task = {}) {
+string disabledTask(string_view name, const GenerationTask& definition) {
+    return "生成任务 " + string(name) + " 在当前配置下停用（cfg: " + *definition.condition + "）";
+}
+
+TaskOrder order(const GenerationTasks& tasks, std::optional<string_view> task = {}, const GenerationState* selection = nullptr) {
     TaskOrder result;
     std::set<string_view> active, complete;
     auto visit = [&](auto&& self, GenerationTasks::const_iterator current) -> void {
         const auto& [name, details] = *current;
         if (complete.contains(name)) return;
+        if (selection && !selection->enabled(name)) invalid(disabledTask(name, details));
         if (!active.insert(name).second) invalid("生成任务的输入输出形成依赖环：" + name);
         for (const auto& input : details.inputs) for (auto producer = tasks.begin(); producer != tasks.end(); ++producer)
-            if (std::ranges::any_of(producer->second.outputs, [&](const auto& output) { return intersects(input, output); })) self(self, producer);
+            if (std::ranges::any_of(producer->second.outputs, [&](const auto& output) { return intersects(input, output); })) {
+                if (selection && !selection->enabled(producer->first))
+                    invalid("生成任务 " + name + " 的输入 " + input.path + " 依赖停用的产物。" + disabledTask(producer->first, producer->second));
+                self(self, producer);
+            }
         active.erase(name);
         complete.insert(name);
         result.push_back(current);
@@ -191,7 +210,8 @@ TaskOrder order(const GenerationTasks& tasks, std::optional<string_view> task = 
         auto selected = tasks.find(*task);
         if (selected == tasks.end()) invalid("没有生成任务 " + string(*task));
         visit(visit, selected);
-    } else for (auto current = tasks.begin(); current != tasks.end(); ++current) visit(visit, current);
+    } else for (auto current = tasks.begin(); current != tasks.end(); ++current)
+        if (!selection || selection->enabled(current->first)) visit(visit, current);
     return result;
 }
 
@@ -444,6 +464,25 @@ std::optional<string_view> generationOwner(const GenerationTasks& tasks, string_
     return {};
 }
 
+std::optional<std::string> inactiveGeneratedPath(const GenerationState* generation, std::string_view path) {
+    if (!generation || !generation->active) return {};
+    auto owner = generationOwner(generation->tasks, path);
+    if (owner && !generation->enabled(*owner)) return std::string(path) + " 属于停用的产物。" + disabledTask(*owner, generation->tasks.find(*owner)->second);
+    return {};
+}
+
+void selectGeneration(GenerationState& generation, const fs::path& root, const Configuration& context) {
+    generation.active.emplace();
+    for (const auto& [name, task] : generation.tasks) {
+        if (task.condition) {
+            auto source = sourceText(root / "lyra.json", *task.condition, {});
+            if (!evaluateConfiguration(parseConfigurationPredicate(source), source, context)) continue;
+        }
+        generation.active->insert(name);
+    }
+    order(generation.tasks, {}, &generation);
+}
+
 void validateGenerationTasks(const GenerationTasks& tasks) {
     std::vector<std::pair<string_view, const GenerationPath*>> owned;
     for (const auto& [name, task] : tasks) {
@@ -466,7 +505,7 @@ void validateGenerationTasks(const GenerationTasks& tasks) {
     order(tasks);
 }
 
-GenerationRecords generationRecords(string_view text, string_view label) {
+GenerationRecords generationRecords(string_view text, string_view label, const GenerationState* selection) {
     if (text.empty()) return {};
     auto value = parse(text, label);
     auto* root = value.getAsObject();
@@ -474,6 +513,7 @@ GenerationRecords generationRecords(string_view text, string_view label) {
     if (!tasks) invalid("无效的生成来源记录：" + string(label));
     GenerationRecords result;
     for (const auto& [key, item] : *tasks) {
+        if (selection && !selection->enabled(key.str())) continue;
         auto* task = item.getAsObject();
         auto field = [&](const char* name) -> string {
             auto value = task ? task->getString(name) : std::nullopt;
@@ -498,10 +538,10 @@ GenerationRecords generationRecords(string_view text, string_view label) {
     return result;
 }
 
-GenerationRecords loadGenerationRecords(const fs::path& root) {
+GenerationRecords loadGenerationRecords(const fs::path& root, const GenerationState* selection) {
     auto path = root / generationRecordFile;
     checkPath(root, generationRecordFile);
-    return fs::is_regular_file(path) ? generationRecords(read(path), pathText(path)) : GenerationRecords{};
+    return fs::is_regular_file(path) ? generationRecords(read(path), pathText(path), selection) : GenerationRecords{};
 }
 
 std::vector<GenerationMapping> generationMappings(const GenerationTask& task, string_view text) {
@@ -536,17 +576,20 @@ std::vector<GenerationMapping> generationMappings(const GenerationTask& task, st
 }
 
 ResourceTree verifyGeneration(const GenerationState& generation, const fs::path& root, const ResourceTree* archive, bool preparingPublication) {
+    if (generation.active && generation.active->empty()) return {};
     if (!archive && fs::exists(generationDirectory(root) / "pending"))
         invalid("上一次生成任务尚未完成发布，请运行 lyra generate 恢复");
     ResourceTree result;
-    for (const auto& [name, task] : generation.tasks) verifyTask(generation, root, archive, name, preparingPublication ? &result : nullptr);
+    for (const auto& [name, task] : generation.tasks) if (generation.enabled(name))
+        verifyTask(generation, root, archive, name, preparingPublication ? &result : nullptr);
     return result;
 }
 
 void generate(const fs::path& root, string_view package, string_view version, string_view manifest,
-    const GenerationTasks& tasks, const GenerationOptions& options) {
+    GenerationState state, const GenerationOptions& options) {
+    const auto& tasks = state.tasks;
     if (tasks.empty()) invalid("包清单没有生成任务：" + pathText(root / "lyra.json"));
-    auto selected = order(tasks, options.task.empty() ? std::nullopt : std::optional<string_view>(options.task));
+    auto selected = order(tasks, options.task.empty() ? std::nullopt : std::optional<string_view>(options.task), &state);
     auto first = options.task.empty() ? selected.begin() : selected.end() - 1;
     auto checkManifest = [&] {
         if (read(root / "lyra.json") != manifest) invalid("生成期间包清单发生变化");
@@ -573,7 +616,6 @@ void generate(const fs::path& root, string_view package, string_view version, st
     if (options.plan) return;
     if (std::ranges::any_of(tools, [&](const auto& tool) { return !options.grants.contains(tool.grant); }))
         throw Diagnostic{"LYGEN0003", "生成任务需要以上内容摘要的授权，请使用 --allow"};
-    GenerationState state{tasks, {}};
     try { state.records = loadGenerationRecords(root); }
     catch (const Diagnostic& error) { std::cerr << "warning: " << error.message << '\n'; }
     std::erase_if(state.records, [&](const auto& entry) { return !tasks.contains(entry.first); });

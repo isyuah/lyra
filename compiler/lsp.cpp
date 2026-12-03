@@ -1646,6 +1646,7 @@ private:
         auto package = catalogPackages.find(root);
         if (package == catalogPackages.end()) {
             auto graph = indexPackages(root);
+            selectPackageInputs(graph, {}, false);
             std::set<fs::path> trees{sdkRoot() / "share" / "lyra" / "std", root / "src"};
             for (const auto& dependency : graph.packages) trees.insert(dependency.root / "src");
             includeResolvedPaths(trees);
@@ -1701,6 +1702,8 @@ private:
                 trackFile(inputs, graph->workspace / manifestFile);
                 trackFile(inputs, graph->workspace / "lyra.lock");
             }
+            if (view.test) graph->testPackage = graph->entry;
+            selectPackageInputs(*graph);
             for (const auto& resource : graph->registryInputs) trackFile(inputs, resource);
             inputs.entry = graph->entry;
             if (graph->entry.empty()) throw Diagnostic{"LYK0001", "workspace 根没有可分析的 Lyra 包"};
@@ -1733,6 +1736,7 @@ private:
                         } catch (const Diagnostic& error) { inputs.files.at(absolute) += error.message; }
                     };
                     for (const auto& [name, task] : package.generation->tasks) {
+                        if (!package.generation->enabled(name)) continue;
                         for (const auto& path : task.inputs) track(path);
                         for (const auto& path : task.outputs) track(path);
                     }

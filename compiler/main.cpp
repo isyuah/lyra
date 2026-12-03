@@ -32,6 +32,7 @@ import lyra.check;
 import lyra.check_cache;
 import lyra.configuration;
 import lyra.doc;
+import lyra.generation;
 import lyra.format;
 import lyra.lsp;
 import lyra.modules;
@@ -50,7 +51,7 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra self-update [--check] [--prerelease]\n"
                        "lyra lsp --stdio\n"
                        "lyra fmt [--check] <文件.ly>...\n"
-                       "lyra doc (<包目录> [--locked] [--offline] | --stdlib) [-o <文件>] [--diagnostics=json]\n"
+                       "lyra doc (<包目录> [--locked] [--offline] | --stdlib) [--target <目标>]... [--release] [-o <文件>] [--diagnostics=json]\n"
                        "lyra doc --compare <旧参考数据.json> <新参考数据.json> [--fail-on-breaking]\n"
                        "lyra import-c <头文件> [-I <包含目录>] [-D <宏[=值]>] [-o <新文件.ly> [--adapter <新文件.c> [--varargs <调用形状>]...]]\n"
                        "lyra new <目录> [--name <包名>] [--lib]\n"
@@ -67,7 +68,7 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra remove <简称或包名> [--offline] | update [简称或包名] [--no-fetch]\n"
                        "lyra tree | why <简称或包名> | outdated [--all] [--exit-code] [--offline]\n"
                        "lyra cache path|verify|prune [--older-than <时长>] [--max-size <大小>]\n"
-                       "lyra generate [任务] [--package <目录>] [--offline] [--plan | --allow <摘要>...]\n"
+                       "lyra generate [任务] [--package <目录>] [--target <目标>] [--release] [--test] [--cfg <键=值>]... [--offline] [--plan | --allow <摘要>...]\n"
                        "lyra pack <目录> [-o <源码包>|--registry <本地目录>]\n"
                        "lyra config set registry <URL> | config get|unset registry\n"
                        "lyra login|logout [<注册中心 URL>]\n"
@@ -231,23 +232,32 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
     auto program = load();
     loading.stop();
     auto inputs = std::move(program.embeddedInputs);
+    auto macroReads = std::move(program.macroReads);
     auto artifacts = compile(opts, std::move(program), library, output, warnings, nativeLibraries, timings);
-    cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs, nativeLibraries().fingerprint());
+    cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs, macroReads, nativeLibraries().fingerprint());
     if (opts.buildProgress) llvm::errs() << "==> 构建完成 " << pathText(output) << '\n';
 }
 
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
 
-std::vector<TestEntry> discoverTests(const PackageGraph& graph, TestSuite suite) {
+std::vector<TestEntry> discoverTests(const PackageGraph& graph, TestSuite suite, const Options& options) {
     std::vector<TestEntry> entries;
     auto ids = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
     for (const auto& id : ids) {
-        const auto& package = *std::ranges::find(graph.packages, id, &ResolvedPackage::id);
-        auto configuration = graph.configurationFor(package);
-        configuration.test = true;
+        auto selected = graph;
+        selected.testPackage = id;
+        selectPackageInputs(selected, id, false);
+        const auto& package = *std::ranges::find(selected.packages, id, &ResolvedPackage::id);
+        auto configuration = selected.configurationFor(package);
         for (const auto& path : testEntries(package.root, suite)) {
+            auto id = pathText(path.lexically_relative(graph.workspace));
+            auto label = package.name + '/' + pathText(path.filename());
+            if (options.checkTest && *options.checkTest != id) continue;
+            if (!options.testCases.empty() && std::ranges::find(options.testCases, id) == options.testCases.end()) continue;
+            if (options.testFilter && options.testCases.empty() && !id.contains(*options.testFilter) && !label.contains(*options.testFilter)) continue;
+            if (package.generation && inactiveGeneratedPath(package.generation.get(), pathText(path.lexically_relative(package.root)))) continue;
             if (!activeTestEntry(path, configuration)) continue;
-            entries.push_back({pathText(path.lexically_relative(graph.workspace)), package.name + '/' + pathText(path.filename()), id, package.root, path});
+            entries.push_back({std::move(id), std::move(label), package.id, package.root, path});
         }
     }
     std::ranges::sort(entries, {}, &TestEntry::id);
@@ -350,9 +360,8 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
     if (!opts.listTests) {
         diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
-        if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
     }
-    auto entries = discoverTests(graph, opts.testSuite);
+    auto entries = discoverTests(graph, opts.testSuite, opts);
     for (auto id : opts.testCases) if (std::ranges::find(entries, id, &TestEntry::id) == entries.end())
         throw Diagnostic{"LYC0003", "找不到测试入口：" + std::string(id)};
     std::erase_if(entries, [&](const TestEntry& entry) {
@@ -416,6 +425,8 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
             };
             try {
                 graph.testPackage = entry.packageId;
+                selectPackageInputs(graph, entry.packageId);
+                if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
                 compileCached(opts, entry.root, &graph, entry.packageId, binary, false, diagnostics.warnings,
                     [&] { return loadProgram(graph, entry.packageId, entry.path, nullptr, &parseCache); },
                     entry.path, opts.timings ? &timings : nullptr);
@@ -543,7 +554,6 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     configurePackages(graph, opts.configuration);
     diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
-    if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
     if (graph.entry.empty() && opts.command != "check") throw Diagnostic{"LYC0002", "请指定要运行的 workspace 成员目录"};
     if (opts.output && fs::exists(*opts.output)) {
         for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / manifestFile)) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
@@ -551,10 +561,13 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     }
     if (opts.checkTest) {
         for (auto suite : {TestSuite::Tests, TestSuite::Benchmarks, TestSuite::Fuzz}) {
-            auto tests = discoverTests(graph, suite);
+            graph.configuration.release = opts.configuration.release || suite == TestSuite::Benchmarks;
+            auto tests = discoverTests(graph, suite, opts);
             auto test = std::ranges::find(tests, *opts.checkTest, &TestEntry::id);
             if (test == tests.end()) continue;
             graph.testPackage = test->packageId;
+            selectPackageInputs(graph, test->packageId);
+            if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
             analyze(test->root, false, &graph, test->packageId, [&](auto& current) {
                 return loadProgram(graph, test->packageId, test->path, nullptr, nullptr, false, &current);
             });
@@ -564,6 +577,8 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     }
     auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
     for (const auto& id : entries) {
+        selectPackageInputs(graph, id);
+        if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
         const auto& package = *std::ranges::find(graph.packages, id, &ResolvedPackage::id);
         if (opts.command == "check") {
             analyze(package.root, package.library, &graph, id, [&](auto& current) { return loadProgram(graph, id, {}, nullptr, nullptr, false, &current); });

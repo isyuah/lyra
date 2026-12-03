@@ -33,6 +33,7 @@ module;
 #include "semver.hpp"
 
 export module lyra.packages;
+import lyra.configured_syntax;
 import lyra.configuration;
 import lyra.generation;
 import lyra.platform;
@@ -66,6 +67,8 @@ struct NativePackage {
     std::vector<std::filesystem::path> sources, headers, includeDirs;
     std::map<std::string, std::vector<std::filesystem::path>> archives;
 };
+struct ConditionalNative { std::string condition; NativePackage inputs; };
+struct NativeDeclaration { NativePackage common; std::vector<ConditionalNative> when; };
 struct ResolvedPackage {
     std::string id, name, version;
     std::filesystem::path root;
@@ -76,6 +79,8 @@ struct ResolvedPackage {
     std::shared_ptr<const ResourceTree> resources{};
     std::shared_ptr<const GenerationState> generation{};
     ConfiguredPackage configuration{};
+    std::shared_ptr<const NativeDeclaration> nativeDeclaration{};
+    std::shared_ptr<const std::string> packedGenerationRecord{};
 };
 struct PackageGraph {
     std::filesystem::path workspace;
@@ -101,6 +106,8 @@ struct ManifestCompletion { Span replacement; std::string label, text, detail; b
 
 PackageGraph resolvePackages(const std::filesystem::path& directory, PackageOptions options = {});
 void configurePackages(PackageGraph& graph, const ConfigurationOptions& options, std::string_view testPackage = {});
+void selectPackageInputs(PackageGraph& graph, std::string_view entry = {}, bool verify = true);
+ResourceExclusion packageResourceExclusion(const ResolvedPackage& package);
 PackageGraph indexPackages(const std::filesystem::path& directory);
 std::vector<std::filesystem::path> indexLocalPackageRoots(const std::filesystem::path& directory);
 LocalPackageLayout localEntryPackages(const std::filesystem::path& directory);
@@ -214,7 +221,7 @@ std::span<const ManifestField> manifestFields(ManifestScope scope) {
         {"name", "小写 scope/name 形式的包名", "\"\""}, {"version", "SemVer 版本", "\"0.1.0\""},
         {"kind", "app 可执行包（默认）；lib 库", "\"app\"", Kind}, {"dependencies", "按简称组织的依赖", "{}", Dependencies},
         {"scripts", "显式运行的本地脚本和产物声明", "{}", Scripts}, {"macroInputs", "按宏名授权的包内只读输入", "{}", Macros},
-        {"generate", "按名称声明生成任务", "{}", Generators},
+        {"generate", "按名称声明生成任务", "{}", Generators}, {"cfg", "包级布尔或枚举配置", "{}"},
         {"native", "随包编译的 C/C++ 源码或按目标选择的静态库", "{}", Native},
         {"workspace", "由多个本地包组成的工作区", "{ \"members\": [] }", Workspace},
     };
@@ -229,10 +236,12 @@ std::span<const ManifestField> manifestFields(ManifestScope scope) {
         {"inputs", "供工具读取的文件或目录", "[]"}, {"outputs", "由任务拥有的文件或目录", "[]"},
         {"publishInputs", "随包发布的生成输入", "[]"}, {"toolDigests", "按执行平台固定工具 SHA-256", "{}"},
         {"sourceMap", "生成源码的可选位置映射", "\"\""}, {"network", "请求网络访问", "false"},
+        {"cfg", "启用任务的条件", "\"true\""},
     };
     static constexpr ManifestField native[] = {
         {"sources", "native/ 下的 .c、.cpp、.cc 或 .cxx 源文件", "[]"}, {"headers", "随包分发的 C/C++ 头文件", "[]"},
         {"includeDirs", "native/ 内的附加头文件目录", "[]"}, {"archives", "按目标选择的静态库", "{}", Archives},
+        {"when", "按条件叠加原生输入", "[]"},
     };
     static constexpr ManifestField archives[] = {{"windows-x64", "x64 COFF 静态库", "[]"},
         {"linux-x64", "x86-64 ELF 静态库", "[]"}, {"linux-arm64", "AArch64 ELF 静态库", "[]"}};
@@ -405,12 +414,20 @@ struct Manifest {
     std::vector<Script> scripts;
     bool library{};
     std::map<string, std::map<string, fs::path>> macroInputs{};
-    NativePackage native{};
+    NativeDeclaration native{};
     GenerationTasks generation{};
     ConfigurationSchema configuration{};
 };
 
-GenerationTasks generationFrom(const json::Value& value, const string& where, const ManifestSites* sites) {
+std::string declaredCondition(const json::Object& object, const std::string& where, const ConfiguredPackage& package) {
+    auto text = required(object, "cfg", where);
+    auto source = sourceText(fromUtf8(where), text, {});
+    try { evaluateConfiguration(parseConfigurationPredicate(source), source, {&nativeTarget, false, false, &package}); }
+    catch (const Diagnostic& error) { invalid(where + "：" + error.message); }
+    return text;
+}
+
+GenerationTasks generationFrom(const json::Value& value, const string& where, const ManifestSites* sites, const ConfiguredPackage& config) {
     const auto& entries = validateField(sites, {"generate"}, [&]() -> const json::Object& { return asObject(value, where + ": generate"); });
     GenerationTasks result;
     for (const auto& [key, item] : entries) {
@@ -481,6 +498,7 @@ GenerationTasks generationFrom(const json::Value& value, const string& where, co
             if (!safeRelative(path)) invalid(label + " 的源码映射路径无效");
             return path;
         });
+        if (task.get("cfg")) definition.condition = field("cfg", [&] { return declaredCondition(task, label, config); });
         result.emplace(std::move(name), std::move(definition));
     }
     validateField(sites, {"generate"}, [&] {
@@ -490,10 +508,15 @@ GenerationTasks generationFrom(const json::Value& value, const string& where, co
     return result;
 }
 
-std::set<fs::path> nativeFilePaths(const NativePackage& native) {
-    std::set<fs::path> result(native.sources.begin(), native.sources.end());
-    result.insert(native.headers.begin(), native.headers.end());
-    for (const auto& [target, archives] : native.archives) result.insert(archives.begin(), archives.end());
+std::set<fs::path> nativeFilePaths(const NativeDeclaration& native) {
+    std::set<fs::path> result;
+    auto include = [&](const NativePackage& inputs) {
+        result.insert(inputs.sources.begin(), inputs.sources.end());
+        result.insert(inputs.headers.begin(), inputs.headers.end());
+        for (const auto& [target, archives] : inputs.archives) result.insert(archives.begin(), archives.end());
+    };
+    include(native.common);
+    for (const auto& item : native.when) include(item.inputs);
     return result;
 }
 
@@ -519,12 +542,12 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
             validateField(sites, {"cfg", name}, [&] {
                 if (!customConfigurationKey(name)) invalid(where + "：cfg 键无效或保留：" + name);
                 if (auto initial = raw.getAsBoolean()) {
-                    manifest.configuration.emplace(name, *initial);
+                    manifest.configuration.emplace(name, ConfigurationOption{{}, *initial ? "true" : "false"});
                     return;
                 }
                 auto label = where + ": cfg." + name;
                 const auto& enumeration = asObject(raw, label);
-                ConfigurationEnum option;
+                ConfigurationOption option;
                 for (const auto& value : stringList(enumeration, "values", label))
                     if (value.empty() || value.contains('\0') || !option.values.insert(value).second)
                         invalid(label + "：cfg 枚举值必须非空且互不重复");
@@ -576,7 +599,8 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
             });
         }
     }
-    if (auto value = obj.get("generate")) manifest.generation = generationFrom(*value, where, sites);
+    ConfiguredPackage configuration{manifest.configuration};
+    if (auto value = obj.get("generate")) manifest.generation = generationFrom(*value, where, sites, configuration);
     if (auto macros = obj.get("macroInputs")) {
         auto& entries = validateField(sites, {"macroInputs"}, [&]() -> const json::Object& { return asObject(*macros, where + ": macroInputs"); });
         for (const auto& [nameKey, inputs] : entries) {
@@ -595,36 +619,53 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
     }
     if (auto value = obj.get("native")) {
         const auto& native = validateField(sites, {"native"}, [&]() -> const json::Object& { return asObject(*value, where + ": native"); });
-        auto paths = [&](const json::Object& section, string_view key, std::vector<fs::path>& output, auto accept, std::initializer_list<string_view> site) {
-            if (!section.get(key)) return;
-            validateField(sites, site, [&] {
+        auto readInputs = [&](const json::Object& section, NativePackage& output, std::optional<string_view> row = {}) {
+            auto field = [&](string_view key, auto validate) -> decltype(auto) {
+                if (row) return validateField(sites, {"native", "when", *row, key}, validate);
+                return validateField(sites, {"native", key}, validate);
+            };
+            auto paths = [&](const json::Object& object, string_view key, std::vector<fs::path>& out, auto accept) {
+                if (!object.get(key)) return;
                 std::set<fs::path> unique;
-                for (const auto& name : stringList(section, key, where)) {
-                    auto directory = key == "includeDirs";
-                    if (!safeRelative(name) || (!name.starts_with("native/") && !(directory && name == "native")))
+                for (const auto& name : stringList(object, key, where)) {
+                    if (!safeRelative(name) || (!name.starts_with("native/") && !(key == "includeDirs" && name == "native")))
                         invalid(where + "：原生输入必须是 native/ 下的包内路径：" + name);
                     auto path = fromUtf8(name);
                     if (!accept(path) || !unique.insert(path).second) invalid(where + "：无效或重复的原生输入：" + name);
-                    output.push_back(std::move(path));
+                    out.push_back(std::move(path));
+                }
+            };
+            auto known = manifestFields(ManifestScope::Native);
+            for (const auto& [key, value] : section) {
+                if (row ? key == "cfg" : key == "when") continue;
+                if (key == "when" || std::ranges::find(known, key.str(), &ManifestField::name) == known.end())
+                    field(key.str(), [&] { invalid(where + "：未知的原生清单字段：" + key.str()); });
+            }
+            auto any = [](const fs::path&) { return true; };
+            field("sources", [&] { paths(section, "sources", output.sources, [](const auto& path) { return nativeSourceLanguage(path).has_value(); }); });
+            field("headers", [&] { paths(section, "headers", output.headers, any); });
+            field("includeDirs", [&] { paths(section, "includeDirs", output.includeDirs, any); });
+            if (auto archives = section.get("archives")) field("archives", [&] {
+                for (const auto& [key, value] : asObject(*archives, where + ": native.archives")) {
+                    auto target = key.str();
+                    if (!findTarget(target)) invalid(where + "：未知的静态库目标：" + target);
+                    paths(*archives->getAsObject(), target, output.archives[target], [&](const auto& path) {
+                        return path.extension() == ".a" || (target == "windows-x64" && path.extension() == ".lib");
+                    });
                 }
             });
         };
-        const auto nativeFields = manifestFields(ManifestScope::Native);
-        for (const auto& [key, field] : native) if (std::ranges::find(nativeFields, key.str(), &ManifestField::name) == nativeFields.end())
-            validateField(sites, {"native", key.str()}, [&] { invalid(where + "：未知的原生清单字段：" + key.str()); });
-        auto any = [](const fs::path&) { return true; };
-        paths(native, "sources", manifest.native.sources, [](const auto& path) { return nativeSourceLanguage(path).has_value(); }, {"native", "sources"});
-        paths(native, "headers", manifest.native.headers, any, {"native", "headers"});
-        paths(native, "includeDirs", manifest.native.includeDirs, any, {"native", "includeDirs"});
-        if (auto archives = native.get("archives")) {
-            const auto& targets = validateField(sites, {"native", "archives"}, [&]() -> const json::Object& { return asObject(*archives, where + ": native.archives"); });
-            for (const auto& [key, field] : targets) {
-                auto target = key.str();
-                if (target != "windows-x64" && target != "linux-x64" && target != "linux-arm64")
-                    validateField(sites, {"native", "archives", target}, [&] { invalid(where + "：未知的静态库目标：" + target); });
-                paths(targets, target, manifest.native.archives[target], [&](const auto& path) {
-                    return path.extension() == ".a" || (target == "windows-x64" && path.extension() == ".lib");
-                }, {"native", "archives", target});
+        readInputs(native, manifest.native.common);
+        if (native.get("when")) {
+            const auto& clauses = validateField(sites, {"native", "when"}, [&]() -> const json::Array& { return arrayField(native, "when", where); });
+            for (std::size_t index = 0; index < clauses.size(); ++index) {
+                auto row = std::to_string(index);
+                const auto& section = validateField(sites, {"native", "when", row}, [&]() -> const json::Object& {
+                    return asObject(clauses[index], where + ": native.when");
+                });
+                auto condition = validateField(sites, {"native", "when", row, "cfg"}, [&] { return declaredCondition(section, where, configuration); });
+                auto& item = manifest.native.when.emplace_back(ConditionalNative{std::move(condition), {}});
+                readInputs(section, item.inputs, row);
             }
         }
     }
@@ -685,7 +726,7 @@ struct ArchiveReader {
     }
 };
 
-ResourceTree collectResources(const fs::path& root, const Files& files) {
+ResourceTree collectResources(const fs::path& root, const Files& files, const ConfigurationSchema& configuration) {
     ResourceTree resources;
     for (const auto& [name, body] : files) {
         if (!name.starts_with("src/") || !name.ends_with(".ly") || body.find('#') == body.npos || body.find("embed") == body.npos) continue;
@@ -695,10 +736,8 @@ ResourceTree collectResources(const fs::path& root, const Files& files) {
         Module syntax;
         std::vector<ExpressionExpansion> macros;
         parseFile(syntax, source, 0, &macros);
-        for (const auto& fn : syntax.functions) for (const auto& expr : fn.expressions) {
-            const auto* embed = std::get_if<EmbedExpression>(&expr.node);
-            if (!embed) continue;
-            auto selected = selectResources(root, nullptr, source, *embed);
+        for (const auto& embed : publicationEmbeds(syntax, source, configuration)) {
+            auto selected = selectResources(root, nullptr, source, embed);
             for (auto& [path, bytes] : selected) {
                 auto found = files.find(path);
                 if (found != files.end() && (!bytes || found->second != *bytes)) io("打包期间嵌入资源发生变化：" + path);
@@ -1006,6 +1045,7 @@ struct LocalInput {
     fs::path root;
     std::shared_ptr<const ResourceTree> resources{};
     std::shared_ptr<const GenerationState> generation{};
+    std::shared_ptr<const std::string> generationRecord{};
 };
 struct Node { string name, version, source, hash; std::variant<LocalInput, Release> input; };
 struct LockedNode {
@@ -1164,10 +1204,11 @@ struct Store {
         auto manifest = manifestFrom(files.at(manifestFile), label);
         auto provenance = files.extract(generationRecordFile);
         std::shared_ptr<const GenerationState> generation;
+        std::shared_ptr<const std::string> generationRecord;
         if (!manifest.generation.empty() || !provenance.empty()) {
             if (manifest.generation.empty() || provenance.empty()) invalid(label + "：源码包的生成任务和来源记录不匹配");
-            generation = std::make_shared<GenerationState>(GenerationState{std::move(manifest.generation), generationRecords(provenance.mapped(), label)});
-            verifyGeneration(*generation, {}, resources.get());
+            generationRecord = std::make_shared<const std::string>(std::move(provenance.mapped()));
+            generation = std::make_shared<const GenerationState>(GenerationState{std::move(manifest.generation), {}});
             auto generatedSource = [&](string_view path) {
                 return path.starts_with("src/") && path.ends_with(".ly") && generationOwner(generation->tasks, path);
             };
@@ -1228,7 +1269,7 @@ struct Store {
         }
         if (!options.readOnly) fs::last_write_time(paths.writer, fs::file_time_type::clock::now());
         leases.push_back(std::move(lease));
-        return {std::move(manifest), std::move(root), std::move(resources), std::move(generation)};
+        return {std::move(manifest), std::move(root), std::move(resources), std::move(generation), std::move(generationRecord)};
     }
 
     Request dependency(const string& ownerSource, const fs::path& directory, const Dependency& dependency, string_view alias = {}, bool requireManifest = true) {
@@ -1774,25 +1815,14 @@ struct Resolution {
         }
         for (const auto& [id, node] : chosen) {
             if (!needed.empty() && !needed.contains(id)) continue;
-            auto [manifest, root, resources, generation] = store.materialize(*node, readmes, repair);
+            auto [manifest, root, resources, generation, record] = store.materialize(*node, readmes, repair);
             if (!manifest.generation.empty()) {
                 if (!store.options.readOnly) graph.generationLocks.push_back(lockGeneration(root, false));
-                auto current = std::make_shared<GenerationState>(GenerationState{std::move(manifest.generation), {}});
-                try {
-                    current->records = loadGenerationRecords(root);
-                    verifyGeneration(*current, root);
-                } catch (Diagnostic& error) {
-                    error.message = node->name + "：" + error.message;
-                    if (error.code == "LYGEN0001" && !error.message.contains("lyra generate"))
-                        error.message += "。运行 lyra generate 刷新";
-                    if (!error.site) error.site = sourceText(root / manifestFile, {}, {}).site({0, 0});
-                    graph.generationErrors.push_back(std::move(error));
-                }
-                generation = std::move(current);
+                generation = std::make_shared<const GenerationState>(GenerationState{std::move(manifest.generation), {}});
             }
             ResolvedPackage package{id, node->name, node->version, root, {}, manifest.library,
-                std::move(manifest.macroInputs), std::move(manifest.native), std::move(resources), std::move(generation),
-                {std::move(manifest.configuration)}};
+                std::move(manifest.macroInputs), {}, std::move(resources), std::move(generation), {std::move(manifest.configuration)},
+                std::make_shared<const NativeDeclaration>(std::move(manifest.native)), std::move(record)};
             for (const auto& [alias, dep] : manifest.dependencies) {
                 auto req = store.dependency(node->source, root, dep);
                 package.dependencies.emplace(alias, identity(req.source, req.name));
@@ -1827,12 +1857,14 @@ void configurePackages(PackageGraph& graph, const ConfigurationOptions& options,
     graph.configuration = {options.target, options.release};
     graph.testPackage = testPackage;
     for (auto& package : graph.packages) package.configuration.overrides.clear();
+    auto entry = std::string_view(graph.entry);
+    if (entry.empty() && graph.members.size() == 1) entry = graph.members.front();
     for (const auto& input : options.overrides) {
-        if (input.package.empty() && graph.entry.empty())
+        if (input.package.empty() && entry.empty())
             throw Diagnostic{"LYCFG0001", "工作区中的 cfg 覆写需要限定包名：" + input.key};
         ResolvedPackage* selected = nullptr;
         for (auto& package : graph.packages) {
-            bool match = input.package.empty() ? package.id == graph.entry : package.name == input.package;
+            bool match = input.package.empty() ? package.id == entry : package.name == input.package;
             if (!match) continue;
             if (selected) throw Diagnostic{"LYCFG0001", "cfg 覆写的包名有歧义：" + input.package};
             selected = &package;
@@ -1842,6 +1874,77 @@ void configurePackages(PackageGraph& graph, const ConfigurationOptions& options,
         auto value = configurationOverrideValue(config.options, input);
         if (!config.overrides.emplace(input.key, std::move(value)).second)
             throw Diagnostic{"LYCFG0001", "重复的 cfg 覆写：" + selected->name + ':' + input.key};
+    }
+}
+
+ResourceExclusion packageResourceExclusion(const ResolvedPackage& package) {
+    if (!package.generation) return {};
+    return [generation = package.generation](std::string_view path) { return inactiveGeneratedPath(generation.get(), path); };
+}
+
+void selectPackageInputs(PackageGraph& graph, std::string_view entry, bool verify) {
+    graph.generationErrors.clear();
+    if (entry.empty()) entry = graph.entry;
+    std::map<std::string_view, ResolvedPackage*> packages;
+    for (auto& package : graph.packages) packages.emplace(package.id, &package);
+    std::vector<std::string_view> pending;
+    if (!entry.empty()) pending.push_back(entry);
+    else for (const auto& id : graph.members) pending.push_back(id);
+    std::set<std::string_view> visited;
+    while (!pending.empty()) {
+        checkAnalysisCancellation();
+        auto id = pending.back();
+        pending.pop_back();
+        auto found = packages.find(id);
+        if (found == packages.end() || !visited.insert(id).second) continue;
+        auto& package = *found->second;
+        for (const auto& [alias, dependency] : package.dependencies) pending.push_back(dependency);
+        auto context = graph.configurationFor(package);
+        if (package.generation) {
+            auto generation = std::make_shared<GenerationState>(*package.generation);
+            try {
+                selectGeneration(*generation, package.root, context);
+                if (verify && !generation->active->empty()) {
+                    if (package.packedGenerationRecord)
+                        generation->records = generationRecords(*package.packedGenerationRecord, package.name, generation.get());
+                    else generation->records = loadGenerationRecords(package.root, generation.get());
+                    verifyGeneration(*generation, package.root, package.resources.get());
+                }
+            } catch (Diagnostic& error) {
+                error.message = package.name + "：" + error.message;
+                if (error.code == "LYGEN0001" && !error.message.contains("lyra generate"))
+                    error.message += "。运行 lyra generate 刷新";
+                if (!error.site) error.site = sourceText(package.root / manifestFile, {}, {}).site({0, 0});
+                graph.generationErrors.push_back(std::move(error));
+            }
+            package.generation = std::move(generation);
+        }
+        if (package.nativeDeclaration) {
+            const auto& declared = *package.nativeDeclaration;
+            auto& native = package.native;
+            native = {};
+            auto add = [&](const NativePackage& inputs) {
+                auto append = [&](auto& to, const auto& from) {
+                    for (const auto& path : from) if (!inactiveGeneratedPath(package.generation.get(), pathText(path)) &&
+                        std::ranges::find(to, path) == to.end()) to.push_back(path);
+                };
+                append(native.sources, inputs.sources);
+                append(native.headers, inputs.headers);
+                append(native.includeDirs, inputs.includeDirs);
+                for (const auto& [target, archives] : inputs.archives) {
+                    if (!archives.empty() && std::ranges::all_of(archives, [&](const auto& path) {
+                            return inactiveGeneratedPath(package.generation.get(), pathText(path)).has_value();
+                        })) continue;
+                    auto& files = native.archives[target];
+                    append(files, archives);
+                }
+            };
+            add(declared.common);
+            for (const auto& clause : declared.when) {
+                auto source = sourceText(package.root / manifestFile, clause.condition, {});
+                if (evaluateConfiguration(parseConfigurationPredicate(source), source, context)) add(clause.inputs);
+            }
+        }
     }
 }
 
@@ -1892,14 +1995,13 @@ PackageGraph indexPackages(const fs::path& directory) {
     auto add = [&](auto&& visit, const Node& node) -> void {
         auto id = identity(node.source, node.name);
         if (packages.contains(id)) return;
-        auto [manifest, root, resources, generation] = store.materialize(node, false);
+        auto [manifest, root, resources, generation, record] = store.materialize(node, false);
         if (!manifest.generation.empty()) {
-            auto current = std::make_shared<GenerationState>(GenerationState{std::move(manifest.generation), {}});
-            try { current->records = loadGenerationRecords(root); } catch (const Diagnostic&) {}
-            generation = std::move(current);
+            generation = std::make_shared<const GenerationState>(GenerationState{std::move(manifest.generation), {}});
         }
         auto entry = packages.emplace(id, ResolvedPackage{id, node.name, node.version, root, {}, manifest.library,
-            std::move(manifest.macroInputs), std::move(manifest.native), std::move(resources), std::move(generation)}).first;
+            std::move(manifest.macroInputs), {}, std::move(resources), std::move(generation), {std::move(manifest.configuration)},
+            std::make_shared<const NativeDeclaration>(std::move(manifest.native)), std::move(record)}).first;
         for (const auto& [alias, dependency] : manifest.dependencies) {
             auto& target = entry->second.dependencies[alias];
             try {
@@ -2024,7 +2126,7 @@ Publication preparePublication(const fs::path& directory) {
     auto files = collect(root);
     if (files.at(manifestFile) != declared) io("打包期间包清单发生变化：" + pathText(root / manifestFile));
     auto dependencies = publishedDependencies(manifest);
-    auto resources = collectResources(root, files);
+    auto resources = collectResources(root, files, manifest.configuration);
     auto materialized = nativeFilePaths(manifest.native);
     for (const auto& [macro, inputs] : manifest.macroInputs)
         for (const auto& [name, path] : inputs) materialized.insert(path);
@@ -3154,8 +3256,11 @@ int cacheCommand(const std::vector<string_view>& args, AnalysisDiagnostics& diag
 }
 
 void generateCommand(const std::vector<string_view>& args) {
-    constexpr auto usage = "lyra generate [任务] [--package <目录>] [--offline] [--plan | --allow <摘要>...]";
+    constexpr auto usage = "lyra generate [任务] [--package <目录>] [--target <目标>] [--release] [--test] [--cfg <键=值>]... [--offline] [--plan | --allow <摘要>...]";
     GenerationOptions options;
+    Configuration context;
+    std::vector<ConfigurationOverride> overrides;
+    bool explicitTarget = false;
     fs::path directory;
     for (auto it = args.begin() + 1; it != args.end(); ++it) {
         auto argument = *it;
@@ -3167,6 +3272,10 @@ void generateCommand(const std::vector<string_view>& args) {
         if (argument == "--package" && directory.empty()) directory = fromUtf8(value());
         else if (argument == "--offline" && !options.offline) options.offline = true;
         else if (argument == "--plan" && !options.plan) options.plan = true;
+        else if (argument == "--target" && !explicitTarget) { context.target = &configurationTarget(value()); explicitTarget = true; }
+        else if (argument == "--release" && !context.release) context.release = true;
+        else if (argument == "--test" && !context.test) context.test = true;
+        else if (argument == "--cfg") overrides.push_back(parseConfigurationOverride(value()));
         else if (argument == "--allow") {
             auto digest = value();
             if (!generationDigest(digest)) invalid("--allow 需要 SHA-256 摘要");
@@ -3185,7 +3294,16 @@ void generateCommand(const std::vector<string_view>& args) {
     auto root = fs::canonical(directory);
     auto declared = readFile(root / manifestFile);
     auto manifest = manifestFrom(declared, pathText(root / manifestFile));
-    generate(root, manifest.name, manifest.version, declared, manifest.generation, options);
+    ConfiguredPackage configuration{std::move(manifest.configuration)};
+    for (const auto& input : overrides) {
+        if (!input.package.empty() && input.package != manifest.name) invalid("生成任务只接受本包的 cfg 覆写：" + input.package);
+        if (!configuration.overrides.emplace(input.key, configurationOverrideValue(configuration.options, input)).second)
+            invalid("重复的 cfg 覆写：" + input.key);
+    }
+    context.package = &configuration;
+    GenerationState generation{std::move(manifest.generation), {}};
+    selectGeneration(generation, root, context);
+    generate(root, manifest.name, manifest.version, declared, std::move(generation), options);
 }
 
 bool localCommand(string_view name) {

@@ -607,6 +607,7 @@ struct Symbols {
     std::function<void(std::size_t)> checkGeneric{};
     EditorIndex* editor{};
     AnalysisDiagnostics* diagnostics{};
+    const Module* parsed{};
     bool typeQuery{};
     bool editorBodyEffect{};
 
@@ -2434,7 +2435,11 @@ struct Checker {
             throw EditorProbeFinished{};
         }
         referNamespace(alias);
-        if (member.linked.empty()) throw at(source, member.span, "LYN0003", "模块没有可用的公开声明：" + alias.text + '.' + member.text);
+        if (member.linked.empty()) {
+            auto error = at(source, member.span, "LYN0003", "模块没有可用的公开声明：" + alias.text + '.' + member.text);
+            if (symbols.parsed) noteInactiveDeclaration(error, symbols.sources, *symbols.parsed, alias.linked, member.text, true);
+            throw error;
+        }
     }
 
     void resolveNamespaceMember(ExprId id) {
@@ -3779,7 +3784,25 @@ struct Checker {
     std::size_t variantIndex(std::size_t owner, const Identifier& name) const {
         const auto& variants = symbols.variants[owner];
         if (auto found = variants.find(name.text); found != variants.end()) return found->second;
-        throw at(source, name.span, "LYN0001", symbols.enumDeclarations[owner].name.text + " 没有分支：" + name.text);
+        const auto& type = symbols.enumDeclarations[owner];
+        auto error = at(source, name.span, "LYN0001", type.name.text + " 没有分支：" + name.text);
+        noteInactiveMember(error, type.name.text, name.text);
+        throw error;
+    }
+
+    void noteInactiveMember(Diagnostic& error, std::string_view nominal, std::string_view name) const {
+        if (!symbols.parsed) return;
+        auto separator = nominal.rfind("::");
+        auto owner = separator == nominal.npos ? nominal : nominal.substr(separator + 2);
+        auto scope = separator == nominal.npos ? std::string_view(source.moduleId) : nominal.substr(0, separator);
+        noteInactiveDeclaration(error, symbols.sources, *symbols.parsed, scope, name, scope != source.moduleId, owner);
+    }
+
+    Diagnostic missingMember(Type owner, const Identifier& name) const {
+        auto error = at(source, name.span, "LYN0001", typeName(module, owner) + " 没有成员：" + name.text);
+        if (owner.kind == Type::Record) noteInactiveMember(error, module.aggregates[owner.shape].syntax.name.text, name.text);
+        if (owner.kind == Type::Enum) noteInactiveMember(error, module.enums[owner.shape].syntax.name.text, name.text);
+        return error;
     }
 
     void editorMembers(std::optional<ExprId> receiver, const TypeQualifier* qualifier, Span site) {
@@ -4030,7 +4053,7 @@ struct Checker {
         if (owner.kind == Type::Record || owner.kind == Type::Enum) {
             if (auto method = boundMethodValue(id, member.name, expected, symbols.instanceMethods(owner), symbols.instanceArguments(owner))) return *method;
         }
-        throw at(source, member.name.span, "LYN0001", typeName(module, owner) + " 没有成员：" + member.name.text);
+        throw missingMember(owner, member.name);
     }
 
     std::vector<std::optional<Type>> argumentHints(ExprId id, const Call& call, const Function& target,
@@ -4610,7 +4633,9 @@ struct Checker {
             if (member == statics->end()) {
                 if (instanceMember)
                     throw at(source, call.name.span, "LYT0018", "实例成员需要对象接收者：" + call.name.text);
-                throw at(source, call.name.span, "LYN0001", "找不到静态方法：" + call.name.text);
+                auto error = at(source, call.name.span, "LYN0001", "找不到静态方法：" + call.name.text);
+                noteInactiveMember(error, name, call.name.text);
+                throw error;
             }
             if (qualifier.arguments.empty() && !call.typeArguments.empty() && genericOwner) {
                 throw at(source, call.name.span, "LYG0001", "显式指定静态方法的类型实参时，先指定所属类型的类型实参，例如 Box<Int>.make<String>(...)");
@@ -4707,7 +4732,7 @@ struct Checker {
             if (auto result = extensionCall(id, call, owner, expected)) return *result;
             if (privateMember) throw at(source, call.name.span, "LYN0003", "此成员是模块私有的：" + call.name.text);
             if (staticMember) throw at(source, call.name.span, "LYT0018", "静态方法必须通过类型名调用：" + call.name.text);
-            throw at(source, call.name.span, "LYN0001", typeName(module, owner) + " 没有成员：" + call.name.text);
+            throw missingMember(owner, call.name);
         } else if (auto tag = sumTag(key); tag && *tag != SumTag::None) {
             noTypeArgs();
             if (call.arguments.size() != 1 || call.arguments[0].label || call.arguments[0].spread) throw at(source, call.name.span, "LYT0002", call.name.text + " 需要一个位置实参");
@@ -5463,6 +5488,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
     Symbols symbols{checked, sources, {}, {}, {}, {}, {}, {}, {}, {}};
     symbols.editor = editor;
     symbols.diagnostics = diagnostics;
+    symbols.parsed = &module;
     symbols.typeQuery = queries != nullptr;
     auto expose = [&](Type type, const Source& source, Span site) {
         if (auto hidden = hiddenType(checked, type)) throw at(source, site, "LYN0003", "公开签名不能暴露模块私有类型：" + typeName(checked, *hidden));
