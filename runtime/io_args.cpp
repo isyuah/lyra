@@ -98,6 +98,15 @@ extern "C" const ArgumentChar* lyraCoverageOutput(int argc, const ArgumentChar* 
     return argc >= 3 && std::basic_string_view<ArgumentChar>(argv[argc - 2]) == option ? argv[argc - 1] : nullptr;
 }
 
+extern "C" const ArgumentChar* lyraTestSnapshotDirectory(int argc, const ArgumentChar* const* argv) {
+#ifdef _WIN32
+    constexpr auto option = L"--lyra-test-task-snapshot";
+#else
+    constexpr auto option = "--lyra-test-task-snapshot";
+#endif
+    return argc >= 3 && std::basic_string_view<ArgumentChar>(argv[argc - 2]) == option ? argv[argc - 1] : nullptr;
+}
+
 extern "C" int lyraCoverageWrite(const ArgumentChar* path, const CoverageLine* lines, uint64_t count) {
     if (!path) return 0;
 #ifdef _WIN32

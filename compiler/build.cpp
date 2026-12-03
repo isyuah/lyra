@@ -1,4 +1,6 @@
 module;
+#include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -21,8 +23,15 @@ module;
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <system_error>
+#include <thread>
 #include <vector>
 #include "timing.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/wait.h>
+#endif
 
 module lyra.build;
 import lyra.async;
@@ -34,6 +43,58 @@ import lyra.platform;
 namespace lyra {
 namespace fs = std::filesystem;
 namespace {
+
+using Clock = std::chrono::steady_clock;
+
+bool exited(const llvm::sys::ProcessInfo& process) {
+#ifdef _WIN32
+    return WaitForSingleObject(process.Process, 0) != WAIT_TIMEOUT;
+#else
+    siginfo_t info{};
+    int status;
+    do { status = waitid(P_PID, process.Pid, &info, WEXITED | WNOHANG | WNOWAIT); }
+    while (status < 0 && errno == EINTR);
+    return status < 0 || info.si_pid != 0;
+#endif
+}
+
+int executeTest(llvm::StringRef path, llvm::ArrayRef<llvm::StringRef> args,
+        llvm::ArrayRef<std::optional<llvm::StringRef>> redirected, const TestDeadline& timeout, std::string& reason) {
+    auto child = llvm::sys::ExecuteNoWait(path, args, std::nullopt, redirected, 0, &reason);
+    if (!child.Pid) return -1;
+    const auto deadline = Clock::now() + std::chrono::seconds(timeout.seconds);
+    const auto interval = std::chrono::milliseconds(10);
+    while (!exited(child) && Clock::now() < deadline)
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + interval));
+    if (exited(child)) return llvm::sys::Wait(child, std::nullopt, &reason).ReturnCode;
+
+    std::ofstream request(timeout.directory / "task-snapshot.request", std::ios::binary);
+    request.close();
+    if (request) {
+        const auto report = timeout.directory / "task-snapshot.json";
+        const auto grace = Clock::now() + std::chrono::milliseconds(500);
+        std::error_code error;
+        while (!exited(child) && !fs::exists(report, error) && !error && Clock::now() < grace)
+            std::this_thread::sleep_until(std::min(grace, Clock::now() + interval));
+    }
+    if (!exited(child)) {
+#ifdef _WIN32
+        if (!TerminateProcess(child.Process, 1) && !exited(child)) {
+            CloseHandle(child.Process);
+            reason = "不能结束超时的测试进程";
+            return -2;
+        }
+#else
+        if (kill(child.Pid, SIGKILL) != 0 && !exited(child)) {
+            reason = "不能结束超时的测试进程";
+            return -2;
+        }
+#endif
+    }
+    llvm::sys::Wait(child, std::nullopt);
+    reason = "测试超过 " + std::to_string(timeout.seconds) + " 秒";
+    return -2;
+}
 
 void linkNative(const fs::path& sdk, const std::vector<std::string>& options, const std::string& log) {
     auto linkerPath = sdk / "libexec/lyra" / (windows ? "lld-link.exe" : "ld.lld");
@@ -309,7 +370,7 @@ std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vec
     llvm::LLVMContext context;
     const bool symbols = !options.release || options.debugInfo;
     auto machine = nativeMachine(options.release);
-    auto module = lower(functions, sources, context, machine->createDataLayout(), options.release, symbols, options.coverage);
+    auto module = lower(functions, sources, context, machine->createDataLayout(), options.release, symbols, options.coverage, options.taskSnapshot);
     llvm::ModuleAnalysisManager analyses;
     llvm::GlobalDCEPass{}.run(*module, analyses);
     const bool oneLyraThread = !hasConcurrentLyraEntry(*module);
@@ -324,7 +385,7 @@ std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vec
     return emitExecutable(*module, *machine, fs::absolute(output).lexically_normal(), options.release, symbols, libraries, timings);
 }
 
-int execute(const fs::path& executable, const std::vector<std::string_view>& arguments, const NativeOutput* output, unsigned timeoutSeconds) {
+int execute(const fs::path& executable, const std::vector<std::string_view>& arguments, const NativeOutput* output, const TestDeadline* deadline) {
     auto path = pathText(fs::absolute(executable));
     std::vector<llvm::StringRef> args{path};
     for (auto arg : arguments) args.emplace_back(arg);
@@ -332,8 +393,9 @@ int execute(const fs::path& executable, const std::vector<std::string_view>& arg
     auto standard = output ? pathText(output->standard) : std::string{};
     auto error = output ? pathText(output->error) : std::string{};
     std::optional<llvm::StringRef> redirected[] = {llvm::StringRef{}, llvm::StringRef(standard), llvm::StringRef(error)};
-    int code = llvm::sys::ExecuteAndWait(path, args, std::nullopt,
-        output ? llvm::ArrayRef(redirected) : llvm::ArrayRef<std::optional<llvm::StringRef>>{}, timeoutSeconds, 0, &reason);
+    auto redirects = output ? llvm::ArrayRef(redirected) : llvm::ArrayRef<std::optional<llvm::StringRef>>{};
+    int code = deadline ? executeTest(path, args, redirects, *deadline, reason) :
+        llvm::sys::ExecuteAndWait(path, args, std::nullopt, redirects, 0, 0, &reason);
     if (code < 0) throw Diagnostic{"LYB0003", "程序未正常退出：" + reason};
     return code;
 }

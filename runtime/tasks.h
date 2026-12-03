@@ -18,6 +18,7 @@ typedef struct LyraCallOutcome { const LyraException *error; uint8_t cancelled; 
 typedef void *(*LyraBlockingBody)(void *environment, LyraCallOutcome *outcome);
 typedef void *(*LyraChannelPack)(void *boxed);
 typedef struct LyraSelection { uint64_t arm; void *outcome; } LyraSelection;
+typedef struct LyraTaskSite { const char *file; uint64_t line, column; } LyraTaskSite;
 
 typedef enum LyraTaskState {
     LYRA_TASK_COLD, LYRA_TASK_READY, LYRA_TASK_RUNNING, LYRA_TASK_SUSPENDED,
@@ -51,9 +52,12 @@ void lyraTaskSharedCopy(void *destination, const void *source, size_t bytes);
 void lyraTaskStart(LyraDomain *domain, LyraTask *task);
 LyraAwaitStatus lyraTaskAwaitValue(LyraTask *waiter, LyraTask *target, const LyraException **error);
 LyraAwaitStatus lyraTaskAwaitOutcome(LyraTask *waiter, LyraTask *target, const LyraException **error);
+LyraAwaitStatus lyraTaskAwaitValueAt(LyraTask *waiter, LyraTask *target, const LyraException **error, const LyraTaskSite *site);
+LyraAwaitStatus lyraTaskAwaitOutcomeAt(LyraTask *waiter, LyraTask *target, const LyraException **error, const LyraTaskSite *site);
 LyraTask *lyraTaskSpawn(LyraTask *parent, LyraTask *target);
 LyraTask *lyraTaskParallel(LyraTask *parent, LyraTask *target);
 int lyraTaskRunRoot(LyraTask *task, const void *cycleErrorType);
+int lyraTaskRunRootWithSnapshot(LyraTask *task, const void *cycleErrorType, const void *directory);
 void lyraTaskSuspend(LyraTask *task);
 void lyraTaskWake(LyraTask *task);
 void lyraTaskBlock(LyraTask *task, LyraNativeWork work, void *nativeData);

@@ -141,7 +141,7 @@ lyra check examples/compiler-smoke/fail --diagnostics=json
 
 输出为便于阅读重新排版，字段顺序不保证；命令以非零状态退出。
 
-测试超时用 `lyra test <包目录> --timeout-seconds <秒>`。测试进程超过时限或未能正常退出时，`--format=json` 的对应项为 `failed`，`error.code` 是 `LYB0003`，`error.phase` 是 `run`；文本模式同样以非零状态失败。`LYB0003` 的通用含义是程序未正常退出。
+测试超时用 `lyra test <包目录> --timeout-seconds <秒>`。测试进程超过时限或未能正常退出时，`--format=json` 的对应项为 `failed`，`error.code` 是 `LYB0003`，`error.phase` 是 `run`。异步入口超时时，CLI 给进程最多 500 毫秒写出等待快照，再结束仍在运行的进程。文本诊断显示等待位置，JSON 报告在测试条目中提供 `taskSnapshot`。
 
 ## 环境变量
 

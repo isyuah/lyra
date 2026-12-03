@@ -94,7 +94,9 @@ lyra test hello --list
 lyra test hello --filter answer --format=json --timeout-seconds 10
 ```
 
-`error.phase` 指出失败发生在 `build` 还是 `run`：前者是编译诊断，后者看 `exitCode` 和标准输出/标准错误。超时通常报 `LYB0003`，先确认程序没有死循环或阻塞在等待输入。
+`error.phase` 指出失败发生在 `build` 还是 `run`：前者是编译诊断，后者看 `exitCode` 和标准输出/标准错误。异步测试超时时，`LYB0003` 之后会显示任务等待快照。`await` 行上的箭头指向被等待的任务，沿箭头可看到它在等 Channel、计时器、原生 I/O 或阻塞线程池。等待位置可用时取 `await` 的源码位置，其余任务显示创建位置。
+
+JSON 测试条目的 `taskSnapshot.status` 为 `captured` 时，`tasks` 包含任务的 `id`、`state`、`cancellationRequested` 和可用的 `owner`、`target`、`wait`、`created`、`suspended`。编号只在这一份快照中有效。快照最多记录 256 个任务，超出时 `truncated` 为 `true`。若调度锁持续忙碌，状态为 `scheduler-busy`。同步入口或来不及写出快照的测试仍报告原来的运行错误。
 
 需要看原生栈时，设置 `LYRA_NATIVE_BACKTRACE=1` 再运行程序：
 

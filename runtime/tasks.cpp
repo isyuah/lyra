@@ -5,6 +5,7 @@
 #include "managed.h"
 #include "native_async.h"
 #include "strings.h"
+#include "task_snapshot.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <thread>
+#include <unordered_map>
 #include <uv.h>
 
 using lyraRuntime::GcBlocking;
@@ -85,6 +87,7 @@ struct LyraNativeAsync {
     void *data, *rejected;
     LyraTask *task;
     State state;
+    LyraNativeWait wait;
 };
 
 struct LyraTask {
@@ -102,6 +105,7 @@ struct LyraTask {
     LyraTask *firstWaiter;
     LyraTask *nextWaiter;
     LyraTask *waitingOn;
+    const LyraTaskSite *waitingSite;
     LyraTask *nextWaitSearch;
     WaitSet *wait;
     LyraTask *owner, *firstChild, *lastChild, *previousChild, *nextChild;
@@ -692,6 +696,7 @@ void detachWaiter(LyraTask *waiter) {
     gcWrite(link);
     *link = waiter->nextWaiter;
     waiter->waitingOn = nullptr;
+    waiter->waitingSite = nullptr;
     waiter->nextWaiter = nullptr;
 }
 
@@ -935,7 +940,7 @@ void requestCancel(LyraTask *task) {
     }
 }
 
-LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target) {
+LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target, const LyraTaskSite *site) {
     require(waiter->state == LYRA_TASK_RUNNING, "only a running task can await");
     if (waiter->cancelRequested) {
 #if defined(LYRA_TEST_PRECISE_ROOTS) || defined(LYRA_PRECISE_GC)
@@ -955,6 +960,7 @@ LyraAwaitStatus awaitTask(LyraTask *waiter, LyraTask *target) {
     waiter->nextWaiter = target->firstWaiter;
     target->firstWaiter = waiter;
     waiter->waitingOn = target;
+    waiter->waitingSite = site;
     waiter->state = LYRA_TASK_SUSPENDED;
     transferLease(waiter->domain, target->domain, true);
     return LYRA_AWAIT_PENDING;
@@ -1242,9 +1248,9 @@ int64_t lyraTestGcTrace(uint64_t decoy) {
 }
 #endif
 
-LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void *data, void *rejected) {
+LyraTask *lyraTaskNative(LyraNativeSubmit submit, LyraNativeCancel cancel, void *data, void *rejected, LyraNativeWait wait) {
     auto *memory = lyraGcAllocTyped<LyraNativeAsync, offsetof(LyraNativeAsync, data), offsetof(LyraNativeAsync, rejected), offsetof(LyraNativeAsync, task)>();
-    auto *operation = ::new (memory) LyraNativeAsync{submit, cancel, data, rejected, nullptr, LyraNativeAsync::State::Cold};
+    auto *operation = ::new (memory) LyraNativeAsync{submit, cancel, data, rejected, nullptr, LyraNativeAsync::State::Cold, wait};
     auto *task = lyraTaskCreate(nullptr, operation);
     task->native = operation;
     operation->task = task;
@@ -1329,7 +1335,7 @@ extern "C" LyraTask *lyraAsyncSemaphoreAcquire(AsyncSemaphore *semaphore, LyraTa
         auto& wait = *static_cast<PermitWait *>(storage);
         finishPermitWait(wait);
         drainPermits(*wait.semaphore);
-    }, wait, granted);
+    }, wait, granted, LyraNativeWait::Semaphore);
 }
 
 extern "C" uint8_t lyraResourceScopeAdopt(LyraTask* owner, LyraTask* cleanup) {
@@ -1497,13 +1503,60 @@ int lyraTaskRunRoot(LyraTask *task, const void *cycleErrorType) {
     return status;
 }
 
+lyraRuntime::TaskSnapshot lyraRuntime::captureTasks(const LyraTask *root) {
+    GcCallbackScope gc;
+    uv_once(&taskStateInitialized, [] { initMutex(taskState); });
+    TaskSnapshot result;
+    if (uv_mutex_trylock(&taskState) != 0) {
+        result.busy = true;
+        return result;
+    }
+    struct Unlock { ~Unlock() { uv_mutex_unlock(&taskState); } } unlock;
+    constexpr size_t maxTasks = 256;
+    std::vector<const LyraTask *> pending;
+    std::unordered_map<const LyraTask *, size_t> ids;
+    auto enqueue = [&](const LyraTask *task) -> size_t {
+        if (auto found = ids.find(task); found != ids.end()) return found->second;
+        if (pending.size() == maxTasks) { result.truncated = true; return 0; }
+        pending.push_back(task);
+        ids.emplace(task, pending.size());
+        return pending.size();
+    };
+    enqueue(root);
+    for (size_t index = 0; index < pending.size(); ++index) {
+        const auto *task = pending[index];
+        const auto target = task->waitingOn ? enqueue(task->waitingOn) : 0;
+        const auto owner = task->owner ? enqueue(task->owner) : 0;
+        for (auto *child = task->firstChild; child && !result.truncated; child = child->nextChild) enqueue(child);
+        constexpr const char *states[]{"cold", "ready", "running", "suspended", "completed", "failed", "cancelled"};
+        constexpr const char *waits[]{"channel-send", "channel-receive", "timer"};
+        const char *reason = nullptr;
+        if (task->state == LYRA_TASK_SUSPENDED) {
+            if (task->waitingOn) reason = "await";
+            else if (task->joining || task->resumeAfterChildren) reason = "children";
+            else if (task->blocking) reason = "blocking";
+            else if (task->native) reason = task->native->wait == LyraNativeWait::Semaphore ? "semaphore" : "native-io";
+            else if (task->wait) reason = task->wait->selecting ? "select" : waits[static_cast<size_t>(task->wait->choices[0].kind)];
+            else reason = "suspended";
+        }
+        result.entries.push_back({index + 1, owner, target, states[task->state], reason,
+            {task->createdFile, task->createdLine, task->createdColumn}, task->waitingSite ? *task->waitingSite : LyraTaskSite{},
+            task->cancelRequested.load(std::memory_order_relaxed)});
+    }
+    return result;
+}
+
 LyraAwaitStatus lyraTaskAwaitValue(LyraTask *waiter, LyraTask *target, const LyraException **error) {
+    return lyraTaskAwaitValueAt(waiter, target, error, nullptr);
+}
+
+LyraAwaitStatus lyraTaskAwaitValueAt(LyraTask *waiter, LyraTask *target, const LyraException **error, const LyraTaskSite *site) {
     *error = nullptr;
     // A completed target needs no changes to the wait graph.
     if (target->outcomeReady.load(std::memory_order_acquire) && !waiter->cancelRequested.load(std::memory_order_acquire))
         return LYRA_AWAIT_VALUE;
     TaskLock lock;
-    auto status = awaitTask(waiter, target);
+    auto status = awaitTask(waiter, target, site);
     if (status == LYRA_AWAIT_CYCLE) {
         *error = cycleError(waiter, "await would create a task wait cycle");
         return LYRA_AWAIT_EXCEPTION;
@@ -1524,9 +1577,13 @@ LyraAwaitStatus lyraTaskAwaitValue(LyraTask *waiter, LyraTask *target, const Lyr
 }
 
 LyraAwaitStatus lyraTaskAwaitOutcome(LyraTask *waiter, LyraTask *target, const LyraException **error) {
+    return lyraTaskAwaitOutcomeAt(waiter, target, error, nullptr);
+}
+
+LyraAwaitStatus lyraTaskAwaitOutcomeAt(LyraTask *waiter, LyraTask *target, const LyraException **error, const LyraTaskSite *site) {
     TaskLock lock;
     cancelled(waiter);
-    auto status = awaitTask(waiter, target);
+    auto status = awaitTask(waiter, target, site);
     *error = status == LYRA_AWAIT_CYCLE ? cycleError(waiter, "awaitOutcome would create a task wait cycle") : nullptr;
     return status;
 }

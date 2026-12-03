@@ -15,7 +15,7 @@ function(lyra_add_runtime)
     add_compile_options("$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-ffunction-sections;-fdata-sections>")
     set(runtime "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime")
     set(include "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include")
-    set(sources core strings text text_parse time decimal math managed tasks io byte_buffer binary encoding checksum io_args
+    set(sources core strings text text_parse time decimal math managed tasks task_snapshot io byte_buffer binary encoding checksum io_args
         fs_mapping fs_watch process signals terminal user_accounts windows_acl json json_read json_write csv cbor cbor_read cbor_write
         lists errors exceptions context net net_async dns url sync reflection backtrace http_multipart)
     list(TRANSFORM sources PREPEND "${runtime}/")

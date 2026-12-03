@@ -78,6 +78,46 @@ class Modules(unittest.TestCase):
         timed = self.command('test', self.app, '--case', 'app/tests/timeout.ly', '--timeout-seconds', '1', '--format=json', ok=False)
         result, = json.loads(timed.stdout)['tests']
         self.assertEqual((result['status'], result['error']['code'], result['error']['phase']), ('failed', 'LYB0003', 'run'))
+        self.assertNotIn('taskSnapshot', result)
+
+    def test_timeout_reports_the_async_wait_chain_and_its_sources(self):
+        cases = self.app / 'tests'
+        cases.mkdir()
+        source = cases / 'waiting.ly'
+        source.write_text('''import std.net.{SocketAddress, listenTcp}
+
+async fn channelWait(gate: Channel<Int>): Unit {
+    val _ = await gate.receive()
+}
+
+async fn main(): Unit {
+    val listener = (await listenTcp(SocketAddress.parse("127.0.0.1:0").unwrap())).unwrap()
+    val _ = spawn listener.accept()
+    val _ = spawn blocking { while true {} }
+    val _ = spawn sleepMs(60000)
+    await channelWait(Channel<Int>(0))
+}
+''', encoding='utf-8')
+        arguments = ('test', self.app, '--case', 'tests/waiting.ly', '--timeout-seconds', '2', '--release')
+        timed = self.command(*arguments, '--format=json', ok=False)
+        result, = json.loads(timed.stdout)['tests']
+        self.assertEqual((result['status'], result['error']['code']), ('failed', 'LYB0003'))
+        snapshot = result['taskSnapshot']
+        self.assertEqual(snapshot['status'], 'captured')
+        self.assertFalse(snapshot['truncated'])
+        tasks = {task['id']: task for task in snapshot['tasks']}
+        root, = [task for task in tasks.values() if 'owner' not in task]
+        self.assertEqual((root['wait'], root['suspended']['line']), ('await', 12))
+        self.assertEqual(Path(root['suspended']['file']), source)
+        channel_waiter = tasks[root['target']]
+        self.assertEqual((channel_waiter['owner'], channel_waiter['wait'], channel_waiter['suspended']['line']), (root['id'], 'await', 4))
+        channel = tasks[channel_waiter['target']]
+        self.assertEqual((channel['owner'], channel['wait']), (channel_waiter['id'], 'channel-receive'))
+        self.assertEqual({task.get('wait') for task in tasks.values()}, {'await', 'channel-receive', 'native-io', 'blocking', 'timer'})
+
+        plain = self.command(*arguments, ok=False)
+        self.assertIn('channel-receive', plain.stderr)
+        self.assertIn('waiting.ly:12:', plain.stderr)
 
     def test_timings_and_shared_syntax_with_changes_between_entries(self):
         base = self.lib / 'src/net/defaults.ly'
@@ -248,6 +288,10 @@ async fn main(): Unit {
         self.assertEqual(lines(), {2: 2, 3: 1, 5: 1, 10: 0, 12: 0, 17: 1, 19: 1})
         workers = lines('workers.ly')
         self.assertEqual({line: workers[line] for line in (3, 6)}, {3: 2, 6: 2})
+        timed = self.command('test', self.app, '--case', 'tests/left.ly', '--coverage', report, '--timeout-seconds', '5', '--format=json')
+        passed, = json.loads(timed.stdout)['tests']
+        self.assertEqual(passed['status'], 'passed')
+        self.assertNotIn('taskSnapshot', passed)
         self.command('test', self.app, '--case', 'tests/left.ly')
         self.assertTrue((self.app / 'build/test/debug').is_dir())
         self.assertTrue((self.app / 'build/test/coverage/debug').is_dir())

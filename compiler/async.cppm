@@ -61,12 +61,12 @@ export llvm::Function* asyncBody(llvm::Function& factory, llvm::Type* result) {
     return llvm::Function::Create(signature, llvm::Function::InternalLinkage, factory.getName() + ".body", factory.getParent());
 }
 
-export llvm::Value* asyncAwait(llvm::IRBuilder<>& builder, llvm::Type* result, llvm::Value* task, llvm::Value* errorSlot) {
-    return marker(builder, "lyra.await", result, {task, errorSlot});
+export llvm::Value* asyncAwait(llvm::IRBuilder<>& builder, llvm::Type* result, llvm::Value* task, llvm::Value* errorSlot, llvm::Constant* site) {
+    return marker(builder, "lyra.await", result, {task, errorSlot, site});
 }
 
-export llvm::Value* asyncAwaitOutcome(llvm::IRBuilder<>& builder, llvm::Value* task, llvm::Value* errorSlot) {
-    return marker(builder, "lyra.awaitOutcome", builder.getInt32Ty(), {task, errorSlot});
+export llvm::Value* asyncAwaitOutcome(llvm::IRBuilder<>& builder, llvm::Value* task, llvm::Value* errorSlot, llvm::Constant* site) {
+    return marker(builder, "lyra.awaitOutcome", builder.getInt32Ty(), {task, errorSlot, site});
 }
 
 export llvm::Value* asyncSpawn(llvm::IRBuilder<>& builder, llvm::Value* task, bool parallel = false) {
@@ -85,9 +85,12 @@ export llvm::Value* nativeExitCode(llvm::IRBuilder<>& builder, llvm::Value* resu
     return builder.CreateCall(runtime(builder, "lyraExitCode", builder.getInt32Ty(), {builder.getInt64Ty()}), {result});
 }
 
-export llvm::Value* asyncEntry(llvm::IRBuilder<>& builder, llvm::Value* coldRoot, llvm::Value* cycleType, llvm::Type* resultType, bool commonError) {
+export llvm::Value* asyncEntry(llvm::IRBuilder<>& builder, llvm::Value* coldRoot, llvm::Value* cycleType,
+        llvm::Type* resultType, bool commonError, llvm::Value* snapshotDirectory) {
     auto* pointer = builder.getPtrTy();
-    auto* status = builder.CreateCall(runtime(builder, "lyraTaskRunRoot", builder.getInt32Ty(), {pointer, pointer}), {coldRoot, cycleType});
+    auto* status = snapshotDirectory ? builder.CreateCall(runtime(builder, "lyraTaskRunRootWithSnapshot", builder.getInt32Ty(),
+        {pointer, pointer, pointer}), {coldRoot, cycleType, snapshotDirectory}) :
+        builder.CreateCall(runtime(builder, "lyraTaskRunRoot", builder.getInt32Ty(), {pointer, pointer}), {coldRoot, cycleType});
     if (!resultType) return status;
     auto* start = builder.GetInsertBlock();
     auto* main = start->getParent();
@@ -466,14 +469,21 @@ export void lowerAsync(llvm::Function& factory, llvm::Function& body, NativeGcVa
             setGcFrameRunning(running, pc);
         }
         auto* errorSlot = wait->getArgOperand(1);
+        auto* location = wait->getArgOperand(2);
+        auto invokeAwait = [&](llvm::StringRef name) {
+            if (llvm::isa<llvm::ConstantPointerNull>(location))
+                return builder.CreateCall(runtime(builder, name, integer, {pointer, pointer, pointer}), {task, target, errorSlot});
+            return builder.CreateCall(runtime(builder, (name + "At").str(), integer, {pointer, pointer, pointer, pointer}),
+                {task, target, errorSlot, location});
+        };
         if (wait->getCalledFunction()->getFnAttribute("lyra.suspension").getValueAsString() == "lyra.awaitOutcome") {
-            auto* status = builder.CreateCall(runtime(builder, "lyraTaskAwaitOutcome", integer, {pointer, pointer, pointer}), {task, target, errorSlot});
+            auto* status = invokeAwait("lyraTaskAwaitOutcome");
             builder.CreateCondBr(builder.CreateIsNull(status), yield, site.read);
             wait->replaceAllUsesWith(status);
             eraseMarker(wait);
             continue;
         }
-        auto* status = builder.CreateCall(runtime(builder, "lyraTaskAwaitValue", integer, {pointer, pointer, pointer}), {task, target, errorSlot});
+        auto* status = invokeAwait("lyraTaskAwaitValue");
         auto* success = llvm::BasicBlock::Create(context, "await.success", step);
         auto* failure = llvm::BasicBlock::Create(context, "await.failure", step);
         auto* outcome = builder.CreateSwitch(status, yield, 2);

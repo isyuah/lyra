@@ -162,6 +162,7 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
         throw Diagnostic{"LYC0001", "--seed、--iterations 和 --iteration 用于 --fuzz"};
     if (result.coverageOutput && result.listTests) throw Diagnostic{"LYC0001", "--coverage 需要执行测试"};
     result.native.coverage = result.coverageOutput.has_value();
+    result.native.taskSnapshot = result.testTimeout != 0;
     if (result.testSuite == TestSuite::Benchmarks) result.native.release = true;
     return result;
 }
@@ -221,6 +222,46 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
 }
 
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
+
+std::optional<json::Object> readTaskSnapshot(const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    constexpr std::size_t limit = 1024 * 1024;
+    std::string bytes(limit + 1, '\0');
+    stream.read(bytes.data(), bytes.size());
+    auto count = static_cast<std::size_t>(stream.gcount());
+    if (!count || count > limit || stream.bad()) return {};
+    auto decoded = json::parse(std::string_view(bytes).substr(0, count));
+    if (!decoded) { llvm::consumeError(decoded.takeError()); return {}; }
+    if (auto* snapshot = decoded->getAsObject()) return std::move(*snapshot);
+    return {};
+}
+
+void explainSnapshot(Diagnostic& diagnostic, const json::Object& snapshot) {
+    if (snapshot.getString("status") == "scheduler-busy") {
+        diagnostic.message += "\n任务调度器正忙，未取得等待快照";
+        return;
+    }
+    auto* tasks = snapshot.getArray("tasks");
+    if (!tasks || tasks->empty()) return;
+    diagnostic.message += "\n异步任务等待快照";
+    auto limit = std::min<std::size_t>(tasks->size(), 16);
+    for (std::size_t index = 0; index < limit; ++index) {
+        auto* task = (*tasks)[index].getAsObject();
+        if (!task) continue;
+        auto id = task->getInteger("id");
+        if (!id) continue;
+        auto state = task->getString("state").value_or("unknown");
+        auto reason = task->getString("wait").value_or(state);
+        diagnostic.message += "\n  #" + std::to_string(*id) + ' ' + reason.str();
+        if (auto target = task->getInteger("target")) diagnostic.message += " → #" + std::to_string(*target);
+        auto* site = task->getObject("suspended");
+        if (!site) site = task->getObject("created");
+        if (site) if (auto file = site->getString("file"))
+            diagnostic.message += llvm::formatv("  {0}:{1}:{2}", *file, site->getInteger("line").value_or(0), site->getInteger("column").value_or(0)).str();
+    }
+    if (limit < tasks->size() || snapshot.getBoolean("truncated").value_or(false)) diagnostic.message += "\n  …";
+}
 
 using CoverageFiles = std::map<std::string, std::map<std::uint64_t, std::uint64_t>>;
 
@@ -337,6 +378,7 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
             const char* directory = opts.testSuite == TestSuite::Tests ? "test" : testDirectory(opts.testSuite);
             auto target = entry.root / "build" / directory;
             if (opts.native.coverage) target /= "coverage";
+            if (opts.native.taskSnapshot) target /= "timed";
             auto binary = target / (opts.native.release ? "release" : "debug") / name;
             if (opts.testSuite == TestSuite::Fuzz) {
                 item["seed"] = fuzzSeed;
@@ -360,13 +402,15 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
                     [&] { return loadProgram(graph, entry.packageId, entry.path, nullptr, &parseCache); },
                     entry.path, opts.timings ? &timings : nullptr);
                 phase = "run";
-                auto run = [&](const NativeOutput* streams, const fs::path& report = {}) {
+                auto run = [&](const NativeOutput* streams, const fs::path& report = {}, const TestDeadline* deadline = nullptr) {
                     auto arguments = testArguments;
+                    auto snapshotPath = deadline ? pathText(deadline->directory) : std::string{};
+                    if (deadline) arguments.insert(arguments.end(), {"--lyra-test-task-snapshot", snapshotPath});
                     auto reportPath = pathText(report);
                     if (!report.empty()) arguments.insert(arguments.end(), {"--lyra-test-coverage-output", reportPath});
                     PhaseTimer running(opts.timings ? &timings.runMs : nullptr);
                     auto runStart = std::chrono::steady_clock::now();
-                    int status = execute(binary, arguments, streams, opts.testTimeout);
+                    int status = execute(binary, arguments, streams, deadline);
                     if (opts.testSuite == TestSuite::Benchmarks)
                         item["runDurationNs"] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - runStart).count();
                     running.stop();
@@ -374,11 +418,13 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
                     return status;
                 };
                 int status{};
-                if (opts.testJson || opts.native.coverage) {
+                if (opts.testJson || opts.native.coverage || opts.testTimeout) {
                     StagingDirectory staging(binary.parent_path());
                     NativeOutput streams{staging.path / "stdout", staging.path / "stderr"};
+                    const TestDeadline deadline{opts.testTimeout, staging.path};
                     std::optional<Diagnostic> problem;
-                    try { status = run(opts.testJson ? &streams : nullptr, opts.native.coverage ? staging.path / "coverage" : fs::path{}); }
+                    try { status = run(opts.testJson ? &streams : nullptr, opts.native.coverage ? staging.path / "coverage" : fs::path{},
+                        opts.testTimeout ? &deadline : nullptr); }
                     catch (const Diagnostic& error) { problem = error; }
                     if (opts.testJson) {
                         bool truncated = false;
@@ -386,7 +432,13 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
                         item["stderr"] = readOutput(streams.error, truncated);
                         if (truncated) item["outputTruncated"] = true;
                     }
-                    if (problem) throw *problem;
+                    if (problem) {
+                        if (opts.testTimeout) if (auto snapshot = readTaskSnapshot(staging.path / "task-snapshot.json")) {
+                            if (opts.testJson) item["taskSnapshot"] = std::move(*snapshot);
+                            else explainSnapshot(*problem, *snapshot);
+                        }
+                        throw *problem;
+                    }
                 } else status = run(nullptr);
                 item["exitCode"] = status;
                 if (status) {

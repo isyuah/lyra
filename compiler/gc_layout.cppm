@@ -275,7 +275,8 @@ private:
         if (callee) {
             auto name = callee->getName();
             if ((index == 1 && callee->hasFnAttribute("lyra.suspension")) ||
-                (index == 2 && (name == "lyraTaskAwaitValue" || name == "lyraTaskAwaitOutcome")))
+                (index == 2 && (name == "lyraTaskAwaitValue" || name == "lyraTaskAwaitOutcome" ||
+                    name == "lyraTaskAwaitValueAt" || name == "lyraTaskAwaitOutcomeAt")))
                 return llvm::PointerType::getUnqual(call.getContext());
         }
         return nullptr;

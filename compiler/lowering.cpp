@@ -66,11 +66,12 @@ struct Layouts {
     mutable std::map<const std::string*, llvm::GlobalVariable*> embeddedConstants{};
     mutable std::vector<llvm::CallInst*> recursionPolls{};
     bool cooperative;
+    bool taskSnapshot;
     bool workers{};
 
-    Layouts(const CheckedModule& program, llvm::Module& module, Builder& builder)
+    Layouts(const CheckedModule& program, llvm::Module& module, Builder& builder, bool taskSnapshot)
         : program(program), module(module), dataLayout(module.getDataLayout()), functions(program.functions.size()),
-          cooperative(program.functions[*program.entry].syntax.isAsync) {
+          cooperative(program.functions[*program.entry].syntax.isAsync), taskSnapshot(taskSnapshot) {
         for (const auto& fn : program.functions) {
             workers |= std::ranges::any_of(fn.syntax.expressions, [](const Expr& expr) {
                 const auto* block = std::get_if<AsyncBlock>(&expr.node);
@@ -1600,16 +1601,24 @@ struct Emitter {
         return track(awaitValue(layouts.native(builder, type), task, site), type);
     }
 
+    llvm::Constant* suspensionSite(Span span) {
+        if (!layouts.taskSnapshot) return llvm::ConstantPointerNull::get(builder.getPtrTy());
+        auto site = source.userSite(span);
+        auto* location = llvm::ConstantStruct::getAnon({builder.CreateGlobalStringPtr(site.file),
+            builder.getInt64(site.start.line), builder.getInt64(site.start.column)});
+        return new llvm::GlobalVariable(module, location->getType(), true, llvm::GlobalValue::PrivateLinkage, location, "lyra.await.site");
+    }
+
     Value awaitValue(llvm::Type* type, Value task, Span site) {
         gc.rememberReference(task);
-        auto result = asyncAwait(builder, type, task, errorSlot);
+        auto result = asyncAwait(builder, type, task, errorSlot, suspensionSite(site));
         guardSlot(site, "await");
         return result;
     }
 
     Value awaitOutcome(ExprId id, Value task, Span site) {
         gc.rememberReference(task);
-        auto status = asyncAwaitOutcome(builder, task, errorSlot);
+        auto status = asyncAwaitOutcome(builder, task, errorSlot, suspensionSite(site));
         guardSlot(site, "awaitOutcome");
         auto type = rawType(id);
         auto invalid = label("outcome.invalid"), merge = label("outcome.end");
@@ -3008,7 +3017,7 @@ void gcInstrumentWrites(llvm::Module& module) {
 }
 
 std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vector<Source>& sources,
-        llvm::LLVMContext& context, const llvm::DataLayout& layout, bool optimized, bool symbols, bool cover) {
+        llvm::LLVMContext& context, const llvm::DataLayout& layout, bool optimized, bool symbols, bool cover, bool taskSnapshot) {
     auto module = std::make_unique<llvm::Module>("lyra", context);
     module->setTargetTriple(nativeTriple);
     module->setDataLayout(layout);
@@ -3017,7 +3026,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         module->setPIELevel(llvm::PIELevel::Large);
     }
     Builder builder(context);
-    Layouts layouts(program, *module, builder);
+    Layouts layouts(program, *module, builder, taskSnapshot);
     std::optional<DebugInfo> debug;
     if (symbols) debug.emplace(*module, layouts, sources, builder, optimized);
     LineCoverage coverage{*module};
@@ -3044,7 +3053,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         const auto& source = sources[fn.syntax.file];
         if (LineCoverage::includes(source)) coverage.includeUnexecuted(fn, source);
     }
-    bool commandLine = cover || windows || module->getFunction("lyraIoArgCount") || module->getFunction("lyraIoArgument");
+    bool commandLine = cover || taskSnapshot || windows || module->getFunction("lyraIoArgCount") || module->getFunction("lyraIoArgument");
     auto signature = commandLine ? llvm::FunctionType::get(builder.getInt32Ty(), {builder.getInt32Ty(), builder.getPtrTy()}, false)
                                  : llvm::FunctionType::get(builder.getInt32Ty(), false);
     auto main = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, nativeEntry, *module);
@@ -3079,9 +3088,16 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         auto* scope = debug->function(*main, site, type, llvm::DINode::FlagArtificial);
         builder.SetCurrentDebugLocation(llvm::DILocation::get(context, site.start.line, site.start.column, scope));
     }
+    Value snapshotDirectory = nullptr;
     if (commandLine) {
         Value count = main->getArg(0);
         if (cover) count = builder.CreateSelect(builder.CreateIsNotNull(coverageOutput), builder.CreateSub(count, builder.getInt32(2)), count);
+        if (taskSnapshot) {
+            snapshotDirectory = builder.CreateCall(module->getOrInsertFunction("lyraTestSnapshotDirectory",
+                builder.getPtrTy(), builder.getInt32Ty(), builder.getPtrTy()), {count, main->getArg(1)});
+            entryRoots.remember(snapshotDirectory, gcNoReferences());
+            count = builder.CreateSelect(builder.CreateIsNotNull(snapshotDirectory), builder.CreateSub(count, builder.getInt32(2)), count);
+        }
         builder.CreateCall(module->getOrInsertFunction("lyraIoSetArgs", builder.getVoidTy(), builder.getInt32Ty(), builder.getPtrTy()), {count, main->getArg(1)});
     }
     if (root.syntax.isAsync) {
@@ -3089,7 +3105,7 @@ std::unique_ptr<llvm::Module> lower(const CheckedModule& program, const std::vec
         entryRoots.rememberReference(task);
         auto result = NativeExceptions{builder}.created(task, sources[root.syntax.file], root.syntax.name.span);
         exit(asyncEntry(builder, result, layouts.typeToken(builder, taskCycleError), root.result == Type::Unit ? nullptr : layouts.native(builder, root.result),
-            root.result.kind == Type::Result && program.sumTypes[root.result.id].failure == Type::Error));
+            root.result.kind == Type::Result && program.sumTypes[root.result.id].failure == Type::Error, snapshotDirectory));
     } else {
         auto slot = NativeExceptions{builder}.outcomeSlot();
         entryRoots.referenceSlot(slot);
