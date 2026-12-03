@@ -33,6 +33,7 @@
 #include <linux/fs.h>
 #include <linux/openat2.h>
 #include <linux/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -963,6 +964,46 @@ extern "C" int64_t lyraFsDirStatus(const LyraFsDirectory* directory) { return di
 extern "C" int64_t lyraFsDirCount(const LyraFsDirectory* directory) { return directory->count; }
 extern "C" const void* lyraFsDirName(const LyraFsDirectory* directory, int64_t index) { return directory->names[index]; }
 extern "C" const void* lyraFsDirNameBytes(const LyraFsDirectory* directory, int64_t index) { return directory->names[index]; }
+
+struct LyraFsDiskSpace {
+    int status{};
+    uint64_t total{}, free{}, available{};
+};
+
+extern "C" const LyraFsDiskSpace* lyraFsDiskSpace(const void* path) {
+    auto sample = [&]() -> LyraFsDiskSpace {
+        ByteBuffer name;
+        if (auto status = nativePath(path, name)) return {.status = status};
+        uint64_t unit, total, free, available;
+        {
+            lyraRuntime::GcBlocking blocked;
+#ifdef _WIN32
+            FsRequest request;
+            if (auto status = uv_fs_statfs(nullptr, &request.request, name.data, nullptr); status < 0)
+                return {.status = metadataStatus(status)};
+            const auto& info = *static_cast<const uv_statfs_t*>(request.request.ptr);
+            unit = info.f_bsize;
+#else
+            struct statvfs info;
+            if (statvfs(name.data, &info) < 0) return {.status = metadataStatus(uv_translate_sys_error(errno))};
+            unit = info.f_frsize;
+#endif
+            total = info.f_blocks;
+            free = info.f_bfree;
+            available = info.f_bavail;
+        }
+        if (!unit || std::max({total, free, available}) > UINT64_MAX / unit) return {.status = EOVERFLOW};
+        return {0, total * unit, free * unit, available * unit};
+    }();
+    auto* result = lyraGcAllocTyped<LyraFsDiskSpace>();
+    *result = sample;
+    return result;
+}
+
+extern "C" int64_t lyraFsDiskSpaceStatus(const LyraFsDiskSpace* sample) { return sample->status; }
+extern "C" uint64_t lyraFsDiskSpaceTotal(const LyraFsDiskSpace* sample) { return sample->total; }
+extern "C" uint64_t lyraFsDiskSpaceFree(const LyraFsDiskSpace* sample) { return sample->free; }
+extern "C" uint64_t lyraFsDiskSpaceAvailable(const LyraFsDiskSpace* sample) { return sample->available; }
 
 extern "C" const void* lyraFsJoinBytes(const void* joined, const void* part) { return lyraFsPathJoin(joined, part); }
 

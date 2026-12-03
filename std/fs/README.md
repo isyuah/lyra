@@ -4,6 +4,7 @@
 - `listDir(path): Result<List<String>, IoError>` 列出直接子项的名称而非完整路径，不含 `.` 和 `..`。顺序不作承诺。不能表示为 UTF-8 的名称使操作失败，不返回截断后的名单。
 - `mkdirAll(path): Result<Unit, IoError>` 创建缺少的父目录，已存在的目录成功；同名文件或其他系统失败返回错误。`removeFile(path): Result<Unit, IoError>` 删除单个文件，不遍历目录。
 - `stat(path, followSymlinks: true)` 返回 `Result<FileInfo?, IoError>`。缺失为 `Ok(None)`。`stat(file)` 从打开的句柄取样，路径重新指向其他文件时仍返回原句柄的信息。快照包含种类、大小、可用的时间、文件身份和硬链接数。`exists`、`isDir` 共享相同的路径检查。
+- `diskSpace(path)` 查询已有文件或目录所在卷的总空间、空闲空间和调用方可用空间，单位为字节。Linux 的保留块和 Windows 的配额可能让可用空间小于空闲空间。
 - `rename(from, to, replace: false)` 是同文件系统的原子重命名，默认使用原生不覆盖操作；`copy(from, to, replace: false)` 复制文件，默认独占创建目标，不承诺原子替换或完整元数据复制。需要覆盖时显式指定 `replace: true`。
 - `removeDir(path)` 只删除空目录，不递归。`cwd(): Result<String, IoError>` 读取当前进程的工作目录。
 - `createTempFile(directory, prefix: String = "lyra-"): Result<TempFile, IoError>` 在指定目录独占创建文件，返回实际 `path` 和可写的 `file: File`，不关闭后再打开。前缀不可含 `/`、`\`、`:` 或 NUL。通过 `file.close()` 和 `removeFile(path)` 显式清理。

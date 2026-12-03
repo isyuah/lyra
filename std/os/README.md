@@ -5,6 +5,7 @@
 - 使用 `fn main(): Int` 或 `async fn main(): Int` 返回 `0..255`。先执行 `defer`，异步入口还会等待结构化子任务收尾；范围外的结果打印诊断并退出 `1`。
 - `platform()` 返回 `Platform.Windows` 或 `Platform.Linux`。编译期常量 `architecture` 随 SDK 目标设置，值为 `"x86_64"` 或 `"aarch64"`。
 - `executablePath()`、`homeDir()` 和 `tempDir()` 查询宿主路径，并提供对应的 `Bytes` 入口以保留 Linux 非 UTF-8 路径。`hostname()`、`processId()` 和 `parentProcessId()` 查询宿主及进程信息。
+- `cpuCount()` 返回宿主在线逻辑 CPU 数。`memoryInfo()` 返回物理内存总量与宿主估算的可用量，单位为字节。`uptime()` 返回自开机以来的 `Duration`，包含挂起时间。指定路径的磁盘容量由 `std.fs.diskSpace(path)` 查询。
 - `waitSignal(signal)` 是一次性冷 Task。Linux 支持 `Interrupt`（SIGINT）、`Terminate`（SIGTERM）；Windows 控制台支持 `Interrupt`（Ctrl+C）、`Break`（Ctrl+Break）。其他组合返回 `Err(Unsupported)`。任务激活后才订阅；收到信号或取消时先移除监听再完成任务。Windows 强制结束进程不会发送可捕获的信号。
 
 `await runProcess(["git", "status"], ProcessOptions(timeoutMs: 5000))` 把程序和参数分别交给 libuv，不把参数拼成 shell 命令；程序查找和可执行文件格式遵循宿主规则。子进程继承环境，默认 stdin 关闭。指定 `ProcessOptions(stdin: bytes)` 后，输入与 stdout / stderr 同时传输，写完自动发送 EOF；子进程提前关闭 stdin 不会替代它本身的退出状态。stdout 和 stderr 分别以 `Bytes` 返回，合计最多 `maxOutputBytes`。非零退出码和信号属于 `Ok(ProcessResult)`，启动、管道、超时和超限属于 `Err(ProcessError)`。

@@ -83,6 +83,32 @@ async fn main(): Result<Unit, Error> {
                 result = subprocess.run([app], input=b'', capture_output=True, timeout=8)
                 self.assertEqual((result.returncode, result.stdout.decode(), result.stderr.decode()), (0, '', ''))
 
+    def test_host_resources_and_path_scoped_disk_space(self):
+        app = self.build(r'''
+import std.fs.{Path, diskSpace}
+import std.io.{IoErrorKind}
+import std.os.{cpuCount, executablePathBytes, memoryInfo, uptime}
+
+async fn main(): Result<Unit, Error> {
+    #assert(cpuCount()? > 0)
+    val memory = memoryInfo()?
+    #assert(memory.totalBytes > 0 && memory.totalBytes >= memory.availableBytes)
+    val first = uptime()?
+    val second = uptime()?
+    #assert(first.seconds >= 0 && second.compareTo(first) >= 0)
+    val path = Path.fromBytes(executablePathBytes()?)?
+    val disk = diskSpace(path)?
+    #assert(disk.totalBytes > 0 && disk.totalBytes >= disk.freeBytes && disk.freeBytes >= disk.availableBytes)
+    #assert((diskSpace(path.parent().unwrap())?).totalBytes == disk.totalBytes)
+    #assert(match diskSpace(path.withName(b"missing")?) {
+        Err(error) => error.kind == IoErrorKind.NotFound, _ => false,
+    })
+    Ok({})
+}
+''')
+        result = subprocess.run([app], capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     def test_exit_codes_and_assertion_source_with_cleanup(self):
         for entry in ('fn', 'async fn'):
             for code in (73, 256):
