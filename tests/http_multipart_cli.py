@@ -1,7 +1,6 @@
 import contextlib
 import http.client
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +16,7 @@ MEDIA = 'Multipart/Form-Data; ignored=token; BOUNDARY="test: upload"'
 SOURCE = r'''
 import std.http.{Body, HttpError, HttpServerOptions, Request, Response, Router, bodyReader, listen}
 import std.httpMultipart.{MultipartError, MultipartErrorKind, MultipartLimit, MultipartOptions, MultipartReader, MultipartWriter}
-import std.io.{AsyncWriter, BlockingWriter, ByteBuffer, File, GrowingBuffer, IoError, readLine}
+import std.io.{AsyncReader, AsyncWriter, BlockingWriter, ByteBuffer, ByteView, File, GrowingBuffer, IoError, MutableByteView, ReadResult}
 import std.os.{args}
 
 async fn verifyMemoryRoundTrip(): Result<Unit, Error> {
@@ -143,22 +142,35 @@ async fn expirePart(request: Request): Response {
     Response.text(200, "stale checked")
 }
 
-async fn cancelRead(request: Request): Response {
-    val reader = requirePart(MultipartReader.fromRequest(request))
+class GatedInput(val started: Channel<Unit>, val release: Channel<Unit>) {
+    pub async fn readInto(destination: MutableByteView): ReadResult {
+        val _ = await started.send({})
+        val _ = await release.receive()
+        val bytes = b"--cancel--\r\n"
+        destination.copyFrom(ByteView.of(bytes)).unwrap()
+        ReadResult.End(bytes.size)
+    }
+}
+
+async fn verifyCancellation(): Unit {
+    val started = Channel<Unit>(0)
+    val release = Channel<Unit>(0)
+    val source = GatedInput(started, release) as dyn AsyncReader
+    val reader = requirePart(MultipartReader.fromReader(source, "multipart/form-data; boundary=cancel"))
     val reading = spawn reader.next()
-    await sleepMs(0)
+    val _ = await started.receive()
     #assert(multipartFailed(await reader.next(), MultipartErrorKind.Busy))
-    print("waiting for cancellation")
-    await blocking { val _ = readLine() }
     reading.cancel()
     #assert(match awaitOutcome(reading) { Cancelled(_) => true, _ => false })
-    #assert(match await reader.next() { Err(error) => match error.kind { Http(_) => true, _ => false }, _ => false })
-    print("lease released")
-    Response.text(200, "must not write")
+    val retry = spawn reader.next()
+    val _ = await started.receive()
+    val _ = await release.send({})
+    #assert(match await retry { Ok(None) => true, _ => false })
 }
 
 async fn main(): Unit {
     (await verifyMemoryRoundTrip()).unwrap()
+    await verifyCancellation()
     val arguments = requireIo(args())
     val destination = arguments[0]
     val stream = arguments.size == 1
@@ -171,7 +183,6 @@ async fn main(): Unit {
         })
     }
     router.post("/stale", expirePart)
-    router.post("/cancel", cancelRead)
     router.get("/ok", async (request: Request) => { Response.text(200, "ok") })
     print(listener.port())
     await router.serve(listener)
@@ -257,13 +268,6 @@ class HttpMultipart(unittest.TestCase):
                 self.assertEqual(upload(connection, b'--' + BOUNDARY + b'--'), (200, b''))
 
             self.check_failures(port)
-            with socket.create_connection(('127.0.0.1', port), timeout=8) as connection:
-                connection.sendall(b'POST /cancel HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\nContent-Type: ' + MEDIA.encode() + b'\r\n\r\n')
-                self.assertEqual(output.line(), b'waiting for cancellation\n')
-                process.stdin.write(b'cancel\n')
-                process.stdin.flush()
-                self.assertEqual(connection.recv(1), b'')
-                self.assertEqual(output.line(), b'lease released\n')
             with contextlib.closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as connection:
                 connection.request('GET', '/ok')
                 self.assertEqual(response(connection), (200, b'ok'))

@@ -66,7 +66,7 @@ class Modules(unittest.TestCase):
         self.assertEqual((runtime['status'], runtime['exitCode'], runtime['stdout']), ('failed', 7, 'ran\n'))
         self.assertEqual((syntax['status'], syntax['error']['code'], syntax['error']['phase']), ('failed', 'LYP0001', 'build'))
         self.assertEqual((syntax['error']['line'], syntax['error']['column']), (2, 13))
-        self.assertEqual(Path(syntax['error']['file']), cases / 'syntax.ly')
+        self.assertTrue(Path(syntax['error']['file']).samefile(cases / 'syntax.ly'), syntax['error'])
         self.assertEqual((syntax['timings']['checkMs'], syntax['timings']['runMs']), (0, 0))
         self.assertEqual({record['code'] for record in json.loads(run.stderr)}, {'LYN0001', 'LYP0001', 'LYC0003'})
         self.assertEqual((working['status'], working['stdout']), ('passed', '42\n'))
@@ -102,13 +102,14 @@ async fn main(): Unit {
         timed = self.command(*arguments, '--format=json', ok=False)
         result, = json.loads(timed.stdout)['tests']
         self.assertEqual((result['status'], result['error']['code']), ('failed', 'LYB0003'))
+        self.assertIn('taskSnapshot', result, result)
         snapshot = result['taskSnapshot']
         self.assertEqual(snapshot['status'], 'captured')
         self.assertFalse(snapshot['truncated'])
         tasks = {task['id']: task for task in snapshot['tasks']}
         root, = [task for task in tasks.values() if 'owner' not in task]
         self.assertEqual((root['wait'], root['suspended']['line']), ('await', 12))
-        self.assertEqual(Path(root['suspended']['file']), source)
+        self.assertTrue(Path(root['suspended']['file']).samefile(source), root['suspended'])
         channel_waiter = tasks[root['target']]
         self.assertEqual((channel_waiter['owner'], channel_waiter['wait'], channel_waiter['suspended']['line']), (root['id'], 'await', 4))
         channel = tasks[channel_waiter['target']]

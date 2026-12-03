@@ -612,6 +612,7 @@ async fn main(): Unit {
     routes.post("/cancel", async (request: Request) => {
         val reading = spawn request.readBody()
         await sleepMs(0)
+        #assert(failed(await request.readBody(), HttpErrorKind.Busy))
         print("waiting for cancellation")
         await blocking { val _ = readLine() }
         reading.cancel()
