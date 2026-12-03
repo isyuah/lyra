@@ -395,6 +395,94 @@ extern "C" int32_t nativeCount(int32_t amount) noexcept {
                 ran = self.command('run', app, '--offline', *options, compiler=compiler, environment=cached_environment)
                 self.assertEqual(ran.stdout.splitlines(), ['44', '-1'])
 
+    def test_native_cache_tracks_transitive_headers_and_include_search(self):
+        native = self.root / 'native'
+        native.mkdir()
+        early, late = self.root / 'first headers', self.root / 'last headers'
+        early.mkdir()
+        late.mkdir()
+        value = native / 'value.h'
+        value.write_text('#define BASE 20\n')
+        (native / 'api.h').write_text('#include "value.h"\n')
+        (late / 'choice.h').write_text('#define CHOICE 1\n')
+        (native / 'primary.c').write_text('''#include "api.h"
+#include <choice.h>
+int primary(void) { return BASE + CHOICE; }
+''')
+        (native / 'other.c').write_text('int other(void) { return 2; }\n')
+        (self.root / 'lyra.json').write_text(json.dumps(dict(name='test/native-cache', version='1.0.0', native={
+            'sources': ['native/primary.c', 'native/other.c'], 'headers': ['native/api.h', 'native/value.h'],
+        })))
+
+        def lyra(offset):
+            self.main.write_text(f'''extern fn primary(): Int32;
+extern fn other(): Int32;
+fn main(): Unit {{ print(primary() + other() + {offset}) }}
+''')
+
+        cache = self.root / 'cache'
+        output = executable(self.root / 'app')
+        environment = {**os.environ, 'CPATH': os.pathsep.join(map(str, (early, late))), 'LYRA_CACHE': str(cache)}
+        native_cache = cache / 'compiler/native'
+        stamp = 1_000_000_000
+
+        def build_and_read(expected, *flags):
+            self.command('build', self.root, '--release', '-o', output, *flags, environment=environment)
+            ran = subprocess.run([output], capture_output=True, timeout=10)
+            self.assertEqual((ran.returncode, ran.stdout), (0, f'{expected}\n'.encode()))
+
+        lyra(0)
+        build_and_read(23)
+        objects = set((native_cache / 'objects').glob('*.object'))
+        self.assertEqual(len(objects), 2)
+        archive, = (native_cache / 'archives').glob('*.archive')
+        os.utime(output, ns=(stamp, stamp))
+        build_and_read(23)
+        self.assertEqual(output.stat().st_mtime_ns, stamp)
+
+        for cached in objects | {archive}:
+            os.utime(cached, ns=(stamp, stamp))
+        lyra(10)
+        build_and_read(33)
+        for cached in objects | {archive}:
+            self.assertEqual(cached.stat().st_mtime_ns, stamp)
+
+        broken_object = next(iter(objects))
+        for cached in (broken_object, archive):
+            cached.write_bytes(b'corrupt')
+        build_and_read(33)
+        for cached in (broken_object, archive):
+            self.assertNotEqual(cached.read_bytes(), b'corrupt')
+
+        original = value.stat()
+        value.write_text('#define BASE 30\n')
+        os.utime(value, ns=(original.st_atime_ns, original.st_mtime_ns))
+        build_and_read(43)
+        self.assertEqual(len(set((native_cache / 'objects').glob('*.object')) - objects), 1)
+        (early / 'choice.h').write_text('#define CHOICE 5\n')
+        build_and_read(47)
+        os.utime(output, ns=(stamp, stamp))
+        build_and_read(47, '--rebuild')
+        self.assertNotEqual(output.stat().st_mtime_ns, stamp)
+
+    def test_native_cache_cannot_restore_assembly_with_external_data(self):
+        native = self.root / 'native'
+        native.mkdir()
+        (native / 'fixture.c').write_text(r'''__asm__(".data\n.globl payload\npayload:\n.incbin \"payload.bin\"\n.text");
+extern const unsigned char payload[];
+int payloadByte(void) { return payload[0]; }
+''')
+        (self.root / 'lyra.json').write_text(json.dumps(dict(name='test/native-assembly', version='1.0.0', native={
+            'sources': ['native/fixture.c'],
+        })))
+        self.main.write_text('extern fn payloadByte(): Int32;\nfn main(): Unit { print(payloadByte()) }')
+
+        payload = self.root / 'payload.bin'
+        for byte in (13, 29):
+            payload.write_bytes(bytes([byte]))
+            ran = self.command('run', self.root, '--release')
+            self.assertEqual(ran.stdout, f'{byte}\n')
+
     def test_release_discards_unused_native_sections_and_keeps_function_addresses(self):
         native = self.root / 'native'
         native.mkdir()

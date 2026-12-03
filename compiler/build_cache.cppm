@@ -2,6 +2,7 @@ module;
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -148,13 +149,17 @@ public:
         key = fingerprint();
     }
 
-    bool reuse(std::vector<Diagnostic>& warnings) const {
+    bool reuse(std::vector<Diagnostic>& warnings, const std::function<std::optional<std::string>()>& nativeInputs) {
         if (!key || !prior) return false;
         std::error_code error;
         const auto* object = prior->getAsObject();
         if (object->getString("inputs") != *key) return false;
         auto* embedded = object->getArray("embedded");
         if (!embedded || !std::ranges::all_of(*embedded, [&](const auto& input) { return unchangedEmbed(input); })) return false;
+        auto savedNative = object->getString("native");
+        if (!savedNative) return false;
+        auto native = nativeInputs();
+        if (!native || *savedNative != *native) return false;
         auto* artifacts = object->getArray("artifacts");
         const auto expected = windows && (!options.release || options.debugInfo) ? 2u : 1u;
         if (!artifacts || artifacts->size() != expected) return false;
@@ -178,18 +183,21 @@ public:
             if (!readWarning(value, warning)) return false;
             restored.push_back(std::move(warning));
         }
+        saveSdkDigests();
         warnings.insert(warnings.end(), std::make_move_iterator(restored.begin()), std::make_move_iterator(restored.end()));
         return true;
     }
 
-    void store(const std::vector<NativeArtifact>& files, std::span<const Diagnostic> warnings, std::span<const EmbedInput> embeds) {
-        if (!key) return;
+    void store(const std::vector<NativeArtifact>& files, std::span<const Diagnostic> warnings, std::span<const EmbedInput> embeds,
+        const std::optional<std::string>& native) {
+        const bool unchanged = key && native && fingerprint() == key;
+        saveSdkDigests();
+        if (!unchanged) return;
         json::Array artifacts, messages, embedded;
         for (const auto& [file, hash] : files) {
             if (!hash) return;
             artifacts.push_back(json::Object{{"file", pathText(file)}, {"hash", *hash}});
         }
-        if (fingerprint() != key) return;
         for (const auto& embed : embeds) {
             json::Object input{{"package", embed.package}, {"path", embed.request.path.text}, {"hash", embed.digest}};
             auto record = [&](auto name, const auto& filter) {
@@ -203,8 +211,41 @@ public:
             embedded.emplace_back(std::move(input));
         }
         for (const auto& warning : warnings) messages.push_back(warningRecord(warning));
-        writeRecord(record, json::Object{{"format", 1}, {"inputs", *key}, {"artifacts", std::move(artifacts)}, {"warnings", std::move(messages)}, {"embedded", std::move(embedded)}});
-        if (sdkChanged) writeRecord(sdkRecord, json::Object{{"format", 1}, {"files", std::move(sdkDigests)}});
+        writeRecord(record, json::Object{{"format", 1}, {"inputs", *key}, {"native", *native}, {"artifacts", std::move(artifacts)},
+            {"warnings", std::move(messages)}, {"embedded", std::move(embedded)}});
+    }
+
+    std::optional<std::string> nativeToolFingerprint(NativePackageTool tool) {
+        try {
+            const auto& sdk = sdkRoot();
+            auto tools = sdk / "libexec/lyra";
+            std::set<fs::path> files{executablePath(tools / fromUtf8(nativePackageToolName(tool)))};
+            if constexpr (windows) {
+                for (const auto& file : fs::directory_iterator(tools)) if (file.path().extension() == ".dll") files.insert(file.path());
+            } else {
+                files.insert(fromUtf8(linuxLoader));
+                auto host = sdk / "lib/lyra/host";
+                if (fs::is_directory(host)) for (const auto& file : fs::recursive_directory_iterator(host)) {
+                    if (file.is_regular_file()) files.insert(file.path());
+                }
+                auto system = fs::canonical(fromUtf8(linuxLoader)).parent_path();
+                for (auto name : {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1"}) files.insert(system / name);
+            }
+            llvm::BLAKE3 digest;
+            auto text = [&](llvm::StringRef value) { digest.update(std::to_string(value.size())); digest.update(":"); digest.update(value); };
+            for (const auto& file : files) {
+                auto stamp = fileChangeStamp(file);
+                if (!stamp) return {};
+                auto hash = sdkDigest(file);
+                if (!hash || fileChangeStamp(file) != stamp) return {};
+                text(pathText(file));
+                text(*stamp);
+                text(*hash);
+            }
+            return llvm::toHex(digest.final(), true);
+        } catch (const fs::filesystem_error&) {
+            return {};
+        }
     }
 
 private:
@@ -266,6 +307,11 @@ private:
         }
     }
 
+    void saveSdkDigests() {
+        if (sdkChanged) writeRecord(sdkRecord, json::Object{{"format", 1}, {"files", std::move(sdkDigests)}});
+        sdkChanged = false;
+    }
+
     std::optional<std::string> sdkDigest(const fs::path& file) {
         auto before = fileChangeStamp(file);
         auto name = pathText(file);
@@ -309,7 +355,7 @@ private:
                     tree(package.root / "src", true);
                     for (const auto& [alias, target] : package.dependencies) pending.push_back(target);
                     for (const auto& [macro, inputs] : package.macroInputs) for (const auto& [name, file] : inputs) add(package.root / file);
-                    if (!package.native.sources.empty()) return {};
+                    for (const auto& file : package.native.sources) add(package.root / file);
                     for (const auto& file : package.native.headers) add(package.root / file);
                     if (auto archive = package.native.archives.find(nativePackageTarget); archive != package.native.archives.end())
                         for (const auto& file : archive->second) add(package.root / file);

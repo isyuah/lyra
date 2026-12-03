@@ -166,7 +166,7 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
 }
 
 std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bool library, const fs::path& output, std::vector<Diagnostic>& warnings,
-    const PackageGraph* graph = nullptr, std::string_view entry = {}) {
+    auto&& nativeLibraries) {
     if (opts.buildProgress) llvm::errs() << "==> 正在进行类型检查…\n";
     auto module = check(std::move(program.syntax), program.sources, !library);
     warnings.insert(warnings.end(), module.warnings.begin(), module.warnings.end());
@@ -175,7 +175,7 @@ std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bo
         if (fs::equivalent(input, output)) throw Diagnostic{"LYI0001", "输出路径不能覆盖编译期只读输入：" + pathText(output)};
     }
     if (opts.buildProgress) llvm::errs() << "==> 正在生成并链接原生产物…\n";
-    auto native = graph ? buildNativePackages(*graph, entry, output, opts.native) : NativeLibraries{};
+    const auto& native = nativeLibraries();
     auto libraries = opts.libraries;
     libraries.insert(libraries.end(), native.libraries.begin(), native.libraries.end());
     return build(module, program.sources, output, opts.native, libraries);
@@ -185,7 +185,13 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
     const fs::path& output, bool library, std::vector<Diagnostic>& warnings, auto&& load, const fs::path& test = {}) {
     if (opts.buildProgress && !opts.rebuild) llvm::errs() << "==> 正在检查构建缓存…\n";
     BuildCache cache(directory, graph, entry, output, opts.native, opts.libraries, test, opts.rebuild);
-    if (!opts.rebuild && cache.reuse(warnings)) {
+    std::optional<NativeLibraries> native;
+    auto nativeLibraries = [&]() -> const NativeLibraries& {
+        if (!native) native.emplace(graph ? buildNativePackages(*graph, entry, output, opts.native, opts.rebuild,
+            [&](NativePackageTool tool) { return cache.nativeToolFingerprint(tool); }) : NativeLibraries{});
+        return *native;
+    };
+    if (!opts.rebuild && cache.reuse(warnings, [&] { return nativeLibraries().fingerprint(); })) {
         if (opts.buildProgress) llvm::errs() << "==> 已复用构建产物 " << pathText(output) << '\n';
         return;
     }
@@ -193,8 +199,8 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
     if (opts.buildProgress) llvm::errs() << "==> 正在加载源码…\n";
     auto program = load();
     auto inputs = std::move(program.embeddedInputs);
-    auto artifacts = compile(opts, std::move(program), library, output, warnings, graph, entry);
-    cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs);
+    auto artifacts = compile(opts, std::move(program), library, output, warnings, nativeLibraries);
+    cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs, nativeLibraries().fingerprint());
     if (opts.buildProgress) llvm::errs() << "==> 构建完成 " << pathText(output) << '\n';
 }
 

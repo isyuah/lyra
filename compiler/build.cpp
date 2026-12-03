@@ -131,17 +131,22 @@ bool writeObject(llvm::StringRef path, llvm::StringRef bytes, llvm::StringRef ch
     return false;
 }
 
-bool restoreObject(const fs::path& cache, llvm::StringRef key, llvm::StringRef object) {
+}
+
+bool restoreCachedNative(const fs::path& cache, std::string_view key, const fs::path& output) {
     std::error_code error;
     if (!fs::is_regular_file(cache, error)) return false;
     auto input = llvm::MemoryBuffer::getFile(pathText(cache));
     if (!input) return false;
     auto [checksum, bytes] = (*input)->getBuffer().split('\n');
-    return checksum.size() == 64 && !bytes.empty() && checksum == objectChecksum(key, bytes) && writeObject(object, bytes);
+    if (checksum.size() != 64 || bytes.empty() || checksum != objectChecksum(key, bytes)) return false;
+    if (writeObject(pathText(output), bytes)) return true;
+    fs::remove(output, error);
+    return false;
 }
 
-void storeObject(const fs::path& cache, llvm::StringRef key, llvm::StringRef object) {
-    auto input = llvm::MemoryBuffer::getFile(object);
+void storeCachedNative(const fs::path& cache, std::string_view key, const fs::path& output) {
+    auto input = llvm::MemoryBuffer::getFile(pathText(output));
     if (!input) return;
     auto bytes = (*input)->getBuffer();
     try {
@@ -155,6 +160,8 @@ void storeObject(const fs::path& cache, llvm::StringRef key, llvm::StringRef obj
         return;
     }
 }
+
+namespace {
 
 std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMachine& machine, const fs::path& output, bool release, bool symbols,
                     const std::vector<fs::path>& libraries) {
@@ -171,7 +178,7 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
     auto cacheBase = cacheOverride();
     auto cacheRoot = cacheBase.empty() ? output.parent_path() / ".lyra-cache" / "objects" : cacheBase / "compiler" / "objects";
     auto cacheObject = cacheRoot / fromUtf8(cacheKey + ".object");
-    bool cacheMiss = !restoreObject(cacheObject, cacheKey, objectText);
+    bool cacheMiss = !restoreCachedNative(cacheObject, cacheKey, object);
     if (cacheMiss) emitObject(module, machine, object, release);
 
     std::vector<std::string> link;
@@ -248,7 +255,7 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
         append(target, {"crtendS.o", "crtn.o"});
     }
     linkNative(sdk, link, log);
-    if (cacheMiss) storeObject(cacheObject, cacheKey, objectText);
+    if (cacheMiss) storeCachedNative(cacheObject, cacheKey, object);
     std::vector<NativeArtifact> artifacts{{output, fileContentKey(executable)}};
     if constexpr (windows) {
         if (symbols) {

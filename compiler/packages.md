@@ -86,7 +86,7 @@ lyra registry yank acme/config@0.1.0
 
 `build`、`run` 和 `test` 在包解析后校验源码、宏输入、SDK 与原生目标文件、静态库的内容指纹。现有可执行文件及其 PDB 也匹配时，直接复用构建结果和警告，跳过解析、类型检查、LLVM lowering 和链接。每次直接校验项目输入与产物内容；未变化的 SDK 文件用文件身份、大小和系统变更时间复用其摘要。构建记录使用 `LYRA_CACHE/compiler/builds/`，未设置时写入输出目录的 `.lyra-cache/builds/`。删除或修改产物、输入变化、损坏或缺失记录会触发构建；`--rebuild` 可跳过构建结果和 SDK 摘要的复用。
 
-含 C/C++ 源码的依赖、GNU linker script 和 thin archive 可引用额外文件。在能完整记录这些依赖前，涉及这些输入的构建不复用整个产物。
+对包内 `native.sources`，Clang 先按当前头文件搜索结果预处理，再以完整依赖、编译参数和 SDK 工具内容校验各 C/C++ 目标文件。缓存写入使用已经核对的文件快照。若无法用快照复现编译输入，则直接编译该源码。归档按有序的目标文件内容复用，最终产物按实际链接的归档内容校验。`build`、`run` 和各测试入口共享 `LYRA_CACHE/compiler/native/`，未设置时使用 workspace 的 `build/.lyra-cache/native/`。`--rebuild` 强制重编并重新归档。通过 `--link` 接入 GNU linker script 或 thin archive 的构建仍逐次链接。
 
 原生目标文件缓存仍使用同一缓存根下的 `objects/`，键包含精确 LLVM IR、目标三元组、CPU、LLVM 版本及代码生成选项。前端重跑后若 LLVM IR 未变，仍可命中目标文件缓存。构建记录只用于同一输出路径，不把其他目录里的可执行文件或 PDB 恢复到这里。
 

@@ -2,6 +2,7 @@ module;
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -9,9 +10,14 @@ module;
 #include <string>
 #include <string_view>
 #include <vector>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Object/Archive.h>
 #include <llvm/Object/ObjectFile.h>
+#include <llvm/Support/BLAKE3.h>
+#include <llvm/Support/FormatVariadic.h>
+#include <llvm/Support/JSON.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Process.h>
 #include <llvm/Support/Program.h>
 
 export module lyra.native_packages;
@@ -22,16 +28,26 @@ import lyra.source;
 
 namespace lyra {
 namespace fs = std::filesystem;
+namespace json = llvm::json;
+
+export using NativeToolFingerprint = std::function<std::optional<std::string>(NativePackageTool)>;
 
 export struct NativeLibraries {
     std::unique_ptr<StagingDirectory> staging;
     std::vector<fs::path> libraries;
+    std::optional<std::string> fingerprint() const;
 };
 
 namespace {
 
-void runTool(std::string_view tool, const std::vector<std::string>& command, const fs::path& stderrFile, const std::string& label) {
-    auto binary = executablePath(sdkRoot() / "libexec/lyra" / fromUtf8(tool));
+void hashText(llvm::BLAKE3& digest, llvm::StringRef text) {
+    digest.update(std::to_string(text.size()));
+    digest.update(":");
+    digest.update(text);
+}
+
+void runTool(NativePackageTool tool, const std::vector<std::string>& command, const fs::path& stderrFile, const std::string& label) {
+    auto binary = executablePath(sdkRoot() / "libexec/lyra" / fromUtf8(nativePackageToolName(tool)));
     if (!fs::is_regular_file(binary)) throw Diagnostic{"LYB0004", "SDK 缺少 C 工具：" + pathText(binary)};
     auto binaryText = pathText(binary);
     auto hostLibraries = pathText(sdkRoot() / "lib/lyra/host");
@@ -46,6 +62,183 @@ void runTool(std::string_view tool, const std::vector<std::string>& command, con
     if (status == 0) return;
     if (auto captured = llvm::MemoryBuffer::getFile(log)) reason += (*captured)->getBuffer().str();
     throw Diagnostic{"LYB0004", label + "（退出码 " + std::to_string(status) + "）：\n" + reason};
+}
+
+std::optional<std::vector<fs::path>> readDependencies(const fs::path& file) {
+    auto input = llvm::MemoryBuffer::getFile(pathText(file));
+    if (!input) return {};
+    auto text = (*input)->getBuffer();
+    if (!text.consume_front("lyra:")) return {};
+    std::vector<fs::path> paths;
+    std::string name;
+    while (!text.empty()) {
+        const char ch = text.front();
+        text = text.drop_front();
+        if (ch == '\\' && (text.consume_front("\r\n") || text.consume_front("\n"))) continue;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!name.empty()) paths.push_back(fs::absolute(fromUtf8(name)));
+            name.clear();
+        } else if (ch == '\\' && !text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '#' || text.front() == ':')) {
+            name.push_back(text.front());
+            text = text.drop_front();
+        } else {
+            if (ch == '$') text.consume_front("$");
+            name.push_back(ch);
+        }
+    }
+    if (!name.empty()) paths.push_back(fs::absolute(fromUtf8(name)));
+    if (paths.empty()) return {};
+    return paths;
+}
+
+std::string stagedPathKey(const fs::path& path, const fs::path& root) {
+    auto relative = path.lexically_relative(root);
+    if (!relative.empty() && *relative.begin() != "..") return "staged/" + pathText(relative);
+    return "external/" + pathText(path);
+}
+
+void hashPreprocessor(llvm::BLAKE3& digest, llvm::StringRef text, llvm::StringRef root) {
+    while (!text.empty()) {
+        auto [line, rest] = text.split('\n');
+        text = rest;
+        auto [marker, name] = line.split('"');
+        // Clang's line markers contain the physical staging directory even with -ffile-prefix-map.
+        if (marker.starts_with("# ") && marker.size() > 2 && llvm::isDigit(marker[2]) && name.starts_with(root) &&
+            name.size() > root.size() && (name[root.size()] == '/' || name[root.size()] == '\\')) {
+            hashText(digest, "staged line marker");
+            hashText(digest, marker);
+            hashText(digest, name.drop_front(root.size()));
+        } else {
+            hashText(digest, "line");
+            hashText(digest, line);
+        }
+    }
+    hashText(digest, "end of preprocessing");
+}
+
+struct NativeInputs {
+    std::string key, preprocessed;
+    std::map<fs::path, std::string> files;
+};
+
+void preprocess(const std::vector<std::string>& flags, const fs::path& source, const fs::path& output, const fs::path& deps,
+    const fs::path& log, const std::string& failure) {
+    auto command = flags;
+    if (!deps.empty()) command.insert(command.end(), {"-MD", "-MF", pathText(deps), "-MT", "lyra"});
+    command.insert(command.end(), {"-E", pathText(source), "-o", pathText(output)});
+    runTool(NativePackageTool::Compiler, command, log, failure);
+}
+
+std::optional<NativeInputs> probeInputs(const std::vector<std::string>& flags, const fs::path& source, const fs::path& root,
+    const fs::path& scratch, const fs::path& log, const std::string& failure, std::string_view tools) {
+    preprocess(flags, source, scratch / "source.i", scratch / "source.d", log, failure);
+    auto text = llvm::MemoryBuffer::getFile(pathText(scratch / "source.i"));
+    auto dependencies = readDependencies(scratch / "source.d");
+    if (!text || !dependencies) return {};
+
+    NativeInputs inputs;
+    llvm::BLAKE3 digest;
+    hashText(digest, "lyra-c-object-v2");
+    hashText(digest, tools);
+    hashText(digest, pathText(fs::current_path()));
+    hashText(digest, stagedPathKey(source, root));
+    auto prefix = pathText(root);
+    hashText(digest, std::to_string(flags.size()));
+    for (const auto& flag : flags) {
+        auto [before, after] = llvm::StringRef(flag).split(prefix);
+        hashText(digest, before);
+        hashText(digest, after);
+    }
+    hashPreprocessor(digest, (*text)->getBuffer(), prefix);
+    for (const auto& file : *dependencies) {
+        auto [entry, inserted] = inputs.files.try_emplace(file);
+        if (!inserted) continue;
+        auto hash = fileContentKey(file);
+        if (!hash) return {};
+        entry->second = *hash;
+        hashText(digest, stagedPathKey(file, root));
+        hashText(digest, *hash);
+    }
+    if (!inputs.files.contains(source)) return {};
+    inputs.preprocessed = (*text)->getBuffer().str();
+    inputs.key = llvm::toHex(digest.final(), true);
+    return inputs;
+}
+
+bool compileSnapshot(const NativeInputs& inputs, std::vector<std::string> command, const fs::path& source,
+    const fs::path& object, const fs::path& scratch, const fs::path& log, const std::string& failure) {
+    json::Array files;
+    for (const auto& [file, hash] : inputs.files) {
+        auto snapshot = scratch / ("input" + std::to_string(files.size()));
+        fs::copy_file(file, snapshot);
+        if (fileContentKey(snapshot) != hash) return false;
+        files.push_back(json::Object{{"type", "file"}, {"name", pathText(file)}, {"external-contents", pathText(snapshot)}});
+    }
+    auto overlay = scratch / "inputs.json";
+    std::ofstream spec(overlay, std::ios::binary);
+    spec << llvm::formatv("{0}", json::Value(json::Object{{"version", 0}, {"redirecting-with", "redirect-only"},
+        {"case-sensitive", !windows}, {"use-external-names", false}, {"roots", std::move(files)}})).str();
+    spec.close();
+    if (!spec) return false;
+    command.insert(command.end(), {"-ivfsoverlay", pathText(overlay)});
+    preprocess(command, source, scratch / "frozen.i", {}, log, failure);
+    auto frozen = llvm::MemoryBuffer::getFile(pathText(scratch / "frozen.i"));
+    if (!frozen || (*frozen)->getBuffer() != inputs.preprocessed) return false;
+
+    // LLVM's inline assembler has file reads outside Clang's virtual filesystem.
+    if (inputs.preprocessed.find("asm") != std::string::npos || inputs.preprocessed.find("##") != std::string::npos ||
+        inputs.preprocessed.find("?" "?=") != std::string::npos) {
+        auto inspect = command;
+        auto ir = scratch / "source.ll";
+        inspect.insert(inspect.end(), {"-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes", pathText(source), "-o", pathText(ir)});
+        runTool(NativePackageTool::Compiler, inspect, log, failure);
+        auto module = llvm::MemoryBuffer::getFile(pathText(ir));
+        if (!module) return false;
+        auto irText = (*module)->getBuffer();
+        if (irText.contains(" asm ") || irText.contains(" asm(")) return false;
+    }
+    command.insert(command.end(), {"-c", pathText(source), "-o", pathText(object)});
+    runTool(NativePackageTool::Compiler, command, log, failure);
+    return true;
+}
+
+bool cacheableToolEnvironment() {
+    if (llvm::sys::Process::GetEnv("CCC_OVERRIDE_OPTIONS")) return false;
+    if constexpr (!windows) {
+        for (auto name : {"LD_PRELOAD", "LD_AUDIT"}) {
+            if (auto value = llvm::sys::Process::GetEnv(name); value && !value->empty()) return false;
+        }
+        if (auto value = llvm::sys::Process::GetEnv("LD_LIBRARY_PATH"); value && !value->empty()) {
+            auto directory = fromUtf8(*value);
+            std::error_code error;
+            if (!directory.is_absolute() || !fs::equivalent(directory, sdkRoot() / "lib/lyra/host", error)) return false;
+        }
+    }
+    return true;
+}
+
+void compileObject(std::vector<std::string> command, const fs::path& source, const fs::path& root, const fs::path& object,
+    const fs::path& scratch, const fs::path& log, const fs::path& cache, const std::string& failure, const std::optional<std::string>& tools,
+    const NativeToolFingerprint& toolFingerprint) {
+    if (tools) {
+        try {
+            fs::create_directory(scratch);
+            if (auto inputs = probeInputs(command, source, root, scratch, log, failure, *tools)) {
+                auto entry = cache / "objects" / (inputs->key + ".object");
+                if (restoreCachedNative(entry, inputs->key, object) && toolFingerprint(NativePackageTool::Compiler) == tools) return;
+                if (compileSnapshot(*inputs, command, source, object, scratch, log, failure) && toolFingerprint(NativePackageTool::Compiler) == tools) {
+                    storeCachedNative(entry, inputs->key, object);
+                    return;
+                }
+            }
+        } catch (const Diagnostic&) {
+            // Run the original command below for native features outside the cache's input snapshot.
+        } catch (const fs::filesystem_error&) {
+            // Cache files are optional. The original command still diagnoses input or output failures.
+        }
+    }
+    command.insert(command.end(), {"-c", pathText(source), "-o", pathText(object)});
+    runTool(NativePackageTool::Compiler, command, log, failure);
 }
 
 void verifyArchive(std::string_view bytes, const std::string& where) {
@@ -87,13 +280,32 @@ std::vector<const ResolvedPackage*> nativeOrder(const PackageGraph& graph, std::
 
 }
 
-export NativeLibraries buildNativePackages(const PackageGraph& graph, std::string_view entry, const fs::path& output, NativeBuildOptions options) {
+std::optional<std::string> NativeLibraries::fingerprint() const {
+    if (libraries.empty()) return std::string{};
+    llvm::BLAKE3 digest;
+    for (const auto& file : libraries) {
+        auto hash = fileContentKey(file);
+        if (!hash) return {};
+        hashText(digest, *hash);
+    }
+    return llvm::toHex(digest.final(), true);
+}
+
+export NativeLibraries buildNativePackages(const PackageGraph& graph, std::string_view entry, const fs::path& output, NativeBuildOptions options,
+    bool rebuild, const NativeToolFingerprint& toolFingerprint) {
     NativeLibraries result;
     auto order = nativeOrder(graph, entry);
     if (order.empty()) return result;
     result.staging = std::make_unique<StagingDirectory>(fs::absolute(output).parent_path());
     const auto& stage = result.staging->path;
     auto log = stage / "tools.log";
+    auto cache = cacheOverride();
+    cache = cache.empty() ? graph.workspace / "build/.lyra-cache/native" : cache / "compiler/native";
+    const bool cacheSources = !rebuild && cacheableToolEnvironment() && std::ranges::any_of(order, [](auto* package) {
+        return !package->native.sources.empty();
+    });
+    const auto clang = cacheSources ? toolFingerprint(NativePackageTool::Compiler) : std::optional<std::string>{};
+    const auto archiver = cacheSources ? toolFingerprint(NativePackageTool::Archiver) : std::optional<std::string>{};
     for (std::size_t index = 0; index < order.size(); ++index) {
         const auto& package = *order[index];
         const auto& native = package.native;
@@ -137,20 +349,43 @@ export NativeLibraries buildNativePackages(const PackageGraph& graph, std::strin
                 if (!fs::is_directory(root / directory)) throw Diagnostic{"LYB0004", "没有已声明头文件的包含目录：" + pathText(package.root / directory)};
                 flags.insert(flags.end(), {"-I", pathText(root / directory)});
             }
-            std::vector<std::string> archived{"rcsD", pathText(root / "libnative.a")};
+            auto work = stage / ("build" + std::to_string(index));
+            fs::create_directory(work);
+            auto generated = work / "libnative.a";
+            std::vector<std::string> archived{"rcsD", pathText(generated)};
+            llvm::BLAKE3 archiveDigest;
+            hashText(archiveDigest, "lyra-c-archive-v1");
+            hashText(archiveDigest, archived[0]);
+            if (archiver) hashText(archiveDigest, *archiver);
+            bool cacheArchive = archiver.has_value();
             for (std::size_t source = 0; source < native.sources.size(); ++source) {
-                auto object = root / ("source" + std::to_string(source) + (windows ? ".obj" : ".o"));
+                auto name = "source" + std::to_string(source);
+                auto object = work / (name + (windows ? ".obj" : ".o"));
                 const auto& file = native.sources[source];
                 auto language = nativeSourceLanguage(file).value();
                 auto command = nativeCompilerFlags(language, clangHeaders);
                 command.insert(command.end(), flags.begin(), flags.end());
-                command.insert(command.end(), {"-c", pathText(root / file), "-o", pathText(object)});
                 auto failure = language == NativeSourceLanguage::C ? "C 编译失败：" : "C++ 编译失败：";
-                runTool("lyra-clang", command, log, failure + pathText(package.root / file));
+                compileObject(std::move(command), root / file, root, object, work / name, log, cache,
+                    failure + pathText(package.root / file), clang, toolFingerprint);
                 archived.push_back(pathText(object));
+                if (cacheArchive) {
+                    auto hash = fileContentKey(object);
+                    cacheArchive = hash.has_value();
+                    if (hash) {
+                        hashText(archiveDigest, pathText(object.filename()));
+                        hashText(archiveDigest, *hash);
+                    }
+                }
             }
-            runTool("llvm-ar", archived, log, "归档原生目标文件失败：" + package.name);
-            result.libraries.push_back(root / "libnative.a");
+            auto archiveKey = llvm::toHex(archiveDigest.final(), true);
+            auto record = cache / "archives" / (archiveKey + ".archive");
+            cacheArchive = cacheArchive && toolFingerprint(NativePackageTool::Archiver) == archiver;
+            if (!cacheArchive || !restoreCachedNative(record, archiveKey, generated)) {
+                runTool(NativePackageTool::Archiver, archived, log, "归档原生目标文件失败：" + package.name);
+                if (cacheArchive && toolFingerprint(NativePackageTool::Archiver) == archiver) storeCachedNative(record, archiveKey, generated);
+            }
+            result.libraries.push_back(std::move(generated));
         }
         if (archive != native.archives.end()) {
             for (const auto& file : archive->second) {
