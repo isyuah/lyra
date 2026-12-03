@@ -103,6 +103,7 @@ attached Page<T> {
 规则：
 
 - 只能出现在类型定义所在模块；接收者必须是本模块定义的 `struct`、`class` 或 `enum`，不能是类型别名或导入的外部类型。
+- SDK 标准库可以为内置标量和泛型类型附加静态方法。加载对应标准库模块后，这些方法和其他 `attached` 静态方法一样参与结构约束。
 - 块内可声明实例方法、静态方法、运算符和只读计算属性。字段、`var` 存储和 `init` 只能在类型声明内定义。
 - 不改变类型的布局、对象身份、复制语义或 GC 布局。
 - 可以写多个 `attached` 块。合并时按普通成员的重载键检查重复签名。枚举的静态方法与分支共用名称空间。
@@ -274,7 +275,7 @@ Page<Int>.fromJson(text, jsonCodecInt())
 Page<Int>.jsonCodec(jsonCodecInt())
 ```
 
-`JsonMapped` 和 `TomlMapped` 分别要求零参、返回 `JsonCodec<Self>` 和 `TomlCodec<Self>` 的同名静态工厂。派生器在带这些约束的块内生成零参重载，因此 `Page<User>.jsonCodec()` 可使用 `User` 的默认映射。给 `Page<T>` 的 `T` 传入内置标量或容器时，用现有工厂构造显式实参。TOML 使用同样的规则。
+`JsonMapped` 和 `TomlMapped` 分别要求零参、返回 `JsonCodec<Self>` 和 `TomlCodec<Self>` 的同名静态工厂。派生器在带这些约束的块内生成零参重载，因此 `Page<User>.jsonCodec()` 可使用 `User` 的默认映射。`std.json` 提供常用标量和列表的默认映射，例如 `Page<List<Int>>.jsonCodec()`。现有工厂仍可用来显式指定映射。
 
 #### 字段标记和公开工厂
 

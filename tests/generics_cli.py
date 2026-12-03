@@ -92,6 +92,7 @@ class Generics(unittest.TestCase):
     def test_attached_and_static_constraint_diagnostics(self):
         cases = [
             ('struct Original()\ntype Alias = Original\nattached Alias {}', 'LYN0003', 'attached'),
+            ('attached Int { pub static fn zero(): Int { 0 } }', 'LYN0003', 'attached'),
             ('struct Box<T>()\nattached Box {}', 'LYG0001', '类型形参'),
             ('struct Box() { fn item(): Int { 1 } }\nattached Box { fn item(): Int { 2 } }', 'LYN0002', '重载'),
             ('enum Case { Item }\nattached Case { static fn Item(): Case { Case.Item } }', 'LYN0002', '枚举分支'),

@@ -90,7 +90,7 @@ struct Article(pub val authors: List<Author?>)
 
 显式 `jsonCodecOption(element)` 使用 `{"tag":"None"}` 或 `{"tag":"Some","value":…}`。这样即使 `element` 自己可空，也能无损区分 `None` 和 `Some(None)`；它与 Struct 派生中省略字段／使用 `null` 的约定不同。列表路径使用 `[index]`，Map 路径使用键，标签载荷路径使用 `.value`。Map 不限制输入键集合，严格/宽松策略会传给每个值。
 
-泛型派生按声明顺序接收各类型实参的 codec，例如 `Page<String>.jsonCodec(jsonCodecString())`。当所有类型实参都满足 `JsonMapped` 时，可用零参 `Page<User>.jsonCodec()`，也可省略其他派生成员的 codec 实参。`JsonMapped` 要求可见的 `static fn jsonCodec(): JsonCodec<Self>`。内置标量和容器作为泛型实参时，可以用现有工厂组合传入，例如 `Page<List<Int>>.jsonCodec(jsonCodecList(jsonCodecInt()))`。`Page<T>` 自身可存放任意 `T`。
+泛型派生按声明顺序接收各类型实参的 codec，例如 `Page<String>.jsonCodec(jsonCodecString())`。当所有类型实参都满足 `JsonMapped` 时，可用零参 `Page<User>.jsonCodec()`，也可省略其他派生成员的 codec 实参。`JsonMapped` 要求可见的 `static fn jsonCodec(): JsonCodec<Self>`。`std.json` 为 `String`、`Char`、`Bool`、`Unit`、定宽整数和浮点数提供默认工厂。`List<T>` 在 `T` 满足 `JsonMapped` 时也满足该约束，可以写 `Page<List<Int>>.jsonCodec()`。`Page<T>` 自身可存放任意 `T`。
 
 派生枚举 `enum Status { Active, Banned(String), Retry(Int, String) }` 分别编码为 `{"tag":"Active"}`、`{"tag":"Banned","value":"…"}` 或 `{"tag":"Retry","value":[3,"…"]}`。枚举载荷、`Result` 和字符串键 `HashMap` 可组合带标签的 Option codec。
 

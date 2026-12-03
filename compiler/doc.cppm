@@ -272,6 +272,9 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         for (const auto* fn : members[item.name.text]) if (fn->isPublic) entry.members.push_back(callable(*fn, true, item.typeParameters.size()));
     };
     for (const auto& fn : syntax.functions) if (fn.isPublic && !fn.owner && !fn.extensionGroup) store(callable(fn, false));
+    for (const auto& item : syntax.attachments) if (isSdkBuiltinAttachment(sources[item.file], item.name))
+        for (const auto* fn : members[item.name.text])
+            if (fn->isPublic && fn->file == item.file && fn->owner->span == item.name.span) store(callable(*fn, true, item.typeParameters.size()));
     for (const auto& item : syntax.aliases) if (item.isPublic) {
         const auto& source = sources[item.file];
         auto entry = declared("typeAlias", "pub type ", item.name, source, item.file);
@@ -449,7 +452,7 @@ struct Document {
         if (!entries.emplace(id, std::move(object)).second) throw Diagnostic{"LYC0001", "公开 API 标识重复：" + id};
     }
 
-    void addProgram(const Compilation& program, const ReferenceCatalog& catalog, const ReferenceOverloads& overloads) {
+    void addProgram(const Compilation& program, const ReferenceCatalog& catalog, const ReferenceOverloads& overloads, bool standard) {
         auto declared = declarations(program, catalog, overloads);
         std::map<SourceAnchor, const Function*> macros;
         for (const auto& fn : catalog.macros.functions) macros.emplace(SourceAnchor{fn.file, fn.name.span}, &fn);
@@ -507,6 +510,16 @@ struct Document {
                 }
                 entries.at(entryId(qualified, entry))["publicExpansions"] = std::move(expansions);
             }
+        }
+        if (standard) for (const auto& fn : program.syntax.functions) {
+            const auto& source = program.sources[fn.file];
+            if (!fn.isPublic || !fn.attached || !isSdkBuiltinAttachment(source, *fn.owner)) continue;
+            const auto& entry = declared.at(SourceAnchor{fn.file, fn.name.span});
+            const auto& scope = catalog.modules.at(source.moduleId);
+            auto owner = std::string("builtin::") + fn.owner->text;
+            if (auto number = numberType(fn.owner->text)) owner = "builtin::" + numberName(*number);
+            add(entry, "builtin", entry.name, entry.spelling, owner + '.' + entry.name,
+                location(source, fn.name.span, scope), source.origin.has_value(), owner + ":type");
         }
     }
 
@@ -774,7 +787,7 @@ int documentReference(std::span<const std::string_view> args, std::string_view v
         ReferenceOverloads overloads;
         auto checked = checkReference(program.syntax, program.sources, overloads);
         for (auto& warning : checked.warnings) diagnostics.warnings.push_back(std::move(warning));
-        doc.addProgram(program, catalog, overloads);
+        doc.addProgram(program, catalog, overloads, standard);
     };
     if (standard) {
         ReferenceCatalog catalog;

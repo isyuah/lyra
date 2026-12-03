@@ -10,7 +10,7 @@ import std.text.{StringOps}
 #derive(Json)
 struct NewUser(pub val name: String)
 
-#derive(Json)
+#derive(Json, export jsonCodec)
 struct User(pub val id: Int, pub val name: String)
 
 class Users {
@@ -24,7 +24,7 @@ class Users {
         }
         withLock(mutex) {
             for user in entries {
-                if user.id == id { return http.Response.json(user, User.jsonCodec()) }
+                if user.id == id { return http.Response.json(user) }
             }
             http.Response.text(404, "not found")
         }
@@ -40,7 +40,7 @@ class Users {
             entries.add(user)
             user
         }
-        http.Response.json(user, User.jsonCodec(), code: 201)
+        http.Response.json(user, code: 201)
     }
 }
 

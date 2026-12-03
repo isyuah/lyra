@@ -142,7 +142,7 @@ JSON 解码每个对象时，先解码它的公开输入字段。缺少必填字
 - 普通声明元数据本身不擅自改变函数执行。
 - 函数装饰器改变直接调用可见的函数行为；装饰后仍满足原异步和类型契约。
 - 类型装饰器只生成辅助声明，不改变被装饰类型本身；导出的生成 API 必须逐名授权并接受常规检查。
-- `META-006`：在小服务的 `User → Response` 转换中，`Response.json(user, User.jsonCodec())` 使用派生工厂。删除 `User` 的 `#derive(Json)` 时，类型检查在转换体报告缺少 `jsonCodec`。 [小服务](../examples/user-service/src/main.ly)
+- `META-006`：在小服务的 `User → Response` 转换中，`Response.json(user)` 通过 `JsonMapped` 使用派生工厂。删除 `User` 的 `#derive(Json)` 时，类型检查在转换体报告缺少 `jsonCodec`。 [小服务](../examples/user-service/src/main.ly)
 - 若 `User` 请求了 JSON 派生，但字段 `address: Address` 的类型没有所需实现，编译期诊断指出 `address`，不会替 `Address` 派生。编解码实现齐备后，输入 JSON 缺少必填字段才是运行时的解码错误。
 - `Option` 的多种空值状态在格式本身表达不了时，不得无声压扁或错误往返。
 - 若 `name: String?` 默认 `"Ada"`，值为 `None` 时 JSON 写 `{"name":null}`，而不是解码后会成为 `"Ada"` 的 `{}`。默认严格模式对未知键 `profile.nmae` 给出完整路径。

@@ -932,7 +932,11 @@ struct MacroImports {
 };
 
 std::vector<std::size_t> retainLinkedDeclarations(Module& syntax, const SymbolDependencies& dependencies,
-    std::vector<std::string> work, std::size_t preludeFiles = 0) {
+    std::vector<std::string> work, std::span<const Source> sources, std::size_t preludeFiles = 0) {
+    // SDK attachments on builtins have no nominal declaration for a type reference to retain.
+    for (const auto& attachment : syntax.attachments)
+        if (isSdkBuiltinAttachment(sources[attachment.file], attachment.name))
+            work.push_back(attachment.name.text);
     std::set<std::string> kept;
     for (std::size_t index = 0; index < work.size(); ++index) {
         const auto& name = work[index];
@@ -959,11 +963,11 @@ std::vector<std::size_t> retainLinkedDeclarations(Module& syntax, const SymbolDe
     return relocated;
 }
 
-void keepMacroDependencies(Module& syntax, const SymbolDependencies& dependencies) {
+void keepMacroDependencies(Module& syntax, const SymbolDependencies& dependencies, std::span<const Source> sources) {
     std::vector<std::string> work;
     for (const auto& [name, needs] : dependencies)
         if (name.starts_with("$macroImplementation::") || name.starts_with("$macroPrelude::")) work.push_back(name);
-    retainLinkedDeclarations(syntax, dependencies, std::move(work), 2);
+    retainLinkedDeclarations(syntax, dependencies, std::move(work), sources, 2);
 }
 
 struct MacroDependencies {
@@ -1035,7 +1039,7 @@ struct MacroDependencies {
         std::vector<NameReference> references;
         SymbolDependencies dependencies;
         Linker{code, scopes, names, "$macroImplementation", references, false, true}.rewrite(syntax, &dependencies);
-        keepMacroDependencies(syntax, dependencies);
+        keepMacroDependencies(syntax, dependencies, code);
         for (const auto& function : syntax.functions) for (const auto& expr : function.expressions) {
             if (auto embed = std::get_if<EmbedExpression>(&expr.node); embed && embed->data) {
                 text(*embed->data->bytes);
@@ -1938,7 +1942,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             std::vector<std::string> targets;
             for (const auto& [body, query] : queries) targets.push_back(declarationGroup(view.functions[body]));
             for (const auto& function : view.functions) if (function.conversion) targets.push_back(function.name.text);
-            auto relocated = retainLinkedDeclarations(view, dependencies, std::move(targets));
+            auto relocated = retainLinkedDeclarations(view, dependencies, std::move(targets), program.sources);
             MacroTypeQueries requested;
             for (const auto& [body, query] : queries) requested.try_emplace(relocated[body]);
             checkMacroTypes(std::move(view), program.sources, requested);

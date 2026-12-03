@@ -42,6 +42,9 @@ inline constexpr const char* coreModule = "$std/core";
 inline bool isSdkManagedHandle(const Source& source, std::string_view name) {
     return name == "ManagedHandle" && source.moduleId.starts_with("$std/");
 }
+inline bool isSdkBuiltinAttachment(const Source& source, const Identifier& owner) {
+    return source.moduleId.starts_with("$std/") && !owner.text.contains("::");
+}
 inline constexpr std::string_view builtinExceptionNames[] = {"Exception", "ChannelClosed", "BoundsError", "ArithmeticError", "TaskCycleError", "UnwrapError"};
 inline constexpr std::size_t firstDeclaredException = sizeof(builtinExceptionNames) / sizeof(builtinExceptionNames[0]);
 inline std::optional<Type> builtinException(std::string_view name) {

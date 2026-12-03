@@ -211,6 +211,44 @@ fn main(): Unit {
                 self.assertEqual(diagnostic['code'], code, diagnostic)
                 self.assertIn(reason, diagnostic['message'])
 
+    def test_default_codecs_for_scalars_and_lists_compose_with_derived_codecs(self):
+        self.main.write_text(r'''import model.{User, WirePage}
+import std.json.{JsonMapped}
+
+type Count = Int64
+type Counts = List<Count>
+
+fn render<T: JsonMapped>(item: T): String { T.jsonCodec().encode(item) }
+fn renderList<T: JsonMapped>(items: List<T>): String { render(items) }
+
+fn main(): Unit {
+    print(renderList([User("Ada")]))
+    print(renderList([[1, 2], [3]]))
+    print(String.jsonCodec().encode("text"))
+    print(Counts.jsonCodec().decode("[4,5]").unwrap()[1])
+    print(WirePage<Int>.jsonCodec().encode(WirePage([6, 7])))
+}
+''', encoding='utf-8')
+        for flags in ((), ('--release',)):
+            with self.subTest(flags=flags):
+                run = self.command('run', *flags)
+                self.assertEqual(run.returncode, 0, run.stderr.decode())
+                self.assertEqual(run.stdout.decode().splitlines(),
+                                 ['[{"display-name":"Ada"}]', '[[1,2],[3]]', '"text"', '5', '{"items":[6,7],"total":2}'])
+
+    def test_an_unmapped_element_has_no_default_list_codec(self):
+        self.main.write_text('''import std.json.{JsonMapped}
+
+struct Unmapped()
+fn render<T: JsonMapped>(item: T): String { T.jsonCodec().encode(item) }
+fn main(): Unit { print(render([[Unmapped()]])) }
+''', encoding='utf-8')
+        result = self.command('check', '--diagnostics=json')
+        self.assertNotEqual(result.returncode, 0)
+        error, = json.loads(result.stderr)
+        self.assertEqual(error['code'], 'LYG0005')
+        self.assertIn('JsonMapped', error['message'])
+
     def test_generic_records_and_enums_roundtrip_across_packages(self):
         self.main.write_text(r'''import model.{WirePage as RemotePage}
 import model.{User}

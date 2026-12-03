@@ -3,10 +3,10 @@ import std.log.{reportError}
 import std.task.{blocking}
 import sqlite.{Connection, DbError}
 
-#derive(Json)
+#derive(Json, export jsonCodec)
 struct User(pub val id: Int, pub val name: String)
 
-implicit (user: User): Response { Response.json(user, User.jsonCodec()) }
+implicit (user: User): Response { Response.json(user) }
 
 pub async fn main(): Result<Unit, HttpError> {
     val server = Server().get("/users/{id}", getUser)

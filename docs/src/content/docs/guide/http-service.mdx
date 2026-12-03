@@ -17,7 +17,7 @@ router.post("/users", async (request: http.Request): http.Response => { users.cr
 await router.serve(listener)
 ```
 
-示例用 `#derive(Json)` 生成 `NewUser.jsonCodec()` 和 `User.jsonCodec()`。`POST` 使用前者解码请求体，成功后添加记录。`Response.json` 使用后者编码响应。列表更新和查询共用一把 `Mutex`。 [std.sync](../../reference/std/sync/)
+示例用 `NewUser.jsonCodec()` 解码 `POST` 请求体，成功后添加记录。`User` 通过 `#derive(Json, export jsonCodec)` 公开默认映射，`Response.json(user, code: 201)` 直接用它编码响应。列表更新和查询共用一把 `Mutex`。 [std.sync](../../reference/std/sync/)
 
 ## 启动与调用
 

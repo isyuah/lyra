@@ -1,5 +1,5 @@
 import std.io.{AsyncReader, ByteView, TransferFailure, writeError}
-import std.json.{JsonCodec}
+import std.json.{JsonCodec, JsonMapped}
 import std.net.{IpAddress, SocketAddress, Transport}
 import std.sync.{AtomicInt, Mutex, withLock}
 import std.text.{StringBuilder, StringOps}
@@ -374,6 +374,10 @@ pub struct Response(
     /// 写出首部后运行 `use`；回调及其结构化子任务退出后关闭传输。
     pub static fn upgrade(protocol: String, use: (dyn Transport) -> Task<Unit>): Response {
         Response(101, "", ResponseBody.Upgraded(protocol, use))
+    }
+    /// 立即用类型的默认 JSON 映射编码正文，媒体类型为 `application/json`，状态默认 `200`。
+    pub static fn json<T: JsonMapped>(value: T, code: Int = 200): Response {
+        Response.json(value, T.jsonCodec(), code)
     }
     /// 立即用指定 codec 编码正文，媒体类型为 `application/json`，状态默认 `200`。
     pub static fn json<T>(value: T, codec: JsonCodec<T>, code: Int = 200): Response {

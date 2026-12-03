@@ -86,6 +86,43 @@ class HTTP(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("LYF0001", [diagnostic["code"] for diagnostic in json.loads(result.stderr)])
 
+    def test_json_response_uses_default_or_explicit_codecs(self):
+        package = self.root / 'json-response'
+        (package / 'src').mkdir(parents=True)
+        (package / 'lyra.json').write_text('{"name":"test/http-json-response","version":"1.0.0"}')
+        (package / 'src/main.ly').write_text(r'''
+import std.http.{Response, ResponseBody}
+import std.json.{JsonCodec, jsonCodec, jsonString}
+
+#derive(Json, export jsonCodec)
+struct User(pub val name: String)
+
+fn compactUser(): JsonCodec<User> {
+    jsonCodec<User>((user, _) => { Ok(jsonString(user.name)) }, (node, path) => { Ok(User(node.readString(path)?)) })
+}
+
+fn check(response: Response, code: Int, body: String): Unit {
+    #assert(response.code == code && response.contentType == "application/json")
+    #assert(match response.body { ResponseBody.Buffered(bytes) => bytes == body.toBytes(), _ => false })
+}
+
+fn main(): Unit {
+    val user = User("Ada")
+    check(Response.json(user), 200, r#"{"name":"Ada"}"#)
+    check(Response.json(user, code: 201), 201, r#"{"name":"Ada"}"#)
+    check(Response.json(user, codec: compactUser(), code: 202), 202, r#""Ada""#)
+    check(Response.json([user]), 200, r#"[{"name":"Ada"}]"#)
+    check(Response.json("中\n"), 200, r#""中\n""#)
+    check(Response.json(42, 202), 202, "42")
+    check(Response.json(true), 200, "true")
+    check(Response.json([[1, 2], [3]]), 200, "[[1,2],[3]]")
+}
+''', encoding='utf-8')
+        for profile, app in self.profiles(package):
+            with self.subTest(profile=profile):
+                result = subprocess.run([app], capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b'', b''))
+
     def test_serve_runs_handlers_in_parallel_with_configured_limits(self):
         package = self.root / 'handler-parallelism'
         (package / 'src').mkdir(parents=True)

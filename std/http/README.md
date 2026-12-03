@@ -49,6 +49,8 @@ val handled = await server.withAccepted<Unit>(5000, async (request: Request) => 
 - 框架可以用 `routeMatcher(entries)` 建立同样的索引，将路由关联到自己的 handler 或其他值。`matcher.resolve(request)` 返回命中值、未命中或允许的方法。命中后可从 `request` 读取路径参数和路由元数据。
 - 路径无匹配时默认返回 `404`，仅方法不符时默认返回 `405` 和 `Allow`。用 `router.notFound(handler)` 和 `router.methodNotAllowed(handler)` 定制响应。后者接收允许的方法，返回 `405` 时 Router 将这些方法写入唯一的 `Allow` 首部。`handler()` 和已启动的 `serve` 持有不可变的路由及回调快照。
 
+`Response.json(user)` 用 `JsonMapped` 的默认 codec 立即生成 `application/json` 响应。模型可用 `#derive(Json, export jsonCodec)` 公开工厂。状态默认为 `200`，也可写 `Response.json(user, code: 201)`。常用标量和元素满足 `JsonMapped` 的列表也可直接传入。需要选用自定义映射时写 `Response.json(value, codec)`。
+
 `Request.mediaType()`、`ClientResponse.mediaType()` 和 `ClientStream.mediaType()` 解析单个 `Content-Type` 字段。`MediaType` 按原顺序保留参数，支持带引号的值和原始字节，并通过 `toHeader()` 生成字段。`SetCookie` 解析或创建单个 `Set-Cookie` 字段。`CookieJar` 逐个保存响应字段，依照域、路径、过期时间、`Secure` 和 `SameSite` 生成下一次请求的 `Cookie`。调用方逐跳传入响应与对应 URL，可用 `allowDomain` 接入公共后缀策略来启用跨子域 cookie。
 
 `request.preconditions(exists, validators)` 按 HTTP 的顺序计算 `If-Match`、`If-Unmodified-Since`、`If-None-Match` 和 `If-Modified-Since`。传入选中表示的 `EntityTag` 和修改时间，根据返回值发 `304`、`412` 或继续处理。确认可以继续后，`request.byteRanges(length, validators)` 结合 `Range` 和 `If-Range` 返回完整、部分或不可满足的结果。部分范围以半开区间表示，可直接从 `ByteView` 选出字节。`ByteRange.contentRange(length)` 可写入单区间 `206`，多个区间由调用方组成 `multipart/byteranges`。不可满足结果附带 `416` 所需的 `Content-Range` 字段。

@@ -109,6 +109,18 @@ constexpr BuiltinGeneric builtinGenerics[] = {
     {"Result", Type::Result, {"T", "E"}, "成功时保存 `Ok(value)`，业务失败时保存 `Err(error)`。"},
 };
 
+struct BuiltinAttachment { Type key; std::size_t arity; };
+
+std::optional<BuiltinAttachment> builtinAttachment(const CheckedModule& module, std::string_view name) {
+    if (name.contains("::")) return {};
+    if (auto type = numberType(name)) return BuiltinAttachment{*type, 0};
+    for (const auto& item : scalarTypes)
+        if (name == typeName(module, item.type)) return BuiltinAttachment{item.type, 0};
+    auto generic = std::ranges::find(builtinGenerics, name, &BuiltinGeneric::name);
+    if (generic == std::end(builtinGenerics)) return {};
+    return BuiltinAttachment{generic->kind, generic->parameters.back().empty() ? 1u : 2u};
+}
+
 bool builtInDisplay(Type type) { return numericType(type) || type == Type::Bool || type == Type::String || type == Type::Char; }
 
 }
@@ -569,6 +581,7 @@ struct Symbols {
     std::vector<std::optional<std::size_t>> initializers{};
     std::vector<Overloads> staticMethods{};
     std::vector<Overloads> enumStaticMethods{};
+    std::map<Type, Overloads> builtinStaticMethods{};
     std::vector<Names> enumProperties{};
     Names extensions{};
     std::vector<Extension> extensionDeclarations{};
@@ -750,6 +763,7 @@ struct Symbols {
         if (syntax.extensionGroup) return extensionDeclarations[extensions.at(syntax.extensionGroup->text)].typeParameters.size();
         if (!syntax.owner) return 0;
         if (auto item = enums.find(syntax.owner->text); item != enums.end()) return enumDeclarations[item->second].typeParameters.size();
+        if (auto builtin = builtinAttachment(module, syntax.owner->text)) return builtin->arity;
         return recordDeclarations[records.at(syntax.owner->text)].typeParameters.size();
     }
 
@@ -758,7 +772,21 @@ struct Symbols {
     }
 
     const Overloads& typeMethods(Type owner) const {
-        return owner.kind == Type::Enum ? enumStaticMethods[module.enums[owner.shape].declaration] : staticMethods[module.aggregates[owner.shape].declaration];
+        if (owner.kind == Type::Enum) return enumStaticMethods[module.enums[owner.shape].declaration];
+        if (owner.kind == Type::Record) return staticMethods[module.aggregates[owner.shape].declaration];
+        static const Overloads empty;
+        if (builtinStaticMethods.empty()) return empty;
+        auto generic = std::ranges::find(builtinGenerics, owner.kind, &BuiltinGeneric::kind);
+        auto found = builtinStaticMethods.find(generic == std::end(builtinGenerics) ? owner : Type{owner.kind});
+        return found == builtinStaticMethods.end() ? empty : found->second;
+    }
+
+    const Overloads* attachedBuiltinMethods(std::string_view name) const {
+        if (!builtinStaticMethods.empty()) if (auto builtin = builtinAttachment(module, name)) {
+            auto found = builtinStaticMethods.find(builtin->key);
+            if (found != builtinStaticMethods.end()) return &found->second;
+        }
+        return nullptr;
     }
 
     const Names& instanceProperties(Type owner) const {
@@ -767,6 +795,16 @@ struct Symbols {
 
     const std::vector<Type>& instanceArguments(Type owner) const {
         return owner.kind == Type::Enum ? module.enums[owner.shape].arguments : module.aggregates[owner.shape].arguments;
+    }
+
+    std::vector<Type> memberTypeArguments(Type owner) const {
+        if (owner.kind == Type::Record || owner.kind == Type::Enum) return instanceArguments(owner);
+        auto generic = std::ranges::find(builtinGenerics, owner.kind, &BuiltinGeneric::kind);
+        if (generic == std::end(builtinGenerics)) return {};
+        auto name = std::string(generic->name);
+        std::vector<Type> arguments{project(owner, name, 0).value()};
+        if (!generic->parameters.back().empty()) arguments.push_back(project(owner, name, 1).value());
+        return arguments;
     }
 
     const std::string* operatorModule(Type type) const {
@@ -853,12 +891,12 @@ struct Symbols {
     }
 
     std::optional<RequiredMethod> methodShape(Type receiver, const Callable& candidate, const Source& use, std::span<const Type> methodTypes = {}) {
-        const auto& arguments = instanceArguments(receiver);
+        auto types = memberTypeArguments(receiver);
+        auto enclosing = types.size();
         const auto& actual = declaration(candidate);
-        if ((!actual.isPublic && sources[actual.file].moduleId != use.moduleId) || actual.typeParameters.size() != arguments.size() + methodTypes.size()) return {};
-        std::vector<Type> types(arguments.begin(), arguments.end());
+        if ((!actual.isPublic && sources[actual.file].moduleId != use.moduleId) || actual.typeParameters.size() != enclosing + methodTypes.size()) return {};
         types.insert(types.end(), methodTypes.begin(), methodTypes.end());
-        if (!acceptsOwnerBounds(actual, arguments.size(), types, sources[actual.file], actual.name.span)) return {};
+        if (!acceptsOwnerBounds(actual, enclosing, types, sources[actual.file], actual.name.span)) return {};
         auto type = [&](const Identifier& annotation) { return resolve(actual, annotation, types); };
         RequiredMethod result{{}, {}, type(resultAnnotation(candidate, use, actual.name.span)), actual.isAsync};
         for (auto slot = static_cast<std::size_t>(actual.hasReceiver); slot < actual.parameters.size(); ++slot) {
@@ -1452,14 +1490,14 @@ struct Symbols {
     }
 
     std::optional<std::size_t> matchingImplementation(Type owner, const Trait& trait, const TraitMethod& method, const Source& use, Span site) {
-        const auto& arguments = traitMethodVariables(trait, method);
-        auto required = requirement(trait, method);
-        auto shape = requiredShape(owner, trait, method, use, site, arguments);
-        if (owner.kind != Type::Record && owner.kind != Type::Enum) return {};
+        if (!method.staticMember && owner.kind != Type::Record && owner.kind != Type::Enum) return {};
         const auto& members = method.staticMember ? typeMethods(owner) : instanceMethods(owner);
         auto found = members.find(method.name.text);
         if (found == members.end()) return {};
-        auto types = instanceArguments(owner);
+        const auto& arguments = traitMethodVariables(trait, method);
+        auto required = requirement(trait, method);
+        auto shape = requiredShape(owner, trait, method, use, site, arguments);
+        auto types = memberTypeArguments(owner);
         const auto enclosing = types.size();
         types.insert(types.end(), arguments.begin(), arguments.end());
         for (auto index : found->second) {
@@ -1501,7 +1539,7 @@ struct Symbols {
         if (!selected) return {};
         const auto& candidate = callables[*selected];
         if (!candidate.generic) return candidate.target;
-        auto types = instanceArguments(owner);
+        auto types = memberTypeArguments(owner);
         types.insert(types.end(), arguments.begin(), arguments.end());
         return instantiate(*selected, types, use, site);
     }
@@ -1582,7 +1620,7 @@ struct Symbols {
                         found = std::move(builtin->shape);
                     }
                     if (matchingImplementation(actual, trait, method, definition, site)) continue;
-                    if (actual.kind == Type::Record || actual.kind == Type::Enum) {
+                    if (method.staticMember || actual.kind == Type::Record || actual.kind == Type::Enum) {
                         const auto& table = method.staticMember ? typeMethods(actual) : instanceMethods(actual);
                         if (auto candidates = table.find(name); candidates != table.end()) for (auto index : candidates->second) {
                             found = methodShape(actual, callables[index], definition, traitMethodVariables(trait, method));
@@ -2434,11 +2472,14 @@ struct Checker {
                     if (call->name.moduleMember) call->name = Identifier{std::move(call->name.text), call->name.span};
                     resolveNamespaceMember(*call->receiver);
                     auto* name = std::get_if<Identifier>(&fn.syntax.expressions[*call->receiver].node);
-                    if (name && (!source.typeReferenceAt(name->span).empty() || (!lookupLocal(*name) && !implicitMember(*name))) &&
-                        (genericParameter(fn.syntax, name->text) || symbols.records.contains(linkedName(*name)) ||
-                         symbols.enums.contains(linkedName(*name)) || symbols.aliases.contains(linkedName(*name)))) {
-                        call->typeOwner = TypeQualifier{*name};
-                        call->receiver.reset();
+                    if (name && (!source.typeReferenceAt(name->span).empty() || (!lookupLocal(*name) && !implicitMember(*name)))) {
+                        const auto& key = linkedName(*name);
+                        auto builtin = symbols.attachedBuiltinMethods(key);
+                        if (genericParameter(fn.syntax, name->text) || symbols.records.contains(key) || symbols.enums.contains(key) ||
+                            symbols.aliases.contains(key) || (builtin && builtin->contains(call->name.text))) {
+                            call->typeOwner = TypeQualifier{*name};
+                            call->receiver.reset();
+                        }
                     }
                 }
             }
@@ -3819,9 +3860,11 @@ struct Checker {
             const auto& declaration = symbols.aliasDeclarations[alias->second];
             if (arguments.size() == declaration.typeParameters.size()) {
                 auto owner = symbols.resolveAlias(declaration, arguments, source, site).value();
-                if (owner.kind == Type::Record || owner.kind == Type::Enum) overloads(symbols.typeMethods(owner), symbols.instanceArguments(owner));
+                const auto& statics = symbols.typeMethods(owner);
+                if (!statics.empty()) overloads(statics, symbols.memberTypeArguments(owner));
             }
-        } else if (key == "Task" || key == "CPtr" || key == "CCallback" || key == "Bytes") {
+        } else if (auto statics = symbols.attachedBuiltinMethods(key); statics || key == "Task" || key == "CPtr" || key == "CCallback" || key == "Bytes") {
+            if (statics) overloads(*statics, qualifierArguments());
             auto type = [&](std::string_view name) { return symbols.resolve(source, Identifier{std::string(name), site}); };
             for (const auto& rule : builtinCalls) if (rule.owner == key && (rule.context != "unsafe" || unsafeDepth)) {
                 if (rule.callee == Callee::CallbackRegister) add(std::string(rule.name), EditorKind::Method, "register(callback, fallback): CCallback");
@@ -4487,6 +4530,7 @@ struct Checker {
         }
         auto rule = !call.receiver && !call.typeOwner ? builtinCall(key) : nullptr;
         std::size_t declaration;
+        std::vector<Type> qualifierTypes;
         std::span<const Type> ownerTypes;
         if (call.typeOwner) {
             const auto& qualifier = *call.typeOwner;
@@ -4511,7 +4555,7 @@ struct Checker {
             auto record = symbols.records.find(name), item = symbols.enums.find(name), alias = symbols.aliases.find(name);
             if (item != symbols.enums.end() && symbols.variants[item->second].contains(call.name.text))
                 return variant(id, qualifier, call, expected);
-            std::vector<Type> arguments;
+            auto& arguments = qualifierTypes;
             for (const auto& type : qualifier.arguments) arguments.push_back(symbols.resolve(fn.syntax, type, variables));
             const Overloads* statics;
             bool genericOwner, instanceMember;
@@ -4538,13 +4582,26 @@ struct Checker {
                 if (arguments.size() != definition.typeParameters.size())
                     throw at(source, qualifier.name.span, "LYG0001", "先为静态方法所属的类型别名指定类型实参");
                 auto owner = symbols.resolveAlias(definition, arguments, source, qualifier.name.span).value();
-                if (owner.kind != Type::Enum && owner.kind != Type::Record)
-                    throw at(source, qualifier.name.span, "LYT0003", "此类型没有静态成员：" + qualifier.name.text);
                 statics = &symbols.typeMethods(owner);
                 genericOwner = false;
-                instanceMember = symbols.instanceProperties(owner).contains(call.name.text) || symbols.instanceMethods(owner).contains(call.name.text) ||
-                    (owner.kind == Type::Record && symbols.fields[module.aggregates[owner.shape].declaration].contains(call.name.text));
-                ownerTypes = symbols.instanceArguments(owner);
+                instanceMember = false;
+                if (owner.kind == Type::Enum || owner.kind == Type::Record) {
+                    instanceMember = symbols.instanceProperties(owner).contains(call.name.text) || symbols.instanceMethods(owner).contains(call.name.text) ||
+                        (owner.kind == Type::Record && symbols.fields[module.aggregates[owner.shape].declaration].contains(call.name.text));
+                    ownerTypes = symbols.instanceArguments(owner);
+                } else {
+                    if (statics->empty()) throw at(source, qualifier.name.span, "LYT0003", "此类型没有静态成员：" + qualifier.name.text);
+                    arguments = symbols.memberTypeArguments(owner);
+                    ownerTypes = arguments;
+                }
+            } else if (auto builtin = symbols.attachedBuiltinMethods(name)) {
+                auto arity = builtinAttachment(module, name)->arity;
+                if (!arguments.empty() && arguments.size() != arity)
+                    throw at(source, qualifier.name.span, "LYG0001", "静态方法所属内置类型的类型实参数量不符");
+                statics = builtin;
+                ownerTypes = arguments;
+                genericOwner = arity != 0;
+                instanceMember = false;
             } else {
                 throw at(source, qualifier.name.span, "LYT0003", "静态方法需要可见的 struct、class 或 enum 类型");
             }
@@ -4563,7 +4620,7 @@ struct Checker {
         } else if (call.receiver) {
             auto owner = visit(*call.receiver);
             if (owner == Type::Never) return owner;
-            bool privateMember = false, staticMember = false;
+            bool privateMember = false;
             if (call.boundTrait && owner.kind != Type::Variable && !valueConstraint(*call.boundTrait)) {
                 const auto& trait = symbols.contracts.declaration(*call.boundTrait);
                 const auto& method = *findRequirement(trait, call.name.text);
@@ -4622,6 +4679,7 @@ struct Checker {
                 if (declaration != trait.methods.end()) return interfaceCall(id, call, owner, trait, *declaration, expected);
             }
             if (call.boundTrait) if (auto operation = valueConstraint(*call.boundTrait)) return valueMember(*operation);
+            auto staticMember = symbols.typeMethods(owner).contains(call.name.text);
             if (owner.kind == Type::Record || owner.kind == Type::Enum) {
                 ownerTypes = symbols.instanceArguments(owner);
                 if (owner.kind == Type::Record) {
@@ -4637,7 +4695,6 @@ struct Checker {
                 }
                 if (symbols.instanceProperties(owner).contains(call.name.text))
                     throw at(source, call.name.span, "LYT0018", "只读属性不使用调用括号：" + call.name.text);
-                staticMember = symbols.typeMethods(owner).contains(call.name.text);
                 const auto& methods = symbols.instanceMethods(owner);
                 if (auto member = methods.find(call.name.text); member != methods.end()) {
                     auto candidates = symbols.visibleCandidates(member->second, source);
@@ -5635,7 +5692,7 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
             const auto& name = syntax.owner->text;
             if (auto item = symbols.enums.find(name); item != symbols.enums.end()) {
                 if (!symbols.enumDeclarations[item->second].isPublic) return;
-            } else if (!symbols.recordDeclarations[symbols.records.at(name)].isPublic) return;
+            } else if (auto record = symbols.records.find(name); record != symbols.records.end() && !symbols.recordDeclarations[record->second].isPublic) return;
         }
         const auto& source = sources[syntax.file];
         exposeBounds(syntax, variables);
@@ -5695,23 +5752,39 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
             }
         }
     };
-    for (auto& attachment : module.attachments) attachmentOwner(attachment.name, attachment.file, [&](const auto& definition) {
-        if (attachment.typeParameters.size() != definition.typeParameters.size())
-            throw at(sources[attachment.file], attachment.name.span, "LYG0001", "attached 块需要按原类型的顺序声明全部类型形参");
-        if (!attachment.conformance.empty()) inheritOwnerBounds(attachment, definition, attachment.name.span);
-    });
+    auto sdkAttachment = [&](const Identifier& name, std::size_t file) -> std::optional<BuiltinAttachment> {
+        if (!isSdkBuiltinAttachment(sources[file], name)) return {};
+        return builtinAttachment(checked, name.text);
+    };
+    for (auto& attachment : module.attachments) {
+        auto checkArity = [&](std::size_t arity) {
+            if (attachment.typeParameters.size() != arity)
+                throw at(sources[attachment.file], attachment.name.span, "LYG0001", "attached 块需要按原类型的顺序声明全部类型形参");
+        };
+        if (auto builtin = sdkAttachment(attachment.name, attachment.file)) checkArity(builtin->arity);
+        else attachmentOwner(attachment.name, attachment.file, [&](const auto& definition) {
+            checkArity(definition.typeParameters.size());
+            if (!attachment.conformance.empty()) inheritOwnerBounds(attachment, definition, attachment.name.span);
+        });
+    }
     for (std::size_t functionIndex = 0; functionIndex < module.functions.size(); ++functionIndex) {
         checkAnalysisCancellation();
         auto& function = module.functions[functionIndex];
         const auto& source = sources[function.file];
-        if (function.attached) attachmentOwner(*function.owner, function.file, [&](const auto& definition) {
+        auto builtin = function.attached ? sdkAttachment(*function.owner, function.file) : std::nullopt;
+        if (function.attached && !builtin) attachmentOwner(*function.owner, function.file, [&](const auto& definition) {
             inheritOwnerBounds(function, definition, function.owner->span);
         });
         auto enumOwner = function.owner ? symbols.enums.find(function.owner->text) : symbols.enums.end();
-        auto owner = function.owner && enumOwner == symbols.enums.end() ? std::optional(symbols.records.at(function.owner->text)) : std::nullopt;
+        auto owner = function.owner && !builtin && enumOwner == symbols.enums.end() ? std::optional(symbols.records.at(function.owner->text)) : std::nullopt;
         auto group = function.extensionGroup ? std::optional(symbols.extensions.at(function.extensionGroup->text)) : std::nullopt;
         if (function.operation) symbols.operators.insert(*function.operation);
-        if (function.initializer) {
+        if (builtin) {
+            if (function.hasReceiver) throw at(source, function.name.span, "LYP0001", "内置类型的 attached 块只允许静态方法");
+            if (builtinCall(function.name.text, function.owner->text))
+                throw at(source, function.name.span, "LYN0002", "静态方法与内置方法同名：" + function.name.text);
+            addOverload(symbols.builtinStaticMethods[builtin->key][function.name.text], function, source);
+        } else if (function.initializer) {
             if (symbols.initializers[*owner]) throw at(source, function.name.span, "LYN0002", "class 只允许一个 init");
             symbols.initializers[*owner] = symbols.callables.size();
         }

@@ -7,6 +7,81 @@ pub trait JsonMapped {
     static fn jsonCodec(): JsonCodec<Self>
 }
 
+attached String {
+    /// 默认使用 JSON 字符串表示文本。
+    pub static fn jsonCodec(): JsonCodec<String> { jsonCodecString() }
+}
+
+attached Char {
+    /// 默认使用含一个 Unicode 标量的 JSON 字符串。
+    pub static fn jsonCodec(): JsonCodec<Char> { jsonCodecChar() }
+}
+
+attached Bool {
+    /// 默认使用 JSON 布尔值。
+    pub static fn jsonCodec(): JsonCodec<Bool> { jsonCodecBool() }
+}
+
+attached Unit {
+    /// 默认使用 JSON `null`。
+    pub static fn jsonCodec(): JsonCodec<Unit> { jsonCodecUnit() }
+}
+
+attached Int {
+    /// 默认使用有符号 64 位 JSON 整数。
+    pub static fn jsonCodec(): JsonCodec<Int> { jsonCodecInt() }
+}
+
+attached Int8 {
+    /// 使用带 `Int8` 范围检查的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<Int8> { jsonCodecInt8() }
+}
+
+attached Int16 {
+    /// 使用带 `Int16` 范围检查的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<Int16> { jsonCodecInt16() }
+}
+
+attached Int32 {
+    /// 使用带 `Int32` 范围检查的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<Int32> { jsonCodecInt32() }
+}
+
+attached UInt8 {
+    /// 使用带 `UInt8` 范围检查的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<UInt8> { jsonCodecUInt8() }
+}
+
+attached UInt16 {
+    /// 使用带 `UInt16` 范围检查的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<UInt16> { jsonCodecUInt16() }
+}
+
+attached UInt32 {
+    /// 使用带 `UInt32` 范围检查的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<UInt32> { jsonCodecUInt32() }
+}
+
+attached UInt {
+    /// 使用能保留完整 `UInt64` 范围的默认整数映射。
+    pub static fn jsonCodec(): JsonCodec<UInt64> { jsonCodecUInt64() }
+}
+
+attached Float32 {
+    /// 默认将有限单精度浮点值映射为 JSON 数字。
+    pub static fn jsonCodec(): JsonCodec<Float32> { jsonCodecFloat32() }
+}
+
+attached Float64 {
+    /// 默认将有限双精度浮点值映射为 JSON 数字。
+    pub static fn jsonCodec(): JsonCodec<Float64> { jsonCodecFloat64() }
+}
+
+attached List<T: JsonMapped> {
+    /// 默认按顺序写出 JSON 数组，每项使用元素类型的默认映射。
+    pub static fn jsonCodec(): JsonCodec<List<T>> { jsonCodecList(T.jsonCodec()) }
+}
+
 /// 可组合的静态 JSON 映射，用于在 Lyra 值与 JSON 节点之间转换。
 pub struct JsonCodec<T>(val writeValue: (T, String) -> Result<JsonValue,String>, val readValue: (JsonValue, String) -> Result<T,String>) {
     /// 将应用值构造成 JSON 节点，写入失败时返回带路径的错误。
