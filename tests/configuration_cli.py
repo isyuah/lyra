@@ -188,8 +188,10 @@ fn main(): Unit { print(asset) }
 fn main(): Unit { print(example()); print(asset) }
 ''')
         alter = ['--cfg', 'alter=true']
-        for args, expected in (([], ['11', 'base']), (alter, ['22', 'changed']), ([], ['11', 'base'])):
-            self.cli('check', *args)
+        for args, expected, reuse in (([], ['11', 'base'], False), (alter, ['22', 'changed'], False),
+                                      (['--cfg', 'alter=false'], ['11', 'base'], True)):
+            stats = json.loads(self.cli('check', '--timings', *args).stdout)
+            self.assertEqual(stats['reusedBodies'] > 0, reuse)
             self.cli('check', '--no-incremental', *args)
             self.assertEqual(self.cli('run', '--release', *args).stdout.splitlines(), expected)
         self.write(self.app / 'native/value.h', '#define VALUE 33\n')
@@ -252,6 +254,27 @@ fn main(): Unit { print(covered()) }
         symbols = b''.join(file.read_bytes() for file in binary.parent.glob('coverage*.pdb')) if os.name == 'nt' else binary.read_bytes()
         self.assertIn(b'activeFunction', symbols)
         self.assertNotIn(b'absentFromBinary', symbols)
+
+    def test_workspace_overrides_resolve_to_a_single_package_identity(self):
+        self.write(self.root / 'lyra.json', '{"workspace":{"members":["app"]}}')
+        self.write(self.app / 'src/main.ly', '''fn main(): Unit {
+    #if(not(telemetry)) { bad() }
+}
+''')
+
+        def check(*args):
+            return subprocess.run([COMPILER, 'check', self.root, *args], capture_output=True, text=True,
+                                  encoding='utf-8', timeout=45, env=self.env)
+
+        single = check('--cfg', 'telemetry=true')
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.manifest(self.root / 'lib', 'test/lib', kind='lib')
+        self.write(self.root / 'lib/src/lib.ly', 'pub fn extra(): Int { 3 }')
+        self.write(self.root / 'lyra.json', '{"workspace":{"members":["app","lib"]}}')
+        self.assertNotEqual(check('--cfg', 'telemetry=true').returncode, 0)
+        qualified = check('--cfg', 'test/app:telemetry=true')
+        self.assertEqual(qualified.returncode, 0, qualified.stderr)
+        self.assertNotEqual(check('--cfg', 'test/app:telemetry=true', '--cfg', 'test/app:telemetry=false').returncode, 0)
 
 
 if __name__ == '__main__':

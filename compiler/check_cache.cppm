@@ -60,7 +60,6 @@ public:
         auto root = fs::absolute(directory).lexically_normal();
         auto cache = cacheOverride();
         if (cache.empty()) cache = root / ".lyra" / "cache";
-        record = fs::absolute(cache) / "compiler" / "checks" / (llvm::toHex(contentDigest(pathText(root)), true) + ".bin");
 
         llvm::BLAKE3 digest;
         auto field = [&](std::string_view text) {
@@ -69,11 +68,14 @@ public:
             digest.update(std::string_view(size, sizeof(size)));
             digest.update(text);
         };
-        field("lyra-check-v1");
-        field(*compilerIdentity());
+        field("lyra-check-v2");
+        field(pathText(root));
         field(requireEntry ? "app" : "library");
         field(entry);
         field(program.configurationKey);
+        record = fs::absolute(cache) / "compiler" / "checks" / (llvm::toHex(digest.final(), true) + ".bin");
+
+        field(*compilerIdentity());
         field(std::to_string(graph ? graph->packages.size() : 0));
         if (graph) for (const auto& package : graph->packages) {
             field(package.id);
