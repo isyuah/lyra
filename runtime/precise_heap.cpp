@@ -254,7 +254,7 @@ struct PreciseHeap::State {
     std::atomic<Span::Cards*> dirtyCards{};
     std::vector<CardScan> cardsToScan;
     std::vector<Span::Word*> checked;
-    size_t reserved{}, footprint{};
+    size_t reserved{}, occupied{}, footprint{};
 
     static Object findInSpan(uintptr_t raw, Span* span) {
         if (!span) return {};
@@ -643,7 +643,9 @@ struct PreciseHeap::State {
             if (!onlyYoung) cycle.oldLiveCharge += std::popcount(word.marked & ~word.young) * span.stride;
             span.young -= std::popcount((dead & word.young) | promoted);
             if (dead) {
-                span.used -= std::popcount(dead);
+                const auto released = std::popcount(dead);
+                occupied -= released * span.stride;
+                span.used -= released;
                 span.freeWord = std::min(span.freeWord, block);
                 word.used &= ~dead;
             }
@@ -712,7 +714,9 @@ PreciseHeap::Allocation PreciseHeap::allocate(const Request& request, Cache* cac
     auto index = block * wordSlots + offset;
     auto* object = span.initialize(index, request);
     if (request.tenured() && span.cardBlockCount) state->dirtyRange(span, 0, request.bytes);
-    return {object, count * span.stride};
+    const auto charged = count * span.stride;
+    state->occupied += charged;
+    return {object, charged};
 }
 
 size_t PreciseHeap::release(Cache& cache) {
@@ -731,6 +735,7 @@ size_t PreciseHeap::release(Cache& cache) {
         returned += count * span.stride;
         batch = {};
     }
+    state->occupied -= returned;
     return returned;
 }
 
@@ -844,6 +849,7 @@ PreciseHeap::Cycle PreciseHeap::collect(Collection kind, std::span<const void* c
 }
 
 size_t PreciseHeap::reservedBytes() const { return state->reserved; }
+size_t PreciseHeap::availableBytes() const { return state->reserved - state->occupied; }
 size_t PreciseHeap::spanBytes() const { return state->footprint + state->pages.bytes(); }
 
 }

@@ -137,7 +137,7 @@ struct Mutator {
 };
 
 struct Profile {
-    uint64_t allocated{}, reclaimed{}, promoted{}, minor{}, major{}, totalPause{}, maxPause{};
+    uint64_t reclaimed{}, promoted{};
     uint64_t allocations{}, slowAllocations{}, rendezvousNs{}, prepareNs{}, youngHeapNs{}, fullHeapNs{}, rememberedNs{};
     size_t pauses{};
     std::array<uint64_t, 4096> samples{};
@@ -156,7 +156,14 @@ struct World {
     const bool verify = enabled("LYRA_GC_VERIFY_YOUNG");
     const bool generations = verify || !enabled("LYRA_GC_FULL_ONLY");
     const bool profileEnabled = enabled("LYRA_GC_STATS");
+    lyraRuntime::GcStats counters{.generational = true};
     Profile profile;
+
+    uint64_t allocatedBytes() const {
+        auto total = counters.allocatedBytes;
+        for (auto* mutator : mutators) total += mutator->allocated.load(std::memory_order_relaxed);
+        return total;
+    }
 
     bool stopped() const {
         return std::ranges::none_of(mutators, [](const Mutator* mutator) { return mutator->active.load(); });
@@ -180,10 +187,9 @@ void report() {
     auto& state = world();
     std::lock_guard lock(state.mutex);
     auto& profile = state.profile;
-    auto allocated = profile.allocated;
+    auto allocated = state.allocatedBytes();
     auto allocations = profile.allocations;
     for (auto* mutator : state.mutators) {
-        allocated += mutator->allocated.load(std::memory_order_relaxed);
         allocations += mutator->allocations.load(std::memory_order_relaxed);
     }
     auto count = std::min(profile.pauses, profile.samples.size());
@@ -201,9 +207,9 @@ void report() {
         ",\"pausePhaseNs\":{\"rendezvous\":%" PRIu64 ",\"prepare\":%" PRIu64 ",\"youngHeap\":%" PRIu64 ",\"fullHeap\":%" PRIu64 "}"
         ",\"rememberedScanNs\":%" PRIu64
         ",\"pacing\":{\"nurseryBudgetBytes\":%zu,\"oldGrowthBudgetBytes\":%zu,\"spanBytes\":%zu,\"heapTargetBytes\":%zu}}\n",
-        allocated, state.heap.reservedBytes(), state.heap.reservedBytes() - (allocated - profile.reclaimed),
-        profile.pauses, profile.minor, profile.major, profile.promoted, profile.reclaimed, peakRss,
-        profile.pauses, count, profile.totalPause, profile.maxPause, percentile(50), percentile(95), percentile(99),
+        allocated, state.heap.reservedBytes(), state.heap.availableBytes(),
+        profile.pauses, state.counters.minorCollections, state.counters.majorCollections, profile.promoted, profile.reclaimed, peakRss,
+        profile.pauses, count, state.counters.totalPauseNs, state.counters.maxPauseNs, percentile(50), percentile(95), percentile(99),
         allocations, allocations - profile.slowAllocations, profile.slowAllocations, profile.rendezvousNs,
         profile.prepareNs, profile.youngHeapNs, profile.fullHeapNs, profile.rememberedNs, state.pacer.nurseryBudget, state.pacer.oldGrowthBudget,
         state.heap.spanBytes(), state.pacer.heapTarget);
@@ -236,8 +242,8 @@ void activate(World& state) {
 void detach(World& state, Mutator& mutator) {
     if (mutator.roots) reject("unbalanced root frame", "thread exit");
     state.pacer.spentYoung -= state.heap.release(mutator.cache);
+    state.counters.allocatedBytes += mutator.allocated.exchange(0, std::memory_order_relaxed);
     if (state.profileEnabled) {
-        state.profile.allocated += mutator.allocated.exchange(0, std::memory_order_relaxed);
         state.profile.allocations += mutator.allocations.exchange(0, std::memory_order_relaxed);
     }
     std::erase(state.mutators, &mutator);
@@ -311,19 +317,21 @@ void collect(bool forceFull) {
     collectionRequested.store(false);
     state.changed.notify_all();
 
+    const auto elapsed = uv_hrtime() - start;
+    auto& counters = state.counters;
+    ++counters.collections;
+    ++(full ? counters.majorCollections : counters.minorCollections);
+    counters.totalPauseNs += elapsed;
+    counters.maxPauseNs = std::max(counters.maxPauseNs, elapsed);
     if (state.profileEnabled) {
         auto& profile = state.profile;
-        auto elapsed = uv_hrtime() - start;
         profile.samples[profile.pauses++ % profile.samples.size()] = elapsed;
-        profile.totalPause += elapsed;
-        profile.maxPause = std::max(profile.maxPause, elapsed);
         profile.reclaimed += cycle.reclaimedBytes;
         profile.promoted += cycle.promotedBytes;
         profile.rendezvousNs += stopped - start;
         profile.prepareNs += prepared - stopped;
         (full ? profile.fullHeapNs : profile.youngHeapNs) += finished - prepared;
         profile.rememberedNs += cycle.rememberedNs;
-        if (full) ++profile.major; else ++profile.minor;
     }
     lock.unlock();
     for (auto finalizer : cycle.finalizers) {
@@ -335,8 +343,8 @@ void collect(bool forceFull) {
 }
 
 void* noteAllocation(Mutator& mutator, size_t bytes, void* object) {
+    mutator.allocated.store(mutator.allocated.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
     if (mutator.profiling) {
-        mutator.allocated.store(mutator.allocated.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
         mutator.allocations.store(mutator.allocations.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     }
     if (bytes < PreciseHeap::largeObjectBytes) {
@@ -365,6 +373,16 @@ void* allocate(const PreciseHeap::Request& request) {
     return refill(mutator, request);
 }
 
+}
+
+lyraRuntime::GcStats lyraRuntime::gcStats() {
+    auto& state = world();
+    std::lock_guard lock(state.mutex);
+    auto snapshot = state.counters;
+    snapshot.allocatedBytes = state.allocatedBytes();
+    snapshot.heapBytes = state.heap.reservedBytes();
+    snapshot.heapFreeBytes = state.heap.availableBytes();
+    return snapshot;
 }
 
 void* lyraGcAllocArray(const LyraGcLayout* layout, size_t count) { return allocate({*layout, count}); }

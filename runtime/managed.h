@@ -52,6 +52,14 @@ void lyraGcImmortal(const void *value);
 
 namespace lyraRuntime {
 
+struct GcStats {
+    uint64_t allocatedBytes{}, heapBytes{}, heapFreeBytes{}, collections{};
+    uint64_t totalPauseNs{}, maxPauseNs{}, minorCollections{}, majorCollections{};
+    bool generational{};
+};
+
+GcStats gcStats();
+
 struct GcBlocking {
     GcBlocking() = default;
     GcBlocking(const GcBlocking&) = delete;

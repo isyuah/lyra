@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,37 @@ COMPILER = Path(sys.argv.pop(1)).resolve()
 
 
 class StandardLibraryPrimitives(unittest.TestCase):
+    def test_live_gc_stats_without_exit_profiling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'lyra.json').write_text('{"name":"test/live-gc","version":"0.1.0"}', encoding='utf-8')
+            (root / 'src').mkdir()
+            (root / 'src/main.ly').write_text(r'''
+import std.gc.{stats}
+import std.io.{ByteBuffer}
+
+async fn main(): Unit {
+    val before = stats()
+    val handle = parallel { ByteBuffer(131072) }
+    val bytes = await handle
+    gcCollect()
+    val after = stats()
+    #assert(bytes.capacity == 131072)
+    #assert(after.allocatedBytes >= before.allocatedBytes + 131072)
+    #assert(after.heapBytes >= after.heapFreeBytes && after.heapBytes > 0)
+    #assert(after.collections > before.collections)
+    #assert(after.totalPauseNanoseconds >= after.maxPauseNanoseconds && after.maxPauseNanoseconds > 0)
+    if let Some(generations) = after.generations {
+        #assert(generations.majorCollections > 0)
+        #assert(generations.minorCollections + generations.majorCollections == after.collections)
+    }
+}
+''', encoding='utf-8')
+            env = {**os.environ, 'LYRA_GC_STATS': '0'}
+            result = subprocess.run([COMPILER, 'run', root], env=env, capture_output=True, timeout=45)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertNotIn(b'LYRA_GC_STATS', result.stderr)
+
     def test_primitives(self):
         source = r'''
 import std.encoding.{Base64, Base64Alphabet, Encoding, Hex, encodeBase64, decodeBase64, encodeHex, decodeHex}

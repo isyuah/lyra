@@ -99,6 +99,7 @@ public:
     void finishFinalizer(void* object);
     Cycle collect(Collection kind, std::span<const void* const> roots, bool verifyYoung = false, bool profile = true);
     size_t reservedBytes() const;
+    size_t availableBytes() const;
     size_t spanBytes() const;
 
 private:

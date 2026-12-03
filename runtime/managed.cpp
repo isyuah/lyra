@@ -60,30 +60,42 @@ void *managedMemory(void *memory) {
 
 constexpr size_t pauseCapacity = 4096;
 struct GcProfile {
-    GC_word initialCollection;
-    uint64_t pauseStart;
-    uint64_t totalPause;
-    uint64_t maxPause;
     size_t pauses;
     uint64_t samples[pauseCapacity];
 };
 GcProfile *profile;
+GC_word initialCollection;
+uint64_t pauseStart, totalPause, maxPause;
 
 void GC_CALLBACK recordGcEvent(GC_EventType event) {
     if (event == GC_EVENT_PRE_STOP_WORLD) {
-        profile->pauseStart = uv_hrtime();
+        pauseStart = uv_hrtime();
     } else if (event == GC_EVENT_POST_START_WORLD) {
-        auto elapsed = uv_hrtime() - profile->pauseStart;
-        profile->samples[profile->pauses++ % pauseCapacity] = elapsed;
-        profile->totalPause += elapsed;
-        profile->maxPause = std::max(profile->maxPause, elapsed);
+        const auto elapsed = uv_hrtime() - pauseStart;
+        if (profile) profile->samples[profile->pauses++ % pauseCapacity] = elapsed;
+        totalPause += elapsed;
+        maxPause = std::max(maxPause, elapsed);
     }
+}
+
+void* GC_CALLBACK readGcStats(void* out) {
+    GC_prof_stats_s heap;
+    GC_get_prof_stats_unsafe(&heap, sizeof(heap));
+    *static_cast<lyraRuntime::GcStats*>(out) = {
+        .allocatedBytes = heap.allocd_bytes_before_gc + heap.bytes_allocd_since_gc,
+        .heapBytes = heap.heapsize_full - heap.unmapped_bytes,
+        .heapFreeBytes = heap.free_bytes_full - heap.unmapped_bytes,
+        .collections = heap.gc_no - initialCollection,
+        .totalPauseNs = totalPause,
+        .maxPauseNs = maxPause,
+    };
+    return nullptr;
 }
 
 void reportGcProfile() {
     GC_set_on_collection_event(nullptr);
-    GC_prof_stats_s heap;
-    GC_get_prof_stats(&heap, sizeof(heap));
+    lyraRuntime::GcStats stats;
+    GC_call_with_alloc_lock(readGcStats, &stats);
     auto count = std::min(profile->pauses, pauseCapacity);
     std::sort(profile->samples, profile->samples + count);
     auto percentile = [count](size_t percent) -> uint64_t {
@@ -96,35 +108,39 @@ void reportGcProfile() {
         ",\"heapFreeBytes\":%" PRIu64 ",\"collections\":%" PRIu64 ",\"peakRssBytes\":%s"
         ",\"pauseNs\":{\"count\":%zu,\"samples\":%zu,\"total\":%" PRIu64
         ",\"max\":%" PRIu64 ",\"p50\":%" PRIu64 ",\"p95\":%" PRIu64 ",\"p99\":%" PRIu64 "}}\n",
-        static_cast<uint64_t>(heap.allocd_bytes_before_gc + heap.bytes_allocd_since_gc),
-        static_cast<uint64_t>(heap.heapsize_full - heap.unmapped_bytes),
-        static_cast<uint64_t>(heap.free_bytes_full - heap.unmapped_bytes),
-        static_cast<uint64_t>(heap.gc_no - profile->initialCollection), peakRss,
-        profile->pauses, count, profile->totalPause, profile->maxPause, percentile(50), percentile(95), percentile(99));
+        stats.allocatedBytes, stats.heapBytes, stats.heapFreeBytes, stats.collections, peakRss,
+        profile->pauses, count, stats.totalPauseNs, stats.maxPauseNs, percentile(50), percentile(95), percentile(99));
     free(profile);
 }
 
 void initialize() {
     GC_INIT();
     GC_allow_register_threads();
+    GC_prof_stats_s heap;
+    GC_get_prof_stats(&heap, sizeof(heap));
+    initialCollection = heap.gc_no;
     if (auto *enabled = getenv("LYRA_GC_STATS"); enabled && std::string_view(enabled) == "1") {
         profile = ::new (requireMemory(malloc(sizeof(GcProfile)))) GcProfile{};
-        GC_prof_stats_s heap;
-        GC_get_prof_stats(&heap, sizeof(heap));
-        profile->initialCollection = heap.gc_no;
         if (atexit(reportGcProfile) != 0) {
             fputs("Lyra runtime: could not register GC profile reporting\n", stderr);
             abort();
         }
-        uv_hrtime();
-        GC_set_on_collection_event(recordGcEvent);
     }
+    uv_hrtime();
+    GC_set_on_collection_event(recordGcEvent);
 }
 #endif
 
 }
 
 #ifndef LYRA_PRECISE_GC
+lyraRuntime::GcStats lyraRuntime::gcStats() {
+    uv_once(&initialization, initialize);
+    GcStats stats;
+    GC_call_with_alloc_lock(readGcStats, &stats);
+    return stats;
+}
+
 void *lyraGcAlloc(size_t bytes) {
     uv_once(&initialization, initialize);
     return managedMemory(GC_MALLOC(bytes ? bytes : 1));
@@ -184,6 +200,23 @@ void lyraGcRootDrop(LyraGcRoot *root) {
     GC_FREE(root);
 }
 #endif
+
+extern "C" const lyraRuntime::GcStats* lyraGcStats() {
+    const auto snapshot = lyraRuntime::gcStats();
+    auto* stats = lyraGcAllocTyped<lyraRuntime::GcStats>();
+    *stats = snapshot;
+    return stats;
+}
+
+extern "C" uint64_t lyraGcStatsAllocated(const lyraRuntime::GcStats* stats) { return stats->allocatedBytes; }
+extern "C" uint64_t lyraGcStatsHeap(const lyraRuntime::GcStats* stats) { return stats->heapBytes; }
+extern "C" uint64_t lyraGcStatsFree(const lyraRuntime::GcStats* stats) { return stats->heapFreeBytes; }
+extern "C" uint64_t lyraGcStatsCollections(const lyraRuntime::GcStats* stats) { return stats->collections; }
+extern "C" uint64_t lyraGcStatsTotalPause(const lyraRuntime::GcStats* stats) { return stats->totalPauseNs; }
+extern "C" uint64_t lyraGcStatsMaxPause(const lyraRuntime::GcStats* stats) { return stats->maxPauseNs; }
+extern "C" uint8_t lyraGcStatsGenerational(const lyraRuntime::GcStats* stats) { return stats->generational; }
+extern "C" uint64_t lyraGcStatsMinor(const lyraRuntime::GcStats* stats) { return stats->minorCollections; }
+extern "C" uint64_t lyraGcStatsMajor(const lyraRuntime::GcStats* stats) { return stats->majorCollections; }
 
 void lyraCleanupPush(LyraCleanup **stack, LyraCleanupCall call, void *environment) {
     auto *memory = lyraGcAllocTyped<LyraCleanup, offsetof(LyraCleanup, environment), offsetof(LyraCleanup, next)>();

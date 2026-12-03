@@ -11,6 +11,7 @@
 | 选项与部署配置 | [`std.cli`](cli/README.md) 的 `Command`、`parseArgs`；[`std.config`](config/README.md) 的 `Config`、类型化配置键 |
 | 日期、延时与日志 | [`std.time`](time/README.md) 的 `Duration`、注入时钟和 IANA 时区，以及 [`std.log`](log/README.md) 的结构化记录及 sink |
 | 并发、上下文与同步 | 内置 `Channel<T>`、`select`、`for await`、`awaitOutcome` 和 `FrozenList<T>`；[`std.task`](task/README.md) 的 `TaskLocal` 用法；[`std.sync`](sync/README.md) 的 `Locked<T>` 和原子操作 |
+| GC 监控 | [`std.gc`](gc/README.md) 的堆使用量、回收次数和停顿时间快照 |
 | 结构化数据 | [`std.json`](json/README.md) 的有界流与精确十进制数，[`std.jsonl`](jsonl/README.md) 的按行编解码，[`std.toml`](toml/README.md) 的日期时间映射，[`std.csv`](csv/README.md)、[`std.xml`](xml/README.md) 和 [`std.cbor`](cbor/README.md) 的流 API |
 | SQL | [`std.sql`](sql/README.md) 的连接池、事务、预编译语句和驱动接口 |
 | 网络、HTTP 与 TLS | [`std.net`](net/README.md) 的 TCP、UDP、CIDR、DNS 和本机 IPC，[`std.url`](url/README.md) 的 URL、相对引用和 IDNA，[`std.tls`](tls/README.md) 的双向传输、mTLS 与 SNI，[`std.httpTls`](httpTls/README.md) 的 HTTPS 服务端，[`std.http`](http/README.md) 的请求、响应与协议升级，以及 [`std.websocket`](websocket/README.md) 的握手和帧接口 |
