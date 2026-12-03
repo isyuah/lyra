@@ -29,6 +29,19 @@ code --install-extension lyra-language.vsix --force
 
 打开包含 `lyra.json` 的包目录或其 workspace；对已有锁的外部依赖，先在终端执行 `lyra fetch <包目录> --locked`，让语言服务使用已下载的源码。多根工作区使用同一个语言进程，由服务端按当前文件所属的包分析。
 
+工作区可用 `lyra.analysis` 检查其他目标。修改设置会刷新未保存源码的诊断、补全和跳转。非活跃代码会淡化，悬停条件可查看取值和当前配置。大纲保留源码中的全部声明。`target` 默认为 `sdk`，`test` 为 `null` 时由打开的文件是否为测试入口决定。
+
+```json
+{
+  "lyra.analysis": {
+    "target": "linux-arm64",
+    "profile": "release",
+    "test": null,
+    "cfg": ["acme/storage:backend=epoll"]
+  }
+}
+```
+
 工作区符号查询复用后台索引，收到文件变更批次后更新对应路径。成员补全和签名提示也在后台处理；只改当前函数体时可复用已经链接的声明。取消请求会中断分析，旧编辑版本的分析不会覆盖当前版本的诊断。
 
 语言服务按入口包和可达依赖缓存语义分析。修改无关包不会重检当前包；修改相关包时会重跑模块链接和类型检查，并复用未变且未展开宏的文件的解析结果。VS Code 会监听这些包的源码、相关清单和锁文件，以及显式授权的宏输入；即使依赖文件未打开，磁盘修改也会刷新诊断。
@@ -55,7 +68,7 @@ code --install-extension lyra-language.vsix --force
 
 **Format Document** 使用和 `lyra fmt` 一样的词法规则，处理编辑器缓冲区并遵循缩进设置，不要求类型检查通过。
 
-**Test Explorer** 从 workspace 的 `tests/*.ly` 发现 Lyra 测试，可运行单个测试或整组测试。测试列表使用本地清单，不解析依赖；运行时复用 `lyra test --format=json`，失败显示编译诊断或退出码，并附带标准输出和错误输出。
+**Test Explorer** 使用当前 SDK 目标以及 `lyra.analysis` 的 `profile` 和 `cfg` 发现并运行 `tests/*.ly` 中启用的入口。失败会显示编译诊断或退出码，以及标准输出和错误输出。
 
 **Debug** 使用 LLVM 的 `lldb-dap` 启动原生程序。先用 `lyra build <包目录> --debug-info` 生成调试版，再选择 **Lyra: Launch Debug Build**；默认读取 `build/debug/app`，Windows 会自动补 `.exe`。若 `lldb-dap` 不在 `PATH`，设置 `lyra.debugAdapterPath` 为其绝对路径。跨挂起点的异步断点与局部变量由编译器生成的原生符号提供。
 
@@ -70,3 +83,5 @@ python editors/vscode/tests/smoke.py <VS-Code-桌面程序路径> <Lyra-SDK-程�
 第一个路径在 Windows 填 `Code.exe`，Linux 填桌面程序 `code`，不是同发行包里的 `bin/code` 启动脚本。测试使用独立配置和临时项目，覆盖跨包定义与类型定义、大纲、未打开包的符号搜索、导入 Quick Fix、磁盘依赖更新、未保存的 Unicode 宏报错和清单补全，以及 HTTP/SQLite 示例中的输入补全、签名提示、诊断和行内类型提示。
 
 打包后可加 `--vsix <扩展包路径>`，改为加载从 VSIX 解包的扩展和依赖；验收该包时不读取源码目录的 `node_modules`。第二个参数可以直接指向解包后 SDK 的 `bin/lyra` 或 `bin/lyra.exe`。
+
+加 `--configuration` 可单独验证条件编译设置、未保存文档的诊断与导航、悬停、大纲和测试发现。

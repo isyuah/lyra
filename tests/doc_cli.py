@@ -10,6 +10,10 @@ import unittest
 COMPILER = Path(sys.argv.pop(1)).resolve()
 
 
+def target_entries(report, target='windows-x64'):
+    return [{**entry, **variant} for entry in report['entries'] for variant in entry['variants'] if target in variant['targets']]
+
+
 class Reference(unittest.TestCase):
     def setUp(self):
         workspace = tempfile.TemporaryDirectory()
@@ -39,7 +43,7 @@ class Reference(unittest.TestCase):
         self.write('src/factory.ly', 'attached Item satisfies Identity {\n'
                    '    /// Builds an item.\n    pub static fn create(id: Int): Item { Item(id) }\n}\n')
         reference = json.loads(self.command(self.root).stdout)
-        entries = {entry['qualifiedName']: entry for entry in reference['entries']}
+        entries = {entry['qualifiedName']: entry for entry in target_entries(reference)}
         item = entries['test/models::Item']
         self.assertEqual(item['publicExpansions'], {'derive': ['fromJson', 'fromJsonIgnoringUnknownFields', 'jsonCodec', 'toJson']})
         method = entries['test/models::Item.create']
@@ -98,10 +102,10 @@ pub fn target(): Unit {}
 ''')
         output = self.command(facade, '--offline').stdout
         data = json.loads(output)
-        self.assertEqual(data['schemaVersion'], 1)
+        self.assertEqual(data['schemaVersion'], 2)
         self.assertEqual(self.command(facade, '--offline', '--locked').stdout, output)
         self.assertEqual([module['name'] for module in data['modules']], ['test/facade'])
-        entries = data['entries']
+        entries = target_entries(data)
         ids = [entry['id'] for entry in entries]
         self.assertEqual(ids, sorted(set(ids)))
         overloads = [entry for entry in entries if entry['name'] == 'fetch']
@@ -131,12 +135,12 @@ pub fn target(): Unit {}
         self.assertEqual(macro['documentation'], 'Emits a public helper.')
         workspace = json.loads(self.command(self.root).stdout)
         self.assertIn('test/data.nested', {module['name'] for module in workspace['modules']})
-        by_id = {entry['id']: entry for entry in workspace['entries']}
+        by_id = {entry['id']: entry for entry in target_entries(workspace)}
         self.assertEqual(by_id[documented['originId']]['name'], 'read')
-        ready, = [entry for entry in workspace['entries'] if entry['name'] == 'Ready']
+        ready, = [entry for entry in by_id.values() if entry['name'] == 'Ready']
         self.assertEqual(ready['parameters'][0]['name'], 'code')
         self.assertEqual(ready['documentation'], 'Carries a code.')
-        undocumented, = [entry for entry in workspace['entries'] if entry['name'] == 'noDocs']
+        undocumented, = [entry for entry in by_id.values() if entry['name'] == 'noDocs']
         self.assertIn(undocumented['id'], workspace['missingDocumentation'])
 
     def test_sdk_contains_unimported_packages_builtins_and_grammar(self):
@@ -145,7 +149,7 @@ pub fn target(): Unit {}
         self.assertEqual(self.command('--stdlib', '-o', target).stdout, b'')
         self.assertEqual(target.read_bytes(), stdout)
         data = json.loads(stdout)
-        entries = {item['qualifiedName']: item for item in data['entries']}
+        entries = {item['qualifiedName']: item for item in target_entries(data)}
         module_names = {module['name'] for module in data['modules']}
         standard = COMPILER.parent.parent / 'share/lyra/std'
         expected = {'std.' + folder.name for folder in standard.iterdir() if (folder / 'src').is_dir()}
@@ -163,6 +167,8 @@ pub fn target(): Unit {}
         self.assertTrue(entries['std.core::ResultOps.orElse']['documentation'])
         self.assertIn('```lyra', entries['std.core::OptionOps.toResult']['documentation'])
         self.assertEqual(entries['std.meta::assert']['kind'], 'expressionMacro')
+        acl, = [item for item in data['entries'] if item['qualifiedName'] == 'std.os::readWindowsDacl']
+        self.assertEqual([target for variant in acl['variants'] for target in variant['targets']], ['windows-x64'])
         self.assertIn('pub', data['syntax']['keywords'])
         self.assertIn('extension', data['syntax']['contextualKeywords'])
         operators = {(operator['spelling'], operator['fixity']): operator for operator in data['syntax']['operators']}
@@ -182,7 +188,7 @@ pub trait Subtractable {
 }
 ''')
         data = json.loads(self.command(self.root).stdout)
-        entries = [entry for entry in data['entries'] if entry['name'].startswith('operator ')]
+        entries = [entry for entry in target_entries(data) if entry['name'].startswith('operator ')]
         self.assertEqual({entry['signature'] for entry in entries}, {
             'pub fn operator +(rhs: Self): Self', 'pub operator *(left: Int, right: Count): Count',
             'fn operator -(): Self', 'fn operator -(rhs: Self): Self',
@@ -199,7 +205,7 @@ pub fn lookup(input: String): Int { input.size }
         self.write('src/lib.ly', original)
 
         def overloads():
-            entries = json.loads(self.command(self.root).stdout)['entries']
+            entries = target_entries(json.loads(self.command(self.root).stdout))
             return {item['id']: item['signature'] for item in entries if item['name'] == 'lookup'}
 
         first = overloads()
@@ -246,6 +252,7 @@ fn implementation(): Int { 42 }
         report = json.loads(compared.stdout)
         self.assertTrue(report['breaking'])
         self.assertEqual(report, json.loads(self.command('--compare', old, new).stdout))
+        self.assertEqual({item['target'] for item in report['changes']}, {'windows-x64', 'linux-x64', 'linux-arm64'})
         changes = {item['name']: (item['impact'], {reason['code'] for reason in item['reasons']}) for item in report['changes']}
         rename = ('breaking', {'parameter-renamed', 'default-removed'})
         self.assertEqual(changes, {
@@ -266,13 +273,45 @@ fn implementation(): Int { 42 }
         self.assertEqual(result.stdout, b'')
         self.assertEqual(json.loads(result.stderr)[0]['code'], 'LYC0004')
 
+    def test_target_variants_and_target_specific_comparison(self):
+        self.write('lyra.json', '{"name":"test/api","version":"0.1.0","kind":"lib",'
+                   '"generate":{"legacy":{"tool":"generator","cfg":"false","outputs":["src/.expressions/"]}}}')
+        self.write('src/.expressions/legacy.ly', 'stale generated macro')
+        source = '''/// Windows result.
+[cfg(windows)] pub fn value(): Int { 1 }
+/// Unix result.
+[cfg(unix)] pub fn value(): String { "hi" }
+[cfg(windows)] pub fn windowsOnly(): Int { 2 }
+'''
+        self.write('src/lib.ly', source)
+        old = self.root / 'old.json'
+        new = self.root / 'new.json'
+        self.command(self.root, '-o', old)
+        document = json.loads(old.read_bytes())
+        entry, = [item for item in document['entries'] if item['name'] == 'value']
+        win, unix = entry['variants']
+        self.assertEqual((win['targets'], win['documentation'], win['source']['line']), (['windows-x64'], 'Windows result.', 2))
+        self.assertEqual((unix['targets'], unix['documentation'], unix['source']['line']), (['linux-x64', 'linux-arm64'], 'Unix result.', 4))
+        self.write('src/lib.ly', source.replace('value(): Int { 1 }', 'value(): Bool { true }'))
+        self.command(self.root, '-o', new)
+        change, = json.loads(self.command('--compare', old, new, '--fail-on-breaking', ok=False).stdout)['changes']
+        self.assertEqual((change['target'], change['name']), ('windows-x64', 'test/api::value'))
+        subset = json.loads(self.command(self.root, '--target', 'linux-x64', '--target', 'linux-arm64').stdout)
+        self.assertEqual(subset['targets'], ['linux-x64', 'linux-arm64'])
+        self.assertEqual([item['name'] for item in subset['entries']], ['value'])
+        self.write('src/lib.ly', source.replace('{ 1 }', '{ missing() }'))
+        previous = new.read_bytes()
+        result = self.command(self.root, '-o', new, '--diagnostics=json', ok=False)
+        self.assertIn('windows-x64', json.loads(result.stderr)[0]['message'])
+        self.assertEqual(new.read_bytes(), previous)
+
     def test_failed_check_keeps_previous_output_and_emits_diagnostics(self):
         self.write('lyra.json', '{"name":"test/broken","version":"0.1.0","kind":"lib"}')
         source = self.write('src/lib.ly', 'pub fn bad(): Int { "str" }\n')
         target = self.write('existing.json', '{"previous":true}\n')
         result = self.command(self.root, '-o', target, '--diagnostics=json', ok=False)
         self.assertEqual(result.stdout, b'')
-        self.assertEqual(json.loads(result.stderr)[0]['code'], 'LYT0001')
+        self.assertEqual({item['code'] for item in json.loads(result.stderr)}, {'LYT0001'})
         self.assertEqual(target.read_bytes(), b'{"previous":true}\n')
         self.write('src/lib.ly', 'pub fn good(): Int { 42 }\n')
         result = self.command(self.root, '-o', source, '--diagnostics=json', ok=False)

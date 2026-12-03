@@ -77,6 +77,19 @@
           "default": "lldb-dap",
           "scope": "machine",
           "description": "LLDB DAP executable (absolute path or a name on PATH)."
+        },
+        "lyra.analysis": {
+          "type": "object",
+          "scope": "window",
+          "default": { "target": "sdk", "profile": "debug", "test": null, "cfg": [] },
+          "description": "Conditional compilation settings for Lyra analysis. The test runner uses the installed SDK target.",
+          "additionalProperties": false,
+          "properties": {
+            "target": { "type": "string", "enum": ["sdk", "windows-x64", "linux-x64", "linux-arm64"], "description": "Target for editor analysis." },
+            "profile": { "type": "string", "enum": ["debug", "release"], "description": "Profile for editor analysis and tests." },
+            "test": { "type": ["boolean", "null"], "description": "Enable test cfg in the package. Null enables it for test entry files." },
+            "cfg": { "type": "array", "items": { "type": "string" }, "description": "Overrides written as key=value or scope/package:key=value." }
+          }
         }
       }
     },

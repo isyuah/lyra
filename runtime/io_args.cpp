@@ -189,11 +189,3 @@ extern "C" uint8_t lyraIoIsTerminal(int64_t stream) {
     return uv_guess_handle(fileno(file)) == UV_TTY;
 #endif
 }
-
-extern "C" uint8_t lyraOsWindows() {
-#ifdef _WIN32
-    return 1;
-#else
-    return 0;
-#endif
-}

@@ -734,21 +734,16 @@ async fn main(): Unit {
         result = subprocess.run([app, *ids], capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
+    @unittest.skipUnless(WINDOWS, 'Windows DACL API')
     def test_windows_file_dacl_order_and_round_trip(self):
         target = self.root / 'original 🙂.txt'
         target.write_bytes(b'intact')
         app = self.build('''
-import std.os.{Platform, UserId, WindowsAce, WindowsAceKind, WindowsAcl, WindowsAclError, WindowsAclInheritance,
-    WindowsDacl, applyWindowsDacl, args, currentUserId, platform, readWindowsDacl}
+import std.os.{UserId, WindowsAce, WindowsAceKind, WindowsAcl, WindowsAclError, WindowsAclInheritance,
+    WindowsDacl, applyWindowsDacl, args, currentUserId, readWindowsDacl}
 
 async fn main(): Unit {
     val target = args().unwrap()[0]
-    if platform() == Platform.Linux {
-        #assert(match await readWindowsDacl(target) { Err(WindowsAclError.Unsupported) => true, _ => false })
-        #assert(match await applyWindowsDacl(target, WindowsDacl.Null) { Err(WindowsAclError.Unsupported) => true, _ => false })
-        return
-    }
-
     val original = (await readWindowsDacl(target)).unwrap()
     val user = match currentUserId().unwrap() { UserId.Sid(value) => value, _ => throw Exception("expected Windows SID") }
     val deny = WindowsAce.deny("S-1-5-7", 0x80).unwrap()

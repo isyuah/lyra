@@ -18,6 +18,7 @@ def main():
     parser.add_argument('vscode', type=Path, help='path to the native desktop executable (Code.exe or code)')
     parser.add_argument('lyra', type=Path, help='path to a built or installed Lyra executable')
     parser.add_argument('--vsix', type=Path, help='verify the packaged extension instead of the source tree')
+    parser.add_argument('--configuration', action='store_true', help='verify conditional compilation with an unsaved editor buffer')
     options = parser.parse_args()
     vscode, lyra = options.vscode.resolve(), options.lyra.resolve()
     if not vscode.is_file() or not lyra.is_file():
@@ -58,6 +59,14 @@ def main():
         macro = project / 'stats' / 'src' / '.expressions' / 'identitySyntax.ly'
         macro.parent.mkdir()
         macro.write_text('fn identitySyntax(target: String, raw: String): Syntax { syntaxArgument(0) }\n', encoding='utf-8')
+        if options.configuration:
+            project = root / 'Conditional workspace'
+            (project / 'src').mkdir(parents=True)
+            (project / 'tests').mkdir()
+            (project / 'lyra.json').write_text('{"name":"test/settings","version":"1.0.0"}', encoding='utf-8')
+            (project / 'src/main.ly').write_text('fn main(): Unit {}\n', encoding='utf-8')
+            (project / 'tests/active.ly').write_text('[cfg(test)] fn main(): Unit {}\n', encoding='utf-8')
+            (project / 'tests/disabled.ly').write_text('[cfg(false)] fn main(): Unit {}\n', encoding='utf-8')
 
         profile = root / 'profile'
         (profile / 'User').mkdir(parents=True)
@@ -77,6 +86,8 @@ def main():
         environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache'), 'LYRA_SMOKE_RESULT': str(report),
                        'LYRA_SMOKE_HTTP': str(http / 'src' / 'main.ly'),
                        'LYRA_SMOKE_DEBUG_APP': str(debug_app), 'LYRA_SMOKE_DEBUG_SOURCE': str(debug_source)}
+        if options.configuration:
+            environment['LYRA_SMOKE_CONFIGURATION'] = '1'
         for key in ('ELECTRON_RUN_AS_NODE', 'VSCODE_IPC_HOOK_CLI', 'VSCODE_PORTABLE'):
             environment.pop(key, None)
         arguments = [

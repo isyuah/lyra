@@ -123,6 +123,87 @@ def interactive_server(root):
 
 
 class LanguageServer(unittest.TestCase):
+    def test_configuration_switches_bindings_and_inactive_ranges_in_unsaved_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'src/main.ly'
+            source.parent.mkdir()
+            source.write_text('fn main(): Unit {}\n', encoding='utf-8')
+            (root / 'lyra.json').write_text('''{"name":"test/settings","version":"0.1.0","cfg":{"feature":false}}''', encoding='utf-8')
+            text = '''[cfg(windows)] fn platform(): Int { 1 }
+[cfg(unix)] fn platform(): String { "unix" }
+[cfg(all(test, feature, profile = "release"))] fn internal(): Unit {}
+fn main(): Unit { print(platform()) }
+'''
+            with interactive_server(root) as (send, receive):
+                def until(match):
+                    while True:
+                        reply = receive()
+                        if match(reply):
+                            return reply
+
+                def request(number, operation, **params):
+                    send(document_request(number, source, operation, **params))
+                    return until(lambda reply: reply.get('id') == number)['result']
+
+                def diagnostics():
+                    return until(lambda reply: reply.get('method') == 'textDocument/publishDiagnostics' and
+                                 reply['params']['uri'] == uri(source))['params']['diagnostics']
+
+                send({'id': 1, 'method': 'initialize', 'params': {'rootUri': uri(root), 'initializationOptions': {'analysis': {'target': 'windows-x64'}}}})
+                until(lambda reply: reply.get('id') == 1)
+                send({'method': 'initialized'})
+                send({'method': 'textDocument/didOpen', 'params': {'textDocument': {
+                    'uri': uri(source), 'languageId': 'lyra', 'version': 1, 'text': text}}})
+                self.assertEqual(diagnostics(), [])
+                position = position_at(text, text.rindex('platform()'))
+                definition, = request(2, 'definition', position=position)
+                self.assertEqual(definition['range']['start']['line'], 0)
+                inactive = request(3, 'lyraInactiveRanges')
+                self.assertEqual({row['start']['line'] for row in inactive}, {1, 2})
+                hover = request(4, 'hover', position=position_at(text, text.index('unix')))
+                self.assertIn('false', hover['contents']['value'])
+                self.assertIn('windows-x64', hover['contents']['value'])
+                outline = request(5, 'documentSymbol')
+                self.assertEqual([item['name'] for item in outline], ['platform', 'platform', 'internal', 'main'])
+
+                send({'method': 'workspace/didChangeConfiguration', 'params': {'settings': {'lyra': {'analysis': {
+                    'target': 'linux-arm64', 'profile': 'release', 'test': True, 'cfg': ['feature=true']}}}}})
+                self.assertEqual(diagnostics(), [])
+                definition, = request(6, 'definition', position=position)
+                self.assertEqual(definition['range']['start']['line'], 1)
+                inactive, = request(7, 'lyraInactiveRanges')
+                self.assertEqual(inactive['start']['line'], 0)
+
+    def test_disabled_test_entry_does_not_block_workspace_rename(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'lyra.json').write_text('{"workspace":{"members":["library"]}}', encoding='utf-8')
+            package = root / 'library'
+            package.mkdir()
+            (package / 'lyra.json').write_text('{"name":"test/library","version":"1.0.0","kind":"lib",'
+                '"generate":{"retired":{"tool":"generator","cfg":"false","outputs":["tests/stale.ly"]}}}', encoding='utf-8')
+            source = package / 'src/lib.ly'
+            source.parent.mkdir()
+            text = 'pub fn platform(): Int { 1 }\npub fn example(): Int { platform() }\n'
+            source.write_text(text, encoding='utf-8')
+            test = package / 'tests/linux.ly'
+            test.parent.mkdir()
+            inactive = 'import self.{platform}\n[cfg(unix)] fn main(): Unit { print(platform()) }\n'
+            test.write_text(inactive, encoding='utf-8')
+            (test.parent / 'stale.ly').write_text('stale generated test', encoding='utf-8')
+            messages = [
+                {'method': 'workspace/didChangeConfiguration', 'params': {'settings': {'lyra': {'analysis': {'target': 'windows-x64'}}}}},
+                document_request(2, source, 'rename', position=position_at(text, text.rindex('platform()')), newName='target'),
+                document_request(3, test, 'lyraInactiveRanges'),
+            ]
+            replies = run_server([(source, text), (test, inactive)], messages, folders=(root,))
+            changes, = next(item for item in replies if item.get('id') == 2)['result']['documentChanges']
+            self.assertEqual(changes['textDocument']['uri'], uri(source))
+            self.assertEqual({edit['range']['start']['line'] for edit in changes['edits']}, {0, 1})
+            muted, = next(item for item in replies if item.get('id') == 3)['result']
+            self.assertEqual(muted['start']['line'], 1)
+
     def test_embedded_resource_paths_link_to_their_file_and_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
@@ -131,9 +212,12 @@ class LanguageServer(unittest.TestCase):
             assets.mkdir()
             image = assets / 'logo.bin'
             image.write_bytes(b'\x00\xff')
-            (package / 'lyra.json').write_text('{"name":"test/embedded-links","version":"1.0.0"}', encoding='utf-8')
+            (package / 'retired.bin').write_bytes(b'stale')
+            (package / 'lyra.json').write_text('{"name":"test/embedded-links","version":"1.0.0",'
+                '"generate":{"retired":{"tool":"generator","cfg":"false","outputs":["retired.bin"]}}}', encoding='utf-8')
             source = package / 'src/main.ly'
             text = 'import std.fs.{EmbeddedFileSystem}\nconst a: Bytes = #embed("asset files/logo.bin")\nconst b: EmbeddedFileSystem = #embed("asset files")\nfn main(): Unit {}\n'
+            text += 'const retired: Bytes = #embed("retired.bin")\n'
             source.write_text(text, encoding='utf-8')
             requests = [document_request(2, source, 'definition', position=position_at(text, text.index('logo.bin'))),
                         document_request(3, source, 'documentLink')]

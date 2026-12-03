@@ -43,6 +43,7 @@ module lyra.lsp;
 import lyra.check;
 import lyra.format;
 import lyra.generation;
+import lyra.configured_syntax;
 import lyra.macros;
 import lyra.modules;
 import lyra.packages;
@@ -70,6 +71,7 @@ struct Workspace {
     AnalysisDiagnostics diagnostics;
     std::vector<EditorDeclaration> generated;
     EditorBodyAnalysis bodies;
+    bool inactiveTestEntry{};
 };
 
 const Source* sourceFor(const Workspace& workspace, const fs::path& path);
@@ -157,6 +159,8 @@ json::Object jsonRange(const Source& source, Span span) {
     return json::Object{{"start", jsonLspPosition(source, span.begin)}, {"end", jsonLspPosition(source, span.end)}};
 }
 
+bool includesOffset(Span range, std::size_t offset) { return range.begin <= offset && offset < range.end; }
+
 json::Object jsonLocation(const Source& source, Span span) {
     return json::Object{{"uri", encodeUri(fromUtf8(source.site(span).file))}, {"range", jsonRange(source, span)}};
 }
@@ -212,6 +216,44 @@ struct AnalysisView {
     auto operator<=>(const AnalysisView&) const = default;
 };
 
+struct AnalysisSettings {
+    ConfigurationOptions configuration;
+    std::optional<bool> test;
+
+    bool testing(const std::optional<fs::path>& testFile) const { return test.value_or(testFile.has_value()); }
+    Configuration loose(const std::optional<fs::path>& testFile) const { return {configuration.target, configuration.release, testing(testFile)}; }
+};
+
+AnalysisSettings readAnalysisSettings(const json::Object* input) {
+    AnalysisSettings result;
+    if (!input) return result;
+    auto invalid = [](std::string_view key) { return Diagnostic{"LYLSP0001", "无效的 lyra.analysis." + std::string(key)}; };
+    if (const auto* target = input->get("target"); target && !target->getAsNull()) {
+        auto text = target->getAsString();
+        if (!text) throw invalid("target");
+        if (*text != "sdk") result.configuration.target = &configurationTarget(text->str());
+    }
+    if (const auto* profile = input->get("profile"); profile && !profile->getAsNull()) {
+        auto text = profile->getAsString();
+        if (text != "debug" && text != "release") throw invalid("profile");
+        result.configuration.release = text == "release";
+    }
+    if (const auto* test = input->get("test"); test && !test->getAsNull()) {
+        result.test = test->getAsBoolean();
+        if (!result.test) throw invalid("test");
+    }
+    if (const auto* cfg = input->get("cfg"); cfg && !cfg->getAsNull()) {
+        const auto* values = cfg->getAsArray();
+        if (!values) throw invalid("cfg");
+        for (const auto& value : *values) {
+            auto text = value.getAsString();
+            if (!text) throw invalid("cfg");
+            result.configuration.overrides.push_back(parseConfigurationOverride(text->str()));
+        }
+    }
+    return result;
+}
+
 AnalysisView analysisView(const fs::path& path) {
     auto root = packageRoot(path);
     auto test = isTestEntry(root, path) && fs::is_regular_file(root / manifestFile) ? std::optional(path) : std::nullopt;
@@ -219,14 +261,31 @@ AnalysisView analysisView(const fs::path& path) {
 }
 
 Workspace loadWorkspace(const fs::path& root, const SourceOverlay& overlays, const std::optional<PackageGraph>& graph, ParseCache& parseCache,
-                        EditorProbe* probe = nullptr, const std::optional<fs::path>& testFile = {}, const EditorBodyBaseline* previous = nullptr) {
+                        const AnalysisSettings& settings, EditorProbe* probe = nullptr, const std::optional<fs::path>& testFile = {},
+                        const EditorBodyBaseline* previous = nullptr) {
     Workspace workspace;
     workspace.editor.probe = probe;
     try {
         Compilation program;
         if (graph) {
-            if (!probe) for (const auto& error : graph->generationErrors) workspace.diagnostics.add(error);
-            program = loadProgram(*graph, graph->entry, testFile, &overlays, &parseCache, probe != nullptr, probe ? nullptr : &workspace.diagnostics);
+            auto view = &*graph;
+            std::optional<PackageGraph> selected;
+            auto test = settings.testing(testFile);
+            if (test != !graph->testPackage.empty()) {
+                selected = *graph;
+                selected->testPackage = test ? graph->entry : std::string{};
+                selectPackageInputs(*selected);
+                view = &*selected;
+            }
+            if (testFile) {
+                const auto& owner = *std::ranges::find(view->packages, view->entry, &ResolvedPackage::id);
+                if (inactiveGeneratedPath(owner.generation.get(), pathText(testFile->lexically_relative(owner.root)))) {
+                    workspace.inactiveTestEntry = true;
+                    return workspace;
+                }
+            }
+            if (!probe) for (const auto& error : view->generationErrors) workspace.diagnostics.add(error);
+            program = loadProgram(*view, view->entry, testFile, &overlays, &parseCache, probe != nullptr, probe ? nullptr : &workspace.diagnostics);
         } else {
             auto sources = loadSources(root);
             for (auto& source : sources) if (auto found = overlays.find(source.path); found != overlays.end()) source = sourceText(source.path, found->second, {});
@@ -234,17 +293,21 @@ Workspace loadWorkspace(const fs::path& root, const SourceOverlay& overlays, con
                 auto found = std::ranges::find(sources, probe->path, &Source::path);
                 if (found == sources.end()) return workspace;
                 program.sources = {std::move(*found)};
-                program.syntax = indexFileSyntax(program.sources.front());
-            } else program = loadLooseProgram(std::move(sources), &workspace.diagnostics, &parseCache);
+                std::vector<ExpressionExpansion> calls;
+                program.syntax = indexFileSyntax(program.sources.front(), &calls);
+                configureSyntax(program.syntax, program.sources.front(), 0, settings.loose(testFile), calls);
+            } else program = loadLooseProgram(std::move(sources), &workspace.diagnostics, &parseCache, settings.loose(testFile));
         }
         workspace.sources = std::move(program.sources);
         workspace.editor.references = std::move(program.references);
+        workspace.inactiveTestEntry = program.inactiveTestEntry;
         if (probe) check(std::move(program.syntax), workspace.sources, false, nullptr, &workspace.editor);
         else if (!program.incompleteDeclaration) {
             workspace.generated = editorDeclarations(program.syntax, workspace.sources, true);
-            if (previous) workspace.bodies = checkForEditor(std::move(program.syntax), workspace.sources, testFile.has_value(), workspace.diagnostics,
+            auto requireEntry = testFile.has_value() && !workspace.inactiveTestEntry;
+            if (previous) workspace.bodies = checkForEditor(std::move(program.syntax), workspace.sources, requireEntry, workspace.diagnostics,
                 workspace.editor, *previous);
-            else checkForDiagnostics(std::move(program.syntax), workspace.sources, testFile.has_value(), workspace.diagnostics, &workspace.editor);
+            else checkForDiagnostics(std::move(program.syntax), workspace.sources, requireEntry, workspace.diagnostics, &workspace.editor);
         }
     } catch (const Diagnostic& error) { workspace.diagnostics.add(error); }
     catch (const EditorProbeFinished&) {}
@@ -280,6 +343,7 @@ struct AnalysisInputs {
     std::set<WatchPattern> watchers;
     std::vector<std::string> packageOrder;
     std::string entry;
+    std::string configuration;
     bool operator==(const AnalysisInputs&) const = default;
 };
 
@@ -335,12 +399,16 @@ void trackTree(AnalysisInputs& inputs, const fs::path& directory, std::string_vi
     if (resolved != directory) inputs.watchers.insert({std::move(resolved), std::string(pattern)});
 }
 
-void recordTree(AnalysisInputs& inputs, const fs::path& directory, bool packaged = false) {
+void recordTree(AnalysisInputs& inputs, const fs::path& directory, bool packaged = false, const ResolvedPackage* package = nullptr) {
     trackTree(inputs, directory, "**/*.ly");
     recordInput(inputs, directory, InputContents::Metadata);
     if (!fs::is_directory(directory)) return;
     for (auto item = fs::recursive_directory_iterator(directory); item != fs::recursive_directory_iterator{}; ++item) {
         checkAnalysisCancellation();
+        if (package && package->generation && inactiveGeneratedPath(package->generation.get(), pathText(item->path().lexically_relative(package->root)))) {
+            item.disable_recursion_pending();
+            continue;
+        }
         if (packaged && item->is_directory() && pathText(item->path().filename()).starts_with('.')) {
             item.disable_recursion_pending();
             continue;
@@ -350,23 +418,25 @@ void recordTree(AnalysisInputs& inputs, const fs::path& directory, bool packaged
     }
 }
 
-void recordMacroSources(AnalysisInputs& inputs, const fs::path& package, std::vector<fs::path>& overlayPaths) {
+void recordMacroSources(AnalysisInputs& inputs, const ResolvedPackage& owner, std::vector<fs::path>& overlayPaths) {
+    const auto& package = owner.root;
+    auto excluded = [&](const fs::path& path) { return owner.generation && inactiveGeneratedPath(owner.generation.get(), pathText(path.lexically_relative(package))); };
     auto src = package / "src";
     std::vector<fs::path> modules{src};
     if (fs::is_directory(src)) for (auto item = fs::recursive_directory_iterator(src); item != fs::recursive_directory_iterator{}; ++item) {
         if (!item->is_directory()) continue;
-        if (pathText(item->path().filename()).starts_with('.')) item.disable_recursion_pending();
+        if (pathText(item->path().filename()).starts_with('.') || excluded(item->path())) item.disable_recursion_pending();
         else if (!item->is_symlink()) modules.push_back(item->path());
     }
     for (const auto& module : modules) {
         for (const auto* name : macroSourceDirectories) {
             auto directory = module / name;
-            if (!recordInput(inputs, directory, InputContents::Metadata, package)) continue;
+            if (excluded(directory) || !recordInput(inputs, directory, InputContents::Metadata, package)) continue;
             trackTree(inputs, directory, "*.ly");
             if (!fs::is_directory(directory)) continue;
             for (const auto& item : fs::directory_iterator(directory)) {
                 const auto& path = item.path();
-                if (path.extension() != ".ly" || !recordInput(inputs, path, InputContents::Macro, package)) continue;
+                if (path.extension() != ".ly" || excluded(path) || !recordInput(inputs, path, InputContents::Macro, package)) continue;
                 overlayPaths.push_back(path);
                 auto resolved = fs::weakly_canonical(path);
                 if (resolved.parent_path() != fs::weakly_canonical(directory)) {
@@ -864,9 +934,11 @@ class WorkspaceSymbols {
     std::optional<std::size_t> generation;
     EditorParseCache parsed;
 
-    File read(const fs::path& path, const Document* document) {
+    File read(const fs::path& path, const Document* document, const auto& select) {
         File result{document ? document->contents : nullptr, {}};
         try {
+            auto context = select(path);
+            if (!context) return result;
             auto source = document ? sourceText(path, document->text(), {}) : loadSource(path, {});
             auto append = [&](const OutlineSymbol& symbol, const std::string& parent) {
                 auto search = lowerAscii(parent.empty() ? symbol.name : parent + '.' + symbol.name);
@@ -874,11 +946,14 @@ class WorkspaceSymbols {
                 if (!parent.empty()) item["containerName"] = parent;
                 result.symbols.push_back({std::move(search), std::move(item)});
             };
-            for (const auto& symbol : editorOutline(source, editorFileSyntax(source, parsed))) {
+            auto outline = source.text.contains("cfg") || source.text.contains("#if") ?
+                editorOutline(source, editorConfiguredSyntax(source, *context, parsed)) : editorOutline(source, editorFileSyntax(source, parsed));
+            for (const auto& symbol : outline) {
                 append(symbol, {});
                 for (const auto& member : symbol.children) append(member, symbol.name);
             }
         } catch (const Diagnostic&) {}
+        catch (const PackageError&) {}
         catch (const fs::filesystem_error&) {}
         return result;
     }
@@ -897,7 +972,8 @@ class WorkspaceSymbols {
     }
 
 public:
-    bool refresh(std::size_t epoch, const std::set<fs::path>& folders, const Documents& documents, const std::set<fs::path>& changes, bool reconcile) {
+    bool refresh(std::size_t epoch, const std::set<fs::path>& folders, const Documents& documents, const std::set<fs::path>& changes,
+        bool reconcile, const auto& select) {
         std::set<fs::path> opened;
         for (const auto& [key, document] : documents) opened.insert(fromUtf8(key));
         bool discover = generation != epoch || opened != openFiles || reconcile || std::ranges::any_of(changes, [&](const auto& path) {
@@ -910,7 +986,7 @@ public:
             for (const auto& path : workspaceFiles(folders, documents, nextRoots)) {
                 checkAnalysisCancellation();
                 auto opened = documents.find(pathText(path));
-                next.emplace(path, read(path, opened != documents.end() ? &opened->second : nullptr));
+                next.emplace(path, read(path, opened != documents.end() ? &opened->second : nullptr, select));
             }
             indexed.swap(next);
             roots.swap(nextRoots);
@@ -922,13 +998,13 @@ public:
                 if (opened.contains(path) || (!indexed.contains(path) && !includes(path))) continue;
                 std::error_code error;
                 auto status = fs::symlink_status(path, error);
-                if (!error && fs::is_regular_file(status)) indexed.insert_or_assign(path, read(path, nullptr));
+                if (!error && fs::is_regular_file(status)) indexed.insert_or_assign(path, read(path, nullptr, select));
                 else { indexed.erase(path); parsed.files.erase(path); }
             }
             for (const auto& [key, document] : documents) {
                 checkAnalysisCancellation();
                 if (auto found = indexed.find(fromUtf8(key)); found != indexed.end() && found->second.contents != document.contents)
-                    found->second = read(found->first, &document);
+                    found->second = read(found->first, &document, select);
             }
         }
         return discover;
@@ -1448,7 +1524,7 @@ private:
     struct CatalogPackage { PackageGraph graph; std::set<fs::path> trees, registryFiles; };
     struct Catalog { fs::path root; std::map<fs::path, std::string> keys; EditorModuleIndex index; };
     struct OverlayCatalogKey { std::weak_ptr<const std::string> contents; std::string key; };
-    std::map<fs::path, CatalogPackage> catalogPackages;
+    std::map<std::pair<fs::path, bool>, CatalogPackage> catalogPackages;
     std::map<fs::path, Catalog> catalogs;
     std::map<fs::path, OverlayCatalogKey> overlayCatalogKeys;
     std::map<std::string, std::vector<EditorSymbol>> generated;
@@ -1459,12 +1535,22 @@ private:
     std::size_t nextWatcher{};
     std::size_t nextRequest{};
     std::size_t diskRevision{}, symbolRevision{};
+    std::shared_ptr<const AnalysisSettings> settings = std::make_shared<const AnalysisSettings>();
+    std::shared_ptr<const AnalysisSettings> workerSettings;
     bool relativeWatchers{};
     bool shutdown{};
     bool exited{};
     std::atomic<bool> traceVerbose{};
     using Clock = std::chrono::steady_clock;
-    struct DiagnosticsJob { std::size_t revision, disk, symbols; fs::path changed; Documents documents; std::set<fs::path> folders; Clock::time_point ready; bool reconcile{}; };
+    struct DiagnosticsJob {
+        std::size_t revision, disk, symbols;
+        fs::path changed;
+        Documents documents;
+        std::set<fs::path> folders;
+        Clock::time_point ready;
+        std::shared_ptr<const AnalysisSettings> settings;
+        bool reconcile{};
+    };
     struct RequestStop { std::stop_source source; bool cancelled{}; };
     std::mutex workMutex;
     std::condition_variable workReady;
@@ -1514,6 +1600,7 @@ private:
                 analysisStop = diagnosticsStop.get_token();
                 lock.unlock();
                 try {
+                    updateSettings(job.settings);
                     updateDisk(job.disk, job.reconcile);
                     try { refreshSymbols(job.symbols, job.folders, job.documents, job.reconcile); }
                     catch (const std::exception& error) { trace("Lyra index: " + std::string(error.what())); }
@@ -1533,7 +1620,7 @@ private:
         {
             std::lock_guard lock(workMutex);
             pendingDiagnostics = DiagnosticsJob{revision, diskRevision, symbolRevision, changed, documents, workspaceFolders,
-                Clock::now() + std::chrono::milliseconds(45)};
+                Clock::now() + std::chrono::milliseconds(45), settings};
             if (!relativeWatchers && (!documents.empty() || !workspaceFolders.empty())) {
                 reconcileInputs = *pendingDiagnostics;
                 reconcileInputs->ready = Clock::now() + std::chrono::seconds(5);
@@ -1580,11 +1667,12 @@ private:
             auto request = std::make_shared<RequestStop>();
             outstanding.emplace(*key, request);
             requests.push_back([this, id, key = std::move(*key), empty = std::move(empty), task = std::move(task),
-                                request = std::move(request), requested = revision, disk = diskRevision] {
+                                request = std::move(request), requested = revision, disk = diskRevision, configuration = settings] {
                 std::optional<json::Value> result;
                 analysisStop = request->source.get_token();
                 try {
                     checkAnalysisCancellation();
+                    updateSettings(configuration);
                     updateDisk(disk);
                     result = task();
                 }
@@ -1603,6 +1691,18 @@ private:
         workReady.notify_one();
     }
 
+    void updateSettings(const std::shared_ptr<const AnalysisSettings>& configuration) {
+        if (workerSettings == configuration) return;
+        workerSettings = configuration;
+        snapshots.clear();
+        probes.clear();
+        diskInputs.clear();
+        catalogs.clear();
+        catalogPackages.clear();
+        generated.clear();
+        generatedRevision.reset();
+    }
+
     void updateDisk(std::size_t disk, bool reconcile = false) {
         if (workerDisk == disk && !reconcile) return;
         workerDisk = disk;
@@ -1614,13 +1714,14 @@ private:
         };
         std::set<fs::path> invalidCatalogs;
         std::erase_if(catalogPackages, [&](const auto& entry) {
+            const auto& root = entry.first.first;
             if (!anyChanged([&](const auto& path) {
                 return inside(standard, path) || below(entry.second.trees, path) || entry.second.registryFiles.contains(path) ||
                     ((path.filename() == "lyra.lock" || path.filename() == manifestFile) &&
-                        (path.parent_path() == entry.first || inside(path.parent_path(), entry.first) ||
+                        (path.parent_path() == root || inside(path.parent_path(), root) ||
                          std::ranges::any_of(entry.second.graph.packages, [&](const auto& package) { return path.parent_path() == package.root; })));
             })) return false;
-            invalidCatalogs.insert(entry.first);
+            invalidCatalogs.insert(root);
             return true;
         });
         std::erase_if(catalogs, [&](const auto& entry) { return invalidCatalogs.contains(entry.second.root); });
@@ -1636,29 +1737,20 @@ private:
     }
 
     void refreshSymbols(std::size_t epoch, const std::set<fs::path>& folders, const Documents& documents, bool reconcile = false) {
-        if (workspaceSymbols.refresh(epoch, folders, documents, changedSymbols, reconcile)) trace("Lyra index: scanned workspace symbols");
+        auto select = [&](const auto& path) { return editorConfiguration(path); };
+        if (workspaceSymbols.refresh(epoch, folders, documents, changedSymbols, reconcile, select)) trace("Lyra index: scanned workspace symbols");
         else if (!changedSymbols.empty()) trace("Lyra index: updated watched workspace symbols");
         changedSymbols.clear();
     }
 
     const EditorModuleIndex& catalog(const fs::path& path, const Documents& documents) {
         auto root = packageRoot(path);
-        auto package = catalogPackages.find(root);
-        if (package == catalogPackages.end()) {
-            auto graph = indexPackages(root);
-            selectPackageInputs(graph, {}, false);
-            std::set<fs::path> trees{sdkRoot() / "share" / "lyra" / "std", root / "src"};
-            for (const auto& dependency : graph.packages) trees.insert(dependency.root / "src");
-            includeResolvedPaths(trees);
-            std::set<fs::path> registryFiles(graph.registryInputs.begin(), graph.registryInputs.end());
-            includeResolvedPaths(registryFiles);
-            package = catalogPackages.emplace(root, CatalogPackage{std::move(graph), std::move(trees), std::move(registryFiles)}).first;
-        }
+        const auto& selected = catalogPackage(root, workerSettings->testing(analysisView(path).test));
         std::erase_if(overlayCatalogKeys, [](const auto& entry) { return entry.second.contents.expired(); });
         std::map<fs::path, std::string> keys;
         for (const auto& [key, document] : documents) {
             auto file = fromUtf8(key);
-            if (file.extension() != ".ly" || (file != path && !std::ranges::any_of(package->second.trees, [&](const auto& tree) { return inside(tree, file); }))) continue;
+            if (file.extension() != ".ly" || (file != path && !std::ranges::any_of(selected.trees, [&](const auto& tree) { return inside(tree, file); }))) continue;
             checkAnalysisCancellation();
             auto found = overlayCatalogKeys.find(file);
             if (found == overlayCatalogKeys.end() || found->second.contents.lock() != document.contents) {
@@ -1670,9 +1762,45 @@ private:
         if (auto found = catalogs.find(path); found != catalogs.end() && found->second.keys == keys) return found->second.index;
         SourceOverlay overlays;
         for (const auto& [file, key] : keys) overlays.emplace(file, documents.at(pathText(file)).text());
-        auto indexed = indexModule(package->second.graph, path, overlays, editorParseCache);
+        auto indexed = indexModule(selected.graph, path, overlays, editorParseCache);
         trace("Lyra index: rebuilt declaration catalog for " + pathText(path));
         return catalogs.insert_or_assign(path, Catalog{std::move(root), std::move(keys), std::move(indexed)}).first->second.index;
+    }
+
+    const CatalogPackage& catalogPackage(const fs::path& root, bool test) {
+        auto key = std::pair{root, test};
+        auto package = catalogPackages.find(key);
+        if (package == catalogPackages.end()) {
+            auto graph = indexPackages(root);
+            configurePackages(graph, workerSettings->configuration, test ? graph.entry : std::string{});
+            selectPackageInputs(graph, {}, false);
+            std::set<fs::path> trees{sdkRoot() / "share" / "lyra" / "std", root / "src"};
+            for (const auto& dependency : graph.packages) trees.insert(dependency.root / "src");
+            includeResolvedPaths(trees);
+            std::set<fs::path> registryFiles(graph.registryInputs.begin(), graph.registryInputs.end());
+            includeResolvedPaths(registryFiles);
+            package = catalogPackages.emplace(std::move(key), CatalogPackage{std::move(graph), std::move(trees), std::move(registryFiles)}).first;
+        }
+        return package->second;
+    }
+
+    std::optional<Configuration> editorConfiguration(const fs::path& path) {
+        auto view = analysisView(path);
+        auto context = workerSettings->loose(view.test);
+        if (fs::is_regular_file(view.root / manifestFile)) {
+            const auto& graph = catalogPackage(view.root, context.test).graph;
+            auto owner = std::ranges::find(graph.packages, graph.entry, &ResolvedPackage::id);
+            if (owner != graph.packages.end()) {
+                if (inactiveGeneratedPath(owner->generation.get(), pathText(path.lexically_relative(owner->root)))) return {};
+                context = graph.configurationFor(*owner);
+            }
+        }
+        return context;
+    }
+
+    Module configuredEditorFile(const Source& source) {
+        auto context = editorConfiguration(source.path);
+        return context ? editorConfiguredSyntax(source, *context, editorParseCache) : Module{};
     }
 
     DiskInputs readInputs(const AnalysisView& view) {
@@ -1681,9 +1809,9 @@ private:
         auto& inputs = result.inputs;
         auto& graph = result.graph;
         auto& extraOverlayPaths = result.extraOverlayPaths;
+        inputs.configuration = workerSettings->loose(view.test).key();
         trackFile(inputs, root / manifestFile);
         trackFile(inputs, root / "lyra.lock");
-        recordTree(inputs, root / "src", true);
         if (view.test) {
             trackFile(inputs, *view.test);
             extraOverlayPaths.push_back(*view.test);
@@ -1702,8 +1830,10 @@ private:
                 trackFile(inputs, graph->workspace / manifestFile);
                 trackFile(inputs, graph->workspace / "lyra.lock");
             }
-            if (view.test) graph->testPackage = graph->entry;
+            auto test = workerSettings->testing(view.test);
+            configurePackages(*graph, workerSettings->configuration, test ? graph->entry : std::string{});
             selectPackageInputs(*graph);
+            inputs.configuration = graph->configurationKey();
             for (const auto& resource : graph->registryInputs) trackFile(inputs, resource);
             inputs.entry = graph->entry;
             if (graph->entry.empty()) throw Diagnostic{"LYK0001", "workspace 根没有可分析的 Lyra 包"};
@@ -1718,11 +1848,9 @@ private:
                 checkAnalysisCancellation();
                 if (!reachable.insert(pending[index]).second) continue;
                 const auto& package = *packages.at(pending[index]);
-                if (package.root != root) {
-                    trackFile(inputs, package.root / manifestFile);
-                    recordTree(inputs, package.root / "src", true);
-                }
-                recordMacroSources(inputs, package.root, extraOverlayPaths);
+                if (package.root != root) trackFile(inputs, package.root / manifestFile);
+                recordTree(inputs, package.root / "src", true, &package);
+                recordMacroSources(inputs, package, extraOverlayPaths);
                 if (package.generation && !package.resources) {
                     trackFile(inputs, package.root / generationRecordFile, InputContents::File, package.root);
                     trackFile(inputs, package.root / ".lyra/generate/pending", InputContents::Metadata, package.root);
@@ -1743,12 +1871,15 @@ private:
                 }
                 for (const auto& [alias, target] : package.dependencies) pending.push_back(target);
                 for (const auto& [macro, files] : package.macroInputs) for (const auto& [alias, path] : files) {
+                    if (package.generation && inactiveGeneratedPath(package.generation.get(), pathText(path))) continue;
                     auto grant = package.root / path;
                     if (trackFile(inputs, grant, InputContents::Macro, package.root)) extraOverlayPaths.push_back(std::move(grant));
                 }
             }
             recordTree(inputs, sdkRoot() / "share" / "lyra" / "std");
-        }
+        } else if (!workerSettings->configuration.overrides.empty()) {
+            throw Diagnostic{"LYCFG0001", "自定义 cfg 需要包清单 lyra.json"};
+        } else recordTree(inputs, root / "src", true);
         return result;
     }
 
@@ -1793,11 +1924,11 @@ private:
         }
         trace("Lyra analysis: rebuilt workspace and reran semantic checks for " + label);
         auto workspace = [&] {
-            try { return loadWorkspace(view.root, overlays, base->graph, parseCache, nullptr, view.test, &previousBodies); }
+            try { return loadWorkspace(view.root, overlays, base->graph, parseCache, *workerSettings, nullptr, view.test, &previousBodies); }
             catch (const FunctionBodyRequired&) {
                 trace("Lyra analysis: compiling a new constant requires an uncached check for " + label);
                 const EditorBodyBaseline fresh;
-                return loadWorkspace(view.root, overlays, base->graph, parseCache, nullptr, view.test, &fresh);
+                return loadWorkspace(view.root, overlays, base->graph, parseCache, *workerSettings, nullptr, view.test, &fresh);
             }
         }();
         if (workspace.bodies.reused) trace("Lyra analysis: reused " + std::to_string(workspace.bodies.reused) + " function bodies, checked " +
@@ -1857,12 +1988,12 @@ private:
         views.push_back({root, std::move(graph), std::move(overlays), {{primary.test, &workspace}}});
         for (const auto& member : additionalRoots) {
             auto current = collectInputs({member, {}}, documents);
-            additional.push_back(loadWorkspace(member, current.overlays, current.base->graph, parseCache));
+            additional.push_back(loadWorkspace(member, current.overlays, current.base->graph, parseCache, *workerSettings));
             views.push_back({member, current.base->graph, std::move(current.overlays), {{std::nullopt, &additional.back()}}});
         }
         if (declaration->exported && views.front().graph) for (auto& view : views) {
             if (view.root == root && primary.test) {
-                additional.push_back(loadWorkspace(root, view.overlays, view.graph, parseCache));
+                additional.push_back(loadWorkspace(root, view.overlays, view.graph, parseCache, *workerSettings));
                 view.checks.emplace_back(std::nullopt, &additional.back());
             }
             auto paths = testEntries(view.root);
@@ -1872,7 +2003,9 @@ private:
                 checkAnalysisCancellation();
                 if (view.root == root && primary.test == path) continue;
                 if (auto document = documents.find(pathKey(path)); document != documents.end()) view.overlays.insert_or_assign(path, document->second.text());
-                additional.push_back(loadWorkspace(view.root, view.overlays, view.graph, parseCache, nullptr, path));
+                auto test = loadWorkspace(view.root, view.overlays, view.graph, parseCache, *workerSettings, nullptr, path);
+                if (test.inactiveTestEntry) continue;
+                additional.push_back(std::move(test));
                 view.checks.emplace_back(path, &additional.back());
             }
         }
@@ -1915,7 +2048,7 @@ private:
             auto proposed = view.overlays;
             for (std::size_t file = 0; file < index.keys.size(); ++file)
                 if (auto edited = files.find(index.keys[file]); edited != files.end()) proposed.insert_or_assign(index.source(file).path, edited->second.changed);
-            auto checked = loadWorkspace(view.root, proposed, view.graph, parseCache, nullptr, testFile);
+            auto checked = loadWorkspace(view.root, proposed, view.graph, parseCache, *workerSettings, nullptr, testFile);
             if (!checked.diagnostics.errors.empty() || renameBindings(RenameIndex(checked), renamed) != expected) return nullptr;
         }
 
@@ -1993,6 +2126,8 @@ private:
 
     std::optional<json::Value> handle(std::string_view method, const json::Object& params, const json::Value* id) {
         if (method == "initialize") {
+            if (const auto* initialization = params.getObject("initializationOptions"))
+                settings = std::make_shared<const AnalysisSettings>(readAnalysisSettings(initialization->getObject("analysis")));
             auto capabilities = params.getObject("capabilities");
             auto workspace = capabilities ? capabilities->getObject("workspace") : nullptr;
             auto watch = workspace ? workspace->getObject("didChangeWatchedFiles") : nullptr;
@@ -2012,6 +2147,18 @@ private:
             {"renameProvider", true}, {"documentFormattingProvider", true}, {"inlayHintProvider", true}}}};
         }
         if (method == "initialized") { scheduleDiagnostics({}); return {}; }
+        if (method == "workspace/didChangeConfiguration") {
+            auto values = params.getObject("settings");
+            auto lyra = values ? values->getObject("lyra") : nullptr;
+            if (lyra) {
+                auto updated = std::make_shared<const AnalysisSettings>(readAnalysisSettings(lyra->getObject("analysis")));
+                invalidateAnalysis();
+                settings = std::move(updated);
+                ++symbolRevision;
+                scheduleDiagnostics({});
+            }
+            return {};
+        }
         if (method == "$/cancelRequest") { cancel(params); return {}; }
         if (method == "$/setTrace") {
             auto value = params.getString("value");
@@ -2153,7 +2300,7 @@ private:
         auto path = document.path;
         auto line = static_cast<std::int64_t>(lspPosition(source, offset).line) + 1;
         std::optional<std::string> selected;
-        const auto& syntax = editorFileSyntax(source, editorParseCache);
+        const auto syntax = configuredEditorFile(source);
         for (const auto& use : syntax.imports) if (use.generator && use.generator->span.begin <= offset && offset < use.generator->span.end) {
             selected = use.generator->text;
             break;
@@ -2178,7 +2325,7 @@ private:
         if (!owner) return nullptr;
         auto task = package->generation->tasks.find(*owner);
         auto record = package->generation->records.find(*owner);
-        if (task == package->generation->tasks.end() || record == package->generation->records.end()) return nullptr;
+        if (task == package->generation->tasks.end() || !package->generation->enabled(*owner) || record == package->generation->records.end()) return nullptr;
         const auto& [name, details] = *task;
         const auto& provenance = record->second;
         json::Array inputs;
@@ -2217,7 +2364,7 @@ private:
         if (method == "textDocument/semanticTokens/full") return json::Object{{"data", json::Array{}}};
         if (method == "textDocument/references" || method == "textDocument/inlayHint" || method == "textDocument/formatting" || method == "textDocument/codeAction" ||
             method == "textDocument/documentSymbol" || method == "textDocument/foldingRange" || method == "textDocument/documentHighlight" ||
-            method == "textDocument/documentLink") return json::Array{};
+            method == "textDocument/documentLink" || method == "textDocument/lyraInactiveRanges") return json::Array{};
         return nullptr;
     }
 
@@ -2254,7 +2401,7 @@ private:
                 } catch (const Diagnostic&) {}
             }
             overlays.insert_or_assign(source.path, std::move(*replacement));
-            loadWorkspace(view.root, overlays, base->graph, parseCache, &result, view.test);
+            loadWorkspace(view.root, overlays, base->graph, parseCache, *workerSettings, &result, view.test);
         } catch (const PackageError&) {}
         catch (const fs::filesystem_error&) {}
         return result;
@@ -2283,20 +2430,46 @@ private:
             if (method == "textDocument/documentSymbol") return documentSymbols(source, editorOutline(source, syntax));
             return foldingRanges(source, syntax);
         }
+        if (method == "textDocument/lyraInactiveRanges" || (method == "textDocument/hover" &&
+            (document.text().contains("cfg") || document.text().contains("#if")))) {
+            auto source = sourceText(document.path, document.text(), {});
+            auto syntax = configuredEditorFile(source);
+            if (method == "textDocument/lyraInactiveRanges") {
+                json::Array ranges;
+                std::set<Span> seen;
+                for (const auto& region : syntax.configurationRegions) if (!region.active && seen.insert(region.range.span).second)
+                    ranges.emplace_back(jsonRange(source, region.range.span));
+                return ranges;
+            }
+            auto offset = requestOffset(source, params.getObject("position"));
+            const ConfigurationRegion* best = nullptr;
+            for (const auto& region : syntax.configurationRegions) {
+                if (!includesOffset(region.range.span, offset) || (region.active && region.range.span != region.predicate)) continue;
+                if (!best || region.range.span.end - region.range.span.begin < best->range.span.end - best->range.span.begin) best = &region;
+            }
+            if (best) {
+                auto condition = source.text.substr(best->predicate.begin, best->predicate.end - best->predicate.begin);
+                return hoverText(condition, "条件值 `" + std::string(best->value ? "true" : "false") + "`\n\n当前配置 `" + best->configuration + '`');
+            }
+        }
         if (method == "textDocument/documentLink" || method == "textDocument/definition") {
             auto source = sourceText(document.path, document.text(), {});
             json::Array links;
             bool definition = method == "textDocument/definition";
             if (source.text.contains("embed") && source.text.contains('#')) {
-                auto root = packageRoot(source.path);
-                if (fs::is_regular_file(root / manifestFile)) {
+                auto view = analysisView(source.path);
+                if (fs::is_regular_file(view.root / manifestFile)) {
+                    const auto& graph = catalogPackage(view.root, workerSettings->testing(view.test)).graph;
+                    auto owner = std::ranges::find(graph.packages, graph.entry, &ResolvedPackage::id);
+                    auto exclusion = owner == graph.packages.end() ? ResourceExclusion{} : packageResourceExclusion(*owner);
                     auto offset = definition ? requestOffset(source, params.getObject("position")) : 0;
-                    const auto& syntax = editorFileSyntax(source, editorParseCache);
+                    const auto syntax = configuredEditorFile(source);
                     for (const auto& fn : syntax.functions) for (const auto& expr : fn.expressions) {
                         const auto* embed = std::get_if<EmbedExpression>(&expr.node);
                         if (!embed || (definition && (offset < embed->path.span.begin || offset >= embed->path.span.end))) continue;
+                        if (exclusion && exclusion(embed->path.text)) continue;
                         try {
-                            auto target = encodeUri(resourceLocation(root, source, *embed));
+                            auto target = encodeUri(resourceLocation(view.root, source, *embed));
                             if (definition) {
                                 auto zero = [] { return json::Object{{"line", 0}, {"character", 0}}; };
                                 return json::Array{json::Object{{"uri", std::move(target)}, {"range", json::Object{{"start", zero()}, {"end", zero()}}}}};
@@ -2313,6 +2486,16 @@ private:
             auto source = sourceText(fromUtf8(key), document.text(), {});
             auto offset = requestOffset(source, params.getObject("position"));
             auto syntax = completeSyntax(source, offset);
+            if (source.text.contains("cfg") || source.text.contains("#if")) {
+                const auto configured = configuredEditorFile(source);
+                auto inactive = [&](std::size_t at) {
+                    return std::ranges::any_of(configured.configurationRegions, [&](const auto& region) {
+                        return !region.active && includesOffset(region.range.span, at);
+                    });
+                };
+                if (inactive(offset)) return unavailable(method);
+                std::erase_if(syntax.suggestions, [&](const auto& symbol) { return symbol.name.end > symbol.name.begin && inactive(symbol.name.begin); });
+            }
             if (method == "textDocument/signatureHelp") {
                 return signatureHelp(probe(source, offset, syntax, true, documents));
             }
@@ -2510,6 +2693,7 @@ private:
                 }
             }
             auto message = error.message;
+            if (error.code.starts_with("LYCFG") && !error.actual.empty()) message += "\n当前配置 " + error.actual;
             if (!error.hint.empty()) message += "\n" + error.hint;
             json::Object serialized{{"severity", severity}, {"source", "lyra"}, {"code", error.code}, {"message", json::fixUTF8(message)}, {"range", std::move(range)}};
             json::Array related;

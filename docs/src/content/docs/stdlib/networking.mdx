@@ -116,13 +116,10 @@ async fn exchange(): Result<Unit, Error> {
 ```lyra no-check
 import std.io.{ByteBuffer, ByteView, ReadResult, writeAllAsync}
 import std.net.{LocalAddress, LocalConnection, LocalListener, withLocal, withLocalListener}
-import std.os.{Platform, platform}
 
 fn endpoint(): LocalAddress {
-    match platform() {
-        Platform.Linux => LocalAddress.Unix(b"/tmp/lyra-ipc-demo.sock"),
-        _ => LocalAddress.NamedPipe("lyra-ipc-demo"),
-    }
+    #if(unix) { LocalAddress.Unix(b"/tmp/lyra-ipc-demo.sock") }
+    else { LocalAddress.NamedPipe("lyra-ipc-demo") }
 }
 
 async fn main(): Result<Unit, Error> {

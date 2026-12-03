@@ -1,5 +1,4 @@
 import std.io.{IoError, IoErrorKind}
-import std.os.{platform, Platform}
 import std.url.{Url}
 
 extern fn lyraFsJoinBytes(base: Bytes, part: Bytes): Bytes;
@@ -35,7 +34,9 @@ pub class Path {
         for index in 0..<value.size {
             if value[index] == 0 { return Err(IoError(IoErrorKind.Invalid, "Path")) }
         }
-        if platform() == Platform.Windows && value.toString() == None { return Err(IoError(IoErrorKind.InvalidUtf8, "Path")) }
+        #if(windows) {
+            if value.toString() == None { return Err(IoError(IoErrorKind.InvalidUtf8, "Path")) }
+        }
         Ok(Path(value))
     }
 

@@ -16,8 +16,11 @@ function(lyra_add_runtime)
     set(runtime "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime")
     set(include "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include")
     set(sources core strings text text_parse time decimal math managed tasks task_snapshot io byte_buffer binary encoding encoding_legacy checksum io_args
-        fs_lock fs_mapping fs_watch process process_control system_info signals terminal user_accounts windows_acl json json_read json_write csv cbor cbor_read cbor_write
+        fs_lock fs_mapping fs_watch process process_control system_info signals terminal user_accounts json json_read json_write csv cbor cbor_read cbor_write
         lists errors exceptions context net net_async dns url sync reflection backtrace http_multipart)
+    if(WIN32)
+        list(APPEND sources windows_acl)
+    endif()
     list(TRANSFORM sources PREPEND "${runtime}/")
     list(TRANSFORM sources APPEND ".cpp")
     add_library(lyraRuntime STATIC ${sources})

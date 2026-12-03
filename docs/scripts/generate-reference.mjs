@@ -33,7 +33,7 @@ function readReference() {
   }
   const data = JSON.parse(json);
   const version = readFileSync(join(repo, "VERSION"), "utf8").trim();
-  if (data.schemaVersion !== 1 || !data.syntax) throw new Error("需要包含语法速查的 Lyra 参考数据 JSON v1。");
+  if (data.schemaVersion !== 2 || !data.syntax) throw new Error("需要包含语法速查的 Lyra 参考数据 JSON v2。");
   if (data.compilerVersion !== version) {
     throw new Error(`Lyra 版本不匹配：编译器是 ${data.compilerVersion}，工作区需要 ${version}。`);
   }
@@ -74,7 +74,6 @@ function link(from, target, label, hash = "") {
 function sourceLink(source) {
   const revision = process.env.GITHUB_SHA || "main";
   const location = [source.package.slice(4), ...source.file.split("/")];
-  if (existsSync(join(repo, "std", ...location) + ".in")) location[location.length - 1] += ".in";
   return `${repository}/blob/${encodeURIComponent(revision)}/std/${location.map(encodeURIComponent).join("/")}#L${source.line}`;
 }
 
@@ -86,7 +85,8 @@ function renderReference(data) {
   const entries = new Map();
   const children = new Map();
   const byModule = new Map(data.modules.map(({ name }) => [name, []]));
-  for (const entry of data.entries) {
+  for (const item of data.entries) {
+    const entry = { ...item, ...item.variants[0] };
     if (entries.has(entry.id)) throw new Error(`重复的 Lyra API ID：${entry.id}`);
     entries.set(entry.id, entry);
     if (entry.ownerId) {
@@ -129,17 +129,20 @@ function renderReference(data) {
     const id = anchor(entry.id);
     const blocks = [`<span id="${id}"></span>`];
     if (heading) blocks.push(`${"#".repeat(Math.min(depth, 6))} ${code(entry.name)}`);
-    blocks.push(signature(entry.signature));
-    if (entry.implementationSignature) blocks.push("**编译期入口**", signature(entry.implementationSignature));
-    if (entry.documentation) blocks.push(entry.documentation);
-    if (entry.context && contexts[entry.context]) blocks.push(contexts[entry.context]);
-    const parameters = entry.parameters.filter((param) => param.documentation);
-    if (parameters.length) blocks.push(parameters.map((param) => `- ${code(param.name)}：${param.documentation.replaceAll("\n", "\n  ")}`).join("\n"));
-    const metadata = [];
-    if (entry.source) metadata.push(`[${entry.generated ? "宏调用位置" : "源码"}](${sourceLink(entry.source)})`);
-    const origin = entries.get(entry.originId);
-    if (origin) metadata.push(`重导出自 ${entryLink(route, origin, origin.qualifiedName)}`);
-    if (metadata.length) blocks.push(metadata.join(" · "));
+    for (const variant of entry.variants) {
+      if (variant.targets.length !== data.targets.length) blocks.push(`适用目标 ${variant.targets.map(code).join("、")}`);
+      blocks.push(signature(variant.signature));
+      if (variant.implementationSignature) blocks.push("**编译期入口**", signature(variant.implementationSignature));
+      if (variant.documentation) blocks.push(variant.documentation);
+      if (variant.context && contexts[variant.context]) blocks.push(contexts[variant.context]);
+      const parameters = variant.parameters.filter((param) => param.documentation);
+      if (parameters.length) blocks.push(parameters.map((param) => `- ${code(param.name)} ${param.documentation.replaceAll("\n", "\n  ")}`).join("\n"));
+      const metadata = [];
+      if (variant.source) metadata.push(`[${variant.generated ? "宏调用位置" : "源码"}](${sourceLink(variant.source)})`);
+      const origin = entries.get(variant.originId);
+      if (origin) metadata.push(`重导出自 ${entryLink(route, origin, origin.qualifiedName)}`);
+      if (metadata.length) blocks.push(metadata.join(" · "));
+    }
     for (const member of children.get(entry.id) || []) blocks.push(renderEntry(member, heading ? depth + 1 : depth));
     return blocks.join("\n\n");
   };
@@ -183,10 +186,10 @@ function renderReference(data) {
     "## 全局函数", ...functions.map((entry) => renderEntry(entry, 3)),
     "## 宏 API", list(types.filter((entry) => entry.context === "macro")), ...macroApi.map((entry) => renderEntry(entry, 3)),
   ].filter(Boolean).join("\n\n"));
-  const extensions = data.entries.filter((entry) => entry.kind === "extension" && !entry.originId);
+  const extensions = [...entries.values()].filter((entry) => entry.kind === "extension" && !entry.originId);
   for (const entry of types) {
     const route = routes.get(entry.id);
-    const related = extensions.filter(({ receiver }) => receiver === entry.name || receiver?.startsWith(`${entry.name}<`));
+    const related = extensions.filter(({ variants }) => variants.some(({ receiver }) => receiver === entry.name || receiver?.startsWith(`${entry.name}<`)));
     const body = [renderEntry(entry, 2, false)];
     if (related.length) body.push("## 标准库扩展", related.map((item) => `- ${entryLink(route, item, item.qualifiedName)}`).join("\n"));
     add(route, entry.name, body.join("\n\n"));

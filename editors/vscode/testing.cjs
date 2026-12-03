@@ -18,22 +18,33 @@ function invokeTests(command, directory, args) {
     });
 }
 
-function registerTesting(context, command) {
+function registerTesting(context, command, analysis) {
     const controller = vscode.tests.createTestController('lyra.tests', 'Lyra');
     const output = vscode.window.createOutputChannel('Lyra Tests');
     const cases = new WeakMap();
     let discovered;
     let timer;
     let disposed = false;
+    let configurationRevision = 0;
+
+    function configArguments() {
+        const { profile, cfg } = analysis() || {};
+        const values = Array.isArray(cfg) ? cfg : [];
+        const args = profile === 'release' ? ['--release'] : [];
+        for (const value of values) args.push('--cfg', value);
+        return args;
+    }
 
     async function discover() {
+        const revision = configurationRevision;
+        const configuration = configArguments();
         const manifests = await vscode.workspace.findFiles('**/lyra.json', '**/{build,.lyra,.git,node_modules}/**');
         const directories = [...new Set(manifests.map(uri => dirname(uri.fsPath)))].sort((left, right) => left.localeCompare(right));
         const seen = new Set();
         const packages = new Map();
         for (const directory of directories) {
             if (disposed) return;
-            const result = await invokeTests(command, directory, ['--list']);
+            const result = await invokeTests(command, directory, ['--list', ...configuration]);
             if (!result.tests) { output.appendLine(result.error); continue; }
             for (const entry of result.tests) {
                 const uri = vscode.Uri.file(entry.file);
@@ -46,11 +57,11 @@ function registerTesting(context, command) {
                     packages.set(root.toString(), group);
                 }
                 const item = controller.createTestItem(uri.toString(), basename(entry.file), uri);
-                cases.set(item, { directory, id: entry.id });
+                cases.set(item, { directory, id: entry.id, configuration });
                 group.children.add(item);
             }
         }
-        if (!disposed) controller.items.replace([...packages.values()]);
+        if (!disposed && revision === configurationRevision) controller.items.replace([...packages.values()]);
     }
 
     function refresh() {
@@ -81,11 +92,16 @@ function registerTesting(context, command) {
         return count;
     }));
     const manifests = vscode.workspace.createFileSystemWatcher('**/lyra.json');
-    const tests = vscode.workspace.createFileSystemWatcher('**/tests/*.ly', false, true, false);
+    const tests = vscode.workspace.createFileSystemWatcher('**/tests/*.ly');
     for (const watcher of [manifests, tests]) {
         context.subscriptions.push(watcher, watcher.onDidCreate(scheduleRefresh), watcher.onDidChange(scheduleRefresh), watcher.onDidDelete(scheduleRefresh));
     }
-    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(scheduleRefresh), output, controller, {
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(scheduleRefresh), vscode.workspace.onDidChangeConfiguration(event => {
+        if (!event.affectsConfiguration('lyra.analysis')) return;
+        configurationRevision++;
+        controller.items.replace([]);
+        scheduleRefresh();
+    }), output, controller, {
         dispose() { disposed = true; clearTimeout(timer); },
     });
 
@@ -106,8 +122,8 @@ function registerTesting(context, command) {
             for (const item of selected) {
                 if (cancellation.isCancellationRequested) { run.skipped(item); continue; }
                 run.started(item);
-                const { directory, id } = cases.get(item);
-                const { tests, error } = await invokeTests(command, directory, ['--offline', '--case', id, '--timeout-seconds', '60']);
+                const { directory, id, configuration } = cases.get(item);
+                const { tests, error } = await invokeTests(command, directory, ['--offline', '--case', id, '--timeout-seconds', '60', ...configuration]);
                 const result = tests?.find(entry => entry.id === id);
                 if (!result) {
                     run.errored(item, new vscode.TestMessage(error || 'Lyra returned no result for this test.'));

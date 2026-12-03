@@ -3,7 +3,7 @@
 - `args(): Result<List<String>, IoError>` 返回独立的参数列表，不含程序名。空参数和参数边界原样保留；不能解码的参数返回 `InvalidUtf8`。
 - `env(name): Result<String?, IoError>` 区分未设置 `Ok(None)`、已设置为空 `Ok(Some(""))` 和读取失败。名称不能是空字符串或含 `=`／NUL。错误不包含环境变量的值。
 - 使用 `fn main(): Int` 或 `async fn main(): Int` 返回 `0..255`。先执行 `defer`，异步入口还会等待结构化子任务收尾；范围外的结果打印诊断并退出 `1`。
-- `platform()` 返回 `Platform.Windows` 或 `Platform.Linux`。编译期常量 `architecture` 随 SDK 目标设置，值为 `"x86_64"` 或 `"aarch64"`。
+- `platform()` 和编译期常量 `architecture` 由编译目标决定。平台为 `Platform.Windows` 或 `Platform.Linux`，架构为 `"x86_64"` 或 `"aarch64"`。
 - `executablePath()`、`homeDir()` 和 `tempDir()` 查询宿主路径，并提供对应的 `Bytes` 入口以保留 Linux 非 UTF-8 路径。`hostname()`、`processId()` 和 `parentProcessId()` 查询宿主及进程信息。
 - `cpuCount()` 返回宿主在线逻辑 CPU 数。`memoryInfo()` 返回物理内存总量与宿主估算的可用量，单位为字节。`uptime()` 返回自开机以来的 `Duration`，包含挂起时间。指定路径的磁盘容量由 `std.fs.diskSpace(path)` 查询。
 - `waitSignal(signal)` 是一次性冷 Task。Linux 支持 `Interrupt`（SIGINT）、`Terminate`（SIGTERM）；Windows 控制台支持 `Interrupt`（Ctrl+C）、`Break`（Ctrl+Break）。其他组合返回 `Err(Unsupported)`。任务激活后才订阅；收到信号或取消时先移除监听再完成任务。Windows 强制结束进程不会发送可捕获的信号。
@@ -34,4 +34,4 @@
 
 `currentUserId()` 和 `currentGroupId()` 返回 Linux 有效 UID、GID 或 Windows 进程访问令牌中的用户与主组 SID。`findUserByName`、`findUserById`、`findGroupByName`、`findGroupById` 查询宿主账户服务，查无对应记录时返回 `Ok(None)`。返回的 Windows SID 使用规范化文本，账户名称携带宿主提供的域名。
 
-`readWindowsDacl(path)` 读取文件或目录的 Windows 自主访问控制列表及继承保护位。结果区分省略 DACL、允许全部自主访问的空指针 DACL，以及按原生顺序排列的 ACE 列表。`WindowsAce.allow` 和 `WindowsAce.deny` 接受 SID、Win32 访问掩码和 ACE 标志，查询结果也可通过 `nativeBytes` 保留对象、回调等 ACE 的原始数据。`applyWindowsDacl` 写入列表或空指针 DACL，可保留、阻止或启用从父目录继承；Windows 负责传播可继承的条目。接口处理 DACL，SACL 审计和文件所有者由其他系统接口管理。Linux 和不支持 DACL 的文件系统返回 `Unsupported`。
+Windows 目标提供 DACL API。跨平台包可用 `[cfg(windows)]` 限定导入，再用 `#if(windows)` 选择调用。`readWindowsDacl(path)` 读取文件或目录的自主访问控制列表及继承保护位。结果区分省略 DACL、允许全部自主访问的空指针 DACL，以及按原生顺序排列的 ACE 列表。`WindowsAce.allow` 和 `WindowsAce.deny` 接受 SID、Win32 访问掩码和 ACE 标志，查询结果也可通过 `nativeBytes` 保留对象、回调等 ACE 的原始数据。`applyWindowsDacl` 写入列表或空指针 DACL，可保留、阻止或启用从父目录继承。文件系统缺少 DACL 支持时返回 `Unsupported`。

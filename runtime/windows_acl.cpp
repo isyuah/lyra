@@ -9,9 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#ifdef _WIN32
 #include <aclapi.h>
-#endif
 
 namespace {
 
@@ -42,7 +40,6 @@ const AclResult* aclResult(AclResult value) {
     return stored;
 }
 
-#ifdef _WIN32
 using namespace lyraRuntime::windowsSecurity;
 
 std::string_view managedText(const void* value) { return {lyraStringBytes(value), lyraStringLength(value)}; }
@@ -127,12 +124,10 @@ const AclResult* snapshot(PACL acl, BOOL present, SECURITY_DESCRIPTOR_CONTROL co
     result.count = acl->AceCount;
     return aclResult(result);
 }
-#endif
 
 }
 
 extern "C" const AceResult* lyraOsWindowsAceBuild(const void* sid, std::uint32_t mask, std::uint8_t flags, std::uint8_t deny) {
-#ifdef _WIN32
     auto text = nativeText(sid);
     if (text.empty()) return aceResult(invalid);
     LocalMemory trustee;
@@ -148,18 +143,11 @@ extern "C" const AceResult* lyraOsWindowsAceBuild(const void* sid, std::uint32_t
     std::memcpy(bytes.data() + offsetof(ACCESS_ALLOWED_ACE, Mask), &mask, sizeof(mask));
     std::memcpy(bytes.data() + sidOffset, trustee.value, sidLength);
     return aceResult(0, lyraStringFromBytes(bytes.data(), bytes.size()));
-#else
-    return aceResult(unsupported);
-#endif
 }
 
 extern "C" std::int64_t lyraOsWindowsAceValidate(const void* bytes) {
-#ifdef _WIN32
     std::vector<std::byte> acl;
     return makeAcl(ACL_REVISION_DS, {&bytes, 1}, acl) ? 0 : invalid;
-#else
-    return unsupported;
-#endif
 }
 
 extern "C" std::uint32_t lyraOsWindowsAceMask(const void* value) {
@@ -169,15 +157,11 @@ extern "C" std::uint32_t lyraOsWindowsAceMask(const void* value) {
 }
 
 extern "C" const AceResult* lyraOsWindowsAceTrustee(const void* value) {
-#ifdef _WIN32
     auto sid = accessSid(managedText(value));
     if (!sid) return aceResult(invalid);
     std::string text;
     if (auto status = sidText(sid, text)) return aceResult(status);
     return aceResult(0, lyraStringFromBytes(text.data(), text.size()));
-#else
-    return aceResult(unsupported);
-#endif
 }
 
 extern "C" std::int64_t lyraOsWindowsAceStatus(const AceResult* result) { return result->status; }
@@ -185,7 +169,6 @@ extern "C" const void* lyraOsWindowsAceBytes(const AceResult* result) { return r
 extern "C" const void* lyraOsWindowsAceText(const AceResult* result) { return result->value; }
 
 extern "C" const AclResult* lyraOsWindowsReadDacl(const void* value) {
-#ifdef _WIN32
     auto path = nativeText(value);
     if (path.empty()) return aclResult({.status = invalid});
     PSECURITY_DESCRIPTOR descriptor{};
@@ -205,9 +188,6 @@ extern "C" const AclResult* lyraOsWindowsReadDacl(const void* value) {
     if (!GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) ||
         !GetSecurityDescriptorControl(descriptor, &control, &revision)) return aclResult({.status = GetLastError()});
     return snapshot(acl, present, control);
-#else
-    return aclResult({.status = unsupported});
-#endif
 }
 
 extern "C" std::int64_t lyraOsWindowsDaclStatus(const AclResult* result) { return result->status; }
@@ -226,7 +206,6 @@ extern "C" void lyraOsWindowsAclEntryAt(const void** entries, std::int64_t index
 
 extern "C" std::int64_t lyraOsWindowsApplyDacl(const void* value, const void* const* entries, std::int64_t count,
         std::int64_t revision, std::int64_t inheritance) {
-#ifdef _WIN32
     auto path = nativeText(value);
     if (path.empty()) return invalid;
     std::vector<std::byte> storage;
@@ -243,7 +222,4 @@ extern "C" std::int64_t lyraOsWindowsApplyDacl(const void* value, const void* co
     FileHandle file{openFile(path, READ_CONTROL | WRITE_DAC)};
     if (file.value == INVALID_HANDLE_VALUE) return fileAclStatus(GetLastError());
     return fileAclStatus(SetSecurityInfo(file.value, SE_FILE_OBJECT, flags, nullptr, nullptr, acl, nullptr));
-#else
-    return unsupported;
-#endif
 }

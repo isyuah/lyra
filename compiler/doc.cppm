@@ -22,6 +22,7 @@ module;
 
 export module lyra.doc;
 import lyra.check;
+import lyra.configuration;
 import lyra.generics;
 import lyra.macros;
 import lyra.modules;
@@ -573,15 +574,53 @@ struct Document {
         }
     }
 
-    std::string render(std::string_view version, bool standard) {
+};
+
+struct TargetVariant { json::Object details; std::vector<std::string> targets; };
+struct TargetedEntry { json::Object identity; std::vector<TargetVariant> variants; };
+
+struct Reference {
+    std::map<std::string, json::Object> modules;
+    std::map<std::string, TargetedEntry> entries;
+    std::vector<std::string> targets;
+
+    void add(const TargetDefinition& target, Document document) {
+        targets.emplace_back(target.name);
+        for (auto& [name, module] : document.modules) {
+            auto [found, inserted] = modules.try_emplace(name, std::move(module));
+            if (inserted) found->second["targets"] = json::Array{};
+            found->second.getArray("targets")->emplace_back(target.name);
+        }
+        for (auto& [id, item] : document.entries) {
+            auto& entry = entries[id];
+            for (auto name : {"id", "module", "name", "qualifiedName", "kind", "visibility"}) {
+                entry.identity.try_emplace(name, std::move(*item.get(name)));
+                item.erase(name);
+            }
+            auto variant = std::ranges::find(entry.variants, item, &TargetVariant::details);
+            if (variant == entry.variants.end()) entry.variants.push_back({std::move(item), {target.name}});
+            else variant->targets.emplace_back(target.name);
+        }
+    }
+
+    std::string render(std::string_view version, bool standard, json::Object settings) {
         json::Array api, scopes, missing;
         for (auto& [name, item] : modules) scopes.emplace_back(std::move(item));
-        for (auto& [id, item] : entries) {
-            if (item.getString("documentation")->empty()) missing.emplace_back(id);
-            api.emplace_back(std::move(item));
+        for (auto& [id, entry] : entries) {
+            json::Array variants;
+            auto undocumented = false;
+            for (auto& variant : entry.variants) {
+                undocumented |= variant.details.getString("documentation")->empty();
+                variant.details["targets"] = json::Array(variant.targets);
+                variants.emplace_back(std::move(variant.details));
+            }
+            if (undocumented) missing.emplace_back(id);
+            entry.identity["variants"] = std::move(variants);
+            api.emplace_back(std::move(entry.identity));
         }
-        json::Object result{{"schemaVersion", 1}, {"compilerVersion", std::string(version)}, {"modules", std::move(scopes)},
-            {"entries", std::move(api)}, {"missingDocumentation", std::move(missing)}, {"contractVersion", 1}};
+        json::Object result{{"schemaVersion", 2}, {"compilerVersion", std::string(version)}, {"modules", std::move(scopes)},
+            {"entries", std::move(api)}, {"missingDocumentation", std::move(missing)}, {"contractVersion", 1},
+            {"targets", json::Array(targets)}, {"configuration", std::move(settings)}};
         if (standard) {
             auto keywords = syntaxKeywords();
             std::ranges::sort(keywords);
@@ -612,16 +651,23 @@ struct ApiEntry {
 
 using ApiEntries = std::map<std::string, ApiEntry, std::less<>>;
 
-ApiEntries readApi(const fs::path& path) {
+struct ApiReference {
+    std::map<std::string, ApiEntries> targets;
+    json::Object configuration;
+};
+
+ApiReference readApi(const fs::path& path) {
     auto bytes = llvm::MemoryBuffer::getFile(pathText(path));
     if (!bytes) throw fs::filesystem_error("read API reference", path, bytes.getError());
     auto invalid = [&] { return Diagnostic{"LYC0004", "需要由当前 Lyra 生成的公开 API 参考数据：" + pathText(path)}; };
     auto decoded = json::parse((*bytes)->getBuffer());
     if (!decoded) { llvm::consumeError(decoded.takeError()); throw invalid(); }
     auto* report = decoded->getAsObject();
-    if (!report || report->getInteger("schemaVersion") != 1 || report->getInteger("contractVersion") != 1) throw invalid();
+    if (!report || report->getInteger("schemaVersion") != 2 || report->getInteger("contractVersion") != 1) throw invalid();
     auto* entries = report->getArray("entries");
-    if (!entries) throw invalid();
+    auto* targets = report->getArray("targets");
+    auto* configuration = report->getObject("configuration");
+    if (!entries || !targets || targets->empty() || !configuration) throw invalid();
     auto string = [&](const json::Object& object, llvm::StringRef name) {
         if (auto field = object.getString(name)) return field->str();
         throw invalid();
@@ -640,30 +686,46 @@ ApiEntries readApi(const fs::path& path) {
         }
         return values;
     };
-    ApiEntries result;
+    ApiReference result{{}, *configuration};
+    for (const auto& target : *targets) {
+        auto name = target.getAsString();
+        if (!name || !findTarget(name->str()) || !result.targets.try_emplace(name->str()).second) throw invalid();
+    }
     for (const auto& value : *entries) {
         auto* entry = value.getAsObject();
-        auto* contract = entry ? entry->getObject("contract") : nullptr;
-        if (!contract) throw invalid();
-        auto arity = contract->getInteger("typeArity");
-        auto* parameters = contract->getArray("parameters");
-        if (!arity || *arity < 0 || !parameters) throw invalid();
-        ApiEntry item{string(*entry, "qualifiedName"), string(*entry, "kind"), string(*entry, "signature"),
-            entry->getString("ownerId").value_or("").str(), string(*contract, "result"), string(*contract, "receiver"), *arity,
-            boolean(*contract, "async"), boolean(*contract, "compileTime"), boolean(*contract, "writable"), boolean(*contract, "traitDefault"),
-            strings(*contract, "bounds"), strings(*contract, "throws"), {}};
-        for (const auto& param : *parameters) {
-            auto* field = param.getAsObject();
-            if (!field) throw invalid();
-            auto* defaultValue = field->get("default");
-            if (!defaultValue) throw invalid();
-            item.parameters.push_back({string(*field, "name"), string(*field, "type"), string(*field, "passing"), boolean(*field, "variadic"),
-                defaultValue->getAsNull() ? std::nullopt : std::optional(string(*field, "default"))});
-        }
+        auto* variants = entry ? entry->getArray("variants") : nullptr;
+        if (!variants || variants->empty()) throw invalid();
         auto id = string(*entry, "id");
-        if (id.empty() || !result.emplace(std::move(id), std::move(item)).second) throw invalid();
+        if (id.empty()) throw invalid();
+        for (const auto& item : *variants) {
+            auto* variant = item.getAsObject();
+            auto* contract = variant ? variant->getObject("contract") : nullptr;
+            if (!contract) throw invalid();
+            auto arity = contract->getInteger("typeArity");
+            auto* parameters = contract->getArray("parameters");
+            if (!arity || *arity < 0 || !parameters) throw invalid();
+            ApiEntry shape{string(*entry, "qualifiedName"), string(*entry, "kind"), string(*variant, "signature"),
+                variant->getString("ownerId").value_or("").str(), string(*contract, "result"), string(*contract, "receiver"), *arity,
+                boolean(*contract, "async"), boolean(*contract, "compileTime"), boolean(*contract, "writable"), boolean(*contract, "traitDefault"),
+                strings(*contract, "bounds"), strings(*contract, "throws"), {}};
+            for (const auto& param : *parameters) {
+                auto* field = param.getAsObject();
+                if (!field) throw invalid();
+                auto* defaultValue = field->get("default");
+                if (!defaultValue) throw invalid();
+                shape.parameters.push_back({string(*field, "name"), string(*field, "type"), string(*field, "passing"), boolean(*field, "variadic"),
+                    defaultValue->getAsNull() ? std::nullopt : std::optional(string(*field, "default"))});
+            }
+            auto systems = strings(*variant, "targets");
+            if (systems.empty()) throw invalid();
+            for (const auto& target : systems) {
+                auto found = result.targets.find(target);
+                if (found == result.targets.end() || !found->second.emplace(id, shape).second) throw invalid();
+            }
+        }
     }
-    for (const auto& [id, entry] : result) if (!entry.owner.empty() && !result.contains(entry.owner)) throw invalid();
+    for (const auto& [target, entries] : result.targets)
+        for (const auto& [id, entry] : entries) if (!entry.owner.empty() && !entries.contains(entry.owner)) throw invalid();
     return result;
 }
 
@@ -713,23 +775,16 @@ ApiChange compareEntry(const ApiEntry& before, const ApiEntry& after) {
     return change;
 }
 
-int compareApi(std::span<const std::string_view> args) {
+void compareTarget(const ApiEntries& before, const ApiEntries& after, std::string_view target, json::Array& changes, bool& breaking) {
     using enum ApiImpact;
-    if (args.size() < 2 || args.size() > 3 || args[0].empty() || args[1].empty() || args[0].starts_with('-') || args[1].starts_with('-') ||
-        (args.size() == 3 && args[2] != "--fail-on-breaking"))
-        throw Diagnostic{"LYC0001", "用法：lyra doc --compare <旧参考数据.json> <新参考数据.json> [--fail-on-breaking]"};
-    auto before = readApi(fromUtf8(args[0]));
-    auto after = readApi(fromUtf8(args[1]));
     std::set<std::pair<std::string, std::string>> names;
     for (const auto& [id, entry] : before) names.emplace(entry.name, entry.kind);
-    json::Array changes;
-    bool breaking = false;
     auto add = [&](const auto& id, const ApiEntry* old, const ApiEntry* next, ApiChange change) {
         if (change.reasons.empty()) return;
         constexpr auto level = std::array{"compatible", "review", "breaking"};
         const auto& entry = next ? *next : *old;
         breaking |= change.impact == Breaking;
-        changes.emplace_back(json::Object{{"id", id}, {"name", entry.name}, {"kind", entry.kind},
+        changes.emplace_back(json::Object{{"target", std::string(target)}, {"id", id}, {"name", entry.name}, {"kind", entry.kind},
             {"impact", level[static_cast<std::size_t>(change.impact)]}, {"reasons", std::move(change.reasons)},
             {"before", old ? json::Value(old->signature) : json::Value(nullptr)}, {"after", next ? json::Value(next->signature) : json::Value(nullptr)}});
     };
@@ -750,7 +805,21 @@ int compareApi(std::span<const std::string_view> args) {
         else change.add(Compatible, "added");
         add(id, nullptr, &entry, std::move(change));
     }
-    std::cout << llvm::formatv("{0:2}\n", json::Value(json::Object{{"schemaVersion", 1}, {"breaking", breaking}, {"changes", std::move(changes)}})).str();
+}
+
+int compareApi(std::span<const std::string_view> args) {
+    if (args.size() < 2 || args.size() > 3 || args[0].empty() || args[1].empty() || args[0].starts_with('-') || args[1].starts_with('-') ||
+        (args.size() == 3 && args[2] != "--fail-on-breaking"))
+        throw Diagnostic{"LYC0001", "用法：lyra doc --compare <旧参考数据.json> <新参考数据.json> [--fail-on-breaking]"};
+    auto before = readApi(fromUtf8(args[0]));
+    auto after = readApi(fromUtf8(args[1]));
+    if (before.configuration != after.configuration || before.targets.size() != after.targets.size() ||
+        std::ranges::any_of(before.targets, [&](const auto& item) { return !after.targets.contains(item.first); }))
+        throw Diagnostic{"LYC0004", "API 比较需要相同的目标、profile 和 cfg 配置"};
+    json::Array changes;
+    bool breaking = false;
+    for (const auto& [target, entries] : before.targets) compareTarget(entries, after.targets.at(target), target, changes, breaking);
+    std::cout << llvm::formatv("{0:2}\n", json::Value(json::Object{{"schemaVersion", 2}, {"breaking", breaking}, {"changes", std::move(changes)}})).str();
     if (!std::cout) throw Diagnostic{"LYI0001", "无法写入 API 差异"};
     return breaking && args.size() == 3 ? 1 : 0;
 }
@@ -766,50 +835,90 @@ int documentReference(std::span<const std::string_view> args, std::string_view v
     if (!args.empty() && args.front() == "--compare") return compareApi(args.subspan(1));
     fs::path root, output;
     PackageOptions options;
+    ConfigurationOptions configuration;
+    std::set<std::string_view> targets;
     bool standard = false;
-    auto usage = [] { throw Diagnostic{"LYC0001", "用法：lyra doc (<包目录> [--locked] [--offline] | --stdlib) [-o <文件>]"}; };
+    auto usage = [] { throw Diagnostic{"LYC0001", "用法：lyra doc (<包目录> [--locked] [--offline] [--cfg <键=值>]... | --stdlib) [--target <目标>]... [--release] [-o <文件>]"}; };
     for (std::size_t index = 0; index < args.size(); ++index) {
         auto arg = args[index];
         if (arg == "--stdlib" && !standard) standard = true;
         else if (arg == "--locked" && !options.locked) options.locked = true;
         else if (arg == "--offline" && !options.offline) options.offline = true;
+        else if (arg == "--target" && index + 1 < args.size()) {
+            auto& target = configurationTarget(args[++index]);
+            if (!targets.insert(target.name).second) throw Diagnostic{"LYC0001", "重复的文档目标：" + std::string(target.name)};
+        }
+        else if (arg == "--release" && !configuration.release) configuration.release = true;
+        else if (arg == "--cfg" && index + 1 < args.size()) configuration.overrides.push_back(parseConfigurationOverride(args[++index]));
         else if (arg == "-o" && output.empty() && index + 1 < args.size() && !args[index + 1].empty() && !args[index + 1].starts_with('-'))
             output = fs::absolute(fromUtf8(args[++index]));
         else if (root.empty() && !arg.empty() && !arg.starts_with('-')) root = fromUtf8(arg);
         else usage();
     }
-    if (standard ? (!root.empty() || options.locked || options.offline) : root.empty()) usage();
-    Document doc;
-    auto collect = [&](const Compilation& program, const ReferenceCatalog& catalog) {
-        for (const auto& source : program.sources) if (!source.origin) protectOutput(output, source.path);
-        for (const auto& source : catalog.macroSources) protectOutput(output, source.path);
-        for (const auto& input : program.readOnlyInputs) protectOutput(output, input);
-        ReferenceOverloads overloads;
-        auto checked = checkReference(program.syntax, program.sources, overloads);
-        for (auto& warning : checked.warnings) diagnostics.warnings.push_back(std::move(warning));
-        doc.addProgram(program, catalog, overloads, standard);
-    };
-    if (standard) {
-        ReferenceCatalog catalog;
-        auto program = loadStandardReference(catalog);
-        collect(program, catalog);
-        doc.addBuiltins();
-    } else {
-        auto graph = resolvePackages(root, options);
+    if (standard ? (!root.empty() || options.locked || options.offline || !configuration.overrides.empty()) : root.empty()) usage();
+    PackageGraph graph;
+    if (!standard) {
+        graph = resolvePackages(root, options);
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
         protectOutput(output, graph.workspace / "lyra.lock");
         for (const auto& pkg : graph.packages) protectOutput(output, pkg.root / manifestFile);
         diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
-        auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
-        for (const auto& id : entries) {
-            selectPackageInputs(graph, id);
-            if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
-            ReferenceCatalog catalog;
-            auto program = loadProgram(graph, id, {}, nullptr, nullptr, false, nullptr, nullptr, &catalog);
-            collect(program, catalog);
+    }
+    auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
+    Reference reference;
+    json::Object settings{{"profile", configuration.release ? "release" : "debug"}};
+    json::Object overrides;
+    ParseCache parsed;
+    parsed.authored.emplace();
+    bool failed = false;
+    for (const auto& target : supportedTargets) {
+        if (!targets.empty() && !targets.contains(target.name)) continue;
+        Document doc;
+        auto collect = [&](const Compilation& program, const ReferenceCatalog& catalog) {
+            for (const auto& source : program.sources) if (!source.origin) protectOutput(output, source.path);
+            for (const auto& source : catalog.macroSources) protectOutput(output, source.path);
+            for (const auto& input : program.readOnlyInputs) protectOutput(output, input);
+            ReferenceOverloads overloads;
+            auto checked = checkReference(program.syntax, program.sources, overloads);
+            for (auto& warning : checked.warnings) diagnostics.warnings.push_back(std::move(warning));
+            doc.addProgram(program, catalog, overloads, standard);
+        };
+        try {
+            configuration.target = &target;
+            if (standard) {
+                ReferenceCatalog catalog;
+                auto program = loadStandardReference(catalog, {&target, configuration.release}, &parsed);
+                collect(program, catalog);
+                doc.addBuiltins();
+            } else {
+                configurePackages(graph, configuration);
+                if (overrides.empty()) for (const auto& package : graph.packages) if (!package.configuration.options.empty()) {
+                    json::Object effective;
+                    for (const auto& [key, option] : package.configuration.options) {
+                        auto stored = package.configuration.overrides.find(key);
+                        const auto& value = stored == package.configuration.overrides.end() ? option.initial : stored->second;
+                        effective[key] = option.boolean() ? json::Value(value == "true") : json::Value(value);
+                    }
+                    overrides[package.id] = std::move(effective);
+                }
+                for (const auto& id : entries) {
+                    selectPackageInputs(graph, id);
+                    if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
+                    ReferenceCatalog catalog;
+                    auto program = loadProgram(graph, id, {}, nullptr, &parsed, false, nullptr, nullptr, &catalog);
+                    collect(program, catalog);
+                }
+            }
+            reference.add(target, std::move(doc));
+        } catch (Diagnostic& error) {
+            error.message = std::string(target.name) + "：" + error.message;
+            diagnostics.add(std::move(error));
+            failed = true;
         }
     }
-    auto bytes = doc.render(version, standard);
+    if (failed) return 1;
+    settings["cfg"] = std::move(overrides);
+    auto bytes = reference.render(version, standard, std::move(settings));
     if (output.empty()) {
         std::cout << bytes;
         std::cout.flush();

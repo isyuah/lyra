@@ -1,5 +1,4 @@
 import std.io.{File, IoError, IoErrorKind}
-import std.os.{platform, Platform}
 import std.time.{Instant}
 pub import std.io.{NativeTempFile, TempFile, createTempFile}
 
@@ -28,9 +27,9 @@ extern fn lyraFsInfoCreatedNanosecond(info: ManagedHandle): Int;
 extern fn lyraFsInfoDevice(info: ManagedHandle): UInt;
 extern fn lyraFsInfoFile(info: ManagedHandle): UInt;
 extern fn lyraFsInfoLinks(info: ManagedHandle): UInt;
-extern fn lyraFsInfoMode(info: ManagedHandle): UInt;
-extern fn lyraFsInfoUid(info: ManagedHandle): UInt;
-extern fn lyraFsInfoGid(info: ManagedHandle): UInt;
+[cfg(unix)] extern fn lyraFsInfoMode(info: ManagedHandle): UInt;
+[cfg(unix)] extern fn lyraFsInfoUid(info: ManagedHandle): UInt;
+[cfg(unix)] extern fn lyraFsInfoGid(info: ManagedHandle): UInt;
 extern fn lyraFsInfoWindowsAttributes(info: ManagedHandle): Int;
 extern fn lyraFsRename(from: Bytes, to: Bytes, replace: Bool): Int;
 extern fn lyraFsCopy(from: Bytes, to: Bytes, replace: Bool): Int;
@@ -201,7 +200,7 @@ fn infoResult(info: ManagedHandle, operation: String): Result<FileInfo?, IoError
     val id = lyraFsInfoFile(info)
     val linkCount = lyraFsInfoLinks(info)
     val windows = lyraFsInfoWindowsAttributes(info)
-    val posix = if platform() == Platform.Linux { Some(PosixMetadata(lyraFsInfoMode(info), lyraFsInfoUid(info), lyraFsInfoGid(info))) } else { None }
+    val posix: PosixMetadata? = #if(unix) { Some(PosixMetadata(lyraFsInfoMode(info), lyraFsInfoUid(info), lyraFsInfoGid(info))) } else { None }
     Ok(Some(FileInfo(kind, lyraFsInfoSize(info), lyraFsInfoModifiedSeconds(info), lyraFsInfoModifiedNanosecond(info),
         accessed, changed, created, if id == 0 { None } else { Some(FileIdentity(lyraFsInfoDevice(info), id)) },
         if linkCount == 0 { None } else { Some(linkCount) }, posix,

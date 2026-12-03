@@ -94,6 +94,7 @@
             "3": { "name": "entity.name.type.lyra" }
           }
         },
+        { "name": "keyword.control.directive.lyra", "match": "#(?:cfg|if)\\b|(?<=\\[)(?:cfgAttr|cfg)(?=\\s*\\()" },
         { "name": "entity.name.function.macro.lyra", "match": "#[A-Za-z_][A-Za-z0-9_]*|#`[A-Za-z_][A-Za-z0-9_]*`" },
         {
           "match": "\\b(this)(@)([A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`)",

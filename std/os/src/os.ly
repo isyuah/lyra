@@ -11,18 +11,20 @@ extern fn lyraOsEnvironmentStatus(snapshot: ManagedHandle): Int;
 extern fn lyraOsEnvironmentCount(snapshot: ManagedHandle): Int;
 extern fn lyraOsEnvironmentItem(snapshot: ManagedHandle, index: Int, name: Bool): ManagedHandle;
 extern fn lyraOsEnvironmentClose(snapshot: ManagedHandle): Unit;
-extern fn lyraOsWindows(): Bool;
 extern fn lyraOsWaitSignal(kind: Int): Task<Int>;
 
-/// 当前运行时支持的宿主操作系统。
+/// Lyra 支持的目标操作系统。
 pub enum Platform {
     /// Windows 宿主。
     Windows,
     /// Linux 宿主。
     Linux,
 }
-/// 返回当前运行程序的宿主操作系统。
-pub fn platform(): Platform { if lyraOsWindows() { Platform.Windows } else { Platform.Linux } }
+/// 返回程序的编译目标操作系统。
+pub fn platform(): Platform { #if(windows) { Platform.Windows } else { Platform.Linux } }
+
+/// 编译目标的 CPU 架构，值为 `"x86_64"` 或 `"aarch64"`。
+pub const architecture: String = #if(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
 
 /// 可通过 `waitSignal` 等待的进程信号，具体支持情况取决于平台。
 pub enum Signal {

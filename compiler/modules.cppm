@@ -29,7 +29,7 @@ import lyra.resources;
 import lyra.syntax;
 
 export namespace lyra {
-struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; bool expandedMacros{}; std::string configurationKey{}; std::vector<MacroReadInput> macroReads{}; };
+struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; bool expandedMacros{}; std::string configurationKey{}; std::vector<MacroReadInput> macroReads{}; bool inactiveTestEntry{}; };
 
 enum class TestSuite { Tests, Benchmarks, Fuzz };
 const char* testDirectory(TestSuite suite);
@@ -116,6 +116,7 @@ std::vector<fs::path> sourcePaths(const fs::path& directory, const SourceOverlay
     auto excluded = [&](const fs::path& path) {
         return package && package->generation && inactiveGeneratedPath(package->generation.get(), pathText(path.lexically_relative(package->root)));
     };
+    if (excluded(directory)) return {};
     auto first = fs::is_directory(directory) ? fs::recursive_directory_iterator(directory) : fs::recursive_directory_iterator{};
     for (auto item = std::move(first); item != fs::recursive_directory_iterator{}; ++item) {
         checkAnalysisCancellation();
@@ -1604,15 +1605,18 @@ std::vector<fs::path> testEntries(const fs::path& root, TestSuite suite) {
     return sourcePaths(root / testDirectory(suite), nullptr, true, false);
 }
 
+static bool hasTestMain(const Module& syntax) {
+    return std::ranges::any_of(syntax.functions, [](const auto& fn) { return fn.name.text == "main" && !fn.owner && !fn.extensionGroup; });
+}
+
 bool activeTestEntry(const fs::path& path, const Configuration& configuration) {
     auto source = loadSource(path, {});
     if (!source.text.contains("cfg")) return true;
     std::vector<ExpressionExpansion> calls;
     auto parsed = recoverFileSyntax(source, &calls);
-    auto main = [](const Function& fn) { return fn.name.text == "main" && !fn.owner && !fn.extensionGroup; };
-    auto authored = std::ranges::any_of(parsed.syntax.functions, main);
+    auto authored = hasTestMain(parsed.syntax);
     configureSyntax(parsed.syntax, source, 0, configuration, calls);
-    return !authored || std::ranges::any_of(parsed.syntax.functions, main);
+    return !authored || hasTestMain(parsed.syntax);
 }
 
 Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* diagnostics, ParseCache* parseCache, Configuration configuration) {
@@ -1697,9 +1701,11 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         }
     }
     auto root = allStandard ? std::string{} : prefixes.at(entry);
+    std::optional<std::size_t> testSource;
     if (testFile) {
         root += "#test";
         spaces.emplace(root, Space{packages.at(entry)});
+        testSource = program.sources.size();
         program.sources.push_back(loadSource(*testFile, root, overlays));
     }
     Module authored;
@@ -1732,8 +1738,11 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
     };
     auto select = [&](Module& syntax, const Source& source, std::size_t file, std::vector<ExpressionExpansion>& calls) {
         const auto& package = *spaces.at(source.moduleId).package;
-        try { configureSyntax(syntax, source, file, graph.configurationFor(package), calls); }
-        catch (const Diagnostic& error) {
+        auto authoredTestEntry = file == testSource && hasTestMain(syntax);
+        try {
+            configureSyntax(syntax, source, file, graph.configurationFor(package), calls);
+            if (authoredTestEntry) program.inactiveTestEntry = !hasTestMain(syntax);
+        } catch (const Diagnostic& error) {
             if (!diagnostics) throw;
             diagnostics->add(error);
             program.incompleteDeclaration = true;
@@ -1909,26 +1918,30 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
                 reference->macros.functions.push_back(std::move(*fn));
                 return found->second;
             };
-            auto scanMacros = [&](const fs::path& folder, const std::string& module, const Configuration& configuration, auto&& found) {
+            auto scanMacros = [&](const fs::path& folder, const std::string& module, const ResolvedPackage* owner, auto&& found) {
+                auto configuration = owner ? graph.configurationFor(*owner) : graph.configuration;
                 for (auto kind : macroKinds) {
                     auto directory = folder / ((allStandard ? "" : ".") + std::string(macroDirectory(kind)));
-                    for (const auto& path : sourcePaths(directory, nullptr, true, false)) if (auto origin = macroDeclaration(path, module, configuration))
+                    for (const auto& path : sourcePaths(directory, nullptr, true, false, owner)) if (auto origin = macroDeclaration(path, module, configuration))
                         found(ReferenceExport{module, pathText(path.stem()), *origin, {}, kind});
                 }
             };
             auto addMacro = [&](ReferenceExport item) { reference->exports.push_back(std::move(item)); };
-            if (allStandard) scanMacros(meta, "$std/meta", graph.configuration, addMacro);
+            if (allStandard) scanMacros(meta, "$std/meta", nullptr, addMacro);
             else {
                 const auto& package = *packages.at(entry);
                 auto directory = package.root / "src";
-                auto configuration = graph.configurationFor(package);
-                scanMacros(directory, root, configuration, addMacro);
+                scanMacros(directory, root, &package, addMacro);
                 if (fs::is_directory(directory)) for (auto folder = fs::recursive_directory_iterator(directory); folder != fs::recursive_directory_iterator{}; ++folder) {
                     if (!folder->is_directory()) continue;
-                    if (pathText(folder->path().filename()).starts_with('.')) { folder.disable_recursion_pending(); continue; }
+                    if (pathText(folder->path().filename()).starts_with('.') ||
+                        inactiveGeneratedPath(package.generation.get(), pathText(folder->path().lexically_relative(package.root)))) {
+                        folder.disable_recursion_pending();
+                        continue;
+                    }
                     if (folder->is_symlink()) continue;
                     auto module = root + '/' + pathText(folder->path().lexically_relative(directory));
-                    scanMacros(folder->path(), module, configuration, [&](ReferenceExport item) { addModule(module, package); addMacro(std::move(item)); });
+                    scanMacros(folder->path(), module, &package, [&](ReferenceExport item) { addModule(module, package); addMacro(std::move(item)); });
                 }
             }
             MacroImports imports{program.sources, spaces, packages, prefixes, overlays, graph};

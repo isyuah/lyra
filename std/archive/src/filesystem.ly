@@ -1,7 +1,6 @@
 import std.collections.{HashMap, stringMap, stringSet}
 import std.fs.{DirectoryEntry, FileKind, FileMetadata, Path, ReadFile, SymlinkKind, chmod, chown, createInRoot, createTempDir, link, mkdir, removeDir, removeFile, rename, stat, symlink, utimes, validateFileSystemPath}
 import std.io.{ByteBuffer, IoError, IoErrorKind, MutableByteView, ReadResult, ReaderAt, copy}
-import std.os.{Platform, platform}
 import std.text.{BytesOps, StringOps, simpleLowercase}
 
 fn hardlinkTarget(entries: HashMap<String, ArchiveEntry>, resolved: HashMap<String, String>, path: String): Result<String, ArchiveError> {
@@ -410,7 +409,7 @@ pub fn extractArchive(source: ArchiveReader, destination: String, options: Archi
     }
     val parent = path.parent() ?? Path.fromText(".").unwrap()
     val root = restoreResult(createTempDir(parent, prefix: ".lyra-archive-"), destination)?
-    val stage = Extraction(root, options, platform() == Platform.Windows)
+    val stage = Extraction(root, options, #cfg(windows))
     var cleanupOnUnwind = true
     defer {
         if cleanupOnUnwind {

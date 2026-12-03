@@ -2,9 +2,9 @@ extern fn lyraOsAccountByName(name: String, group: Bool): ManagedHandle;
 extern fn lyraOsAccountById(number: UInt, name: String, sid: Bool, group: Bool): ManagedHandle;
 extern fn lyraOsAccountCurrent(group: Bool): ManagedHandle;
 extern fn lyraOsAccountStatus(account: ManagedHandle): Int;
-extern fn lyraOsAccountNumber(account: ManagedHandle): UInt;
+[cfg(unix)] extern fn lyraOsAccountNumber(account: ManagedHandle): UInt;
 extern fn lyraOsAccountName(account: ManagedHandle): String;
-extern fn lyraOsAccountSid(account: ManagedHandle): String;
+[cfg(windows)] extern fn lyraOsAccountSid(account: ManagedHandle): String;
 
 /// 宿主用户标识。
 pub enum UserId {
@@ -62,12 +62,12 @@ fn accountFound(account: ManagedHandle): Result<Bool, AccountError> {
 }
 
 fn accountUserId(account: ManagedHandle): UserId {
-    if lyraOsWindows() { UserId.Sid(lyraOsAccountSid(account)) }
+    #if(windows) { UserId.Sid(lyraOsAccountSid(account)) }
     else { UserId.Uid(lyraOsAccountNumber(account)) }
 }
 
 fn accountGroupId(account: ManagedHandle): GroupId {
-    if lyraOsWindows() { GroupId.Sid(lyraOsAccountSid(account)) }
+    #if(windows) { GroupId.Sid(lyraOsAccountSid(account)) }
     else { GroupId.Gid(lyraOsAccountNumber(account)) }
 }
 

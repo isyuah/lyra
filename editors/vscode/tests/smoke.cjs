@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { writeFile } = require('node:fs/promises');
-const { basename, dirname, resolve } = require('node:path');
+const { basename, dirname, relative, resolve } = require('node:path');
 const vscode = require('vscode');
 
 function waitForDiagnostics(uri, predicate, description) {
@@ -232,8 +232,9 @@ async function checkDebugging() {
             setTimeout(() => { subscription.dispose(); reject(new Error('Lyra debug session did not start')); }, 10000);
         });
         const beforeStopped = stops.next();
+        const launchProgram = process.platform === 'win32' ? '${workspaceFolder}/' + relative(workspaceFolder.uri.fsPath, program).replaceAll('\\', '/').replace(/\.exe$/, '') : program;
         assert.ok(await vscode.debug.startDebugging(workspaceFolder, {
-            type: 'lyra', request: 'launch', name, program, cwd: dirname(program), args: [], stopOnEntry: false,
+            type: 'lyra', request: 'launch', name, program: launchProgram, cwd: dirname(program), args: [], stopOnEntry: false,
         }), 'VS Code rejected the Lyra debug configuration');
         session = await started;
         const beforeStop = await beforeStopped;
@@ -326,9 +327,55 @@ async function checkTyping() {
     assert.equal(document.getText(), original);
 }
 
+async function checkConfiguration() {
+    const root = vscode.workspace.workspaceFolders[0].uri;
+    const source = vscode.Uri.joinPath(root, 'src', 'main.ly');
+    const document = await vscode.workspace.openTextDocument(source);
+    await vscode.extensions.getExtension('lyra-lang.lyra-language').activate();
+    const editor = await vscode.window.showTextDocument(document);
+    const original = document.getText();
+    const text = '[cfg(windows)] fn selected(): Int { 1 }\n' +
+        '[cfg(unix)] fn selected(): String { "linux" }\n' +
+        'fn main(): Unit { print(selected()) }\n' +
+        'fn expectedInt(): Int { selected() }\n';
+    const settings = vscode.workspace.getConfiguration('lyra', source);
+    const level = vscode.ConfigurationTarget.Workspace;
+    const location = new vscode.Position(2, text.split('\n')[2].indexOf('selected'));
+    async function definitionLine(target, line) {
+        const definitions = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', source, location);
+        assert.ok(definitions.some(item => (item.targetSelectionRange || item.range).start.line === line), `${target} selected the wrong declaration`);
+    }
+    try {
+        await settings.update('analysis', { target: 'windows-x64' }, level);
+        assert.ok(await editor.edit(edit => edit.replace(new vscode.Range(new vscode.Position(0, 0), document.positionAt(original.length)), text)));
+        await definitionLine('windows-x64', 0);
+        const outline = await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', source);
+        assert.equal(outline.filter(item => item.name === 'selected').length, 2);
+
+        await settings.update('analysis', { target: 'linux-arm64' }, level);
+        await waitForDiagnostics(source, items => items.some(item => item.code === 'LYT0001'), 'linux-arm64 type error did not appear');
+        await definitionLine('linux-arm64', 1);
+        const hovers = await vscode.commands.executeCommand('vscode.executeHoverProvider', source, new vscode.Position(0, 6));
+        assert.ok(hovers.some(hover => hover.contents.some(content => content.value?.includes('linux-arm64'))));
+        await settings.update('analysis', { target: 'windows-x64' }, level);
+        await waitForDiagnostics(source, items => items.length === 0, 'windows-x64 diagnostic did not clear');
+        await definitionLine('windows-x64', 0);
+        assert.equal((await vscode.commands.executeCommand('lyra.tests.refresh')), 1);
+        assert.ok(document.isDirty);
+    } finally {
+        await settings.update('analysis', undefined, level);
+        await editor.edit(edit => edit.replace(new vscode.Range(new vscode.Position(0, 0), document.positionAt(text.length)), original));
+    }
+}
+
 async function run() {
     const report = process.env.LYRA_SMOKE_RESULT;
     try {
+        if (process.env.LYRA_SMOKE_CONFIGURATION) {
+            await checkConfiguration();
+            await writeFile(report, `PASS VS Code ${vscode.version}: cfg diagnostics, navigation, hover, outline and SDK test discovery\n`);
+            return;
+        }
         await checkSmoke();
         await checkManifest();
         await checkTyping();

@@ -1,31 +1,50 @@
+[cfg(windows)]
 extern fn lyraOsWindowsAceBuild(sid: String, mask: UInt32, flags: UInt8, deny: Bool): ManagedHandle;
+[cfg(windows)]
 extern fn lyraOsWindowsAceValidate(bytes: Bytes): Int;
+[cfg(windows)]
 extern fn lyraOsWindowsAceTrustee(bytes: Bytes): ManagedHandle;
+[cfg(windows)]
 extern fn lyraOsWindowsAceMask(bytes: Bytes): UInt32;
+[cfg(windows)]
 extern fn lyraOsWindowsAceStatus(result: ManagedHandle): Int;
+[cfg(windows)]
 extern fn lyraOsWindowsAceBytes(result: ManagedHandle): Bytes;
+[cfg(windows)]
 extern fn lyraOsWindowsAceText(result: ManagedHandle): String;
+[cfg(windows)]
 extern fn lyraOsWindowsReadDacl(path: String): ManagedHandle;
+[cfg(windows)]
 extern fn lyraOsWindowsDaclStatus(result: ManagedHandle): Int;
+[cfg(windows)]
 extern fn lyraOsWindowsDaclKind(result: ManagedHandle): Int;
+[cfg(windows)]
 extern fn lyraOsWindowsDaclRevision(result: ManagedHandle): Int;
+[cfg(windows)]
 extern fn lyraOsWindowsDaclCount(result: ManagedHandle): Int;
+[cfg(windows)]
 extern fn lyraOsWindowsDaclProtected(result: ManagedHandle): Bool;
+[cfg(windows)]
 extern fn lyraOsWindowsDaclEntry(result: ManagedHandle, index: Int): Bytes;
+[cfg(windows)]
 extern fn lyraOsWindowsAclEntries(count: Int): ManagedHandle;
+[cfg(windows)]
 extern fn lyraOsWindowsAclEntryAt(entries: ManagedHandle, index: Int, ace: Bytes): Unit;
+[cfg(windows)]
 extern fn lyraOsWindowsApplyDacl(path: String, entries: ManagedHandle, count: Int, revision: Int, inheritance: Int): Int;
 
 /// Windows 文件系统 DACL 操作的错误。
+[cfg(windows)]
 pub enum WindowsAclError {
     /// 路径、SID、ACE 或 ACL 格式不合法。
     Invalid,
-    /// 当前平台、文件系统或写入方式不支持此操作。
+    /// 文件系统或写入方式不支持此操作。
     Unsupported,
     /// Win32 错误码。
     System(Int),
 }
 
+[cfg(windows)]
 fn aclStatus(status: Int): Result<Unit, WindowsAclError> {
     match status {
         0 => Ok({}),
@@ -36,6 +55,7 @@ fn aclStatus(status: Int): Result<Unit, WindowsAclError> {
 }
 
 /// DACL 中的访问控制条目类型。
+[cfg(windows)]
 pub enum WindowsAceKind {
     /// 基本允许条目。
     Allow,
@@ -46,6 +66,7 @@ pub enum WindowsAceKind {
 }
 
 /// 一个 Windows ACE，保留顺序之外的所有原生条目数据。
+[cfg(windows)]
 pub class WindowsAce {
     /// 含 `ACE_HEADER` 的完整原生条目，可用于存储或重新导入。
     pub val nativeBytes: Bytes
@@ -95,6 +116,7 @@ pub class WindowsAce {
 }
 
 /// 实际存在的 Windows ACL。空条目列表不会授予任何访问权限。
+[cfg(windows)]
 pub struct WindowsAcl(
     /// 原生 ACL 修订号。基本 ACE 使用 `2`，对象 ACE 使用 `4`。
     pub val revision: Int,
@@ -103,6 +125,7 @@ pub struct WindowsAcl(
 ) {}
 
 /// Windows 安全描述符的自主访问控制列表（DACL）。
+[cfg(windows)]
 pub enum WindowsDacl {
     /// 描述符省略 DACL。此状态可由查询返回。
     Absent,
@@ -113,6 +136,7 @@ pub enum WindowsDacl {
 }
 
 /// Windows 文件或目录 DACL 的快照。
+[cfg(windows)]
 pub struct WindowsDaclSnapshot(
     /// 描述符中取样的 DACL。
     pub val dacl: WindowsDacl,
@@ -121,6 +145,7 @@ pub struct WindowsDaclSnapshot(
 ) {}
 
 /// 写入 Windows DACL 时采用的继承策略。
+[cfg(windows)]
 pub enum WindowsAclInheritance {
     /// 保留现有的继承保护状态。
     Keep,
@@ -131,6 +156,7 @@ pub enum WindowsAclInheritance {
 }
 
 /// 查询 Windows 文件或目录的 DACL 和继承保护位。符号链接按宿主规则解析到目标。
+[cfg(windows)]
 pub async fn readWindowsDacl(path: String): Result<WindowsDaclSnapshot, WindowsAclError> {
     val result = await blocking { lyraOsWindowsReadDacl(path) }
     aclStatus(lyraOsWindowsDaclStatus(result))?
@@ -148,6 +174,7 @@ pub async fn readWindowsDacl(path: String): Result<WindowsDaclSnapshot, WindowsA
 
 /// 写入 Windows 文件或目录的 DACL。Windows 负责处理和传播可继承的 ACE。
 /// `WindowsDacl.Absent` 无法通过文件 DACL 接口写入，返回 `Unsupported`。
+[cfg(windows)]
 pub async fn applyWindowsDacl(path: String, dacl: WindowsDacl,
     inheritance: WindowsAclInheritance = WindowsAclInheritance.Keep): Result<Unit, WindowsAclError> {
     val policy = match inheritance { Keep => 0, Protect => 1, Inherit => 2 }
