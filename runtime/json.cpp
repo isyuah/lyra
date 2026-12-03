@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <clocale>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,8 @@
 #include <lyra/value_hash.hpp>
 #include <numeric>
 #include <ranges>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 namespace lyraRuntime::json {
@@ -107,7 +110,6 @@ struct NumberKey {
     NumberKey& operator=(const NumberKey&) = delete;
 
     auto digits() const { return significant | std::views::filter([](char digit) { return digit != '.'; }); }
-    std::size_t digitCount() const { return significant.size() - significant.contains('.'); }
 
 private:
     std::string_view numberMantissa(const Node* value) {
@@ -124,18 +126,29 @@ private:
     }
 };
 
+auto numberLocale() {
+#ifdef _WIN32
+    static const auto locale = _create_locale(LC_NUMERIC, "C");
+#else
+    static const auto locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+#endif
+    if (!locale) std::abort();
+    return locale;
+}
+
 template<class Float>
 Float floatValue(const Node* value) {
     if (value->kind == Kind::Integer) return static_cast<Float>(value->number);
     if (value->kind == Kind::Unsigned) return static_cast<Float>(value->unsignedNumber);
-    const auto literal = textView(value->text);
-    Float number;
-    const auto converted = std::from_chars(literal.begin(), literal.end(), number, std::chars_format::general);
-    if (converted.ec == std::errc{}) return number;
-    if (converted.ec != std::errc::result_out_of_range) std::abort();
-    const NumberKey key(value);
-    const auto magnitude = key.significant == "0" || key.scale >= key.digitCount() ? Float{0} : std::numeric_limits<Float>::infinity();
-    return literal.starts_with('-') ? -magnitude : magnitude;
+    const std::string literal(textView(value->text));
+    const auto locale = numberLocale();
+#ifdef _WIN32
+    if constexpr (std::is_same_v<Float, float>) return _strtof_l(literal.c_str(), nullptr, locale);
+    else return _strtod_l(literal.c_str(), nullptr, locale);
+#else
+    if constexpr (std::is_same_v<Float, float>) return strtof_l(literal.c_str(), nullptr, locale);
+    else return strtod_l(literal.c_str(), nullptr, locale);
+#endif
 }
 
 const Entry& orderedEntry(const Node* value, std::size_t index) {
