@@ -3,18 +3,24 @@
 #include "managed.h"
 #include "strings.h"
 
+#include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <lyra/value_hash.hpp>
+#include <numeric>
 #include <string>
+#include <vector>
 
 namespace lyraRuntime::json {
 
 Node* node(Kind kind) {
     auto* value = lyraGcAllocTyped<Node, offsetof(Node, text), offsetof(Node, entries)>();
-    *value = {kind, {0}, nullptr, 0, nullptr};
+    *value = {kind, {0}, {nullptr}, 0, nullptr};
+    if (kind == Kind::Object) value->keyOrder = nullptr;
     return value;
 }
 
@@ -70,7 +76,15 @@ std::string_view textView(const void* value) {
 
 namespace {
 
-struct NumericKey { std::string digits; __int128 scale; };
+bool isNumber(Kind kind) {
+    return kind == Kind::Integer || kind == Kind::Unsigned || kind == Kind::WideInteger || kind == Kind::Decimal;
+}
+
+struct NumericKey {
+    std::string digits;
+    __int128 scale;
+    bool operator==(const NumericKey&) const = default;
+};
 
 NumericKey numericKey(const Node* value) {
     NumericKey key;
@@ -107,7 +121,95 @@ Float floatValue(const Node* value) {
     return literal.starts_with('-') ? -magnitude : magnitude;
 }
 
+const Entry& orderedEntry(const Node* value, std::size_t index) {
+    return value->entries[value->kind == Kind::Object && value->keyOrder ? value->keyOrder[index] : index];
 }
+
+std::uint64_t hashSeed(Kind kind) { return lyra::mixValueHash(lyra::valueHashSeed, static_cast<std::uint64_t>(kind)); }
+
+std::uint64_t contentHash(const Node* value) {
+    if (!value) return hashSeed(Kind::Missing);
+    switch (value->kind) {
+    case Kind::Object: case Kind::Array: return value->unsignedNumber;
+    case Kind::Null: return hashSeed(Kind::Null);
+    case Kind::Boolean: return lyra::mixValueHash(hashSeed(Kind::Boolean), value->number);
+    case Kind::Text: return lyra::mixValueHash(hashSeed(Kind::Text), lyraStringHash(value->text));
+    case Kind::Integer: case Kind::Unsigned: case Kind::WideInteger: case Kind::Decimal: {
+        const auto key = numericKey(value);
+        const auto scale = static_cast<unsigned __int128>(key.scale);
+        auto hash = lyra::mixValueHash(hashSeed(Kind::Integer), lyra::hashValueBytes(key.digits));
+        hash = lyra::mixValueHash(hash, static_cast<std::uint64_t>(scale));
+        return lyra::mixValueHash(hash, static_cast<std::uint64_t>(scale >> 64));
+    }
+    default: std::abort();
+    }
+}
+
+bool equalNumbers(const Node* left, const Node* right) {
+    if (left->kind == right->kind) {
+        if (left->kind == Kind::Integer) return left->number == right->number;
+        if (left->kind == Kind::Unsigned) return left->unsignedNumber == right->unsignedNumber;
+        if (lyraStringEqual(left->text, right->text)) return true;
+    }
+    return numericKey(left) == numericKey(right);
+}
+
+bool equalContent(const Node* left, const Node* right) {
+    struct Frame { const Node* left; const Node* right; std::size_t next; };
+    std::vector<Frame> stack;
+    while (true) {
+        if (left != right) {
+            if (!left || !right) return false;
+            if (isNumber(left->kind) && isNumber(right->kind)) {
+                if (!equalNumbers(left, right)) return false;
+            } else {
+                if (left->kind != right->kind) return false;
+                switch (left->kind) {
+                case Kind::Null: break;
+                case Kind::Boolean: if (left->number != right->number) return false; break;
+                case Kind::Text: if (!lyraStringEqual(left->text, right->text)) return false; break;
+                case Kind::Object: case Kind::Array:
+                    if (left->size != right->size || left->unsignedNumber != right->unsignedNumber) return false;
+                    stack.push_back({left, right, 0});
+                    break;
+                default: std::abort();
+                }
+            }
+        }
+        while (!stack.empty() && stack.back().next == stack.back().left->size) stack.pop_back();
+        if (stack.empty()) return true;
+        auto& frame = stack.back();
+        const auto index = frame.next++;
+        const auto& a = orderedEntry(frame.left, index);
+        const auto& b = orderedEntry(frame.right, index);
+        if (frame.left->kind == Kind::Object && !lyraStringEqual(a.key, b.key)) return false;
+        left = a.value;
+        right = b.value;
+    }
+}
+
+}
+
+void finishContainer(Node* value) {
+    if (value->kind == Kind::Object && value->size > 1) {
+        GcNativeRoots roots(value);
+        auto* order = static_cast<std::size_t*>(lyraGcAllocAtomic(value->size * sizeof(std::size_t)));
+        std::iota(order, order + value->size, std::size_t{0});
+        std::sort(order, order + value->size, [value](std::size_t left, std::size_t right) {
+            return lyraStringCompare(value->entries[left].key, value->entries[right].key) < 0;
+        });
+        gcWrite(&value->keyOrder);
+        value->keyOrder = order;
+    }
+    auto hash = lyra::mixValueHash(hashSeed(value->kind), value->size);
+    for (std::size_t index = 0; index < value->size; ++index) {
+        const auto& entry = orderedEntry(value, index);
+        if (value->kind == Kind::Object) hash = lyra::mixValueHash(hash, lyraStringHash(entry.key));
+        hash = lyra::mixValueHash(hash, contentHash(entry.value));
+    }
+    value->unsignedNumber = hash;
+}
+
 }
 
 using namespace lyraRuntime::json;
@@ -142,6 +244,7 @@ void lyraJsonSetEntry(Node* container, std::int64_t index, const void* key, cons
     lyraRuntime::gcWrite(container->entries + index);
     container->entries[index] = {key, value};
 }
+void lyraJsonFinishContainer(Node* container) { finishContainer(container); }
 
 std::int64_t lyraJsonKind(const Node* value) { return static_cast<std::int64_t>(value ? value->kind : Kind::Missing); }
 std::int64_t lyraJsonSize(const Node* value) { return value ? static_cast<std::int64_t>(value->size) : 0; }
@@ -166,6 +269,8 @@ std::uint8_t lyraJsonIsInteger(const Node* value) {
     }
 }
 std::uint8_t lyraJsonIsFinite(double value) { return std::isfinite(value); }
+std::uint8_t lyraJsonEqual(const Node* left, const Node* right) { return equalContent(left, right); }
+std::int64_t lyraJsonHash(const Node* value) { return std::bit_cast<std::int64_t>(contentHash(value)); }
 const void* lyraJsonText(const Node* value) { return value->text; }
 const void* lyraJsonKey(const Node* value, std::int64_t index) {
     return value && value->kind == Kind::Object && index >= 0 && static_cast<std::size_t>(index) < value->size
@@ -178,8 +283,15 @@ const Node* lyraJsonFieldAt(const Node* value, std::int64_t index) {
     return value && value->kind == Kind::Object && index >= 0 && static_cast<std::size_t>(index) < value->size ? value->entries[index].value : nullptr;
 }
 const Node* lyraJsonField(const Node* value, const void* key) {
-    if (value && value->kind == Kind::Object) for (std::size_t index = 0; index < value->size; ++index) {
-        if (lyraStringEqual(key, value->entries[index].key)) return value->entries[index].value;
+    if (!value || value->kind != Kind::Object) return nullptr;
+    std::size_t begin = 0, end = value->size;
+    while (begin < end) {
+        const auto middle = begin + (end - begin) / 2;
+        const auto& entry = orderedEntry(value, middle);
+        const auto order = lyraStringCompare(entry.key, key);
+        if (!order) return entry.value;
+        if (order < 0) begin = middle + 1;
+        else end = middle;
     }
     return nullptr;
 }

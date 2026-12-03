@@ -830,13 +830,19 @@ fn main(): Unit {
         wire = json.dumps(key, ensure_ascii=False)
         self.native(r'''#derive(Json)
 struct Odd([jsonName("\${rate}\\\"\n品")] pub val value: Int)
+#derive(Json)
+struct NulKey([jsonName("before\0after")] pub val extended: Int, pub val before: Int)
 fn show(input: String): String { match Odd.fromJson(input) { Ok(item) => item.toJson(), Err(reason) => reason } }
 fn main(): Unit {
     print(show(Odd(4).toJson()))
     print(show("{}"))
     print(show("{\"bad\\\"key\":0}"))
     print(show("{\"\":0}"))
-}''', ['{' + wire + ':4}', '$[' + wire + ']: expected Int', '$["bad\\"key"]: unknown field', '$[""]: unknown field'])
+    val escaped = NulKey(3, 4).toJson()
+    print(escaped)
+    print(NulKey.fromJson(escaped).unwrap().extended)
+}''', ['{' + wire + ':4}', '$[' + wire + ']: expected Int', '$["bad\\"key"]: unknown field', '$[""]: unknown field',
+       '{"before\\u0000after":3,"before":4}', '3'])
 
     def test_json_name_rejects_ambiguous_or_unrepresentable_keys(self):
         main = self.src / 'main.ly'
@@ -846,7 +852,7 @@ fn main(): Unit {
             ('[jsonName("same")] pub val one: Int, [jsonName("same")] pub val two: Int', 'Duplicate JSON key "same"'),
             ('[jsonName] pub val field: Int', 'non-empty key'),
             ('[jsonName("")] pub val field: Int', 'non-empty key'),
-            (r'[jsonName("before\0after")] pub val field: Int', 'without NUL'),
+            (r'[jsonName("before\0after")] pub val one: Int, [jsonName("before\0after")] pub val two: Int', 'Duplicate JSON key'),
         ):
             with self.subTest(fields=fields):
                 main.write_text('#derive(Json)\nstruct Bad(' + fields + ')\nfn main(): Unit {}', encoding='utf-8')

@@ -17,7 +17,7 @@ fn main(): Unit {
 
 这里编码得到 `{"id":7,"display-name":"Ada"}`。解码只认 `display-name`，Lyra 代码仍访问 `user.name`。两个字段最终映射到同一个键（无论是否都写了标记）会在 `#derive(Json)` 处报错，不等收到数据才发现。
 
-- 支持下表的数值类型、`String`、`Char`、`Bool`、有可见 `jsonCodec` 的嵌套类型、`List<T>` 及可空字段。字符串值中的多字节字符、引号和 NUL 都保留。派生的键名非空且不含 NUL，可含空格、点号、引号、换行或 `$`，会按 JSON 字符串规则编码。
+- 支持下表的数值类型、`String`、`Char`、`Bool`、有可见 `jsonCodec` 的嵌套类型、`List<T>` 及可空字段。字符串值和对象键中的多字节字符、引号和 NUL 都保留。派生的键名要求非空，会按 JSON 字符串规则编码。
 - `Char` 在 JSON 中是恰含一个 Unicode 标量的字符串：`"🙂"`、`"\ud83d\ude42"`、`"\u0000"` 都能解码；`""`、`"ab"`、数字 `65` 和由 `e` 加组合重音构成的 `"e\u0301"` 会报字段路径错误。解码不做 Unicode 归一化。
 - `User.fromJson(text)` 默认拒绝未知键。`User.fromJsonIgnoringUnknownFields(text)` 在整个对象树中忽略额外键，包括列表里的嵌套对象。已知字段按类型和必填要求校验，重复键和无效 JSON 均报错。
 - 错误路径使用输入中的键名：普通标识符用点号，其余键用方括号包住 JSON 字符串，如 `$.users[2]["display-name"]: expected String`。`$["user.name"]` 指一个带点的键，而 `$.user.name` 指两层对象。
@@ -26,7 +26,8 @@ fn main(): Unit {
 - `Option<T?>` 在没有默认值或默认值直接写 `None` / `null` 时区分三种状态：缺键得到 `None`，显式 `null` 得到 `Some(None)`，非空值得到 `Some(Some(value))`。这种字段若使用其他默认表达式，或字段有第三层可空类型，须手写映射。
 - 私有字段必须有显式默认值。解码时由默认值初始化，编码时省略，类型可以没有 JSON 编解码实现。输入中的私有字段名按未知键处理。自动派生面向 `struct` 和 `enum`，`class` 身份图需手写映射。
 - 处理结构不固定的 JSON 时，可导入 `std.json.{JsonKind, parseJson}`。`parseJson(text)` 返回 `Result<JsonValue,String>`，用 `value.kind()` 按 `JsonKind` 分派节点。`Missing` 表示缺键或数组越界，`Null` 表示显式空值，整数、小数和指数表示统一归为 `Number`。`isObject()`、`isArray()`、`missing()` 和 `isNull()` 可用于单项判断。
-- 用 `size()`、`key(index)` 和 `fieldAt(index)` 遍历对象，或用 `field(name)` 按键查找。用 `size()` 和 `item(index)` 遍历数组。用 `readString(path)`、`readChar(path)`、`readBool(path)` 或 `read` 加数值类型名（如 `readUInt16(path)`、`readFloat32(path)`）读取标量。
+- 用 `size()`、`key(index)` 和 `fieldAt(index)` 按插入顺序遍历对象，或用 `field(name)` 通过键索引查找。用 `size()` 和 `item(index)` 遍历数组。用 `readString(path)`、`readChar(path)`、`readBool(path)` 或 `read` 加数值类型名（如 `readUInt16(path)`、`readFloat32(path)`）读取标量。
+- `==` 和 `equals` 按 JSON 内容比较，忽略对象键的顺序和解码视图的未知字段策略。数组按顺序比较，数字按精确数值比较。`hashCode` 遵循相同语义，可将 `JsonValue` 用作 `HashMap` 的键或 `HashSet` 的元素。
 - 手写 codec 的 `read` 回调可以把 `value.field(name)`、`value.item(index)` 交给其他解码器。子节点继承当前视图的策略。若手动遍历未知键，按 `value.rejectsUnknownFields` 决定是否报错。`value.ignoringUnknownFields()` 返回采用宽松策略的视图。
 
 ### 构造动态 JSON
@@ -46,7 +47,7 @@ fn main(): Unit {
 ```
 
 - `put(key, value)` 和 `add(value)` 修改构造器并返回自身；`build()` 返回独立的不可变 `JsonValue` 快照。后续修改同一个构造器时，已有快照保持原样。对象保持插入顺序，写入同一键时替换原位置的值。
-- `jsonString`、`jsonInt`、`jsonUInt`、`jsonFloat`、`jsonBool`、`jsonNull` 创建标量，可与 `parseJson` 得到的节点混用。`jsonInt` 和 `jsonUInt` 分别保留有符号和无符号 64 位整数的精度。空字符串可作键，NUL 只能出现在字符串值中。
+- `jsonString`、`jsonInt`、`jsonUInt`、`jsonFloat`、`jsonBool`、`jsonNull` 创建标量，可与 `parseJson` 得到的节点混用。`jsonInt` 和 `jsonUInt` 分别保留有符号和无符号 64 位整数的精度。空字符串和含 NUL 的字符串均可作键，编码时 NUL 写作 `\u0000`。
 - `JsonValue.encode()` 默认紧凑输出，`pretty: true` 用两个空格缩进。读取缺失字段或越界数组项得到的是 Missing，不是 `jsonNull()`；把 Missing 插入容器或直接编码会抛出 `Exception`。`jsonFloat` 拒绝 NaN 和无穷；编码拒绝超过解析器的 128 层嵌套上限。
 
 ### 通过流读写 JSON
@@ -85,7 +86,7 @@ struct Article(pub val authors: List<Author?>)
 
 `jsonCodecList(User.jsonCodec())` 处理 `List<User>`，`jsonCodecStringMap(User.jsonCodec())` 处理 `HashMap<String,User>`。`jsonCodecString()`、`jsonCodecInt()` 等可充当叶子 codec。`jsonCodecResult(jsonCodecInt(), jsonCodecString())` 使用带 `tag` 和 `value` 的对象区分 `Ok` 与 `Err`。
 
-显式 `jsonCodecOption(element)` 使用 `{"tag":"None"}` 或 `{"tag":"Some","value":…}`。这样即使 `element` 自己可空，也能无损区分 `None` 和 `Some(None)`；它与 Struct 派生中省略字段／使用 `null` 的约定不同。列表路径使用 `[index]`，Map 路径使用键，标签载荷路径使用 `.value`。Map 不限制输入键集合，但会把严格/宽松策略传给每个值；编码含 NUL 的键会抛异常。
+显式 `jsonCodecOption(element)` 使用 `{"tag":"None"}` 或 `{"tag":"Some","value":…}`。这样即使 `element` 自己可空，也能无损区分 `None` 和 `Some(None)`；它与 Struct 派生中省略字段／使用 `null` 的约定不同。列表路径使用 `[index]`，Map 路径使用键，标签载荷路径使用 `.value`。Map 不限制输入键集合，严格/宽松策略会传给每个值。
 
 泛型派生按声明顺序接收各类型实参的 codec，例如 `Page<String>.jsonCodec(jsonCodecString())`。当所有类型实参都满足 `JsonMapped` 时，可用零参 `Page<User>.jsonCodec()`，也可省略其他派生成员的 codec 实参。`JsonMapped` 要求可见的 `static fn jsonCodec(): JsonCodec<Self>`。内置标量和容器作为泛型实参时，可以用现有工厂组合传入，例如 `Page<List<Int>>.jsonCodec(jsonCodecList(jsonCodecInt()))`。`Page<T>` 自身可存放任意 `T`。
 

@@ -10,6 +10,7 @@ extern fn lyraJsonFloat(value: Float64): ManagedHandle;
 extern fn lyraJsonString(value: String): ManagedHandle;
 extern fn lyraJsonContainer(size: Int, object: Bool): ManagedHandle;
 extern fn lyraJsonSetEntry(container: ManagedHandle, index: Int, key: String, value: ManagedHandle): Unit;
+extern fn lyraJsonFinishContainer(container: ManagedHandle): Unit;
 
 /// 创建显式 JSON `null`，不同于字段缺失。
 pub fn jsonNull(): JsonValue { JsonValue(lyraJsonNull(), true) }
@@ -36,9 +37,8 @@ pub class JsonObjectBuilder {
     val fields: List<JsonField> = []
     val indexByKey: HashMap<String,Int> = hashMap<String,Int>()
 
-    /// 写入字段并返回当前构建器；覆盖不改变首次插入顺序，拒绝含 NUL 的键和缺失节点。
+    /// 写入字段并返回当前构建器；覆盖不改变首次插入顺序，缺失节点不能用作字段值。
     pub fn put(key: String, value: JsonValue): JsonObjectBuilder {
-        checkJsonKey(key)
         requirePresent(value)
         val field = JsonField(key, value)
         match indexByKey.get(key) {
@@ -55,6 +55,7 @@ pub class JsonObjectBuilder {
             val field = fields[index]
             lyraJsonSetEntry(result, index, field.key, field.value.handle)
         }
+        lyraJsonFinishContainer(result)
         JsonValue(result, true)
     }
 }
@@ -74,6 +75,7 @@ pub class JsonArrayBuilder {
     pub fn build(): JsonValue {
         val result = lyraJsonContainer(values.size, false)
         for index in 0..<values.size { lyraJsonSetEntry(result, index, "", values[index].handle) }
+        lyraJsonFinishContainer(result)
         JsonValue(result, true)
     }
 }

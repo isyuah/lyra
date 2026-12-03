@@ -117,6 +117,56 @@ fn main(): Unit {
             with self.subTest(flags=flags):
                 self.assertEqual(self.run_source(source, *flags), expected)
 
+    def test_content_equality_and_indexed_object_lookup(self):
+        lines = self.run_source(r'''
+import std.collections.{hashSet}
+import std.json.{JsonValue, jsonUInt}
+
+fn main(): Unit {
+    val original = parseJson(r#"{"a\u0000b":[1.0,-0.0],"a":18446744073709551616}"#).unwrap()
+    val reordered = parseJson(r#"{"a":184467440737095516160e-1,"a\u0000b":[1e0,0]}"#).unwrap()
+    val different = parseJson(r#"{"a":18446744073709551617,"a\u0000b":[1,0]}"#).unwrap()
+    #assert(original == reordered.ignoringUnknownFields() && original.equals(reordered))
+    #assert(original != different && original.hashCode() == reordered.hashCode())
+    #assert(original.field("a\0b").item(0) == jsonInt(1))
+    #assert(original.field("a\0").missing() && original.key(0) == "a\0b")
+    #assert(original.field("absent") != jsonNull())
+    #assert(original.field("absent") == reordered.field("other"))
+    #assert(parseJson("[0,1]").unwrap() != parseJson("[1,0]").unwrap())
+    #assert(jsonBool(false) != jsonInt(0) && jsonString("1") != jsonInt(1))
+    #assert(parseJson("9007199254740993.0").unwrap() != parseJson("9007199254740992.0").unwrap())
+    val max: UInt64 = 18446744073709551615
+    #assert(parseJson("18446744073709551615.00").unwrap() == jsonUInt(max))
+    val seen = hashSet<JsonValue>()
+    #assert(seen.add(original) && !seen.add(reordered) && seen.add(different))
+
+    val object = jsonObject()
+    for index in 0..<512 { object.put("key\0" + index.toString(), jsonInt(index)); }
+    val before = object.build()
+    object.put("key\00", jsonNull());
+    val changed = object.build()
+    val parsed = parseJson(before.encode()).unwrap()
+    gcCollect()
+    #assert(parsed == before && changed != before)
+    #assert(changed.field("key\00").isNull() && changed.key(0) == "key\00")
+    for index in 0..<512 {
+        val key = "key\0" + index.toString()
+        #assert(before.key(index) == key && before.fieldAt(index) == parsed.field(key))
+    }
+    #assert(parseJson(r#"{"a\u0000":1,"\u0061\u0000":2}"#).toOption() == None)
+
+    var left = jsonInt(9)
+    var right = parseJson("9e0").unwrap()
+    for depth in 0..<256 {
+        left = jsonArray().add(left).build()
+        right = jsonArray().add(right).build()
+    }
+    #assert(left == right && left.hashCode() == right.hashCode())
+    print("JSON content comparison passed")
+}
+''')
+        self.assertEqual(lines, ['JSON content comparison passed'])
+
     def test_pretty_and_compact_roundtrip(self):
         lines = self.run_source(r'''
 fn render(): Result<Unit,String> {
@@ -143,7 +193,6 @@ fn main(): Unit {
     print(try { missing.encode() } catch error: Exception { error.message })
     print(try { object.put("a", missing).build().encode() } catch error: Exception { error.message })
     print(try { array.add(missing).build().encode() } catch error: Exception { error.message })
-    print(try { object.put("bad\0key", jsonNull()).build().encode() } catch error: Exception { error.message })
     val zero: Float64 = 0
     for number in [1.0 / zero, -1.0 / zero, zero / zero] {
         print(try { jsonFloat(number).encode() } catch error: Exception { error.message })
@@ -151,7 +200,6 @@ fn main(): Unit {
     print(object.build().encode()); print(array.build().encode())
 }''')
         self.assertEqual(lines, ['JSON cannot encode a missing value; use jsonNull() for null'] * 3 +
-                         ['JSON object keys cannot contain NUL: "bad\\u0000key"'] +
                          ['JSON cannot encode a non-finite Float64'] * 3 + ['{"a":7}', '[null]'])
 
     def test_encoding_matches_parser_nesting_boundary(self):
@@ -202,7 +250,7 @@ class BrokenSink {
 
 async fn main(): Result<Unit, Error> {
     val max: UInt64 = 18446744073709551615
-    val text = "  " + r#"{"n":18446744073709551615,"cells":[-0.0,1.125e-2,"\ud83d\ude42\u0000\n雪",true,false,null,{},18446744073709551616,9007199254740993.0,1e400]}"# + "\n"
+    val text = "  " + r#"{"n":18446744073709551615,"cells":[-0.0,1.125e-2,"\ud83d\ude42\u0000\n雪",true,false,null,{},18446744073709551616,9007199254740993.0,1e400],"x\u0000y":1}"# + "\n"
     val original = parseJson(text)?
     #assert(original.field("n").readUInt64("$.n")? == max)
     #assert(jsonUInt(max).encode() == "18446744073709551615")
@@ -213,6 +261,7 @@ async fn main(): Result<Unit, Error> {
     val pretty = original.encode(pretty: true)
     val decoded = readJson(DelayedEnd(MemoryReader(text.toBytes())), maxBytes: text.byteSize, buffer: ByteBuffer(1))?
     #assert(decoded.encode(pretty: true) == pretty)
+    #assert(decoded.field("x\0y").readInt("$")? == 1)
     val decodedAsync = (await readJsonAsync(BlockingReader(MemoryReader(text.toBytes())), buffer: ByteBuffer(1)))?
     gcCollect()
     #assert(decodedAsync.encode() == original.encode())
@@ -238,7 +287,7 @@ async fn main(): Result<Unit, Error> {
     #assert(match readJson(MemoryReader(b"\"\xff\""), buffer: ByteBuffer(1)) {
         Err(error) => error.message == "JSON 1:3: string is not UTF-8", _ => false,
     })
-    for bad in [r#"{"id":1,"\u0069d":2}"#, r#"{"\u0000":1}"#, r#""\ud83d""#, r#""\ude42""#,
+    for bad in [r#"{"id":1,"\u0069d":2}"#, r#"{"\u0000":1,"\u0000":2}"#, r#""\ud83d""#, r#""\ude42""#,
                 "1e-9223372036854775808", "-01", "1.", "1e+", "[true,]", "{}{}", "[false"] {
         val expected = match parseJson(bad) { Err(error) => error, _ => throw Exception("malformed JSON accepted") }
         #assert(match readJson(MemoryReader(bad.toBytes()), buffer: ByteBuffer(1)) {

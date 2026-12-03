@@ -16,8 +16,9 @@ struct Node;
 struct Entry { const void* key; const Node* value; };
 struct Node {
     Kind kind;
+    // Containers use this slot for their content hash after construction.
     union { std::int64_t number; std::uint64_t unsignedNumber; };
-    const void* text;
+    union { const void* text; const std::size_t* keyOrder; };
     std::size_t size;
     Entry* entries;
 };
@@ -30,5 +31,6 @@ Node* numberNode(std::string_view literal, bool integralSyntax);
 Node* invalid(const char* message);
 Entry* entries(std::size_t count);
 std::string_view textView(const void* value);
+void finishContainer(Node* value);
 
 }

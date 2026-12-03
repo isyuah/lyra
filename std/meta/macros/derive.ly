@@ -81,7 +81,8 @@ fn codecFor(typeNode: Syntax, factory: String, prefix: String, optionMode: Strin
 fn fieldKey(index: Int, attribute: String): String {
     if !fieldHasAttribute(index, attribute) { return fieldName(index) }
     val key = fieldAttributeValue(index, attribute)
-    if key == "" || macroContains(key, "\0") { return macroFail(attribute + " on " + fieldName(index) + " requires a non-empty key without NUL") }
+    if key == "" { return macroFail(attribute + " on " + fieldName(index) + " requires a non-empty key") }
+    if attribute == "tomlName" && macroContains(key, "\0") { return macroFail(attribute + " on " + fieldName(index) + " requires a key without NUL") }
     key
 }
 
@@ -191,9 +192,9 @@ fn deriveStruct(target: String, prefix: String, format: String): Syntax {
             }
             val key = fieldKey(index, if json { "jsonName" } else { "tomlName" })
             val formatName = if json { "JSON" } else { "TOML" }
-            if macroContains(seenKeys, "\0" + key + "\0") { return syntaxError(syntaxCode(""), "Duplicate " + formatName + " key " + macroQuote(key) + " at field " + name) }
-            seenKeys += key + "\0"
             val quoted = macroQuote(key)
+            if macroContains(seenKeys, "\0" + quoted + "\0") { return syntaxError(syntaxCode(""), "Duplicate " + formatName + " key " + quoted + " at field " + name) }
+            seenKeys += quoted + "\0"
             if keys != "" { keys += ", " }
             keys += quoted
             var factory = ""

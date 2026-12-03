@@ -125,7 +125,6 @@ pub fn jsonCodecStringMap<T>(element: JsonCodec<T>): JsonCodec<HashMap<String,T>
     jsonCodec<HashMap<String,T>>((map) => {
         var text = "{"
         for entry in map.entries() {
-            checkJsonKey(entry.key)
             if text != "{" { text += "," }
             text += quoteJson(entry.key) + ":" + element.encode(entry.value)
         }

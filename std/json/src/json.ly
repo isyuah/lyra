@@ -8,6 +8,8 @@ extern fn lyraJsonNumber(value: ManagedHandle): Int;
 extern fn lyraJsonUnsigned(value: ManagedHandle): UInt64;
 extern fn lyraJsonNumberText(value: ManagedHandle): String;
 extern fn lyraJsonIsInteger(value: ManagedHandle): Bool;
+extern fn lyraJsonEqual(left: ManagedHandle, right: ManagedHandle): Bool;
+extern fn lyraJsonHash(value: ManagedHandle): Int;
 extern fn lyraJsonReadFloat32(value: ManagedHandle): Float32;
 extern fn lyraJsonReadFloat64(value: ManagedHandle): Float64;
 extern fn lyraJsonIsFinite(value: Float64): Bool;
@@ -69,6 +71,10 @@ pub struct JsonValue(val handle: ManagedHandle,
     pub fn isArray(): Bool { lyraJsonKind(handle) == 3 }
     /// 判断节点是否表示数学上的整数；`1`、`1.0` 和 `1e0` 都算整数。
     pub fn isInteger(): Bool { lyraJsonIsInteger(handle) }
+    /// 按 JSON 内容比较。对象忽略键顺序，数组按顺序比较，数字按精确数值比较。
+    pub fn equals(other: JsonValue): Bool { lyraJsonEqual(handle, other.handle) }
+    /// 按 JSON 内容计算哈希，与 `equals` 和 `==` 一致。
+    pub fn hashCode(): Int { lyraJsonHash(handle) }
     /// 对象成员数或数组长度，其他节点返回 `0`。
     pub fn size(): Int { lyraJsonSize(handle) }
     /// 按零基下标读取对象成员的键；用 `size()` 限定遍历范围。
@@ -77,7 +83,8 @@ pub struct JsonValue(val handle: ManagedHandle,
     pub fn ignoringUnknownFields(): JsonValue { JsonValue(handle, false) }
     /// 按零基下标取数组项；非数组或越界时返回缺失节点。
     pub fn item(index: Int): JsonValue { JsonValue(lyraJsonIndex(handle, index), rejectsUnknownFields) }
-    /// 按字面键取对象字段，不把点号解释为路径；找不到时返回缺失节点。
+    /// 通过键索引查找对象字段，按字段数做对数次比较；找不到时返回缺失节点。
+    /// 键中的点号和 NUL 都按字面字符处理。
     pub fn field(name: String): JsonValue { JsonValue(lyraJsonField(handle, name), rejectsUnknownFields) }
     /// 按零基下标取对象成员的值，与 `key(index)` 对应；越界返回缺失节点。
     pub fn fieldAt(index: Int): JsonValue { JsonValue(lyraJsonFieldAt(handle, index), rejectsUnknownFields) }
@@ -181,11 +188,6 @@ pub fn parseJson(text: String): Result<JsonValue,String> {
 }
 /// 转义正文并加上双引号，得到可直接嵌入 JSON 的字符串字面量。
 pub fn quoteJson(text: String): String { lyraJsonQuote(text) }
-fn checkJsonKey(key: String): Unit {
-    for byte in key.toBytes() {
-        if byte == 0 { throw Exception("JSON object keys cannot contain NUL: " + quoteJson(key)) }
-    }
-}
 fn requirePresent(value: JsonValue): Unit {
     if value.missing() { throw Exception("JSON cannot encode a missing value; use jsonNull() for null") }
 }

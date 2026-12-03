@@ -155,6 +155,7 @@ private:
     }
 
     bool close() {
+        finishContainer(frames[level - 1].container);
         keys.pop_back();
         frames[--level] = {};
         return true;
@@ -169,7 +170,6 @@ private:
 
     bool finishString() {
         if (!lyraUtf8Valid(token.data(), token.size())) return fail("string is not UTF-8");
-        if (isKey && token.find('\0') != std::string::npos) return fail("object keys cannot contain NUL");
         mode = Token::Structure;
         if (isKey) {
             auto& seen = keys.back();
