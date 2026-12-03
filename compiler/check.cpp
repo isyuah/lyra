@@ -1031,6 +1031,7 @@ struct Symbols {
         if (type.kind == Type::List) {
             auto element = module.listElements[type.shape];
             emit("add", Callee::ListAdd, Type::Unit, "把一个值追加到列表末尾，原列表及其别名都会看到变化。", {"value"}, {element});
+            emit("clear", Callee::ListClear, Type::Unit, "就地清空列表，保留容量以供后续追加。已有浅快照保留原内容。");
             emit("removeAt", Callee::ListRemoveAt, element, "移除零基下标处的元素并返回它，后续项前移；越界抛出 `BoundsError`。", {"index"}, {Type::Int});
         }
         if (type.kind == Type::List || type.kind == Type::FrozenList) {

@@ -23,6 +23,7 @@ uint8_t lyraListGetOrNone(const LyraList* list, int64_t index, void* output);
 uint8_t lyraListLastOrNone(const LyraList* list, void* output);
 void lyraListSet(LyraList* list, int64_t index, size_t offset, size_t bytes, const void* value, const void* errorType, const LyraException** error);
 void lyraListRemoveAt(LyraList* list, int64_t index, void* output, const void* errorType, const LyraException** error);
+void lyraListClear(LyraList* list);
 void lyraListAdd(LyraList* list, const void* value);
 void lyraListExtend(LyraList* list, const LyraList* source);
 void lyraListExtendAny(LyraList* list, const LyraList* source, const void* type);

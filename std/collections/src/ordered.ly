@@ -108,6 +108,9 @@ pub class OrderedMap<K: Ord, V> {
         previous
     }
 
+    /// Remove all entries. Existing cursors can still traverse their snapshots.
+    pub fn clear(): Unit { root = None }
+
     /// Find the first entry whose key is greater than or equal to `key`.
     pub fn lowerBound(key: K): MapEntry<K, V>? {
         var current = root
@@ -148,6 +151,8 @@ pub class OrderedSet<T: Ord> {
     pub fn add(item: T): Bool { items.put(item, {}) == None }
     /// Remove the equivalent value and report whether it was present.
     pub fn remove(item: T): Bool { items.remove(item) != None }
+    /// Remove all values. Existing cursors can still traverse their snapshots.
+    pub fn clear(): Unit { items.clear() }
     /// Return the smallest element greater than or equal to `item`, or `None` if absent.
     pub fn lowerBound(item: T): Option<T> { items.lowerBound(item).map { it.key } }
     /// Iterate a shallow snapshot in ascending order.

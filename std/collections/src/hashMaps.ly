@@ -21,7 +21,7 @@ pub class SnapshotIterator<T>(val snapshot: List<T>, var position: Int = 0) {
 
 class HashNode<Key,Value>(val key: Key, val hashCode: Int, var value: Value, var next: HashNode<Key,Value>?)
 
-fn emptyBuckets<Key,Value>(capacity: Int): List<HashNode<Key,Value>?> {
+fn emptyBuckets<Key,Value>(capacity: Int = 8): List<HashNode<Key,Value>?> {
     val buckets: List<HashNode<Key,Value>?> = []
     for index in 0..<capacity { buckets.add(None) }
     buckets
@@ -117,6 +117,12 @@ pub class HashMap<Key,Value>(val keyHash: (Key) -> Int, val keysEqual: (Key, Key
         None
     }
 
+    /// 清空映射并释放旧桶。后续插入继续使用原来的哈希与相等规则。
+    pub fn clear(): Unit {
+        buckets = emptyBuckets<Key,Value>()
+        count = 0
+    }
+
     fn snapshot<Output>(project: (Key, Value) -> Output): List<Output> {
         val output: List<Output> = []
         for head in buckets {
@@ -166,7 +172,7 @@ pub class HashMap<Key,Value>(val keyHash: (Key) -> Int, val keysEqual: (Key, Key
 
 /// 使用指定哈希和相等规则创建空映射。相等的键哈希值必须一致，入表后不要改变键的比较结果。
 pub fn hashMap<Key,Value>(hash: (Key) -> Int, equal: (Key, Key) -> Bool): HashMap<Key,Value> {
-    HashMap(hash, equal, emptyBuckets<Key,Value>(8), 0)
+    HashMap(hash, equal, emptyBuckets<Key,Value>(), 0)
 }
 
 /// 用键类型的 `hashCode()` 和相等性创建空映射。
@@ -202,6 +208,8 @@ pub class HashSet<Item>(val items: HashMap<Item,Unit>) {
     pub fn add(item: Item): Bool { items.put(item, {}) == None }
     /// 删除匹配项；只在确实删除时返回 `true`。
     pub fn remove(item: Item): Bool { items.remove(item) != None }
+    /// 清空集合，保留哈希与相等规则。
+    pub fn clear(): Unit { items.clear() }
     /// 返回当前元素的独立浅拷贝列表，不保证顺序。
     pub fn values(): List<Item> { items.keys() }
     /// 为调用时的集合内容创建快照迭代器。

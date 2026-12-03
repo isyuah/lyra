@@ -214,6 +214,11 @@ struct NativeLists {
         access(builder.CreateCall(call, {list, input(value, shape)}))->addParamAttr(1, llvm::Attribute::NoCapture);
     }
 
+    void clear(llvm::Value* list) const {
+        auto call = module().getOrInsertFunction("lyraListClear", builder.getVoidTy(), builder.getPtrTy());
+        access(builder.CreateCall(call, {list}));
+    }
+
     void extend(llvm::Value* list, llvm::Value* values) const {
         gcSafePoint(builder);
         auto pointer = builder.getPtrTy();

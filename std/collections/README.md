@@ -61,3 +61,5 @@ fn main(): Unit {
 - `hashMap<Key: Eq & Hash,Value>()` 和 `hashSet<Item: Eq & Hash>()` 使用类型的 `==` 与 `hashCode()`；Struct、Enum、Option、Result 可按字段或活动载荷自动支持这两种能力。Class 按身份比较但不默认 Hash；Struct 含闭包、Class/File 句柄、List、Task、`Any`、`dyn` 等不能默认 Hash 的字段时，可用手写成对的 `equals` / `hashCode` 方法或显式回调。
 - `for entry in map` 得到 `MapEntry<Key,Value>`（含 `key` 和 `value`），`for item in set` 得到集合元素。每次进入循环都取一份浅快照；之后增删元素或替换值，不影响这次遍历。空集合不执行循环体。元素本身为 `None` 时仍会遍历到它。
 - 自定义键用 `hashMap<Key,Value>(hash, equal)` 或 `hashSet<Item>(hash, equal)` 覆盖默认能力。相等的键须哈希一致；键存入后不能改变其哈希或相等所依赖的状态。回调需确定且不能在执行中反过来修改当前集合，不同执行域共同写入时应由调用方同步。
+
+`HashMap`、`HashSet`、`OrderedMap`、`OrderedSet`、`Deque`、`Heap` 和内置 `List` 都可用 `clear()` 就地清空，再写入新元素。所有别名都能看到清空结果。哈希、相等和排序规则继续生效，已经取出的快照和 Map、Set 的快照迭代器保留原内容。

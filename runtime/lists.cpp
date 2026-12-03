@@ -217,6 +217,16 @@ void lyraListRemoveAt(LyraList* list, std::int64_t index, void* output, const vo
     lyraListRemoveAtLocal(list, index, output, errorType, error);
 }
 
+extern "C" void lyraListClearLocal(LyraList* list) {
+    if (list->count && list->element->referenceCount) std::memset(list->items, 0, list->count * list->element->size);
+    list->count = 0;
+}
+
+void lyraListClear(LyraList* list) {
+    lyraRuntime::Lock guard(listLocks[stripe(list)]);
+    lyraListClearLocal(list);
+}
+
 extern "C" void lyraListAddLocal(LyraList* list, const void* value) {
     if (list->count == list->capacity) reserve(list, 1);
     if (auto bytes = list->element->size) write(list, list->slot(list->count), value, bytes);

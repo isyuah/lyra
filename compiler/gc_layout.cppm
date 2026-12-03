@@ -467,7 +467,7 @@ export bool gcRuntimeNoSafepoint(const llvm::CallBase& call) {
         .Cases("lyraTaskOutcome", "lyraTaskException", "lyraTaskState", true)
         .Cases("lyraStringEqual", "lyraStringLength", "lyraListSize", "lyraFrozenListSize", "lyraFrozenListData", true)
         .Cases("lyraListGet", "lyraListGetOrNone", "lyraListLastOrNone", "lyraFrozenListGet", true)
-        .Cases("lyraListCreate", "lyraListAdd", "lyraListSet", "lyraListRemoveAt", "lyraListCheckIndex", true)
+        .Cases("lyraListCreate", "lyraListAdd", "lyraListClear", "lyraListSet", "lyraListRemoveAt", "lyraListCheckIndex", true)
         .Cases("lyraListExtend", "lyraListExtendAny", "lyraListSlice", "lyraListSliceRange", true)
         .Cases("lyraHttpMethod", "lyraHttpDisconnected", "lyraHttpRouteDispatch", true)
         .Default(false);

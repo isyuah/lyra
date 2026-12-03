@@ -53,6 +53,14 @@ pub class Deque<T> {
         slots[index] = None
         value
     }
+
+    /// Remove all items and retain the allocated slots for reuse.
+    pub fn clear(): Unit {
+        val capacity = slots.size
+        for offset in 0..<count { slots[(head + offset) % capacity] = None }
+        head = 0
+        count = 0
+    }
 }
 
 /// A binary priority queue. `compare(left, right) < 0` gives `left` priority.
@@ -68,6 +76,9 @@ pub class Heap<T> {
 
     /// View the highest-priority item without removing it.
     pub fn peek(): Option<T> { items.firstOrNone() }
+
+    /// Remove all items and keep the heap's comparison function.
+    pub fn clear(): Unit { items.clear() }
 
     /// Insert an item in logarithmic time.
     pub fn push(value: T): Unit {

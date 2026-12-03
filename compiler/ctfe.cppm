@@ -197,7 +197,7 @@ struct Validator {
                 }
                 if (info.callee == Callee::ToString || info.callee == Callee::ToReal || info.callee == Callee::ToBytes ||
                     info.callee == Callee::ToIntegerChecked || info.callee == Callee::Sum || info.callee == Callee::Variant ||
-                    info.callee == Callee::ListAdd || info.callee == Callee::ListSlice || info.callee == Callee::ListRemoveAt ||
+                    info.callee == Callee::ListAdd || info.callee == Callee::ListClear || info.callee == Callee::ListSlice || info.callee == Callee::ListRemoveAt ||
                     info.callee == Callee::Size || info.callee == Callee::FreezeList || info.callee == Callee::SumPresent ||
                     info.callee == Callee::SumAbsent || info.callee == Callee::SumUnwrap || info.callee == Callee::CarryFailure ||
                     info.callee == Callee::ListGetOrNone || info.callee == Callee::ListFirstOrNone || info.callee == Callee::ListLastOrNone ||
@@ -1253,6 +1253,10 @@ struct Evaluation {
                         auto element = sub(item.arguments.front().value);
                         charge(fn, site, sizeof(EvalValue));
                         composite(receiver).fields.push_back(std::move(element));
+                        return {};
+                    }
+                    if (info.callee == Callee::ListClear) {
+                        composite(receiver).fields.clear();
                         return {};
                     }
                     if (info.callee == Callee::ListRemoveAt) {

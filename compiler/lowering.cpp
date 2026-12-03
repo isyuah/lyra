@@ -2428,6 +2428,7 @@ struct Emitter {
                 builder.CreateCall(module.getOrInsertFunction("lyraTaskRequestCancel", builder.getVoidTy(), builder.getPtrTy()), args);
                 return unit();
             case Callee::ListAdd: lists.add(args[0], args[1], layouts.gcShape(builder, layouts.program.listElements[fn.expressions[*call.receiver].type.id])); return unit();
+            case Callee::ListClear: lists.clear(receiver); return unit();
             case Callee::ListSlice: case Callee::BytesSlice: {
                 auto slice = lists.sliceRange(info.callee == Callee::BytesSlice, receiver, args[1], layouts.typeToken(builder, boundsError), errorSlot);
                 guardSlot(call.name.span);

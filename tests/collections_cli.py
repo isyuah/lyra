@@ -406,6 +406,36 @@ fn main(): Unit {
 }
 ''', b"second\n2\nthird\n52\nfirst\nthird\nlast\n")
 
+    def test_list_clear_updates_aliases_and_keeps_existing_snapshots(self):
+        self.native('''
+const fn reset(): Int {
+    val values = [1, 2, 3]
+    val alias = values
+    alias.clear()
+    values.add(7)
+    values.size + alias[0]
+}
+const folded: Int = reset()
+
+fn clearShared<T>(values: List<T>): Unit { values.clear() }
+
+fn main(): Unit {
+    val values = ["one", "two"]
+    val alias = values
+    val frozen = FrozenList(values)
+    clearShared(alias)
+    clearShared(alias)
+    gcCollect()
+    print(values.firstOrNone() == None && values.size == 0)
+    values.add("three")
+    print(alias[0])
+    print(frozen[0]); print(frozen[1]); print(folded)
+    val local = [6]
+    local.clear()
+    print(local.size)
+}
+''', b"true\nthree\none\ntwo\n8\n0\n")
+
     def test_zero_size_and_optional_elements_keep_their_slots(self):
         self.native('''
 struct Empty()

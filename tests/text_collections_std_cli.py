@@ -79,6 +79,61 @@ fn main(): Unit {
 }
 ''', '')
 
+    def test_clear_drops_contents_and_preserves_collection_rules(self):
+        self.run_program(r'''
+import std.collections.{Deque, Heap, OrderedMap, OrderedSet, hashMap, hashSet}
+
+fn main(): Unit {
+    val same = (left: Int, right: Int) => { left % 16 == right % 16 }
+    val hash = (key: Int) => { key % 16 }
+    val map = hashMap<Int, Int>(hash, same)
+    val alias = map
+    val set = hashSet<Int>(hash, same)
+    for index in 0..<16 { map.put(index, index); set.add(index); }
+    val frozen = map.freeze()
+    val hashed = set.iterator()
+    alias.clear()
+    set.clear()
+    #assert(map.size() == 0 && !map.contains(1) && map.iterator().next() == None)
+    #assert(frozen.size() == 16 && frozen.get(17) == Some(1))
+    #assert(set.size() == 0 && !set.contains(1) && hashed.next() != None)
+    #assert(map.put(1, 3) == None && map.get(17) == Some(3))
+    #assert(set.add(1) && !set.add(17))
+
+    val tree = OrderedMap<Int, String>()
+    val ordered = OrderedSet<Int>()
+    for key in [2, 1, 3] { tree.put(key, "old"); ordered.add(key); }
+    val entries = tree.iterator()
+    val keys = ordered.iterator()
+    tree.clear()
+    ordered.clear()
+    #assert(tree.size() == 0 && tree.lowerBound(0) == None && ordered.lowerBound(0) == None)
+    #assert(tree.put(2, "new") == None && ordered.add(2))
+    for key in [1, 2, 3] {
+        val entry = entries.next().unwrap()
+        #assert(entry.key == key && entry.value == "old" && keys.next() == Some(key))
+    }
+
+    val queue = Deque<Int?>()
+    for value in 0..<10 { queue.pushBack(Some(value)) }
+    for value in 0..<8 { #assert(queue.popFront() == Some(Some(value))) }
+    for value in 0..<9 { queue.pushBack(None) }
+    queue.clear()
+    #assert(queue.size() == 0 && queue.popFront() == None && queue.popBack() == None)
+    queue.pushBack(Some(1))
+    queue.pushFront(None)
+    #assert(queue.popFront() == Some(None) && queue.popBack() == Some(Some(1)))
+
+    val heap = Heap<Int>((left, right) => { right.compareTo(left) })
+    heap.push(99)
+    heap.clear()
+    #assert(heap.size() == 0 && heap.peek() == None)
+    heap.push(2)
+    heap.push(5)
+    #assert(heap.pop() == Some(5) && heap.pop() == Some(2) && heap.pop() == None)
+}
+''', '')
+
     def test_unicode_slices_prefixes_whitespace_and_literal_split(self):
         self.run_program(r'''
 import std.text.{StringOps}
