@@ -48,8 +48,8 @@ sh /tmp/lyra-install.sh --install-dir "$HOME/.local/opt/lyra"
 **Windows x64：** 解压 Lyra SDK 即可，在普通 PowerShell 中运行。无需安装 Clang、LLVM、VS Build Tools 或 Visual C++ Redistributable，也不需要 Developer PowerShell：
 
 ```powershell
-Expand-Archive lyra-0.1.0-alpha.5-windows-x64.zip -DestinationPath .
-$lyra = Resolve-Path 'lyra-0.1.0-alpha.5-windows-x64/bin/lyra.exe'
+Expand-Archive lyra-0.1.0-alpha.6-windows-x64.zip -DestinationPath .
+$lyra = Resolve-Path 'lyra-0.1.0-alpha.6-windows-x64/bin/lyra.exe'
 & $lyra new hello
 & $lyra lock hello --offline
 & $lyra test hello --locked --offline
@@ -59,8 +59,8 @@ $lyra = Resolve-Path 'lyra-0.1.0-alpha.5-windows-x64/bin/lyra.exe'
 **Ubuntu 22.04 x86-64：** 解压 Lyra SDK 即可，无需另装 LLVM、Clang 或链接器。发布包以 Ubuntu 22.04 的 glibc 为基线；`bin/lyra` 启动器会为编译器设置 SDK 内 LLVM 库的搜索路径：
 
 ```sh
-tar -xzf lyra-0.1.0-alpha.5-ubuntu22.04-x86_64.tar.gz
-export PATH="$PWD/lyra-0.1.0-alpha.5-ubuntu22.04-x86_64/bin:$PATH"
+tar -xzf lyra-0.1.0-alpha.6-ubuntu22.04-x86_64.tar.gz
+export PATH="$PWD/lyra-0.1.0-alpha.6-ubuntu22.04-x86_64/bin:$PATH"
 lyra new hello
 lyra lock hello --offline
 lyra test hello --locked --offline
