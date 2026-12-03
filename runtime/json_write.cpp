@@ -200,7 +200,7 @@ private:
         case Kind::Boolean: return value->number ? "true" : "false";
         case Kind::Integer: return integer(value->number);
         case Kind::Unsigned: return integer(value->unsignedNumber);
-        case Kind::Real: return floatFragment(value->real, std::numeric_limits<double>::max_digits10, scratch.data());
+        case Kind::Decimal: case Kind::WideInteger: return textView(value->text);
         case Kind::Text: return quote.start(textView(value->text));
         default: std::abort();
         }
@@ -211,6 +211,10 @@ private:
 
 extern "C" const void* lyraJsonFloat32Text(float value) { return floatText(value); }
 extern "C" const void* lyraJsonFloat64Text(double value) { return floatText(value); }
+extern "C" const Node* lyraJsonFloat(double value) {
+    char buffer[32];
+    return numberNode(floatFragment(value, std::numeric_limits<double>::max_digits10, buffer), false);
+}
 
 extern "C" const void* lyraJsonQuote(const void* text) {
     GcNativeRoots roots(text);

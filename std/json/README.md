@@ -19,7 +19,7 @@ fn main(): Unit {
 
 - 支持下表的数值类型、`String`、`Char`、`Bool`、有可见 `jsonCodec` 的嵌套类型、`List<T>` 及可空字段。字符串值中的多字节字符、引号和 NUL 都保留。派生的键名非空且不含 NUL，可含空格、点号、引号、换行或 `$`，会按 JSON 字符串规则编码。
 - `Char` 在 JSON 中是恰含一个 Unicode 标量的字符串：`"🙂"`、`"\ud83d\ude42"`、`"\u0000"` 都能解码；`""`、`"ab"`、数字 `65` 和由 `e` 加组合重音构成的 `"e\u0301"` 会报字段路径错误。解码不做 Unicode 归一化。
-- `User.fromJson(text)` 默认拒绝未知键。`User.fromJsonIgnoringUnknownFields(text)` 在整个对象树中忽略额外键，包括列表里的嵌套对象。已知字段按类型和必填要求校验，重复键、无效 JSON 和解析器范围外的整数均报错。
+- `User.fromJson(text)` 默认拒绝未知键。`User.fromJsonIgnoringUnknownFields(text)` 在整个对象树中忽略额外键，包括列表里的嵌套对象。已知字段按类型和必填要求校验，重复键和无效 JSON 均报错。
 - 错误路径使用输入中的键名：普通标识符用点号，其余键用方括号包住 JSON 字符串，如 `$.users[2]["display-name"]: expected String`。`$["user.name"]` 指一个带点的键，而 `$.user.name` 指两层对象。
 - 对每个 `struct`，解码器先读取公开字段，再按声明顺序求缺键字段的构造默认值。默认表达式可引用前面已确定的字段，各执行一次。显式 `null` 只由字段类型解释，例如必填 `Int` 收到 `null` 会报字段路径错误。
 - 若声明 `pub val name: String? = "guest"`，`{}` 解为 `"guest"`，`{"name":null}` 解为 `None`。编码这个 `None` 会写 `null`。单层可空字段没有默认值，或默认值直接写 `None` / `null` 时，编码 `None` 会省略键。其他默认表达式一律按可能产生非空值处理，编码不执行该表达式。
@@ -96,9 +96,11 @@ struct Article(pub val authors: List<Author?>)
 | Lyra 字段类型 | 接受的 JSON 输入与失败行为 |
 |---|---|
 | `Int8`、`Int16`、`Int32`、`Int`/`Int64`、`UInt8`、`UInt16`、`UInt32`、`UInt`/`UInt64` | 只接受不带小数点或指数的 JSON 整数，不把 `1.0`、`1e0` 或字符串 `"1"` 当成整数。落在目标类型范围外返回带路径的 `Err`，如 `$.rows[0]: out of range for UInt8`。 |
-| `Float`/`Float64`、`Float32` | 接受 JSON 整数或小数。整数直接按目标精度舍入；小数先读为双精度，再按字段类型舍入。过大而舍入成无穷的 `Float32` 返回带路径的 `Err`；很小的数可舍入成次正规数或带符号的零。 |
+| `Float`/`Float64`、`Float32` | 接受 JSON 数字，直接按目标精度舍入。过大而舍入成无穷时返回带路径的 `Err`，很小的数可舍入成次正规数或带符号的零。 |
 
-完整文本和流式解析都支持从 `-9223372036854775808` 到 `18446744073709551615` 的整数字面量。超出该范围时返回行列诊断；需要和只支持双精度 JSON 数值的系统交换大整数时，按该系统的协议选择值的表示。
+完整文本和流式解析均保留精确十进制数，可读写超出机器整数和浮点范围的 JSON 数字。`node.readDecimal(path)` 返回 `std.decimal.Decimal`，可用 `compareNumeric` 比较数值、用 `isMultipleOf` 判断精确倍数。用 `jsonDecimal(value)` 将 `Decimal` 构造成节点。解析时要求小数位数减去字面量指数后的标度能用 `Int` 表示，定宽数值类型的范围在读取时检查。
+
+`node.isInteger()` 按数学值判断整数，因此 `1.0`、`1e0` 和 `1` 都返回 `true`。`readInt` 等定宽整数入口继续要求整数字面量。
 
 有限浮点按其自身精度写出可往返的十进制，整数值的浮点保留小数或指数语法，`-0.0` 保留符号。`toJson()` 遇到 NaN 或正负无穷会抛可捕获的 `Exception`。手写编码时用 `float32Text(value)`、`float64Text(value)` 遵守同一规则。解码失败返回 `Result.Err`。
 

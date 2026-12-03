@@ -59,6 +59,44 @@ fn main(): Unit {
 ''')
         self.assertEqual(lines, ['JSON kinds passed'])
 
+    def test_numbers_preserve_precision_and_convert_at_the_read_boundary(self):
+        lines = self.run_source(r'''
+import std.decimal.{Decimal}
+import std.json.{JsonKind, jsonDecimal}
+
+fn main(): Unit {
+    for text in ["18446744073709551616", "-9223372036854775809", "9007199254740993.0", "1e400", "1e-400"] {
+        val node = parseJson(text).unwrap()
+        #assert(node.kind() == JsonKind.Number && node.encode() == text)
+        val exact = Decimal.parse(text).unwrap()
+        #assert(node.readDecimal("$").unwrap() == exact)
+        #assert(jsonDecimal(exact).readDecimal("$").unwrap() == exact)
+    }
+    for text in ["1", "1.0", "1e0", "-1200e-2", "0.00e-400", "1e400", "18446744073709551616"] {
+        #assert(parseJson(text).unwrap().isInteger())
+    }
+    for text in ["1.000000000000000000001", "1200e-3", "1e-400", "true", r#""1""#, "null"] {
+        #assert(!parseJson(text).unwrap().isInteger())
+    }
+    #assert(!parseJson("1.0").unwrap().readInt("$").isOk())
+    #assert(!parseJson("18446744073709551616").unwrap().readUInt64("$").isOk())
+    #assert(!parseJson("1e400").unwrap().readFloat64("$").isOk())
+    #assert(!parseJson("1e40").unwrap().readFloat32("$").isOk())
+    #assert(parseJson("-1e-400").unwrap().readFloat64("$").unwrap() == 0.0)
+    #assert(parseJson("1.0000000596046448").unwrap().readFloat32("$").unwrap() > 1.0f32)
+    #assert(!parseJson("1e-9223372036854775808").isOk())
+    val value = parseJson("9007199254740993.0").unwrap().readDecimal("$").unwrap()
+    #assert(value.compareNumeric(Decimal.parse("9007199254740992.0").unwrap()) > 0)
+    #assert(value.isMultipleOf(Decimal.parse("0.1").unwrap()).unwrap())
+    #assert(!Decimal.parse("0.30000000000000000001").unwrap().isMultipleOf(Decimal.parse("0.1").unwrap()).unwrap())
+    #assert(Decimal.parse("1e9223372036854775808").unwrap().isMultipleOf(Decimal.parse("0.25").unwrap()).unwrap())
+    #assert(!Decimal.parse("1e100000").unwrap().isMultipleOf(Decimal.parse("3").unwrap()).unwrap())
+    #assert(!value.isMultipleOf(Decimal.parse("0").unwrap()).isOk())
+    print("exact JSON numbers passed")
+}
+''')
+        self.assertEqual(lines, ['exact JSON numbers passed'])
+
     def test_snapshots_preserve_exact_values_and_insertion_order(self):
         source = r'''
 fn main(): Unit {
@@ -164,11 +202,14 @@ class BrokenSink {
 
 async fn main(): Result<Unit, Error> {
     val max: UInt64 = 18446744073709551615
-    val text = "  " + r#"{"n":18446744073709551615,"cells":[-0.0,1.125e-2,"\ud83d\ude42\u0000\n雪",true,false,null,{}]}"# + "\n"
+    val text = "  " + r#"{"n":18446744073709551615,"cells":[-0.0,1.125e-2,"\ud83d\ude42\u0000\n雪",true,false,null,{},18446744073709551616,9007199254740993.0,1e400]}"# + "\n"
     val original = parseJson(text)?
     #assert(original.field("n").readUInt64("$.n")? == max)
     #assert(jsonUInt(max).encode() == "18446744073709551615")
     #assert(original.field("cells").item(2).readString("$.cells[2]")? == "🙂\0\n雪")
+    #assert(original.field("cells").item(7).encode() == "18446744073709551616")
+    #assert(original.field("cells").item(8).encode() == "9007199254740993.0")
+    #assert(original.field("cells").item(9).encode() == "1e400")
     val pretty = original.encode(pretty: true)
     val decoded = readJson(DelayedEnd(MemoryReader(text.toBytes())), maxBytes: text.byteSize, buffer: ByteBuffer(1))?
     #assert(decoded.encode(pretty: true) == pretty)
@@ -198,7 +239,7 @@ async fn main(): Result<Unit, Error> {
         Err(error) => error.message == "JSON 1:3: string is not UTF-8", _ => false,
     })
     for bad in [r#"{"id":1,"\u0069d":2}"#, r#"{"\u0000":1}"#, r#""\ud83d""#, r#""\ude42""#,
-                "18446744073709551616", "-9223372036854775809", "-01", "1.", "1e+", "[true,]", "{}{}", "[false"] {
+                "1e-9223372036854775808", "-01", "1.", "1e+", "[true,]", "{}{}", "[false"] {
         val expected = match parseJson(bad) { Err(error) => error, _ => throw Exception("malformed JSON accepted") }
         #assert(match readJson(MemoryReader(bad.toBytes()), buffer: ByteBuffer(1)) {
             Err(error) => error.message == expected, _ => false,

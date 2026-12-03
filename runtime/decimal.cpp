@@ -1,3 +1,4 @@
+#include "decimal_detail.h"
 #include "managed.h"
 #include "strings.h"
 
@@ -16,25 +17,52 @@ struct Decimal { const void* coefficient; int64_t scale; };
 std::string_view text(const void* value) { return {lyraStringBytes(value), lyraStringLength(value)}; }
 bool digit(char c) { return c >= '0' && c <= '9'; }
 
-const Decimal* parts(std::string_view input, int64_t scale, bool decimalPoint) {
-    if (input.empty()) return nullptr;
-    bool negative = input.front() == '-';
-    if (negative || input.front() == '+') input.remove_prefix(1);
-    std::string coefficient;
-    coefficient.reserve(input.size() + negative);
-    bool point = false, haveDigit = false;
-    for (auto c : input) {
-        if (c == '.' && decimalPoint && !point) { point = true; continue; }
-        if (!digit(c)) return nullptr;
-        haveDigit = true;
-        if (c != '0' || !coefficient.empty()) coefficient.push_back(c);
-    }
-    if (!haveDigit) return nullptr;
-    if (coefficient.empty()) coefficient = "0";
-    else if (negative) coefficient.insert(coefficient.begin(), '-');
-    auto* managed = lyraStringFromBytes(coefficient.data(), coefficient.size());
+const Decimal* parts(std::string_view input, int64_t scale, bool allowPoint) {
+    const auto digits = lyraRuntime::decimal::coefficient(input, allowPoint);
+    if (digits.empty()) return nullptr;
+    auto* managed = lyraStringFromBytes(digits.data(), digits.size());
     lyraRuntime::GcNativeRoots roots(managed);
     return ::new (lyraGcAllocTyped<Decimal, offsetof(Decimal, coefficient)>()) Decimal{managed, scale};
+}
+
+}
+
+namespace lyraRuntime::decimal {
+
+std::optional<Literal> splitLiteral(std::string_view input) {
+    const auto exponentAt = input.find_first_of("Ee");
+    const auto mantissa = input.substr(0, exponentAt);
+    const auto point = mantissa.find('.');
+    __int128 scale = point == mantissa.npos ? 0 : mantissa.size() - point - 1;
+    if (exponentAt != input.npos) {
+        auto exponentText = input.substr(exponentAt + 1);
+        const bool negative = exponentText.starts_with('-');
+        if (negative || exponentText.starts_with('+')) exponentText.remove_prefix(1);
+        uint64_t exponent;
+        auto [end, error] = std::from_chars(exponentText.begin(), exponentText.end(), exponent);
+        if (error != std::errc{} || end != exponentText.end()) return std::nullopt;
+        scale += negative ? static_cast<__int128>(exponent) : -static_cast<__int128>(exponent);
+    }
+    if (scale < INT64_MIN || scale > INT64_MAX) return std::nullopt;
+    return Literal{mantissa, static_cast<int64_t>(scale)};
+}
+
+std::string coefficient(std::string_view mantissa, bool allowPoint) {
+    const bool negative = mantissa.starts_with('-');
+    if (negative || mantissa.starts_with('+')) mantissa.remove_prefix(1);
+    std::string digits;
+    digits.reserve(mantissa.size() + negative);
+    bool haveDigit = false;
+    for (auto byte : mantissa) {
+        if (byte == '.' && allowPoint) { allowPoint = false; continue; }
+        if (!digit(byte)) return {};
+        haveDigit = true;
+        if (byte != '0' || !digits.empty()) digits.push_back(byte);
+    }
+    if (!haveDigit) return {};
+    if (digits.empty()) return "0";
+    if (negative) digits.insert(digits.begin(), '-');
+    return digits;
 }
 
 }
@@ -46,28 +74,8 @@ extern "C" const Decimal* lyraDecimalParts(const void* coefficient, int64_t scal
 
 extern "C" const Decimal* lyraDecimalParse(const void* source) {
     lyraRuntime::GcNativeRoots roots(source);
-    auto input = text(source);
-    auto exponentAt = input.find_first_of("Ee");
-    auto mantissa = input.substr(0, exponentAt);
-    auto point = mantissa.find('.');
-    auto scale = static_cast<int64_t>(point == mantissa.npos ? 0 : mantissa.size() - point - 1);
-    if (exponentAt != input.npos) {
-        auto exponentText = input.substr(exponentAt + 1);
-        const bool negative = exponentText.starts_with('-');
-        if (negative || exponentText.starts_with('+')) exponentText.remove_prefix(1);
-        uint64_t exponent;
-        auto [end, error] = std::from_chars(exponentText.begin(), exponentText.end(), exponent);
-        if (error != std::errc{} || end != exponentText.end()) return nullptr;
-        const auto positiveLimit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-        if (negative) {
-            if (exponent > positiveLimit - scale) return nullptr;
-            scale += static_cast<int64_t>(exponent);
-        } else {
-            if (exponent > positiveLimit + 1 + scale) return nullptr;
-            scale = static_cast<int64_t>(static_cast<uint64_t>(scale) - exponent);
-        }
-    }
-    return parts(mantissa, scale, true);
+    const auto literal = lyraRuntime::decimal::splitLiteral(text(source));
+    return literal ? parts(literal->mantissa, literal->scale, true) : nullptr;
 }
 
 extern "C" const void* lyraDecimalCoefficient(const Decimal* value) { return value->coefficient; }

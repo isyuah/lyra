@@ -2,6 +2,7 @@
 #include "strings.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -14,6 +15,7 @@ namespace {
 enum Status : int64_t { Ok, Invalid, Limit, DivisionByZero, Inexact, Backend };
 enum class Operation : int64_t { Add, Subtract, Multiply, Divide, Remainder, Gcd };
 enum class Rounding : int64_t { Exact, TowardZero, Floor, Ceiling, HalfUp, HalfEven, AwayFromZero };
+enum class Divisibility : int64_t { No, Yes, Limit, DivisionByZero, Backend };
 
 constexpr std::size_t maxDigits = 65536;
 using Integer = std::unique_ptr<BIGNUM, decltype(&BN_free)>;
@@ -97,6 +99,41 @@ Result* calculate(Operation operation, std::string_view left, std::string_view r
     return status == Ok ? exportNumber(out.get(), scale) : result(status);
 }
 
+Divisibility divisible(std::string_view left, std::string_view right, __int128 shift) {
+    if (right == "0") return Divisibility::DivisionByZero;
+    if (left == "0") return Divisibility::Yes;
+    if (shift < 0) {
+        const auto trailing = left.size() - left.find_last_not_of('0') - 1;
+        if (-shift > trailing) return Divisibility::No;
+        left.remove_suffix(static_cast<std::size_t>(-shift));
+        shift = 0;
+    }
+    Integer a(nullptr, BN_free), b(nullptr, BN_free), out(BN_new(), BN_free);
+    Context context(BN_CTX_new(), BN_CTX_free);
+    if (!out || !context) return Divisibility::Backend;
+    const auto aStatus = parse(a, left);
+    const auto bStatus = parse(b, right);
+    if (aStatus == Limit || bStatus == Limit) return Divisibility::Limit;
+    if (aStatus != Ok || bStatus != Ok) return Divisibility::Backend;
+    BN_set_negative(b.get(), 0);
+    if (shift) {
+        // Multiply by 10^shift modulo the divisor without expanding the decimal coefficient.
+        auto power = static_cast<std::uint64_t>(shift);
+        std::array<unsigned char, sizeof(power)> bytes;
+        for (auto digit = bytes.rbegin(); digit != bytes.rend(); ++digit, power >>= 8) {
+            *digit = static_cast<unsigned char>(power);
+        }
+        Integer exponent(BN_bin2bn(bytes.data(), bytes.size(), nullptr), BN_free);
+        Integer ten(BN_new(), BN_free);
+        if (!exponent || !ten || BN_set_word(ten.get(), 10) != 1 ||
+            BN_mod_exp(out.get(), ten.get(), exponent.get(), b.get(), context.get()) != 1 ||
+            BN_mod_mul(out.get(), a.get(), out.get(), b.get(), context.get()) != 1) return Divisibility::Backend;
+    } else if (BN_nnmod(out.get(), a.get(), b.get(), context.get()) != 1) {
+        return Divisibility::Backend;
+    }
+    return BN_is_zero(out.get()) ? Divisibility::Yes : Divisibility::No;
+}
+
 }
 
 extern "C" Result* lyraBigNumberParse(const void* input) {
@@ -144,3 +181,8 @@ extern "C" Result* lyraBigNumberDecimal(int64_t op, const void* left, int64_t le
 extern "C" int64_t lyraBigNumberStatus(const Result* operation) { return operation->status; }
 extern "C" const void* lyraBigNumberText(const Result* operation) { return operation->coefficient; }
 extern "C" int64_t lyraBigNumberScale(const Result* operation) { return operation->scale; }
+
+extern "C" int64_t lyraBigNumberIsMultipleOf(const void* left, int64_t leftScale, const void* right, int64_t rightScale) {
+    lyraRuntime::GcNativeRoots roots(left, right);
+    return static_cast<int64_t>(divisible(text(left), text(right), static_cast<__int128>(rightScale) - leftScale));
+}

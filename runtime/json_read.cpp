@@ -3,11 +3,9 @@
 #include "managed.h"
 #include "strings.h"
 
-#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <jansson.h>
 #include <lyra/utf8.hpp>
 #include <new>
 #include <string>
@@ -58,7 +56,7 @@ Kind numberKind(std::string_view token) {
         while (cursor != end && digit(*cursor)) ++cursor;
         if (cursor == begin) return Kind::Invalid;
     }
-    return cursor == end ? Kind::Real : Kind::Invalid;
+    return cursor == end ? Kind::Decimal : Kind::Invalid;
 }
 
 class Parser {
@@ -247,24 +245,9 @@ private:
         mode = Token::Structure;
         const auto kind = numberKind(token);
         if (kind == Kind::Invalid) return fail("invalid number");
-        if (kind == Kind::Real) {
-            auto* real = json_loadb(token.data(), token.size(), JSON_DECODE_ANY, nullptr);
-            if (!real) return fail("number is out of range for Float64");
-            const auto number = json_real_value(real);
-            json_decref(real);
-            addValue(realNode(number));
-            return true;
-        }
-        const auto* end = token.data() + token.size();
-        if (token.front() == '-') {
-            std::int64_t number;
-            if (std::from_chars(token.data(), end, number).ec != std::errc{}) return fail("integer is out of range for Int64");
-            addValue(integerNode(Kind::Integer, number));
-        } else {
-            std::uint64_t number;
-            if (std::from_chars(token.data(), end, number).ec != std::errc{}) return fail("integer is out of range for UInt64");
-            addValue(unsignedNode(number));
-        }
+        auto* number = numberNode(token, kind == Kind::Integer);
+        if (!number) return fail("number scale is out of range for Decimal");
+        addValue(number);
         return true;
     }
 

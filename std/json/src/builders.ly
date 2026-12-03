@@ -1,9 +1,11 @@
 import std.collections.{HashMap, hashMap}
+import std.decimal.{Decimal}
 
 extern fn lyraJsonNull(): ManagedHandle;
 extern fn lyraJsonBool(value: Bool): ManagedHandle;
 extern fn lyraJsonInt(value: Int): ManagedHandle;
 extern fn lyraJsonUInt(value: UInt64): ManagedHandle;
+extern fn lyraJsonDecimal(value: String): ManagedHandle;
 extern fn lyraJsonFloat(value: Float64): ManagedHandle;
 extern fn lyraJsonString(value: String): ManagedHandle;
 extern fn lyraJsonContainer(size: Int, object: Bool): ManagedHandle;
@@ -17,6 +19,8 @@ pub fn jsonBool(value: Bool): JsonValue { JsonValue(lyraJsonBool(value), true) }
 pub fn jsonInt(value: Int): JsonValue { JsonValue(lyraJsonInt(value), true) }
 /// 创建保留无符号 64 位精度的 JSON 整数节点。
 pub fn jsonUInt(value: UInt64): JsonValue { JsonValue(lyraJsonUInt(value), true) }
+/// 从 `Decimal` 创建精确 JSON 数字节点。
+pub fn jsonDecimal(value: Decimal): JsonValue { JsonValue(lyraJsonDecimal(value.toString()), true) }
 /// 创建 JSON 浮点节点；NaN 和无穷大无法表示，会抛出异常。
 pub fn jsonFloat(value: Float64): JsonValue {
     if !lyraJsonIsFinite(value) { throw Exception("JSON cannot encode a non-finite Float64") }

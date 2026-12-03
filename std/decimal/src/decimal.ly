@@ -6,6 +6,7 @@ extern fn lyraDecimalCoefficient(value: ManagedHandle): String;
 extern fn lyraDecimalScale(value: ManagedHandle): Int;
 extern fn lyraDecimalFormat(coefficient: String, scale: Int): String;
 extern fn lyraDecimalCompare(left: String, leftScale: Int, right: String, rightScale: Int): Int;
+extern fn lyraBigNumberIsMultipleOf(left: String, leftScale: Int, right: String, rightScale: Int): Int;
 extern fn lyraBigNumberDecimal(operation: Int, left: String, leftScale: Int, right: String, rightScale: Int,
     scale: Int, mode: Int): ManagedHandle;
 extern fn lyraBigNumberStatus(result: ManagedHandle): Int;
@@ -49,6 +50,17 @@ pub struct Decimal(val digits: String, val places: Int) {
 
     /// Whether both values represent the same number, regardless of scale.
     pub fn sameValue(other: Decimal): Bool { compareNumeric(other) == 0 }
+
+    /// Whether division by `divisor` yields an exact integer. A zero divisor or arithmetic limit returns `Err`.
+    pub fn isMultipleOf(divisor: Decimal): Result<Bool, DecimalError> {
+        match lyraBigNumberIsMultipleOf(coefficient, scale, divisor.coefficient, divisor.scale) {
+            0 => Ok(false),
+            1 => Ok(true),
+            2 => Err(DecimalError("decimal coefficient exceeds the arithmetic limit")),
+            3 => Err(DecimalError("decimal division by zero")),
+            _ => Err(DecimalError("decimal arithmetic failed")),
+        }
+    }
 
     /// Order numerically, then by scale on equal magnitudes, consistent with `==`.
     pub fn compareTo(other: Decimal): Int {

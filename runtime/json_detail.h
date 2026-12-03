@@ -11,12 +11,12 @@ inline constexpr char nestingError[] = "JSON nesting exceeds 128 levels";
 inline constexpr char sizeError[] = "JSON exceeds its byte limit";
 inline constexpr char bufferError[] = "JSON buffer range is busy";
 
-enum class Kind : std::int64_t { Missing, Null, Object, Array, Text, Integer, Boolean, Real, Invalid, Unsigned };
+enum class Kind : std::int64_t { Missing, Null, Object, Array, Text, Integer, Boolean, Decimal, Invalid, Unsigned, WideInteger };
 struct Node;
 struct Entry { const void* key; const Node* value; };
 struct Node {
     Kind kind;
-    union { std::int64_t number; std::uint64_t unsignedNumber; double real; };
+    union { std::int64_t number; std::uint64_t unsignedNumber; };
     const void* text;
     std::size_t size;
     Entry* entries;
@@ -26,7 +26,7 @@ Node* node(Kind kind);
 Node* textNode(Kind kind, const void* text);
 Node* integerNode(Kind kind, std::int64_t number);
 Node* unsignedNode(std::uint64_t number);
-Node* realNode(double number);
+Node* numberNode(std::string_view literal, bool integralSyntax);
 Node* invalid(const char* message);
 Entry* entries(std::size_t count);
 std::string_view textView(const void* value);

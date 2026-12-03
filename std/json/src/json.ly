@@ -1,10 +1,15 @@
+import std.decimal.{Decimal}
+
 extern fn lyraJsonParse(text: String): ManagedHandle;
 extern fn lyraJsonEncode(value: ManagedHandle, pretty: Bool): ManagedHandle;
 extern fn lyraJsonKind(value: ManagedHandle): Int;
 extern fn lyraJsonSize(value: ManagedHandle): Int;
 extern fn lyraJsonNumber(value: ManagedHandle): Int;
 extern fn lyraJsonUnsigned(value: ManagedHandle): UInt64;
-extern fn lyraJsonReal(value: ManagedHandle): Float64;
+extern fn lyraJsonNumberText(value: ManagedHandle): String;
+extern fn lyraJsonIsInteger(value: ManagedHandle): Bool;
+extern fn lyraJsonReadFloat32(value: ManagedHandle): Float32;
+extern fn lyraJsonReadFloat64(value: ManagedHandle): Float64;
 extern fn lyraJsonIsFinite(value: Float64): Bool;
 extern fn lyraJsonFloat32Text(value: Float32): String;
 extern fn lyraJsonFloat64Text(value: Float64): String;
@@ -48,7 +53,7 @@ pub struct JsonValue(val handle: ManagedHandle,
             2 => JsonKind.Object,
             3 => JsonKind.Array,
             4 => JsonKind.String,
-            5 | 7 | 9 => JsonKind.Number,
+            5 | 7 | 9 | 10 => JsonKind.Number,
             6 => JsonKind.Boolean,
             _ => throw Exception("unexpected native JSON kind"),
         }
@@ -62,6 +67,8 @@ pub struct JsonValue(val handle: ManagedHandle,
     pub fn isObject(): Bool { lyraJsonKind(handle) == 2 }
     /// 判断是否为数组。
     pub fn isArray(): Bool { lyraJsonKind(handle) == 3 }
+    /// 判断节点是否表示数学上的整数；`1`、`1.0` 和 `1e0` 都算整数。
+    pub fn isInteger(): Bool { lyraJsonIsInteger(handle) }
     /// 对象成员数或数组长度，其他节点返回 `0`。
     pub fn size(): Int { lyraJsonSize(handle) }
     /// 按零基下标读取对象成员的键；用 `size()` 限定遍历范围。
@@ -96,7 +103,7 @@ pub struct JsonValue(val handle: ManagedHandle,
     fn integer(path: String, name: String): Result<Int,String> {
         match lyraJsonKind(handle) {
             5 => Ok(lyraJsonNumber(handle)),
-            9 => Err(path + ": out of range for " + name),
+            9 | 10 => Err(path + ": out of range for " + name),
             _ => Err(path + ": expected " + name),
         }
     }
@@ -106,6 +113,7 @@ pub struct JsonValue(val handle: ManagedHandle,
                 Some(value) => Ok(value), None => Err(path + ": out of range for " + name),
             },
             9 => Ok(lyraJsonUnsigned(handle)),
+            10 => Err(path + ": out of range for " + name),
             _ => Err(path + ": expected " + name),
         }
     }
@@ -141,21 +149,22 @@ pub struct JsonValue(val handle: ManagedHandle,
     pub fn readUInt64(path: String): Result<UInt64,String> { unsignedInteger(path, "UInt64") }
     /// 按 `UInt64` 的范围读取 JSON 整数，在类型错误中使用 `UInt` 名称。
     pub fn readUInt(path: String): Result<UInt,String> { unsignedInteger(path, "UInt") }
-    /// 将 JSON 整数或小数转成 `Float32`；舍入为正常浮点转换，溢出到无穷大时报错。
-    pub fn readFloat32(path: String): Result<Float32,String> {
-        val kind = lyraJsonKind(handle)
-        if kind == 5 { return Ok(lyraJsonNumber(handle).toFloat32()) }
-        if kind == 9 { return Ok(lyraJsonUnsigned(handle).toFloat32()) }
-        if kind != 7 { return Err(path + ": expected Float32") }
-        val narrowed = lyraJsonReal(handle).toFloat32()
-        if lyraJsonIsFinite(narrowed) { Ok(narrowed) } else { Err(path + ": out of range for Float32") }
+    /// 读取精确十进制数，保留数字的系数和标度；其他节点返回带路径的类型错误。
+    pub fn readDecimal(path: String): Result<Decimal,String> {
+        if kind() != JsonKind.Number { return Err(path + ": expected Decimal") }
+        Ok(Decimal.parse(lyraJsonNumberText(handle)).unwrap())
     }
-    /// 读取 JSON 小数或将整数转换成 `Float64`；整数可能因浮点精度而舍入。
+    /// 将 JSON 数字舍入为 `Float32`；超出有限范围时返回带路径的错误。
+    pub fn readFloat32(path: String): Result<Float32,String> {
+        if kind() != JsonKind.Number { return Err(path + ": expected Float32") }
+        val number = lyraJsonReadFloat32(handle)
+        if lyraJsonIsFinite(number) { Ok(number) } else { Err(path + ": out of range for Float32") }
+    }
+    /// 将 JSON 数字舍入为 `Float64`；超出有限范围时返回带路径的错误。
     pub fn readFloat64(path: String): Result<Float64,String> {
-        val kind = lyraJsonKind(handle)
-        if kind == 5 { return Ok(lyraJsonNumber(handle).toFloat64()) }
-        if kind == 9 { return Ok(lyraJsonUnsigned(handle).toFloat64()) }
-        if kind == 7 { Ok(lyraJsonReal(handle)) } else { Err(path + ": expected Float64") }
+        if kind() != JsonKind.Number { return Err(path + ": expected Float64") }
+        val number = lyraJsonReadFloat64(handle)
+        if lyraJsonIsFinite(number) { Ok(number) } else { Err(path + ": out of range for Float64") }
     }
     /// 按 `Float64` 规则读取 JSON 数值，使用默认浮点类型 `Float`。
     pub fn readFloat(path: String): Result<Float,String> { readFloat64(path) }
