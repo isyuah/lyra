@@ -335,6 +335,42 @@ async fn main(): Unit {
                               capture_output=True, timeout=12)
         self.assertEqual((done.returncode, done.stdout), (0, b''), done.stderr.decode())
 
+    def test_process_priority_and_affinity_for_scoped_child(self):
+        app = self.build(r'''
+import std.io.{IoErrorKind}
+import std.os.{ChildOptions, ChildProcess, ProcessError, args, processAffinity, processId, processPriority, setProcessAffinity, setProcessPriority, withProcess}
+
+async fn main(): Result<Unit, Error> {
+    val parentPriority = processPriority()?
+    #assert(parentPriority >= -20 && parentPriority <= 19)
+    #assert(match processPriority(0) { Err(error) => error.kind == IoErrorKind.Invalid, _ => false })
+    #assert(match setProcessPriority(20) { Err(error) => error.kind == IoErrorKind.Invalid, _ => false })
+    #assert(match setProcessAffinity(FrozenList<Int>([])) { Err(error) => error.kind == IoErrorKind.Invalid, _ => false })
+    val values = args()?
+    val childResult = await withProcess<Unit>([values[0], "-c", "import sys; sys.stdin.read()"], async (child: ChildProcess): Result<Unit, ProcessError> => {
+        #assert(child.pid > 0 && child.pid != processId())
+        setProcessPriority(19, child.pid).unwrap()
+        #assert(processPriority(child.pid).unwrap() == 19)
+        val current = processAffinity(child.pid)
+        match current {
+            Ok(cpus) => {
+                #assert(cpus.size > 0)
+                val selected = FrozenList<Int>([cpus[0]])
+                setProcessAffinity(selected, child.pid).unwrap()
+                #assert(processAffinity(child.pid).unwrap() == selected)
+            },
+            Err(error) => { #assert(error.kind == IoErrorKind.Unsupported) },
+        };
+        Ok({})
+    }, ChildOptions(isolated: true))
+    childResult.unwrap()
+    #assert(processPriority()? == parentPriority)
+    Ok({})
+}
+''')
+        result = subprocess.run([app, sys.executable], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     def test_process_drains_output_while_writing_input_and_handles_early_close(self):
         child = self.root / 'pipe.py'
         child.write_text(r'''import sys

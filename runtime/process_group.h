@@ -268,6 +268,14 @@ struct ProcessGroup {
     bool active() const { return leader > 0; }
 #endif
 
+    int64_t pid() const {
+#ifdef _WIN32
+        return GetProcessId(process.value);
+#else
+        return leader;
+#endif
+    }
+
     int start(const std::array<uv_pipe_t*, 3>& streams, char* const* argv, char* const* env, const std::string& cwd) {
         processGroup::PipeFiles pipes;
         if (auto status = pipes.open(streams)) return status;

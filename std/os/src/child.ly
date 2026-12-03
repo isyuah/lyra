@@ -6,6 +6,7 @@ extern fn lyraChildStart(args: ManagedHandle, count: Int, cwd: String, environme
 extern fn lyraChildTransfer(child: ManagedHandle, bytes: ManagedHandle, pipe: Int): Task<ManagedHandle>;
 extern fn lyraChildControl(child: ManagedHandle, action: Int, pipe: Int, force: Bool): Task<ManagedHandle>;
 extern fn lyraChildHandle(result: ManagedHandle): ManagedHandle;
+extern fn lyraChildPid(result: ManagedHandle): Int;
 extern fn lyraChildStatus(result: ManagedHandle): Int;
 extern fn lyraChildIoStatus(result: ManagedHandle): Int;
 extern fn lyraChildCount(result: ManagedHandle): Int;
@@ -105,6 +106,8 @@ pub class ChildOutput {
 /// The direct child process and its three pipes within a resource scope.
 pub class ChildProcess {
     val handle: ManagedHandle
+    /// The host PID assigned at launch. The OS may reuse it after exit.
+    pub val pid: Int
     /// Write to the child's standard input and close it to signal EOF.
     pub val stdin: ChildInput
     /// Read the child's standard output as raw bytes.
@@ -112,8 +115,9 @@ pub class ChildProcess {
     /// Read the child's standard error as raw bytes.
     pub val stderr: ChildOutput
 
-    init(handle: ManagedHandle) {
+    init(handle: ManagedHandle, pid: Int) {
         this.handle = handle
+        this.pid = pid
         stdin = ChildInput(handle)
         stdout = ChildOutput(handle, 1)
         stderr = ChildOutput(handle, 2)
@@ -150,7 +154,7 @@ async fn startChild(scope: ResourceScope, argv: FrozenList<String>, options: Chi
     val status = lyraChildStatus(result)
     if status == -1 { Err(ProcessError.Invalid) }
     else if status != 0 { Err(ProcessError.System(status)) }
-    else { Ok(ChildProcess(lyraChildHandle(result))) }
+    else { Ok(ChildProcess(lyraChildHandle(result), lyraChildPid(result))) }
 }
 
 /// Launch a child for a callback and its structured children. Cleanup runs on every exit path.

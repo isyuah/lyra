@@ -49,9 +49,14 @@ pub async fn waitSignal(signal: Signal): Result<Unit, SignalError> {
 }
 
 fn osError(operation: String, status: Int): IoError {
-    if status == -4 { return IoError(IoErrorKind.Invalid, operation) }
-    if lyraIoInvalidUtf8(status) { return IoError(IoErrorKind.InvalidUtf8, operation) }
-    IoError(IoErrorKind.System(status), operation)
+    val kind = match status {
+        -4 => IoErrorKind.Invalid,
+        -8 => IoErrorKind.Unsupported,
+        -9 => IoErrorKind.PermissionDenied,
+        -11 => IoErrorKind.NotFound,
+        _ => if lyraIoInvalidUtf8(status) { IoErrorKind.InvalidUtf8 } else { IoErrorKind.System(status) },
+    }
+    IoError(kind, operation)
 }
 
 /// 读取进程参数，不含程序名，保留参数顺序、边界和空字符串；不能解码时返回 `InvalidUtf8`。

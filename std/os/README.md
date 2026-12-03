@@ -20,6 +20,8 @@
 
 `ChildOptions(isolated: true)` 让作用域管理 Linux 进程组或 Windows Job Object。作用域退出时，即使首个进程已退出，仍会终止组内的进程。Linux 上主动迁出进程组的进程拥有自己的生命周期。Windows 在子进程开始运行前把它绑定到 Job。
 
+`ChildProcess.pid` 提供启动时分配的 PID。`processPriority()` 和 `setProcessPriority()` 使用 `-20..19` 的优先级范围，数值越小优先级越高。`processAffinity()` 和 `setProcessAffinity()` 读写逻辑 CPU 列表。这些函数默认使用当前进程 ID，也可显式指定仍在运行的目标。Linux 的内核接口按线程生效，进程 ID 指向主线程，CPU 集还受系统及 cgroup 约束。Windows 把优先级映射到系统优先级类，亲和性支持单个处理器组，CPU ID 为 `group * 64 + index`。跨多个处理器组的进程返回 `Unsupported`。
+
 `withPipeline(commands, body)` 把相邻命令的输出与输入连接起来。回调可使用首个命令的 `stdin`、最后一个命令的 `stdout` 和各个命令的 `stderr`。`wait()` 按命令顺序返回退出状态，并报告转发失败。按需并行消费输出。一条命令启动失败或回调被取消时，作用域回收已启动的各段。`ProcessCommand` 默认启用隔离进程组。
 
 ## 终端

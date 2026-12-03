@@ -370,7 +370,7 @@ struct ChildHandle { Child* child; };
 struct ChildResult {
     ChildHandle* handle{};
     int status{};
-    std::int64_t code{}, signal{}, count{};
+    std::int64_t code{}, signal{}, count{}, pid{};
     bool uncertain{};
 };
 
@@ -723,6 +723,7 @@ void Child::start(ChildCall& call) {
     });
     lyraRuntime::gcWrite(&call.value());
     call.value().handle = handle;
+    call.value().pid = grouped ? group.pid() : process.pid;
     auto* cleanup = childTask({.kind = ChildOperation::Close, .handle = handle});
     GcNativeRoots keepCleanup(cleanup);
     if (lyraNativeTryComplete(call.operation, call.result, cleanup, call.scope)) call.operation = nullptr;
@@ -912,6 +913,7 @@ extern "C" LyraTask* lyraChildControl(ChildHandle* child, std::int64_t action, s
 }
 
 extern "C" ChildHandle* lyraChildHandle(const ChildResult* result) { return result->handle; }
+extern "C" std::int64_t lyraChildPid(const ChildResult* result) { return result->pid; }
 extern "C" std::int64_t lyraChildStatus(const ChildResult* result) { return result->status; }
 extern "C" std::int64_t lyraChildCount(const ChildResult* result) { return result->count; }
 extern "C" std::int64_t lyraChildExitCode(const ChildResult* result) { return result->code; }
