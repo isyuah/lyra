@@ -135,6 +135,10 @@ fn main(): Unit {
     #assert(parseJson("[0,1]").unwrap() != parseJson("[1,0]").unwrap())
     #assert(jsonBool(false) != jsonInt(0) && jsonString("1") != jsonInt(1))
     #assert(parseJson("9007199254740993.0").unwrap() != parseJson("9007199254740992.0").unwrap())
+    val decimal = parseJson("-0.0010200").unwrap()
+    val scientific = parseJson("-102e-5").unwrap()
+    #assert(decimal == scientific && decimal.hashCode() == scientific.hashCode())
+    #assert(decimal != parseJson("102e-5").unwrap())
     val max: UInt64 = 18446744073709551615
     #assert(parseJson("18446744073709551615.00").unwrap() == jsonUInt(max))
     val seen = hashSet<JsonValue>()

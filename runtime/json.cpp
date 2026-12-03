@@ -12,7 +12,7 @@
 #include <limits>
 #include <lyra/value_hash.hpp>
 #include <numeric>
-#include <string>
+#include <ranges>
 #include <vector>
 
 namespace lyraRuntime::json {
@@ -80,31 +80,49 @@ bool isNumber(Kind kind) {
     return kind == Kind::Integer || kind == Kind::Unsigned || kind == Kind::WideInteger || kind == Kind::Decimal;
 }
 
-struct NumericKey {
-    std::string digits;
+struct NumberKey {
+    char integerBuffer[32];
+    std::string_view significant;
     __int128 scale;
-    bool operator==(const NumericKey&) const = default;
-};
+    bool negative{};
 
-NumericKey numericKey(const Node* value) {
-    NumericKey key;
-    switch (value->kind) {
-    case Kind::Integer: key = {std::to_string(value->number), 0}; break;
-    case Kind::Unsigned: key = {std::to_string(value->unsignedNumber), 0}; break;
-    case Kind::WideInteger: key = {std::string(textView(value->text)), 0}; break;
-    case Kind::Decimal: {
-        const auto literal = textView(value->text);
-        key = {decimal::coefficient(literal.substr(0, literal.find_first_of("Ee")), true), value->number};
-        break;
+    explicit NumberKey(const Node* value) : scale(value->kind == Kind::Decimal ? value->number : 0) {
+        auto mantissa = numberMantissa(value);
+        const bool negativeMantissa = mantissa.starts_with('-');
+        if (negativeMantissa) mantissa.remove_prefix(1);
+        const auto first = mantissa.find_first_not_of("0.");
+        if (first == mantissa.npos) {
+            significant = "0";
+            scale = 0;
+            return;
+        }
+        const auto last = mantissa.find_last_not_of("0.");
+        const auto trailing = mantissa.substr(last + 1);
+        // Removing each trailing zero removes one decimal place from the coefficient.
+        scale -= trailing.size() - trailing.contains('.');
+        significant = mantissa.substr(first, last - first + 1);
+        negative = negativeMantissa;
     }
-    default: std::abort();
+    NumberKey(const NumberKey&) = delete;
+    NumberKey& operator=(const NumberKey&) = delete;
+
+    auto digits() const { return significant | std::views::filter([](char digit) { return digit != '.'; }); }
+    std::size_t digitCount() const { return significant.size() - significant.contains('.'); }
+
+private:
+    std::string_view numberMantissa(const Node* value) {
+        switch (value->kind) {
+        case Kind::Integer: return {integerBuffer, std::to_chars(integerBuffer, integerBuffer + sizeof(integerBuffer), value->number).ptr};
+        case Kind::Unsigned: return {integerBuffer, std::to_chars(integerBuffer, integerBuffer + sizeof(integerBuffer), value->unsignedNumber).ptr};
+        case Kind::WideInteger: return textView(value->text);
+        case Kind::Decimal: {
+            const auto literal = textView(value->text);
+            return literal.substr(0, literal.find_first_of("Ee"));
+        }
+        default: std::abort();
+        }
     }
-    if (key.digits == "0") return {"0", 0};
-    const auto significant = key.digits.find_last_not_of('0') + 1;
-    key.scale -= key.digits.size() - significant;
-    key.digits.resize(significant);
-    return key;
-}
+};
 
 template<class Float>
 Float floatValue(const Node* value) {
@@ -115,9 +133,8 @@ Float floatValue(const Node* value) {
     const auto converted = std::from_chars(literal.begin(), literal.end(), number, std::chars_format::general);
     if (converted.ec == std::errc{}) return number;
     if (converted.ec != std::errc::result_out_of_range) std::abort();
-    const auto key = numericKey(value);
-    const auto digitCount = key.digits.size() - key.digits.starts_with('-');
-    const auto magnitude = key.digits == "0" || key.scale >= digitCount ? Float{0} : std::numeric_limits<Float>::infinity();
+    const NumberKey key(value);
+    const auto magnitude = key.significant == "0" || key.scale >= key.digitCount() ? Float{0} : std::numeric_limits<Float>::infinity();
     return literal.starts_with('-') ? -magnitude : magnitude;
 }
 
@@ -130,14 +147,15 @@ std::uint64_t hashSeed(Kind kind) { return lyra::mixValueHash(lyra::valueHashSee
 std::uint64_t contentHash(const Node* value) {
     if (!value) return hashSeed(Kind::Missing);
     switch (value->kind) {
-    case Kind::Object: case Kind::Array: return value->unsignedNumber;
+    case Kind::Object: case Kind::Array: return value->hash;
     case Kind::Null: return hashSeed(Kind::Null);
     case Kind::Boolean: return lyra::mixValueHash(hashSeed(Kind::Boolean), value->number);
     case Kind::Text: return lyra::mixValueHash(hashSeed(Kind::Text), lyraStringHash(value->text));
     case Kind::Integer: case Kind::Unsigned: case Kind::WideInteger: case Kind::Decimal: {
-        const auto key = numericKey(value);
+        const NumberKey key(value);
         const auto scale = static_cast<unsigned __int128>(key.scale);
-        auto hash = lyra::mixValueHash(hashSeed(Kind::Integer), lyra::hashValueBytes(key.digits));
+        auto hash = lyra::mixValueHash(hashSeed(Kind::Integer), key.negative);
+        for (auto digit : key.digits()) hash = lyra::mixValueHash(hash, digit);
         hash = lyra::mixValueHash(hash, static_cast<std::uint64_t>(scale));
         return lyra::mixValueHash(hash, static_cast<std::uint64_t>(scale >> 64));
     }
@@ -151,7 +169,8 @@ bool equalNumbers(const Node* left, const Node* right) {
         if (left->kind == Kind::Unsigned) return left->unsignedNumber == right->unsignedNumber;
         if (lyraStringEqual(left->text, right->text)) return true;
     }
-    return numericKey(left) == numericKey(right);
+    const NumberKey a(left), b(right);
+    return a.scale == b.scale && a.negative == b.negative && std::ranges::equal(a.digits(), b.digits());
 }
 
 bool equalContent(const Node* left, const Node* right) {
@@ -169,7 +188,7 @@ bool equalContent(const Node* left, const Node* right) {
                 case Kind::Boolean: if (left->number != right->number) return false; break;
                 case Kind::Text: if (!lyraStringEqual(left->text, right->text)) return false; break;
                 case Kind::Object: case Kind::Array:
-                    if (left->size != right->size || left->unsignedNumber != right->unsignedNumber) return false;
+                    if (left->size != right->size || left->hash != right->hash) return false;
                     stack.push_back({left, right, 0});
                     break;
                 default: std::abort();
@@ -207,7 +226,7 @@ void finishContainer(Node* value) {
         if (value->kind == Kind::Object) hash = lyra::mixValueHash(hash, lyraStringHash(entry.key));
         hash = lyra::mixValueHash(hash, contentHash(entry.value));
     }
-    value->unsignedNumber = hash;
+    value->hash = hash;
 }
 
 }
@@ -256,15 +275,7 @@ std::uint8_t lyraJsonIsInteger(const Node* value) {
     if (!value) return false;
     switch (value->kind) {
     case Kind::Integer: case Kind::Unsigned: case Kind::WideInteger: return true;
-    case Kind::Decimal: {
-        if (value->number <= 0) return true;
-        const auto literal = textView(value->text);
-        const auto mantissa = literal.substr(0, literal.find_first_of("Ee"));
-        const auto lastDigit = mantissa.find_last_not_of("0.-");
-        if (lastDigit == mantissa.npos) return true;
-        const auto trailing = mantissa.substr(lastDigit + 1);
-        return trailing.size() - (trailing.find('.') != trailing.npos) >= static_cast<std::uint64_t>(value->number);
-    }
+    case Kind::Decimal: return value->number <= 0 || NumberKey(value).scale <= 0;
     default: return false;
     }
 }
