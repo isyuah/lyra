@@ -1,5 +1,6 @@
 module;
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
@@ -361,6 +362,30 @@ namespace {
     return new llvm::GlobalVariable(module, descriptor, true, llvm::GlobalValue::PrivateLinkage, fields, "lyra.gc.layout");
 }
 
+using InstructionNumbers = llvm::DenseMap<const llvm::Instruction*, std::size_t>;
+
+[[maybe_unused]] std::string describeUnclassifiedRoot(const llvm::CallInst& call, const llvm::Value& root, const InstructionNumbers& numbers) {
+    std::string description;
+    llvm::raw_string_ostream text(description);
+    auto operand = [&](const llvm::Value& value) {
+        if (const auto* instruction = llvm::dyn_cast<llvm::Instruction>(&value)) {
+            text << "instruction #" << numbers.find(instruction)->second << " (" << instruction->getOpcodeName() << ')';
+        } else if (const auto* argument = llvm::dyn_cast<llvm::Argument>(&value)) {
+            text << "argument #" << argument->getArgNo() + 1;
+        } else {
+            if (value.hasName()) text << '@' << value.getName();
+            else text << "indirect target";
+            return;
+        }
+        if (value.hasName()) text << " %" << value.getName();
+    };
+    text << call.getFunction()->getName() << " -> ";
+    operand(*call.getCalledOperand()->stripPointerCasts());
+    text << " (call #" << numbers.find(&call)->second << "): ";
+    operand(root);
+    return description;
+}
+
 }
 
 export llvm::Value* gcAllocate(llvm::IRBuilder<>& builder, llvm::Type* type, const GcShape& shape, llvm::StringRef name,
@@ -475,6 +500,7 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
         enum class Safepoint { Call, Allocation, Poll, Blocking };
         struct Site { llvm::CallInst* call; std::vector<GcLocation> roots; Safepoint kind; };
         std::vector<Site> sites;
+        InstructionNumbers instructionNumbers;
         std::size_t capacity = 0;
         GcLiveness{function, values}.atCalls(cleanup, [&](llvm::CallInst& call, std::vector<GcLocation> roots) {
             auto kind = Safepoint::Call;
@@ -486,6 +512,11 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
                 else if (callee && callee->getName() == "lyraGcPoll") kind = Safepoint::Poll;
             }
             if (roots.empty() && kind != Safepoint::Allocation && kind != Safepoint::Blocking) return;
+            if (instructionNumbers.empty() && std::ranges::any_of(roots, [](const auto& root) { return !root.offset; })) {
+                // Capture the original order before inserting root stores and splitting blocks.
+                std::size_t number = 0;
+                for (const auto& instruction : llvm::instructions(function)) instructionNumbers.try_emplace(&instruction, ++number);
+            }
             capacity = std::max(capacity, roots.size());
             sites.push_back({&call, std::move(roots), kind});
         });
@@ -542,12 +573,7 @@ export void gcInstrumentRoots(llvm::Function& function, const NativeGcValues& va
                     }
                     if (*root.offset) address = builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), address, *root.offset);
                 } else if (unclassified == null) {
-                    std::string description;
-                    llvm::raw_string_ostream text(description);
-                    text << function.getName() << " -> ";
-                    site.call->getCalledOperand()->printAsOperand(text, false);
-                    text << ": ";
-                    root.value->printAsOperand(text, false);
+                    auto description = describeUnclassifiedRoot(*site.call, *root.value, instructionNumbers);
                     unclassified = builder.CreateGlobalStringPtr(description);
                 }
                 builder.CreateStore(address, builder.CreateConstInBoundsGEP2_64(array, addresses, 0, index++));
