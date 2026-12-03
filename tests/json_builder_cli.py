@@ -32,6 +32,33 @@ class JsonBuilders(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr.decode())
         return run.stdout.decode().splitlines()
 
+    def test_kind_classifies_parsed_and_built_nodes(self):
+        lines = self.run_source(r'''
+import std.json.{JsonKind, jsonUInt}
+
+fn main(): Unit {
+    val parsed = parseJson(r#"{"values":[null,false,-7,1.0,18446744073709551615,"1"]}"#).unwrap()
+    val max: UInt64 = 18446744073709551615
+    val items = jsonArray().add(jsonNull()).add(jsonBool(false)).add(jsonInt(-7))
+        .add(jsonFloat(1.0)).add(jsonUInt(max)).add(jsonString("1")).build()
+    val built = jsonObject().put("values", items).build()
+    val expected = [JsonKind.Null, JsonKind.Boolean, JsonKind.Number, JsonKind.Number, JsonKind.Number, JsonKind.String]
+    for root in [parsed, built] {
+        #assert(root.kind() == JsonKind.Object)
+        #assert(root.field("absent").kind() == JsonKind.Missing)
+        val values = root.field("values")
+        #assert(values.kind() == JsonKind.Array)
+        #assert(values.item(values.size()).kind() == JsonKind.Missing)
+        for index in 0..<expected.size {
+            #assert(values.item(index).kind() == expected[index])
+        }
+    }
+    #assert(parseJson("1e0").unwrap().kind() == JsonKind.Number)
+    print("JSON kinds passed")
+}
+''')
+        self.assertEqual(lines, ['JSON kinds passed'])
+
     def test_snapshots_preserve_exact_values_and_insertion_order(self):
         source = r'''
 fn main(): Unit {

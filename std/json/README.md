@@ -25,7 +25,8 @@ fn main(): Unit {
 - 若声明 `pub val name: String? = "guest"`，`{}` 解为 `"guest"`，`{"name":null}` 解为 `None`。编码这个 `None` 会写 `null`。单层可空字段没有默认值，或默认值直接写 `None` / `null` 时，编码 `None` 会省略键。其他默认表达式一律按可能产生非空值处理，编码不执行该表达式。
 - `Option<T?>` 在没有默认值或默认值直接写 `None` / `null` 时区分三种状态：缺键得到 `None`，显式 `null` 得到 `Some(None)`，非空值得到 `Some(Some(value))`。这种字段若使用其他默认表达式，或字段有第三层可空类型，须手写映射。
 - 私有字段必须有显式默认值。解码时由默认值初始化，编码时省略，类型可以没有 JSON 编解码实现。输入中的私有字段名按未知键处理。自动派生面向 `struct` 和 `enum`，`class` 身份图需手写映射。
-- 非固定 schema 可 `import std.json.{parseJson}`：它返回 `Result<JsonValue,String>`。用 `isObject()`、`isArray()`、`size()`、`key(index)`、`field(name)`、`item(index)` 检查结构，用 `readString(path)`、`readChar(path)`、`readBool(path)` 或 `read` 加数值类型名（如 `readUInt16(path)`、`readFloat32(path)`）读取标量。`missing()` 和 `isNull()` 可分别检查缺键和显式空值。
+- 处理结构不固定的 JSON 时，可导入 `std.json.{JsonKind, parseJson}`。`parseJson(text)` 返回 `Result<JsonValue,String>`，用 `value.kind()` 按 `JsonKind` 分派节点。`Missing` 表示缺键或数组越界，`Null` 表示显式空值，整数、小数和指数表示统一归为 `Number`。`isObject()`、`isArray()`、`missing()` 和 `isNull()` 可用于单项判断。
+- 用 `size()`、`key(index)` 和 `fieldAt(index)` 遍历对象，或用 `field(name)` 按键查找。用 `size()` 和 `item(index)` 遍历数组。用 `readString(path)`、`readChar(path)`、`readBool(path)` 或 `read` 加数值类型名（如 `readUInt16(path)`、`readFloat32(path)`）读取标量。
 - 手写 codec 的 `read` 回调可以把 `value.field(name)`、`value.item(index)` 交给其他解码器。子节点继承当前视图的策略。若手动遍历未知键，按 `value.rejectsUnknownFields` 决定是否报错。`value.ignoringUnknownFields()` 返回采用宽松策略的视图。
 
 ### 构造动态 JSON

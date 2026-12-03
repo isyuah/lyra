@@ -17,11 +17,43 @@ extern fn lyraJsonQuote(text: String): String;
 extern fn lyraJsonSimpleKey(key: String): Bool;
 extern fn lyraJsonIntText(value: Int): String;
 
+/// JSON 节点的类型，包括访问不存在的字段或数组项时得到的缺失状态。
+pub enum JsonKind {
+    /// 请求的字段或数组项不存在。
+    Missing,
+    /// 显式的 JSON `null`。
+    Null,
+    /// JSON `true` 或 `false`。
+    Boolean,
+    /// JSON 数字，包括有符号整数、无符号整数和浮点数。
+    Number,
+    /// JSON 字符串。
+    String,
+    /// 按顺序排列的 JSON 值。
+    Array,
+    /// 以字符串为键的 JSON 对象。
+    Object,
+}
+
 /// 只读 JSON 节点。缺失节点和显式 JSON `null` 是两种不同状态。
 pub struct JsonValue(val handle: ManagedHandle,
     /// 组合解码时是否拒绝未声明字段；子节点继承此设置。
     pub val rejectsUnknownFields: Bool
 ) {
+    /// 返回当前节点的 JSON 类型。
+    pub fn kind(): JsonKind {
+        match lyraJsonKind(handle) {
+            0 => JsonKind.Missing,
+            1 => JsonKind.Null,
+            2 => JsonKind.Object,
+            3 => JsonKind.Array,
+            4 => JsonKind.String,
+            5 | 7 | 9 => JsonKind.Number,
+            6 => JsonKind.Boolean,
+            _ => throw Exception("unexpected native JSON kind"),
+        }
+    }
+
     /// 判断访问的字段或数组项是否不存在。
     pub fn missing(): Bool { lyraJsonKind(handle) == 0 }
     /// 判断是否为显式的 `null`，缺失节点不算 `null`。
