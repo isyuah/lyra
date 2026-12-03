@@ -1869,22 +1869,10 @@ struct Symbols {
     }
 
     TypeForm expandAliases(const Identifier& annotation, const Source& source) const {
-        std::set<std::string> active;
-        unsigned nodes{};
-        auto expand = [&](auto&& self, TypeForm form, unsigned depth) -> TypeForm {
-            if (depth >= 128 || ++nodes > 4096) throw at(source, annotation.span, "LYG0004", "类型别名展开超过深度或节点预算");
-            for (auto& part : form.arguments) part = self(self, std::move(part), depth + 1);
-            auto found = aliases.find(form.name);
-            if (found == aliases.end()) return form;
-            const auto& alias = aliasDeclarations[found->second];
-            if (form.arguments.size() != alias.typeParameters.size()) throw at(source, annotation.span, "LYT0003", "类型别名的类型实参数量不符：" + form.name);
-            if (!active.insert(form.name).second) throw at(source, annotation.span, "LYT0003", "透明类型别名形成循环：" + form.name);
-            auto target = substituteTypeParameters(typeForm(alias.target.text), alias.typeParameters, form.arguments);
-            auto result = self(self, std::move(target), depth + 1);
-            active.erase(form.name);
-            return result;
-        };
-        return expand(expand, typeForm(annotation.text), 0);
+        return expandTypeAliases(annotation, source, [&](const auto& name) -> const TypeAlias* {
+            auto found = aliases.find(name);
+            return found == aliases.end() ? nullptr : &aliasDeclarations[found->second];
+        });
     }
 
     std::optional<Type> resolveAlias(const TypeAlias& alias, std::span<const Type> arguments, const Source& source, Span span) {

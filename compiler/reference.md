@@ -7,6 +7,18 @@ lyra doc --stdlib -o build/lyra-reference.json
 
 默认将 UTF-8 JSON 写到 stdout，诊断写到 stderr。指定 `-o` 时，只有生成成功才替换文件。包路径要求 `lyra.json`，workspace 根目录会生成所有成员的公开接口。依赖解析和锁的行为与 `lyra check` 相同。生成器会展开宏并检查类型，不生成可执行文件，也不执行包的准备脚本。
 
+## 比较两个版本的公开 API
+
+```text
+lyra doc ./old --locked --offline -o old-api.json
+lyra doc ./new --locked --offline -o new-api.json
+lyra doc --compare old-api.json new-api.json --fail-on-breaking
+```
+
+也可以用 `lyra doc --stdlib` 生成标准库快照。差异报告为 JSON，每项包含原签名、新签名、`impact` 和 `reasons`。`breaking` 包括删除公开声明、具名参数改名、移除默认实参、收紧约束及为已有枚举新增分支。改变默认表达式或给已有函数加重载标为 `review`，需要检查下游调用。新增独立声明标为 `compatible`。加上 `--fail-on-breaking` 时，有 `breaking` 项返回 `1`，完整报告仍写到 stdout。
+
+比较使用 `contractVersion` 和每个条目的 `contract`。用支持此字段的 SDK 为两份源码生成快照。公开名、重导出、成员和派生声明都参与比较。比较使用解析后的类型，忽略文档、源码行号和泛型形参拼写。函数体行为由调用方的测试覆盖。
+
 ## 写注释
 
 在声明（或第一个宏、装饰器、属性前缀）前写连续、独占一行的 `///`。中间的空白行或普通注释会断开绑定。一行空的 `///` 用于分段；去掉 `///` 和其后至多一个空格，保留其余的 Markdown 缩进和代码块。普通 `//`、`////`、`/* … */` 不作为 API 说明。

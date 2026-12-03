@@ -19,6 +19,7 @@ description: Lyra CLI 的命令、常用选项、退出码、诊断 JSON 和环�
 | `lyra run <包目录> [--release] [--debug-info] [-- <程序实参>...]` | 编译并运行，`--` 后的参数原样传给程序；命令返回被运行程序的退出码。 |
 | `lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timeout-seconds <秒>]` | 编译并运行 `tests/*.ly`；workspace 根会跑所有成员。测试需要 `lyra.json`。另有 `--bench`、`--fuzz` 和 `--coverage`。 |
 | `lyra doc <包目录> [-o <文件>]` | 从公开接口生成参考 JSON；`lyra doc --stdlib` 生成标准库、内置 API 和语法速查。 |
+| `lyra doc --compare <旧参考数据.json> <新参考数据.json> [--fail-on-breaking]` | 比较两份 `lyra doc` 生成的 API 快照。输出 JSON，带 `--fail-on-breaking` 时检测到破坏性改动会返回 `1`。 |
 | `lyra fmt [--check] <文件.ly>...` | 整理显式传入的 `.ly` 文件；`--check` 只检查，未整理时以 `LYFMT0001` 失败。 |
 | `lyra lsp --stdio` | 在标准输入输出上启动语言服务。 |
 | `lyra import-c <头文件> [-I <目录>] [-D <宏[=值]>] [-o <新文件.ly>] [--adapter <新文件.c>]` | 用 SDK 自带的 Clang 解析 C 头文件，生成 `extern` 声明，可同时生成 C 适配层。 |

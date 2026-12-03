@@ -1,5 +1,8 @@
 module;
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iterator>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -14,6 +17,7 @@ module;
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/JSON.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SHA256.h>
 
 export module lyra.doc;
@@ -21,6 +25,7 @@ import lyra.check;
 import lyra.generics;
 import lyra.macros;
 import lyra.modules;
+import lyra.numbers;
 import lyra.packages;
 import lyra.platform;
 
@@ -39,6 +44,7 @@ struct DocParameter {
     bool variadic{};
     std::optional<std::string> defaultValue{};
     std::string documentation{};
+    std::string contractType{};
 };
 
 struct Entry {
@@ -49,6 +55,11 @@ struct Entry {
     std::vector<std::string> typeParameters{}, throwsTypes{};
     std::vector<Entry> members{};
     std::string implementationSignature{};
+    std::string contractResult{}, contractReceiver{};
+    std::size_t typeArity{};
+    std::set<std::string> constraints{};
+    std::set<std::string> contractThrows{};
+    bool asynchronous{}, compileTime{}, writable{}, traitDefault{};
 };
 
 std::string sourceTextAt(const Source& source, Span span) {
@@ -89,6 +100,7 @@ std::string generics(const std::vector<std::string>& names) {
 }
 
 void typeParameters(Entry& entry, const Source& source, std::span<const Identifier> parameters, std::span<const Bound> bounds = {}, std::size_t start = 0) {
+    entry.typeArity = parameters.size() - start;
     for (std::size_t index = start; index < parameters.size(); ++index) {
         auto parameter = editorSpelling(source, parameters[index]);
         bool first = true;
@@ -147,6 +159,8 @@ Entry functionEntry(const Function& fn, const Source& source, bool member, std::
     auto kind = fn.initializer ? "constructor" : fn.conversion ? "conversion" : fn.property ? "property" :
         fn.constant == ConstKind::Value ? "constant" : !member ? "function" : fn.hasReceiver ? "method" : "staticMethod";
     auto item = declared(kind, std::move(prefix), fn.name, source, fn.file);
+    item.asynchronous = fn.isAsync;
+    item.compileTime = fn.constant != ConstKind::None;
     if (fn.conversion) item.name = item.spelling = "implicit";
     if (fn.initializer) item.name = item.spelling = "init";
     if (fn.operation) item.name = item.spelling = "operator " + std::string(operatorSpelling(*fn.operation));
@@ -174,6 +188,11 @@ std::string hashShape(std::span<const std::string> shape) {
     return llvm::toHex(hash.final(), true).substr(0, 24);
 }
 
+std::string qualifiedTypeName(const ReferenceCatalog& catalog, const std::string& name) {
+    auto separator = name.find("::");
+    return separator == name.npos ? name : catalog.modules.at(name.substr(0, separator)).name + name.substr(separator);
+}
+
 std::string overloadId(const ReferenceCatalog& catalog, const std::vector<std::string>& shape) {
     std::vector<std::string> stable{shape.front()};
     for (auto part : std::span(shape).subspan(1)) {
@@ -181,18 +200,57 @@ std::string overloadId(const ReferenceCatalog& catalog, const std::vector<std::s
         auto type = std::string_view(part).substr(start);
         bool variadic = type.ends_with("...");
         if (variadic) type.remove_suffix(3);
-        stable.push_back(part.substr(0, start) + mapTypeNames(typeForm(type), [&](const std::string& name) {
-            auto separator = name.find("::");
-            if (separator == name.npos) return name;
-            return catalog.modules.at(name.substr(0, separator)).name + name.substr(separator);
-        }) + (variadic ? "..." : ""));
+        stable.push_back(part.substr(0, start) + mapTypeNames(typeForm(type), [&](const auto& name) { return qualifiedTypeName(catalog, name); }) +
+            (variadic ? "..." : ""));
     }
     return hashShape(stable);
 }
 
+struct ContractTypes {
+    const ReferenceCatalog& catalog;
+    std::map<std::string_view, const TypeAlias*> aliases;
+
+    ContractTypes(const ReferenceCatalog& catalog, const Module& syntax) : catalog(catalog) {
+        for (const auto& alias : syntax.aliases) aliases.emplace(alias.name.text, &alias);
+    }
+
+    std::string type(const Identifier& annotation, const Source& source, std::span<const Identifier> parameters) const {
+        auto form = expandTypeAliases(annotation, source, [&](const auto& name) -> const TypeAlias* {
+            auto alias = aliases.find(name);
+            return alias == aliases.end() ? nullptr : alias->second;
+        });
+        auto order = [](auto&& self, TypeForm& form) -> void {
+            for (auto& argument : form.arguments) self(self, argument);
+            if (form.name.starts_with("$dyn:")) std::ranges::sort(form.arguments, {}, &TypeForm::name);
+        };
+        order(order, form);
+        return mapTypeNames(form, [&](const auto& name) {
+            auto slot = std::ranges::find(parameters, name, &Identifier::text);
+            if (slot != parameters.end()) return "$" + std::to_string(slot - parameters.begin());
+            if (auto number = numberType(name)) return numberName(*number);
+            return qualifiedTypeName(catalog, name);
+        });
+    }
+
+    void bounds(Entry& entry, const Source& source, std::span<const Identifier> params, std::span<const Bound> bounds) const {
+        for (const auto& bound : bounds) {
+            auto name = "$" + std::to_string(bound.parameter) + ':' + type(bound.trait, source, params);
+            entry.constraints.insert(name);
+            for (const auto& binding : bound.bindings)
+                entry.constraints.insert(name + '.' + binding.member.text + '=' + type(binding.type, source, params));
+        }
+    }
+
+    void parameters(Entry& entry, const Source& source, std::span<const Identifier> types, std::span<const Parameter> parameters) const {
+        for (std::size_t index = 0; index < parameters.size(); ++index)
+            entry.parameters[index].contractType = type(parameters[index].type, source, types);
+    }
+};
+
 std::map<SourceAnchor, Entry> declarations(const Compilation& program, const ReferenceCatalog& catalog, const ReferenceOverloads& overloads) {
     const auto& syntax = program.syntax;
     const auto& sources = program.sources;
+    ContractTypes contract(catalog, syntax);
     std::map<SourceAnchor, Entry> entries;
     std::map<std::string, std::vector<const Function*>> members;
     for (const auto& fn : syntax.functions) {
@@ -201,8 +259,13 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
     }
     auto store = [&](Entry entry) { entries.emplace(*entry.anchor, std::move(entry)); };
     auto callable = [&](const Function& fn, bool member, std::size_t enclosing = 0) {
-        auto entry = functionEntry(fn, sources[fn.file], member, enclosing);
+        const auto& source = sources[fn.file];
+        auto entry = functionEntry(fn, source, member, enclosing);
         if (entry.kind != "constant" && entry.kind != "property") entry.overload = overloadId(catalog, overloads.at(*entry.anchor));
+        entry.contractResult = contract.type(fn.result, source, fn.typeParameters);
+        for (const auto& type : fn.throwsTypes) entry.contractThrows.insert(contract.type(type, source, fn.typeParameters));
+        if (!entry.parameters.empty()) contract.parameters(entry, source, fn.typeParameters, std::span(fn.parameters).subspan(fn.hasReceiver));
+        contract.bounds(entry, source, fn.typeParameters, fn.bounds);
         return entry;
     };
     auto methods = [&](Entry& entry, const auto& item) {
@@ -214,6 +277,7 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         auto entry = declared("typeAlias", "pub type ", item.name, source, item.file);
         typeParameters(entry, source, item.typeParameters);
         entry.result = typeSpelling(source, item.target);
+        entry.contractResult = contract.type(item.target, source, item.typeParameters);
         entry.suffix += " = " + entry.result;
         store(std::move(entry));
     }
@@ -228,6 +292,7 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         const auto& source = sources[item.file];
         auto entry = declared(item.reference ? "class" : "struct", item.reference ? "pub class " : "pub struct ", item.name, source, item.file);
         typeParameters(entry, source, item.typeParameters, item.bounds);
+        contract.bounds(entry, source, item.typeParameters, item.bounds);
         bool init = std::ranges::any_of(members[item.name.text], [](const Function* fn) { return fn->initializer; });
         bool publicConstructor = !init;
         Entry constructor{entry.name, entry.spelling, "constructor", {}, {}, entry.anchor, entry.documentation, entry.name};
@@ -235,12 +300,15 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
             if (!field.isPublic && !field.defaultValue) publicConstructor = false;
             if (!field.isPublic) continue;
             auto arg = parameter(source, &field.name, field.type);
+            arg.contractType = contract.type(field.type, source, item.typeParameters);
             if (field.defaultValue) {
                 const auto& fn = syntax.functions[field.defaultValue->function];
                 arg.defaultValue = sourceTextAt(sources[fn.file], fn.expressions[fn.body].span);
             }
             auto member = declared("field", field.writable ? "pub var " : "pub val ", field.name, source, item.file);
             member.result = arg.type;
+            member.contractResult = arg.contractType;
+            member.writable = field.writable;
             member.suffix = ": " + arg.type;
             if (arg.defaultValue) member.suffix += " = " + *arg.defaultValue;
             constructor.parameters.push_back(std::move(arg));
@@ -253,6 +321,7 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         for (const auto& type : item.associated) if (type.isPublic) {
             auto member = declared("associatedType", "pub type ", type.name, source, item.file);
             member.result = typeSpelling(source, type.type);
+            member.contractResult = contract.type(type.type, source, item.typeParameters);
             member.suffix = " = " + member.result;
             entry.members.push_back(std::move(member));
         }
@@ -263,9 +332,14 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         const auto& source = sources[item.file];
         auto entry = declared("enum", "pub enum ", item.name, source, item.file);
         typeParameters(entry, source, item.typeParameters, item.bounds);
+        contract.bounds(entry, source, item.typeParameters, item.bounds);
         for (const auto& variant : item.cases) {
             auto member = declared("case", "", variant.name, source, item.file);
-            for (const auto& field : variant.fields) member.parameters.push_back(parameter(source, field.name ? &*field.name : nullptr, field.type));
+            for (const auto& field : variant.fields) {
+                auto param = parameter(source, field.name ? &*field.name : nullptr, field.type);
+                param.contractType = contract.type(field.type, source, item.typeParameters);
+                member.parameters.push_back(std::move(param));
+            }
             if (!member.parameters.empty()) member.suffix = arguments(member.parameters);
             entry.members.push_back(std::move(member));
         }
@@ -286,7 +360,12 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
             }
             typeParameters(member, source, method.typeParameters, method.bounds);
             functionParameters(member, source, method.parameters);
+            contract.parameters(member, source, method.typeParameters, method.parameters);
+            contract.bounds(member, source, method.typeParameters, method.bounds);
             member.result = typeSpelling(source, method.result);
+            member.contractResult = contract.type(method.result, source, method.typeParameters);
+            member.asynchronous = method.asynchronous;
+            member.traitDefault = method.defaultFunction.has_value();
             member.suffix += ": " + member.result;
             entry.members.push_back(std::move(member));
         }
@@ -296,10 +375,15 @@ std::map<SourceAnchor, Entry> declarations(const Compilation& program, const Ref
         const auto& source = sources[item.file];
         auto entry = declared("extension", "pub extension ", item.name, source, item.file);
         typeParameters(entry, source, item.typeParameters, item.bounds);
+        contract.bounds(entry, source, item.typeParameters, item.bounds);
         entry.receiver = typeSpelling(source, item.receiver);
+        entry.contractReceiver = contract.type(item.receiver, source, item.typeParameters);
         entry.suffix += " for " + entry.receiver;
         methods(entry, item);
-        for (auto& member : entry.members) member.receiver = entry.receiver;
+        for (auto& member : entry.members) {
+            member.receiver = entry.receiver;
+            member.contractReceiver = entry.contractReceiver;
+        }
         store(std::move(entry));
     }
     return entries;
@@ -318,6 +402,19 @@ json::Object location(const Source& source, Span span, const ReferenceModule& mo
         {"endLine", site.end.line}, {"endColumn", site.end.column}};
 }
 
+std::string defaultShape(const std::string& expression) {
+    auto input = sourceText({}, expression, {});
+    std::vector<std::string> parts;
+    std::size_t previous = 0;
+    for (const auto& token : syntaxTokens(input)) {
+        if (std::string_view(expression).substr(previous, token.span.begin - previous).find('\n') != std::string_view::npos)
+            parts.emplace_back("\n");
+        parts.push_back(sourceTextAt(input, token.span));
+        previous = token.span.end;
+    }
+    return hashShape(parts);
+}
+
 struct Document {
     std::map<std::string, json::Object> modules;
     std::map<std::string, json::Object> entries;
@@ -326,14 +423,23 @@ struct Document {
         std::string qualified, json::Value place = nullptr, bool generated = false, std::string_view owner = {},
         std::string_view origin = {}, std::string_view docs = {}) {
         auto id = entryId(qualified, entry);
-        json::Array parameters;
-        for (const auto& param : entry.parameters) parameters.emplace_back(json::Object{
-            {"name", param.name}, {"type", param.type}, {"passing", std::string(param.passing == Passing::Value ? "value" : passingName(param.passing))},
-            {"variadic", param.variadic}, {"default", param.defaultValue ? json::Value(*param.defaultValue) : json::Value(nullptr)}, {"documentation", param.documentation}});
+        json::Array parameters, contractParameters;
+        for (const auto& param : entry.parameters) {
+            std::string passing(param.passing == Passing::Value ? "value" : passingName(param.passing));
+            parameters.emplace_back(json::Object{{"name", param.name}, {"type", param.type}, {"passing", passing},
+                {"variadic", param.variadic}, {"default", param.defaultValue ? json::Value(*param.defaultValue) : json::Value(nullptr)}, {"documentation", param.documentation}});
+            contractParameters.emplace_back(json::Object{{"name", param.name}, {"type", param.contractType.empty() ? param.type : param.contractType},
+                {"passing", std::move(passing)}, {"variadic", param.variadic}, {"default", param.defaultValue ? json::Value(defaultShape(*param.defaultValue)) : json::Value(nullptr)}});
+        }
         json::Object object{{"id", id}, {"module", std::string(module)}, {"name", std::string(name)}, {"qualifiedName", qualified}, {"kind", entry.kind}, {"visibility", "public"},
             {"signature", entry.prefix + std::string(spelling) + entry.suffix}, {"documentation", docs.empty() ? entry.documentation : std::string(docs)},
             {"parameters", std::move(parameters)}, {"typeParameters", json::Array(entry.typeParameters)}, {"throws", json::Array(entry.throwsTypes)},
             {"source", std::move(place)}, {"generated", generated}};
+        object["contract"] = json::Object{{"parameters", std::move(contractParameters)}, {"typeArity", entry.typeArity},
+            {"bounds", json::Array(entry.constraints)}, {"result", entry.contractResult.empty() ? entry.result : entry.contractResult},
+            {"throws", json::Array(entry.contractThrows)},
+            {"receiver", entry.contractReceiver.empty() ? entry.receiver : entry.contractReceiver}, {"async", entry.asynchronous},
+            {"compileTime", entry.compileTime}, {"writable", entry.writable}, {"traitDefault", entry.traitDefault}};
         if (!entry.result.empty()) object["result"] = entry.result;
         if (!entry.receiver.empty()) object["receiver"] = entry.receiver;
         if (!entry.context.empty()) object["context"] = entry.context;
@@ -418,6 +524,7 @@ struct Document {
             entry.result = item.result;
             entry.documentation = item.documentation;
             entry.typeParameters = item.typeParameters;
+            entry.typeArity = entry.typeParameters.size();
             if (item.kind == "type" || item.kind == "enum" || item.kind == "trait" || item.kind == "exception" || item.kind == "typeAlias") {
                 entry.prefix = (item.kind == "typeAlias" ? "type" : item.kind) + std::string(" ");
                 entry.suffix = generics(entry.typeParameters);
@@ -461,7 +568,7 @@ struct Document {
             api.emplace_back(std::move(item));
         }
         json::Object result{{"schemaVersion", 1}, {"compilerVersion", std::string(version)}, {"modules", std::move(scopes)},
-            {"entries", std::move(api)}, {"missingDocumentation", std::move(missing)}};
+            {"entries", std::move(api)}, {"missingDocumentation", std::move(missing)}, {"contractVersion", 1}};
         if (standard) {
             auto keywords = syntaxKeywords();
             std::ranges::sort(keywords);
@@ -476,6 +583,165 @@ struct Document {
     }
 };
 
+struct ApiParameter {
+    std::string name, type, passing;
+    bool variadic;
+    std::optional<std::string> defaultValue;
+};
+
+struct ApiEntry {
+    std::string name, kind, signature, owner, result, receiver;
+    std::int64_t typeArity;
+    bool asynchronous, compileTime, writable, traitDefault;
+    std::set<std::string> bounds, throws;
+    std::vector<ApiParameter> parameters;
+};
+
+using ApiEntries = std::map<std::string, ApiEntry, std::less<>>;
+
+ApiEntries readApi(const fs::path& path) {
+    auto bytes = llvm::MemoryBuffer::getFile(pathText(path));
+    if (!bytes) throw fs::filesystem_error("read API reference", path, bytes.getError());
+    auto invalid = [&] { return Diagnostic{"LYC0004", "需要由当前 Lyra 生成的公开 API 参考数据：" + pathText(path)}; };
+    auto decoded = json::parse((*bytes)->getBuffer());
+    if (!decoded) { llvm::consumeError(decoded.takeError()); throw invalid(); }
+    auto* report = decoded->getAsObject();
+    if (!report || report->getInteger("schemaVersion") != 1 || report->getInteger("contractVersion") != 1) throw invalid();
+    auto* entries = report->getArray("entries");
+    if (!entries) throw invalid();
+    auto string = [&](const json::Object& object, llvm::StringRef name) {
+        if (auto field = object.getString(name)) return field->str();
+        throw invalid();
+    };
+    auto boolean = [&](const json::Object& object, llvm::StringRef name) {
+        if (auto field = object.getBoolean(name)) return *field;
+        throw invalid();
+    };
+    auto strings = [&](const json::Object& object, llvm::StringRef name) {
+        auto* list = object.getArray(name);
+        if (!list) throw invalid();
+        std::set<std::string> values;
+        for (const auto& value : *list) {
+            auto text = value.getAsString();
+            if (!text || !values.insert(text->str()).second) throw invalid();
+        }
+        return values;
+    };
+    ApiEntries result;
+    for (const auto& value : *entries) {
+        auto* entry = value.getAsObject();
+        auto* contract = entry ? entry->getObject("contract") : nullptr;
+        if (!contract) throw invalid();
+        auto arity = contract->getInteger("typeArity");
+        auto* parameters = contract->getArray("parameters");
+        if (!arity || *arity < 0 || !parameters) throw invalid();
+        ApiEntry item{string(*entry, "qualifiedName"), string(*entry, "kind"), string(*entry, "signature"),
+            entry->getString("ownerId").value_or("").str(), string(*contract, "result"), string(*contract, "receiver"), *arity,
+            boolean(*contract, "async"), boolean(*contract, "compileTime"), boolean(*contract, "writable"), boolean(*contract, "traitDefault"),
+            strings(*contract, "bounds"), strings(*contract, "throws"), {}};
+        for (const auto& param : *parameters) {
+            auto* field = param.getAsObject();
+            if (!field) throw invalid();
+            auto* defaultValue = field->get("default");
+            if (!defaultValue) throw invalid();
+            item.parameters.push_back({string(*field, "name"), string(*field, "type"), string(*field, "passing"), boolean(*field, "variadic"),
+                defaultValue->getAsNull() ? std::nullopt : std::optional(string(*field, "default"))});
+        }
+        auto id = string(*entry, "id");
+        if (id.empty() || !result.emplace(std::move(id), std::move(item)).second) throw invalid();
+    }
+    for (const auto& [id, entry] : result) if (!entry.owner.empty() && !result.contains(entry.owner)) throw invalid();
+    return result;
+}
+
+enum class ApiImpact { Compatible, Review, Breaking };
+
+struct ApiChange {
+    ApiImpact impact = ApiImpact::Compatible;
+    json::Array reasons;
+
+    void add(ApiImpact level, llvm::StringRef reason, std::optional<std::size_t> parameter = {}) {
+        impact = std::max(impact, level);
+        json::Object detail{{"code", reason.str()}};
+        if (parameter) detail["parameter"] = *parameter;
+        reasons.emplace_back(std::move(detail));
+    }
+};
+
+ApiChange compareEntry(const ApiEntry& before, const ApiEntry& after) {
+    using enum ApiImpact;
+    ApiChange change;
+    if (before.result != after.result) change.add(Breaking, "result-type-changed");
+    if (before.receiver != after.receiver) change.add(Breaking, "receiver-type-changed");
+    if (before.typeArity != after.typeArity) change.add(Breaking, "type-arity-changed");
+    if (before.asynchronous != after.asynchronous) change.add(Breaking, "async-changed");
+    if (before.compileTime != after.compileTime)
+        change.add(after.compileTime ? Compatible : Breaking, after.compileTime ? "const-added" : "const-removed");
+    if (before.writable != after.writable)
+        change.add(after.writable ? Compatible : Breaking, after.writable ? "field-made-writable" : "field-made-read-only");
+    if (before.traitDefault != after.traitDefault)
+        change.add(after.traitDefault ? Compatible : Breaking, after.traitDefault ? "trait-default-added" : "trait-default-removed");
+    if (!std::ranges::includes(before.bounds, after.bounds)) change.add(Breaking, "constraints-tightened");
+    else if (before.bounds != after.bounds) change.add(Compatible, "constraints-relaxed");
+    if (!std::ranges::includes(before.throws, after.throws)) change.add(Review, "throws-expanded");
+    else if (before.throws != after.throws) change.add(Compatible, "throws-narrowed");
+    if (before.parameters.size() != after.parameters.size()) change.add(Breaking, "parameter-count-changed");
+    for (std::size_t slot = 0; slot < std::min(before.parameters.size(), after.parameters.size()); ++slot) {
+        const auto& old = before.parameters[slot];
+        const auto& next = after.parameters[slot];
+        if (old.name != next.name) change.add(Breaking, "parameter-renamed", slot + 1);
+        if (old.type != next.type || old.passing != next.passing || old.variadic != next.variadic)
+            change.add(Breaking, "parameter-type-changed", slot + 1);
+        if (old.defaultValue) {
+            if (!next.defaultValue) change.add(Breaking, "default-removed", slot + 1);
+            else if (old.defaultValue != next.defaultValue) change.add(Review, "default-value-changed", slot + 1);
+        } else if (next.defaultValue) change.add(Compatible, "default-added", slot + 1);
+    }
+    return change;
+}
+
+int compareApi(std::span<const std::string_view> args) {
+    using enum ApiImpact;
+    if (args.size() < 2 || args.size() > 3 || args[0].empty() || args[1].empty() || args[0].starts_with('-') || args[1].starts_with('-') ||
+        (args.size() == 3 && args[2] != "--fail-on-breaking"))
+        throw Diagnostic{"LYC0001", "用法：lyra doc --compare <旧参考数据.json> <新参考数据.json> [--fail-on-breaking]"};
+    auto before = readApi(fromUtf8(args[0]));
+    auto after = readApi(fromUtf8(args[1]));
+    std::set<std::pair<std::string, std::string>> names;
+    for (const auto& [id, entry] : before) names.emplace(entry.name, entry.kind);
+    json::Array changes;
+    bool breaking = false;
+    auto add = [&](const auto& id, const ApiEntry* old, const ApiEntry* next, ApiChange change) {
+        if (change.reasons.empty()) return;
+        constexpr auto level = std::array{"compatible", "review", "breaking"};
+        const auto& entry = next ? *next : *old;
+        breaking |= change.impact == Breaking;
+        changes.emplace_back(json::Object{{"id", id}, {"name", entry.name}, {"kind", entry.kind},
+            {"impact", level[static_cast<std::size_t>(change.impact)]}, {"reasons", std::move(change.reasons)},
+            {"before", old ? json::Value(old->signature) : json::Value(nullptr)}, {"after", next ? json::Value(next->signature) : json::Value(nullptr)}});
+    };
+    for (const auto& [id, entry] : before) {
+        if (auto next = after.find(id); next != after.end()) add(id, &entry, &next->second, compareEntry(entry, next->second));
+        else {
+            ApiChange change;
+            change.add(Breaking, "removed");
+            add(id, &entry, nullptr, std::move(change));
+        }
+    }
+    for (const auto& [id, entry] : after) if (!before.contains(id)) {
+        ApiChange change;
+        auto owner = before.find(entry.owner);
+        if (owner != before.end() && owner->second.kind == "enum" && entry.kind == "case") change.add(Breaking, "enum-case-added");
+        else if (owner != before.end() && owner->second.kind == "trait" && !entry.traitDefault) change.add(Breaking, "trait-requirement-added");
+        else if (names.contains({entry.name, entry.kind})) change.add(Review, "overload-added");
+        else change.add(Compatible, "added");
+        add(id, nullptr, &entry, std::move(change));
+    }
+    std::cout << llvm::formatv("{0:2}\n", json::Value(json::Object{{"schemaVersion", 1}, {"breaking", breaking}, {"changes", std::move(changes)}})).str();
+    if (!std::cout) throw Diagnostic{"LYI0001", "无法写入 API 差异"};
+    return breaking && args.size() == 3 ? 1 : 0;
+}
+
 void protectOutput(const fs::path& output, const fs::path& input) {
     if (!output.empty() && fs::exists(output) && fs::exists(input) && fs::equivalent(output, input))
         throw Diagnostic{"LYI0001", "文档输出不能覆盖编译输入：" + pathText(input)};
@@ -484,6 +750,7 @@ void protectOutput(const fs::path& output, const fs::path& input) {
 }
 
 int documentReference(std::span<const std::string_view> args, std::string_view version, AnalysisDiagnostics& diagnostics) {
+    if (!args.empty() && args.front() == "--compare") return compareApi(args.subspan(1));
     fs::path root, output;
     PackageOptions options;
     bool standard = false;

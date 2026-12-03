@@ -207,6 +207,62 @@ pub fn lookup(input: String): Int { input.size }
         self.assertEqual(first.keys(), second.keys())
         self.assertNotEqual(first, second)
 
+    def test_api_comparison_with_semantic_types_and_public_reexports(self):
+        self.write('lyra.json', '{"name":"test/api","version":"0.1.0","kind":"lib"}')
+        self.write('src/api.ly', 'pub import self.core.{fetch as lookup}\n')
+        original = '''pub trait Displayable { fn render(): String }
+type HiddenNumber = Int
+pub enum Mode { On, Off }
+pub fn fetch(value: HiddenNumber = 3): Int { value }
+pub fn typeOf<T>(value: T): T { value }
+pub fn same<U>(value: U): U { value }
+pub fn answer(): Int { 42 }
+pub fn priority(value: Int = 11): Int { value }
+pub fn flag(value: Int): Int { value }
+fn implementation(): Int { 42 }
+'''
+        self.write('src/core/lib.ly', original)
+        old = self.root / 'old-api.json'
+        new = self.root / 'new-api.json'
+        self.command(self.root, '-o', old)
+        equivalent = ('\n/// Changed documentation.\n' + original.replace('value: HiddenNumber', 'value: Int64')
+                      .replace('same<U>(value: U): U', 'same<V>(value: V): V').replace('implementation(): Int { 42 }', 'implementation(): Int { 9 }'))
+        self.write('src/core/lib.ly', equivalent, '\r\n')
+        self.command(self.root, '-o', new)
+        self.assertEqual(json.loads(self.command('--compare', old, new, '--fail-on-breaking').stdout)['changes'], [])
+
+        changed = (equivalent.replace('fetch(value: Int64 = 3): Int { value }', 'fetch(key: Int): Int { key }')
+                   .replace('typeOf<T>', 'typeOf<T: Displayable>')
+                   .replace('pub trait Displayable { fn render(): String }', 'pub trait Displayable { fn render(): String; fn describe(): String }')
+                   .replace('On, Off', 'On, Off, Auto').replace('answer(): Int { 42 }', 'answer(): Bool { true }')
+                   .replace('priority(value: Int = 11)', 'priority(value: Int = 12)'))
+        self.write('src/core/lib.ly', changed + 'pub fn flag(value: String): Int { value.size }\npub fn extra(): Unit {}\n')
+        self.command(self.root, '-o', new)
+        compared = self.command('--compare', old, new, '--fail-on-breaking', ok=False)
+        self.assertEqual(compared.returncode, 1)
+        report = json.loads(compared.stdout)
+        self.assertTrue(report['breaking'])
+        self.assertEqual(report, json.loads(self.command('--compare', old, new).stdout))
+        changes = {item['name']: (item['impact'], {reason['code'] for reason in item['reasons']}) for item in report['changes']}
+        rename = ('breaking', {'parameter-renamed', 'default-removed'})
+        self.assertEqual(changes, {
+            'test/api::lookup': rename,
+            'test/api.core::fetch': rename,
+            'test/api.core::typeOf': ('breaking', {'constraints-tightened'}),
+            'test/api.core::Mode.Auto': ('breaking', {'enum-case-added'}),
+            'test/api.core::Displayable.describe': ('breaking', {'trait-requirement-added'}),
+            'test/api.core::answer': ('breaking', {'result-type-changed'}),
+            'test/api.core::priority': ('review', {'default-value-changed'}),
+            'test/api.core::flag': ('review', {'overload-added'}),
+            'test/api.core::extra': ('compatible', {'added'}),
+        })
+
+    def test_api_comparison_rejects_an_incomplete_snapshot(self):
+        invalid = self.write('reference.json', '{"schemaVersion":1,"entries":[]}')
+        result = self.command('--compare', invalid, invalid, '--diagnostics=json', ok=False)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(json.loads(result.stderr)[0]['code'], 'LYC0004')
+
     def test_failed_check_keeps_previous_output_and_emits_diagnostics(self):
         self.write('lyra.json', '{"name":"test/broken","version":"0.1.0","kind":"lib"}')
         source = self.write('src/lib.ly', 'pub fn bad(): Int { "str" }\n')
