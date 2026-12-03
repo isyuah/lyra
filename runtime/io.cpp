@@ -1,5 +1,6 @@
 #include "text_io.h"
 #include "byte_buffer.h"
+#include "fs_glob.h"
 #include "fs_native.h"
 #include "locks.h"
 #include "managed.h"
@@ -1390,18 +1391,17 @@ bool plainEntry(HANDLE entry, bool directory) {
     return (flags & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && ((flags & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory;
 }
 
-int openRooted(const char* root, const char* relative, RootedMode mode, RootedHandle& opened) {
-    const bool atRoot = std::strcmp(relative, ".") == 0;
+DWORD rootedAccess(RootedMode mode) {
+    const auto access = mode == RootedMode::Create ? FILE_GENERIC_WRITE : mode == RootedMode::Read ? FILE_GENERIC_READ :
+        mode == RootedMode::Directory ? FILE_LIST_DIRECTORY : 0;
+    return access |
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+}
+
+int openRelative(const RootedHandle& anchor, const char* relative, RootedMode mode, RootedHandle& opened) {
     const bool create = mode == RootedMode::Create;
     const bool directory = mode == RootedMode::Directory;
     const bool regular = mode == RootedMode::Read || create;
-    const DWORD access = (regular ? (create ? FILE_GENERIC_WRITE : FILE_GENERIC_READ) : (directory ? FILE_LIST_DIRECTORY : 0)) |
-        FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    RootedHandle anchor{openAttributes(root, false, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | (atRoot ? access : 0))};
-    if (anchor.handle == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
-    if (!plainEntry(anchor.handle, true)) return fileInvalid;
-    if (atRoot) { opened.handle = anchor.release(); return 0; }
-
     auto* wide = widePath(relative);
     if (!wide) return fileInvalidUtf8;
     std::wstring path(wide);
@@ -1413,18 +1413,27 @@ int openRooted(const char* root, const char* relative, RootedMode mode, RootedHa
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, anchor.handle, nullptr);
     const auto ntdll = GetModuleHandleW(L"ntdll.dll");
-    const auto openRelative = reinterpret_cast<decltype(&NtCreateFile)>(GetProcAddress(ntdll, "NtCreateFile"));
+    const auto ntCreateFile = reinterpret_cast<decltype(&NtCreateFile)>(GetProcAddress(ntdll, "NtCreateFile"));
     const auto dosStatus = reinterpret_cast<decltype(&RtlNtStatusToDosError)>(GetProcAddress(ntdll, "RtlNtStatusToDosError"));
-    if (!openRelative || !dosStatus) return fileUnsupported;
+    if (!ntCreateFile || !dosStatus) return fileUnsupported;
     IO_STATUS_BLOCK result{};
     const auto flags = (regular ? FILE_NON_DIRECTORY_FILE : (directory ? FILE_DIRECTORY_FILE : 0)) |
         FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT;
     const auto sharing = regular ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    const auto nativeStatus = openRelative(&opened.handle, access, &attributes, &result, nullptr, FILE_ATTRIBUTE_NORMAL,
+    const auto nativeStatus = ntCreateFile(&opened.handle, rootedAccess(mode), &attributes, &result, nullptr, FILE_ATTRIBUTE_NORMAL,
         sharing, create ? FILE_CREATE : FILE_OPEN, flags, nullptr, 0);
     if (nativeStatus < 0) return windowsStatus(dosStatus(nativeStatus));
     if ((regular || directory) && !plainEntry(opened.handle, directory)) return fileInvalid;
     return GetFileType(opened.handle) == FILE_TYPE_DISK ? 0 : fileInvalid;
+}
+
+int openRooted(const char* root, const char* relative, RootedMode mode, RootedHandle& opened) {
+    const bool atRoot = std::strcmp(relative, ".") == 0;
+    RootedHandle anchor{openAttributes(root, false, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | (atRoot ? rootedAccess(mode) : 0))};
+    if (anchor.handle == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
+    if (!plainEntry(anchor.handle, true)) return fileInvalid;
+    if (atRoot) { opened.handle = anchor.release(); return 0; }
+    return openRelative(anchor, relative, mode, opened);
 }
 
 uint8_t rootedKind(DWORD attributes, DWORD tag) {
@@ -1568,6 +1577,102 @@ int rootedInfo(RootedHandle& opened, LyraFsInfo& info) {
 }
 #endif
 
+int openGlobRoot(const char* root, RootedHandle& anchor) {
+#ifdef _WIN32
+    anchor.handle = openAttributes(root, true, rootedAccess(RootedMode::Directory) | FILE_TRAVERSE);
+    if (anchor.handle == INVALID_HANDLE_VALUE) return windowsStatus(GetLastError());
+    return plainEntry(anchor.handle, true) ? 0 : fileInvalid;
+#else
+    anchor.handle = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return anchor.handle >= 0 ? 0 : rootedStatus(errno);
+#endif
+}
+
+int globChildren(RootedHandle& anchor, std::string& relative, std::vector<RootedChild>& children) {
+    RootedHandle directory;
+#ifdef _WIN32
+    if (relative.empty()) return rootedChildren(anchor, children);
+    if (auto status = openRelative(anchor, relative.c_str(), RootedMode::Directory, directory)) return status;
+#else
+    if (relative.empty()) {
+        directory.handle = fcntl(anchor.handle, F_DUPFD_CLOEXEC, 0);
+        if (directory.handle < 0) return rootedStatus(errno);
+    } else {
+        // Directory enumeration stays anchored even if a queued component is replaced by a link.
+        auto parent = anchor.handle;
+        for (size_t start = 0; start < relative.size();) {
+            const auto end = relative.find('/', start);
+            if (end != std::string::npos) relative[end] = '\0';
+            const auto fd = openat(parent, relative.data() + start, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            const auto status = errno;
+            if (end != std::string::npos) relative[end] = '/';
+            if (fd < 0) return rootedStatus(status);
+            RootedHandle previous{std::exchange(directory.handle, fd)};
+            if (end == std::string::npos) break;
+            parent = fd;
+            start = end + 1;
+        }
+    }
+#endif
+    return rootedChildren(directory, children);
+}
+
+int collectGlob(const char* root, const GlobPattern& pattern, std::vector<std::string>& matches) {
+    struct Entry { std::string relative; std::vector<size_t> positions; };
+    std::vector<Entry> pending{{{}, pattern.start()}};
+    std::vector<size_t> next;
+    std::vector<RootedChild> children;
+    lyraRuntime::GcBlocking blocked;
+    RootedHandle anchor;
+    if (auto status = openGlobRoot(root, anchor)) return status;
+    while (!pending.empty()) {
+        auto entry = std::move(pending.back());
+        pending.pop_back();
+        children.clear();
+        if (auto status = globChildren(anchor, entry.relative, children)) {
+            if (!entry.relative.empty() && (status == fileNotFound || status == fsStatus(UV_ENOTDIR) || status == fileInvalid)) continue;
+            return status;
+        }
+        for (const auto& child : children) {
+            const auto matched = pattern.advance(entry.positions, child.name, next);
+            const auto descend = !next.empty() && (child.kind == 2 || child.kind == 0);
+            if (!matched && !descend) continue;
+            auto relative = entry.relative;
+            if (!relative.empty()) relative.push_back(pathSeparator);
+            relative += child.name;
+            if (matched) matches.push_back(relative);
+            if (descend) pending.push_back({std::move(relative), next});
+        }
+    }
+    return 0;
+}
+
+}
+
+extern "C" LyraFsDirectory* lyraFsGlob(const void* root, const void* expression, uint8_t includeHidden) {
+    const std::string base(pathView(root));
+    GlobPattern pattern(includeHidden != 0);
+    lyraRuntime::GcNativeRoots input(expression);
+    auto* result = lyraGcAllocTyped<LyraFsDirectory, offsetof(LyraFsDirectory, names)>();
+    *result = {};
+    lyraRuntime::GcNativeRoots roots(result);
+    if (!validPath(base) || !pattern.parse(pathView(expression))) {
+        result->status = fileInvalid;
+        return result;
+    }
+    std::vector<std::string> matches;
+    result->status = collectGlob(base.c_str(), pattern, matches);
+    if (result->status || matches.empty()) return result;
+    std::ranges::sort(matches);
+    result->count = static_cast<int64_t>(matches.size());
+    result->names = lyraGcAllocRefs<const void*>(matches.size());
+    for (size_t index = 0; index < matches.size(); ++index) {
+        const auto& match = matches[index];
+        const auto* value = lyraStringFromBytes(match.data(), match.size());
+        lyraRuntime::gcWrite(result->names + index);
+        result->names[index] = value;
+    }
+    return result;
 }
 
 extern "C" int64_t lyraFsMkdir(const void* path) {

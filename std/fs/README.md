@@ -5,10 +5,15 @@
 - `mkdirAll(path): Result<Unit, IoError>` 创建缺少的父目录，已存在的目录成功；同名文件或其他系统失败返回错误。`removeFile(path): Result<Unit, IoError>` 删除单个文件，不遍历目录。
 - `stat(path, followSymlinks: true)` 返回 `Result<FileInfo?, IoError>`。缺失为 `Ok(None)`。`stat(file)` 从打开的句柄取样，路径重新指向其他文件时仍返回原句柄的信息。快照包含种类、大小、可用的时间、文件身份和硬链接数。`exists`、`isDir` 共享相同的路径检查。
 - `diskSpace(path)` 查询已有文件或目录所在卷的总空间、空闲空间和调用方可用空间，单位为字节。Linux 的保留块和 Windows 的配额可能让可用空间小于空闲空间。
+- `glob(pattern, root:)` 从根目录返回排序后的相对 `Path`。模式用 `/` 分段，`*`、`?`、`[a-z]`、`[!abc]` 匹配单段，独立的 `**` 可以跨目录。默认按字面大小写匹配，隐藏点文件需要显式前导 `.` 或 `includeHidden: true`。目录链接本身可以匹配，遍历跳过链接指向的子树。
 - `rename(from, to, replace: false)` 是同文件系统的原子重命名，默认使用原生不覆盖操作；`copy(from, to, replace: false)` 复制文件，默认独占创建目标，不承诺原子替换或完整元数据复制。需要覆盖时显式指定 `replace: true`。
 - `removeDir(path)` 只删除空目录，不递归。`cwd(): Result<String, IoError>` 读取当前进程的工作目录。
 - `createTempFile(directory, prefix: String = "lyra-"): Result<TempFile, IoError>` 在指定目录独占创建文件，返回实际 `path` 和可写的 `file: File`，不关闭后再打开。前缀不可含 `/`、`\`、`:` 或 NUL。通过 `file.close()` 和 `removeFile(path)` 显式清理。
 - `atomicWrite(path, bytes): Result<Unit, IoError>` 先写完并关闭同目录的独占临时文件，再通过原生重命名替换目标。读者不会看到部分写入；失败时清理临时文件并保留主错误。不复制原文件元数据，不承诺掉电持久性。
+
+`tryFileLock(path, mode:, create:)` 尝试取得文件的共享锁或独占锁。已被占用时返回 `Ok(None)`，成功后可调用 `FileLock.close()`。`withFileLock` 在回调结束时释放锁，遇到竞争返回 `Busy`。`withFileLockAsync` 在阻塞池尝试获取锁，遇到竞争时可取消地等待，并在回调及子任务收尾后释放锁。
+
+跨进程协作应锁定一个路径稳定的独立锁文件。Linux 使用 `flock`，Windows 锁定整个字节范围，其他句柄的读写也可能受限。锁的存续期跟随已打开的文件，替换锁文件会改变后续调用所锁定的对象。`create: true` 会保留已有文件内容。
 
 `Path` 保留本机拼写和原生字节。Linux 可表示非 UTF-8 名称，Windows 在 UTF-8 和宿主的宽字符路径之间转换，保留卷相对路径、根相对路径和 UNC 语义。`join`、`parent`、`prefix`、`root`、`components`、`name`、`stem` 和 `extension` 按宿主规则拆分或组合路径。`components()` 保留字面的 `.` 和 `..`，从根与卷前缀之后开始。`withName` 和 `withExtension` 校验替换内容，扩展名带前导点，用空字节串移除。`normalized()` 按字面处理分隔符、`.` 和 `..`，无需访问磁盘。路径比较使用存储的拼写，已打开文件可通过 `FileInfo.identity` 比较身份。
 

@@ -112,11 +112,20 @@ async fn main(): Result<Unit, Error> {
 }
 ```
 
+## 文件匹配、锁和宿主资源
+
+`std.fs.glob("**/*.ly", root: directory)` 返回相对根目录的原生 `Path`，按路径字节排序。`*`、`?` 和字符范围匹配单个组件，独立的 `**` 跨目录。默认只在模式显式以 `.` 开头时匹配隐藏点文件。目录链接可以出现在结果中，遍历会跳过链接指向的子树。
+
+`tryFileLock` 返回共享锁、独占锁或表示竞争的 `Ok(None)`。跨进程协作可用独立锁文件，通过 `withFileLock` 或 `withFileLockAsync` 管理生命周期。异步形式可用任务截止时间限制等待，取消时会释放已取得的锁。
+
+`std.os.cpuCount()`、`memoryInfo()` 和 `uptime()` 分别查询宿主在线逻辑 CPU、物理内存和开机以来的时长。`std.fs.diskSpace(path)` 查询已有路径所在卷的空间，区分空闲字节和调用方可用字节。`std.os` 的进程控制函数接受正在运行的 PID，可从 `ChildProcess.pid` 取得子进程 ID。
+
 ## 相关
 
 - [std.time 参考](../../reference/std/time/)
 - [std.io 参考](../../reference/std/io/)
 - [std.fs 参考](../../reference/std/fs/)
+- [std.os 参考](../../reference/std/os/)
 - [std.task 参考](../../reference/std/task/)
 - [std.math 参考](../../reference/std/math/)
 - [JSONL 统计 CLI 教程](../../guide/jsonlines-cli/)

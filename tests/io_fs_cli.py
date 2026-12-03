@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from platform_cli import executable
+from platform_cli import WINDOWS, executable, running
 
 
 COMPILER = Path(sys.argv.pop(1)).resolve()
@@ -466,6 +466,125 @@ async fn main(): Result<Unit, Error> {
     Ok({})
 }
 ''')
+
+    def test_glob_matches_native_paths_without_following_links(self):
+        root = self.package / 'tree'
+        for name in ('a.ly', 'sub/b.ly', 'sub/deep/c.ly', 'sub/sub/d.ly', '.hidden/e.ly',
+                     'sub/.ignored.ly', 'sub/UP.LY', '🦊7.txt', '[name].txt'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        try:
+            (root / 'linked').symlink_to(root / 'sub', target_is_directory=True)
+        except OSError:
+            if not WINDOWS:
+                raise
+        if not WINDOWS:
+            with open(os.fsencode(root) + b'/\xff.raw', 'wb'):
+                pass
+        self.run_app(r'''
+import std.fs.{Path, glob}
+import std.os.{Platform, platform}
+
+fn main(): Unit {
+    val root = require(Path.fromText("tree"))
+    val paths = require(glob("**/[a-d].ly", root))
+    #assert(paths.size == 4)
+    #assert(paths[0].name() == Some(b"a.ly") && paths[1].name() == Some(b"b.ly"))
+    #assert(paths[2].name() == Some(b"c.ly") && paths[3].name() == Some(b"d.ly"))
+    #assert(require(glob("**/**/sub/**/*.ly", root)).size == 3)
+    #assert(require(glob("**/*.ly", root, includeHidden: true)).size == 6)
+    #assert(require(glob(".hidden/*.ly", root)).size == 1)
+    #assert(require(glob("**/[!ab].ly", root)).size == 2)
+    #assert(require(glob("?[0-9].txt", root))[0].text() == Some("🦊7.txt"))
+    #assert(require(glob(r"\[name\].txt", root))[0].text() == Some("[name].txt"))
+    #assert(require(glob("*", root)).size >= 4)
+    #assert(require(glob("linked/**/*.ly", root)).size == 0)
+    if platform() == Platform.Linux {
+        #assert(require(glob("linked", root)).size == 1)
+        #assert(require(glob("?.raw", root))[0].bytes() == b"\xff.raw")
+    }
+    for pattern in ["", "/absolute", "a/../b", "a//b", "[z-a]", "["] {
+        #assert(hasError(glob(pattern, root), IoErrorKind.Invalid))
+    }
+    #assert(hasError(glob("*", require(Path.fromText("missing"))), IoErrorKind.NotFound))
+}
+''')
+
+    def test_whole_file_locks_contend_across_processes_and_release_on_cancel(self):
+        app = self.build(r'''
+import std.fs.{FileLockMode, Path, tryFileLock, withFileLock, withFileLockAsync}
+import std.io.{readLine, stdout}
+import std.os.{args}
+import std.task.{withTimeout}
+
+async fn main(): Result<Unit, Error> {
+    val path = Path.fromText("sidecar")?
+    val role = (args()?)[0]
+    if role == "holder" {
+        val lock = (tryFileLock(path, create: true)?).unwrap()
+        defer lock.close()
+        print("ready")
+        stdout().flush()?
+        val _ = readLine()?
+        return Ok({})
+    }
+    if role == "contender" {
+        #assert(tryFileLock(path)? == None && tryFileLock(path, FileLockMode.Shared)? == None)
+        #assert(hasError(withFileLock<Unit>(path, () => { Ok({}) }), IoErrorKind.Busy))
+        val outcome = awaitOutcome(withTimeout(100, withFileLockAsync<Unit>(path, async (): Result<Unit, IoError> => {
+            throw Exception("entered an unavailable lock")
+        })))
+        #assert(match outcome { Cancelled(errors) => errors.size == 0, _ => false })
+        return Ok({})
+    }
+    val created = Path.fromText("new-sidecar")?
+    #assert(hasError(tryFileLock(created), IoErrorKind.NotFound))
+    (tryFileLock(created, FileLockMode.Shared, create: true)?).unwrap().close()
+    val first = (tryFileLock(path, FileLockMode.Shared)?).unwrap()
+    val second = (tryFileLock(path, FileLockMode.Shared)?).unwrap()
+    #assert(tryFileLock(path)? == None)
+    first.close()
+    #assert(tryFileLock(path)? == None)
+    second.close()
+    second.close()
+
+    try {
+        val _ = withFileLock<Unit>(path, () => { throw Exception("failed under lock") })
+    } catch error: Exception { #assert(error.message == "failed under lock") }
+
+    val entered = Channel<Unit>(0)
+    val scoped = spawn withFileLockAsync<Unit>(path, async (): Result<Unit, IoError> => {
+        #assert(tryFileLock(path)? == None)
+        await entered.send({})
+        await sleepMs(30000)
+        Ok({})
+    })
+    val _ = await entered.receive()
+    scoped.cancel()
+    #assert(match awaitOutcome(scoped) { Cancelled(errors) => errors.size == 0, _ => false })
+    val held = (tryFileLock(path)?).unwrap()
+    val waiting = spawn withFileLockAsync<Int>(path, async (): Result<Int, IoError> => { Ok(7) })
+    await sleepMs(60)
+    held.close()
+    #assert((await waiting)? == 7)
+    (tryFileLock(path)?).unwrap().close()
+    Ok({})
+}
+''')
+        lock = self.package / 'sidecar'
+        lock.write_bytes(b'original')
+        with running([app, 'holder'], cwd=self.package) as (holder, output):
+            self.assertEqual(output.line(), b'ready\n', holder.poll())
+            result = subprocess.run([app, 'contender'], cwd=self.package, capture_output=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            holder.stdin.write(b'now\n')
+            holder.stdin.flush()
+            self.assertEqual(holder.wait(timeout=8), 0, holder.stderr.read().decode())
+        result = subprocess.run([app, 'released'], cwd=self.package, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(lock.read_bytes(), b'original')
+        self.assertEqual((self.package / 'new-sidecar').read_bytes(), b'')
 
     def test_file_mapping_uses_scoped_ranges_and_caller_buffers(self):
         self.run_app(r'''
