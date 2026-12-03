@@ -192,7 +192,16 @@ fn main(): Unit {
 }
 
 pub fn unused(): Int {
-    3
+    const value: Int =
+        3
+    return value
+    4
+}
+
+pub fn optional(value: Int =
+    7
+): Int {
+    value
 }
 ''', encoding='utf-8')
         (self.app / 'src/workers.ly').write_text('''pub async fn workers(): Int {
@@ -208,7 +217,7 @@ pub fn unused(): Int {
         cases = self.app / 'tests'
         cases.mkdir()
         for name, condition, answer in [('left', 'true', 1), ('right', 'false', 2)]:
-            (cases / f'{name}.ly').write_text('''import self.{branch, workers}
+            (cases / f'{name}.ly').write_text('''import self.{branch, optional, workers}
 import std.os.{args}
 
 async fn main(): Unit {
@@ -217,8 +226,10 @@ async fn main(): Unit {
     await sleepMs(0)
     #assert(branch(CONDITION) == ANSWER)
     #assert(await workers() == 42)
+    OPTIONAL
 }
-'''.replace('CONDITION', condition).replace('ANSWER', str(answer)), encoding='utf-8')
+'''.replace('CONDITION', condition).replace('ANSWER', str(answer)).replace(
+                'OPTIONAL', '#assert(optional() == 7)' if condition == 'true' else ''), encoding='utf-8')
 
         report = self.root / '覆盖率.info'
 
@@ -228,13 +239,13 @@ async fn main(): Unit {
             self.assertNotIn('/tests/', ''.join(records))
             return dict(tuple(map(int, line[3:].split(','))) for line in source.splitlines() if line.startswith('DA:'))
 
-        self.command('test', self.app, '--coverage', report, '--case', 'tests/left.ly')
-        self.assertEqual(lines(), {2: 1, 3: 1, 5: 0, 10: 0})
+        self.command('test', self.app, '--coverage', report, '--case', 'tests/right.ly')
+        self.assertEqual(lines(), {2: 1, 3: 0, 5: 1, 10: 0, 12: 0, 17: 0, 19: 0})
         run = self.command('test', self.app, '--coverage', report, '--release', '--timings', '--format=json')
         left, right = json.loads(run.stdout)['tests']
         self.assertEqual((left['status'], right['status']), ('passed', 'passed'))
         self.assertGreater(right['timings']['reusedFiles'], 0)
-        self.assertEqual(lines(), {2: 2, 3: 1, 5: 1, 10: 0})
+        self.assertEqual(lines(), {2: 2, 3: 1, 5: 1, 10: 0, 12: 0, 17: 1, 19: 1})
         workers = lines('workers.ly')
         self.assertEqual({line: workers[line] for line in (3, 6)}, {3: 2, 6: 2})
         self.command('test', self.app, '--case', 'tests/left.ly')

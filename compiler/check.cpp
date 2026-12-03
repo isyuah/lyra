@@ -2636,7 +2636,9 @@ struct Checker {
         if (const auto* call = std::get_if<Call>(&expr.node); call && fn.expressions[id].callee != Callee::Function)
             rejectReferenceArguments(*call);
         if (observedExpressions && id < observedExpressions->size()) (*observedExpressions)[id] = true;
-        return fn.expressions[id].type = type;
+        auto& info = fn.expressions[id];
+        if (reachable && materializing() && std::ranges::none_of(workers, &WorkerScope::compileTime)) info.runtimeSite = true;
+        return info.type = type;
     }
 
     ErrorDisplay displayError(Type type, Span site, bool requireMessage, bool useMethod = true) {
