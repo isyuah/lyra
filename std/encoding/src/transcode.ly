@@ -45,27 +45,47 @@ pub enum UnicodeEncoding {
 
 /// Character encodings accepted by the text converter. Unicode byte order is explicit.
 pub enum TextEncoding {
+    /// UTF-8 with one to four bytes per scalar.
     Utf8,
+    /// UTF-16 with little-endian code units.
     Utf16LE,
+    /// UTF-16 with big-endian code units.
     Utf16BE,
+    /// UTF-32 with little-endian code units.
     Utf32LE,
+    /// UTF-32 with big-endian code units.
     Utf32BE,
     /// Windows Western European code page 1252.
     Windows1252,
+    /// ISO-8859-1 (Latin-1) for Western European languages.
     Iso8859_1,
+    /// ISO-8859-2 (Latin-2) for Central and Eastern European languages.
     Iso8859_2,
+    /// ISO-8859-3 (Latin-3), including Maltese and Esperanto.
     Iso8859_3,
+    /// ISO-8859-4 (Latin-4) for northern European languages.
     Iso8859_4,
+    /// ISO-8859-5 for Cyrillic.
     Iso8859_5,
+    /// ISO-8859-6 for Arabic.
     Iso8859_6,
+    /// ISO-8859-7 for Greek.
     Iso8859_7,
+    /// ISO-8859-8 for Hebrew.
     Iso8859_8,
+    /// ISO-8859-9 (Latin-5) for Turkish and Western European languages.
     Iso8859_9,
+    /// ISO-8859-10 (Latin-6) for Nordic languages.
     Iso8859_10,
+    /// ISO-8859-11 for Thai.
     Iso8859_11,
+    /// ISO-8859-13 (Latin-7) for Baltic languages.
     Iso8859_13,
+    /// ISO-8859-14 (Latin-8) for Celtic languages.
     Iso8859_14,
+    /// ISO-8859-15 (Latin-9) for Western European languages, including the euro sign.
     Iso8859_15,
+    /// ISO-8859-16 (Latin-10) for South-Eastern European languages.
     Iso8859_16,
     /// GBK with Windows code page 936 mappings.
     Gbk,
@@ -103,7 +123,9 @@ fn textFormat(encoding: TextEncoding): Int {
 
 /// An initial Unicode byte order mark and the length of its byte sequence.
 pub struct TextBom(
+    /// The Unicode encoding and byte order identified by the mark.
     pub val encoding: TextEncoding,
+    /// Number of bytes occupied by the mark at the start of the input.
     pub val byteCount: Int,
 ) {}
 
