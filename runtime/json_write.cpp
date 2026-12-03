@@ -46,6 +46,12 @@ const void* floatText(Float number) {
     return lyraStringFromBytes(text.data(), text.size());
 }
 
+template<class Float>
+const Node* floatNode(Float number) {
+    char buffer[32];
+    return numberNode(floatFragment(number, std::numeric_limits<Float>::max_digits10, buffer), false);
+}
+
 bool needsEscape(unsigned char byte) { return byte < 32 || byte == '"' || byte == '\\'; }
 
 std::string_view escaped(unsigned char byte, char* output) {
@@ -211,10 +217,8 @@ private:
 
 extern "C" const void* lyraJsonFloat32Text(float value) { return floatText(value); }
 extern "C" const void* lyraJsonFloat64Text(double value) { return floatText(value); }
-extern "C" const Node* lyraJsonFloat(double value) {
-    char buffer[32];
-    return numberNode(floatFragment(value, std::numeric_limits<double>::max_digits10, buffer), false);
-}
+extern "C" const Node* lyraJsonFloat32(float value) { return floatNode(value); }
+extern "C" const Node* lyraJsonFloat(double value) { return floatNode(value); }
 
 extern "C" const void* lyraJsonQuote(const void* text) {
     GcNativeRoots roots(text);

@@ -80,22 +80,72 @@ fn main(): Unit {
     def test_handwritten_codec_composes_and_preserves_paths(self):
         self.main.write_text(r'''import std.json.{JsonCodec}
 import std.json.{jsonCodec}
-import std.json.{quoteJson}
+import std.json.{jsonString}
 struct Label(pub val text: String)
 fn labelWire(): JsonCodec<Label> {
-    jsonCodec<Label>((item) => { quoteJson(item.text) }, (node, path) => { Ok(Label(node.readString(path)?)) })
+    jsonCodec<Label>((item, path) => {
+        if item.text == "" { return Err(path + ": empty label") }
+        Ok(jsonString(item.text))
+    }, (node, path) => { Ok(Label(node.readString(path)?)) })
 }
 #derive(Json)
 struct Card([jsonCodec("labelWire")] pub val labels: List<Label> = [])
 fn main(): Unit {
     val codec = Card.jsonCodec()
     print(codec.encode(Card([Label("A")])))
+    print(match codec.write(Card([Label("")]), "$.card") { Ok(_) => "accepted", Err(error) => error })
     print(match codec.decode("{}") { Ok(card) => card.labels.size.toString(), Err(error) => error })
     print(match codec.decode(r#"{"labels":["ok",false]}"#) { Ok(_) => "accepted", Err(error) => error })
 }''', encoding='utf-8')
         run = self.command('run')
         self.assertEqual(run.returncode, 0, run.stderr.decode())
-        self.assertEqual(run.stdout.decode().splitlines(), ['{"labels":["A"]}', '0', '$.labels[1]: expected String'])
+        self.assertEqual(run.stdout.decode().splitlines(),
+                         ['{"labels":["A"]}', '$.card.labels[0]: empty label', '0', '$.labels[1]: expected String'])
+
+    def test_derived_codec_writes_nodes_and_accepts_dynamic_and_decimal_fields(self):
+        self.main.write_text(r'''import model.{WirePage}
+import std.decimal.{Decimal as Exact}
+import std.json.{JsonValue as Node, jsonNull, jsonObject, parseJson}
+
+#derive(Json)
+struct Envelope(pub val payload: Node, pub val total: Exact)
+#derive(Json)
+enum Event { Ping, Data(Node), Batch(Node, Exact) }
+
+fn main(): Unit {
+    val original = parseJson(r#"{"payload":{"anything":[1e400,null]},"total":9007199254740993.0}"#).unwrap()
+    val codec = Envelope.jsonCodec()
+    val envelope = codec.read(original).unwrap()
+    val value = codec.write(envelope).unwrap()
+    val result = jsonObject().put("message", value).build()
+    #assert(result.field("message") == original)
+    #assert(result.field("message").field("payload").field("anything").item(0).encode() == "1e400")
+    #assert(envelope.total == Exact.parse("9007199254740993.0").unwrap())
+    #assert(Envelope.fromJson(envelope.toJson()).unwrap().payload == envelope.payload)
+    #assert(codec.read(parseJson(r#"{"payload":null,"total":0}"#).unwrap()).unwrap().payload.isNull())
+
+    val pageCodec = WirePage<Node>.jsonCodec()
+    val page = WirePage<Node>([jsonNull(), value])
+    #assert(pageCodec.write(page).unwrap().field("items").item(1) == original)
+    val events = Event.jsonCodec()
+    #assert(events.write(Event.Ping).unwrap().encode() == r#"{"tag":"Ping"}"#)
+    #assert(events.write(Event.Data(jsonNull())).unwrap().field("value").isNull())
+    val event = events.write(Event.Batch(value, envelope.total)).unwrap()
+    #assert(event.field("value").item(0) == original)
+    #assert(events.read(event).unwrap() == Event.Batch(value, envelope.total))
+
+    val missing = original.field("unknown")
+    print(match codec.write(Envelope(missing, envelope.total), "$.response") { Ok(_) => "accepted", Err(error) => error })
+    print(match events.write(Event.Batch(missing, envelope.total)) { Ok(_) => "accepted", Err(error) => error })
+    print(match Envelope.fromJson(r#"{"total":3}"#) { Ok(_) => "accepted", Err(error) => error })
+}
+''', encoding='utf-8')
+        for flags in ([], ['--release']):
+            with self.subTest(flags=flags):
+                run = self.command('run', *flags)
+                self.assertEqual(run.returncode, 0, run.stderr.decode())
+                self.assertEqual(run.stdout.decode().splitlines(),
+                                 ['$.response.payload: missing value', '$.value[0]: missing value', '$.payload: missing value'])
 
     def test_composed_codecs_keep_paths_and_nested_sum_states(self):
         self.main.write_text(r'''import model.{wire as userWire}

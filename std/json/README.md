@@ -78,9 +78,11 @@ import models.{User as Author}
 struct Article(pub val authors: List<Author?>)
 ```
 
-`JsonCodec<T>.encode(value)` 返回 JSON 文本。`decode(text)` 从 `$` 开始严格解码，`decodeIgnoringUnknownFields(text)` 允许未知键。`read(node, path)` 可直接解码已有 `JsonValue`，继承它的未知键策略，路径从传入的 `path` 继续。因此 `Article` 中第二位作者的字段错误会带上 `$.authors[1]`。这三个读取入口都返回 `Result<T,String>`。
+`JsonCodec<T>.write(value, path)` 返回 `Result<JsonValue,String>`，可将节点直接交给构造器或 `writeJson`。`encode(value)` 在根路径构造节点并转成 JSON 文本，写入失败会抛出 `Exception`。`read(node, path)` 直接解码已有节点，继承它的未知键策略。`write` 和 `read` 的默认路径都是 `$`，嵌套字段或数组项会补上各自的路径，例如 `$.authors[1]`。`decode(text)` 从 `$` 开始严格解码，`decodeIgnoringUnknownFields(text)` 允许未知键。
 
-手写格式可用 `std.json.jsonCodec<T>(encode, read)` 创建同一类型的编解码器。`encode` 的签名为 `(T) -> String`，`read` 的签名为 `(JsonValue, String) -> Result<T,String>`。字段标记指定的工厂须按零参数调用并返回该字段最内层元素的 `JsonCodec<T>`，编译时检查类型。
+手写格式用 `std.json.jsonCodec<T>(write, read)` 创建编解码器。`write` 的签名为 `(T, String) -> Result<JsonValue,String>`，`read` 的签名为 `(JsonValue, String) -> Result<T,String>`。两个回调都接收诊断路径。字段标记指定的工厂须按零参数调用并返回该字段最内层元素的 `JsonCodec<T>`，编译时检查类型。
+
+派生类型可以直接声明 `JsonValue` 字段或枚举载荷。`JsonValue.jsonCodec()` 会传递节点本身，允许显式 `null`，缺失值会返回带路径的错误。派生类型也可以声明 `std.decimal.Decimal` 字段，或通过 `jsonCodecDecimal()` 显式组合精确数字的 codec。
 
 ### 组合编解码器
 
@@ -98,11 +100,14 @@ struct Article(pub val authors: List<Author?>)
 |---|---|
 | `Int8`、`Int16`、`Int32`、`Int`/`Int64`、`UInt8`、`UInt16`、`UInt32`、`UInt`/`UInt64` | 只接受不带小数点或指数的 JSON 整数，不把 `1.0`、`1e0` 或字符串 `"1"` 当成整数。落在目标类型范围外返回带路径的 `Err`，如 `$.rows[0]: out of range for UInt8`。 |
 | `Float`/`Float64`、`Float32` | 接受 JSON 数字，直接按目标精度舍入。过大而舍入成无穷时返回带路径的 `Err`，很小的数可舍入成次正规数或带符号的零。 |
+| `std.decimal.Decimal` | 保留 JSON 数字的精确十进制系数和标度。 |
 
 完整文本和流式解析均保留精确十进制数，可读写超出机器整数和浮点范围的 JSON 数字。`node.readDecimal(path)` 返回 `std.decimal.Decimal`，可用 `compareNumeric` 比较数值、用 `isMultipleOf` 判断精确倍数。用 `jsonDecimal(value)` 将 `Decimal` 构造成节点。解析时要求小数位数减去字面量指数后的标度能用 `Int` 表示，定宽数值类型的范围在读取时检查。
 
 `node.isInteger()` 按数学值判断整数，因此 `1.0`、`1e0` 和 `1` 都返回 `true`。`readInt` 等定宽整数入口继续要求整数字面量。
 
 有限浮点按其自身精度写出可往返的十进制，整数值的浮点保留小数或指数语法，`-0.0` 保留符号。`toJson()` 遇到 NaN 或正负无穷会抛可捕获的 `Exception`。手写编码时用 `float32Text(value)`、`float64Text(value)` 遵守同一规则。解码失败返回 `Result.Err`。
+
+从文本解析后重新编码时，小数、指数和超出定宽整数范围的数保留输入字面量。`jsonFloat` 则使用生成的可往返十进制值参与精确比较。
 
 [标准派生器](../meta/macros/derive.ly)本身用 Lyra 编写，根据实际声明生成代码，与手写函数一起做名称解析和静态检查。运行时静态链接 Jansson，用于浮点数的十进制转换。

@@ -6,6 +6,7 @@ extern fn lyraJsonBool(value: Bool): ManagedHandle;
 extern fn lyraJsonInt(value: Int): ManagedHandle;
 extern fn lyraJsonUInt(value: UInt64): ManagedHandle;
 extern fn lyraJsonDecimal(value: String): ManagedHandle;
+extern fn lyraJsonFloat32(value: Float32): ManagedHandle;
 extern fn lyraJsonFloat(value: Float64): ManagedHandle;
 extern fn lyraJsonString(value: String): ManagedHandle;
 extern fn lyraJsonContainer(size: Int, object: Bool): ManagedHandle;

@@ -47,6 +47,13 @@ pub struct JsonValue(val handle: ManagedHandle,
     /// 组合解码时是否拒绝未声明字段；子节点继承此设置。
     pub val rejectsUnknownFields: Bool
 ) {
+    /// 直接传递动态 JSON 节点。显式 `null` 是有效值，缺失节点会报告路径错误。
+    pub static fn jsonCodec(): JsonCodec<JsonValue> {
+        JsonCodec<JsonValue>((value, _) => { Ok(value) }, (node, path) => {
+            if node.missing() { Err(path + ": missing value") } else { Ok(node) }
+        })
+    }
+
     /// 返回当前节点的 JSON 类型。
     pub fn kind(): JsonKind {
         match lyraJsonKind(handle) {

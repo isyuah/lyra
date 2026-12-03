@@ -1,7 +1,7 @@
 import std.io.{ByteBuffer, ByteView, IoError, MutableByteView}
 import std.rand.{secureFill}
 import std.hash.{legacySha1}
-import std.json.{JsonCodec, JsonValue, jsonCodec, quoteJson}
+import std.json.{JsonCodec, JsonValue, jsonCodec, jsonString}
 import std.text.{StringOps}
 import std.time.{Clock}
 
@@ -132,7 +132,7 @@ fn finishUuid(buffer: ByteBuffer, version: UInt8): Result<Uuid, Error> {
 
 /// JSON string codec using the canonical hyphenated UUID representation.
 pub fn jsonCodecUuid(): JsonCodec<Uuid> {
-    jsonCodec<Uuid>((value) => { quoteJson(value.toString()) }, (node: JsonValue, path: String) => {
+    jsonCodec<Uuid>((value, _) => { Ok(jsonString(value.toString())) }, (node: JsonValue, path: String) => {
         match Uuid.parse(node.readString(path)?) {
             Ok(value) => Ok(value), Err(error) => Err(path + ": " + error.message()),
         }

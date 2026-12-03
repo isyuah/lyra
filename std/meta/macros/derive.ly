@@ -49,6 +49,9 @@ fn codecFor(typeNode: Syntax, factory: String, prefix: String, optionMode: Strin
     if !json && syntaxKind(typeNode) == "standard" && syntaxTypeModule(typeNode) == "std.time" {
         if name == "Date" || name == "TimeOfDay" || name == "LocalDateTime" || name == "DateTime" { return syntaxCodeAt(typeNode, api + name + "()") }
     }
+    if json && name == "Decimal" && syntaxKind(typeNode) == "standard" && syntaxTypeModule(typeNode) == "std.decimal" {
+        return syntaxCodeAt(typeNode, api + "Decimal()")
+    }
     if syntaxKind(typeNode) == "parameter" {
         var index = 0
         while index < typeParameterCount() {
@@ -88,6 +91,7 @@ fn fieldKey(index: Int, attribute: String): String {
 
 fn jsonImports(prefix: String): String {
     dataImport("JsonValue", prefix, true) + dataImport("JsonCodec", prefix, true) + dataImport("JsonMapped", prefix, true) + dataImport("jsonCodec", prefix, true) + dataImport("parseJson", prefix, true) + dataImport("quoteJson", prefix, true) + dataImport("keyPath", prefix, true) + dataImport("checkFields", prefix, true) + dataImport("readTag", prefix, true) + dataImport("readTaggedValue", prefix, true) +
+    dataImport("jsonObject", prefix, true) + dataImport("jsonArray", prefix, true) + dataImport("jsonString", prefix, true) + dataImport("jsonCodecDecimal", prefix, true) +
     dataImport("jsonCodecString", prefix, true) + dataImport("jsonCodecChar", prefix, true) + dataImport("jsonCodecBool", prefix, true) + dataImport("jsonCodecUnit", prefix, true) + dataImport("jsonCodecFloat32", prefix, true) + dataImport("jsonCodecFloat64", prefix, true) +
     dataImport("jsonCodecInt", prefix, true) + dataImport("jsonCodecInt8", prefix, true) + dataImport("jsonCodecInt16", prefix, true) + dataImport("jsonCodecInt32", prefix, true) + dataImport("jsonCodecInt64", prefix, true) + dataImport("jsonCodecUInt8", prefix, true) + dataImport("jsonCodecUInt16", prefix, true) + dataImport("jsonCodecUInt32", prefix, true) + dataImport("jsonCodecUInt64", prefix, true) +
     dataImport("jsonCodecList", prefix, true) + dataImport("jsonCodecOptionalField", prefix, true) + dataImport("jsonCodecNullable", prefix, true) + dataImport("jsonCodecOption", prefix, true) + dataImport("jsonCodecResult", prefix, true) + dataImport("jsonCodecStringMap", prefix, true)
@@ -105,7 +109,8 @@ fn wrappers(typeName: String, prefix: String, format: String, parameters: String
     val json = format == "Json"
     val moreParams = if parameters == "" { "" } else { ", " + parameters }
     val more = if codecs == "" { "" } else { ", " + codecs }
-    val write = typeName + "." + prefix + "Write(this" + (if json { "" } else { ", \"$\", false" }) + more + ")"
+    val write = if json { typeName + ".jsonCodec(" + codecs + ").encode(this)" }
+                else { typeName + "." + prefix + "Write(this, \"$\", false" + more + ")" }
     val parse = prefix + "parse" + format + "(text)?"
     val read = "(text: String" + moreParams + "): Result<Self,String> { " + typeName + "." + prefix + "Read("
     val tail = ", \"$\"" + more + ") }\n"
@@ -124,7 +129,7 @@ fn codecFactories(target: String, prefix: String, format: String): String {
     val parameters = codecParameters(prefix, codecType)
     val codecs = codecArguments(prefix)
     val more = if codecs == "" { "" } else { ", " + codecs }
-    val input = if json { "item" } else { "item, path, inline" }
+    val input = if json { "item, path" } else { "item, path, inline" }
     val writer = "(" + input + ") => { " + typeName + "." + prefix + "Write(" + input + more + ") }"
     val reader = "(node, path) => { " + typeName + "." + prefix + "Read(node, path" + more + ") }"
     val result = "): " + codecType + "<Self> { "
@@ -158,8 +163,8 @@ fn deriveStruct(target: String, prefix: String, format: String): Syntax {
     val parameters = codecParameters(prefix, codecType)
     val codecs = codecArguments(prefix)
     val moreParams = if parameters == "" { "" } else { ", " + parameters }
-    var encoding = "static fn " + prefix + "Write(value: Self" + (if json { "" } else { ", path: String, inline: Bool" }) + moreParams + "): String {\n" +
-        (if json { "var output = \"{\"\n" } else { "val entries: List<String> = []\n" })
+    var encoding = "static fn " + prefix + "Write(value: Self, path: String" + (if json { "" } else { ", inline: Bool" }) + moreParams + "): " +
+        (if json { "Result<" + prefix + "JsonValue,String> {\nval output = " + prefix + "jsonObject()\n" } else { "String {\nval entries: List<String> = []\n" })
     var helpers = syntaxCode((if json { jsonImports(prefix) } else { tomlImports(prefix) }) + openAttachment(target, prefix, format))
     var decoding = ""
     var defaults = ""
@@ -212,7 +217,7 @@ fn deriveStruct(target: String, prefix: String, format: String): Syntax {
             val use = typeName + "." + helper + "(" + codecs + ")"
             val member = "value.`" + name + "`"
             val path = if json { "path + " + prefix + "keyPath(" + quoted + ")" } else { prefix + "fieldPath(path, " + quoted + ")" }
-            val append = if json { "if output != \"{\" { output += \",\" }; output += " + prefix + "quoteJson(" + quoted + ") + \":\" + " + use + ".encode(" + member + ")" }
+            val append = if json { "output.put(" + quoted + ", " + use + ".write(" + member + ", " + path + ")?);" }
                 else { "entries.add(" + prefix + "tableKey(" + quoted + ") + \" = \" + " + use + ".write(" + member + ", " + path + ", true))" }
             if optional && defaultKind != "expression" { encoding += "match " + member + " { None => {}, Some(_) => { " + append + " } }\n" }
             else { encoding += append + "\n" }
@@ -233,7 +238,7 @@ fn deriveStruct(target: String, prefix: String, format: String): Syntax {
         index += 1
     }
     val head = "static fn " + prefix + "Read(value: " + prefix + format + "Value, path: String" + moreParams + "): Result<Self,String> {\n" + prefix + "checkFields(value, [" + keys + "], path)?\n"
-    val tail = if json { "output + \"}\"" } else { prefix + "tableText(entries, inline)" }
+    val tail = if json { "Ok(output.build())" } else { prefix + "tableText(entries, inline)" }
     syntaxConcat(helpers, syntaxCode(encoding + tail + "\n}\n" + head + decoding + defaults + "Ok(" + typeName + "(" + args + "))\n}\n" + codecFactories(target, prefix, format)))
 }
 
@@ -246,8 +251,9 @@ fn deriveEnum(target: String, prefix: String, format: String): Syntax {
     val parameters = codecParameters(prefix, codecType)
     val codecs = codecArguments(prefix)
     val moreParams = if parameters == "" { "" } else { ", " + parameters }
-    val writeParams = if json { "" } else { ", path: String, inline: Bool" }
-    var encoding = "static fn " + prefix + "Write(value: Self" + writeParams + moreParams + "): String {\nmatch value {\n"
+    val writeParams = if json { ", path: String" } else { ", path: String, inline: Bool" }
+    val writeResult = if json { "Result<" + prefix + "JsonValue,String>" } else { "String" }
+    var encoding = "static fn " + prefix + "Write(value: Self" + writeParams + moreParams + "): " + writeResult + " {\nmatch value {\n"
     var decoding = "static fn " + prefix + "Read(value: " + prefix + format + "Value, path: String" + moreParams + "): Result<Self,String> {\nmatch " + prefix + "readTag(value, path)? {\n"
     var helpers = syntaxCode((if json { jsonImports(prefix) } else { tomlImports(prefix) }) + openAttachment(target, prefix, format))
     val root = syntaxTarget()
@@ -256,11 +262,11 @@ fn deriveEnum(target: String, prefix: String, format: String): Syntax {
         val entry = syntaxChild(root, index)
         val name = syntaxIdentifier(syntaxChild(entry, 0))
         val member = ".`" + name + "`"
-        val tagText = macroQuote("{\"tag\":") + " + " + prefix + "quoteJson(" + macroQuote(name) + ")"
+        val tagged = prefix + "jsonObject().put(\"tag\", " + prefix + "jsonString(" + macroQuote(name) + "))"
         val count = syntaxChildCount(entry) - 1
         decoding += macroQuote(name) + " => {\n"
         if count == 0 {
-            val written = if json { tagText + " + \"}\"" } else { prefix + "writeTagged(" + macroQuote(name) + ", None, inline)" }
+            val written = if json { "Ok(" + tagged + ".build())" } else { prefix + "writeTagged(" + macroQuote(name) + ", None, inline)" }
             encoding += owner + member + " => " + written + ",\n"
             decoding += prefix + "checkFields(value, [\"tag\"], path)?\nOk(" + typeName + member + ")\n},\n"
         } else {
@@ -279,16 +285,20 @@ fn deriveEnum(target: String, prefix: String, format: String): Syntax {
                 val header = syntaxCodeAt(annotation, "static fn " + helper + "(" + parameters + "): " + codecType + "<" + annotationText + "> { ")
                 helpers = syntaxConcat(helpers, syntaxConcat(header, syntaxConcat(spec, syntaxCode(" }\n"))))
                 val use = typeName + "." + helper + "(" + codecs + ")"
-                if part != 0 { slots += ", "; fields += " + \",\" + " }
+                if part != 0 { slots += ", "; if !json { fields += " + \",\" + " } }
                 slots += "`" + slot + "`"
                 val pathSuffix = if count == 1 { "" } else { " + " + macroQuote("[" + part.toString() + "]") }
-                fields += if json { use + ".encode(" + slot + ")" } else { use + ".write(" + slot + ", path + \".value\"" + pathSuffix + ", true)" }
+                val itemPath = "path + \".value\"" + pathSuffix
+                if json {
+                    val item = use + ".write(" + slot + ", " + itemPath + ")?"
+                    fields += if count == 1 { item } else { ".add(" + item + ")" }
+                } else { fields += use + ".write(" + slot + ", " + itemPath + ", true)" }
                 val data = if count == 1 { "payload" } else { "payload.item(" + part.toString() + ")" }
                 decoding += "val " + slot + ": " + annotationText + " = " + use + ".read(" + data + ", valuePath" + pathSuffix + ")?\n"
                 part += 1
             }
-            val encoded = if count == 1 { fields } else { "\"[\" + " + fields + " + \"]\"" }
-            val written = if json { tagText + " + \",\" + " + macroQuote("\"value\":") + " + " + encoded + " + \"}\"" }
+            val encoded = if count == 1 { fields } else if json { prefix + "jsonArray()" + fields + ".build()" } else { "\"[\" + " + fields + " + \"]\"" }
+            val written = if json { "Ok(" + tagged + ".put(\"value\", " + encoded + ").build())" }
                 else { prefix + "writeTagged(" + macroQuote(name) + ", Some(" + encoded + "), inline)" }
             encoding += owner + member + "(" + slots + ") => " + written + ",\n"
             decoding += "Ok(" + typeName + member + "(" + slots + "))\n},\n"

@@ -726,7 +726,8 @@ fn main(): Unit {
        '{"wide-real":17.0,"entries":[],"extra":0.12345678901234568}', '$["wide-real"]: expected Float64',
        '$.entries[0][1]: expected Float32', '$.entries[1][0]: out of range for Float32', '{"wide-real":0.0,"entries":[[-0.0]]}',
        'float roundtrip', 'integer conversion', 'subnormal survives',
-       'JSON cannot encode a non-finite Float64', 'JSON cannot encode a non-finite Float32', 'JSON cannot encode a non-finite Float64',
+       '$["wide-real"]: cannot encode a non-finite Float64', '$.entries[0][0]: cannot encode a non-finite Float32',
+       '$.extra: cannot encode a non-finite Float64',
        '$["wide-real"]: out of range for Float64', 'parse rejected'])
 
     def test_json_uint64_derives_roundtrip_without_rounding(self):
@@ -767,7 +768,8 @@ struct User([jsonName("user-id")] pub val id: Int)
 struct Tagged(pub val user: User)
 attached Tagged {
     static fn jsonCodec(): JsonCodec<Tagged> {
-        jsonCodec<Tagged>((value) => { value.user.toJson() }, (node, path) => { Ok(Tagged(User.jsonCodec().read(node, path)?)) })
+        jsonCodec<Tagged>((value, path) => { User.jsonCodec().write(value.user, path) },
+                          (node, path) => { Ok(Tagged(User.jsonCodec().read(node, path)?)) })
     }
 }
 #derive(Json)
