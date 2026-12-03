@@ -23,20 +23,22 @@ module;
 
 export module lyra.macros;
 import lyra.check;
+import lyra.configured_syntax;
 import lyra.macro_syntax;
 import lyra.platform;
 
 export namespace lyra {
 inline constexpr std::size_t macroInputByteLimit = 1024 * 1024;
 using MacroFiles = std::map<std::string, std::map<std::string, std::filesystem::path>>;
-struct MacroPackage { std::filesystem::path root; std::string id; MacroFiles inputs; const SourceOverlay* overlays{}; std::filesystem::path cache{}; };
+struct MacroPackage { std::filesystem::path root; std::string id; MacroFiles inputs; const SourceOverlay* overlays{}; std::filesystem::path cache{}; Configuration configuration{}; };
 enum class MacroKind { Declaration, TypedDeclaration, Expression, Decorator };
 constexpr MacroKind macroUseKind(MacroKind kind) { return kind == MacroKind::TypedDeclaration ? MacroKind::Declaration : kind; }
 inline constexpr MacroKind macroKinds[] = {MacroKind::Declaration, MacroKind::TypedDeclaration, MacroKind::Expression, MacroKind::Decorator};
 struct MacroOrigin { std::filesystem::path path; std::string package, name; bool imported; bool bundled{}; bool typed{}; };
 using MacroResolver = std::function<MacroOrigin(const Source&, const Identifier&, MacroKind)>;
 using MacroLinker = std::function<std::string(const MacroOrigin&, Module&, std::vector<Source>&)>;
-struct MacroEnvironment { const MacroResolver& resolve; const MacroLinker& link; };
+using MacroConfiguration = std::function<Configuration(const MacroOrigin&)>;
+struct MacroEnvironment { const MacroResolver& resolve; const MacroLinker& link; const MacroConfiguration& configuration; std::string_view key; };
 struct MacroType { std::string kind, name, module; std::vector<MacroType> arguments{}; std::string linked{}; };
 using MacroTypeResolver = std::function<MacroType(std::size_t, const Identifier&, std::span<const Identifier>)>;
 struct TypedMacroUse { Expansion prefix; std::size_t body; };
@@ -656,7 +658,7 @@ ExpandedMacro expand(const Source& source, const Expansion& prefix, const MacroP
     parseMacroPrelude(parsed, code[0]);
     auto start = parsed.functions.size();
     std::vector<ExpressionExpansion> calls;
-    parseFile(parsed, code[1], 1, &calls, true);
+    appendFileSyntax(parsed, parseConfiguredFile(code[1], 1, environment.configuration(origin), &calls, true), 1);
     if (!calls.empty() || !parsed.expansions.empty() || std::ranges::any_of(parsed.imports, [](const auto& use) { return use.kind != ImportKind::Runtime; }))
         throw at(source, prefix.name.span, "LYM0004", "编译期阶段环：宏实现不能调用其他宏或装饰器");
     std::optional<std::size_t> entry;
@@ -679,6 +681,7 @@ ExpandedMacro expand(const Source& source, const Expansion& prefix, const MacroP
     fs::path cache;
     if (!package.cache.empty() && !compilerFingerprint().empty()) prepared = snapshotInputs(source, prefix, package);
     if (prepared) {
+        dependencies.append(environment.key);
         cache = package.cache / fromUtf8(cacheKey(source, prefix, code[1], target, kind, *prepared, declaration.typeEnvironment, dependencies) + ".expansion");
         if (auto hit = loadExpansion(cache, source, fields, *prepared)) {
             for (const auto& key : hit->inputKeys) files.push_back(prepared->at(key).path);
@@ -748,7 +751,7 @@ Source generatedSource(const Source& source, const Expansion& prefix, const std:
 Source macroPreludeSource() { return sourceText("<macro-prelude>", prelude, "$macroPrelude"); }
 
 void parseMacroPrelude(Module& module, const Source& source) {
-    parseFile(module, source, 0);
+    module = parseConfiguredFile(source, 0, {});
     for (auto& fn : module.functions) {
         fn.isPublic = true;
         if (fn.name.text == "quoteText" || fn.name.text == "quoteJoin") fn.name.text.insert(0, "$");
@@ -761,8 +764,9 @@ void expandExpressions(Source& source, std::size_t file, const MacroPackage& pac
     for (unsigned depth = 0; source.text.find('#') != std::string::npos; ++depth) {
         Module scratch;
         std::vector<ExpressionExpansion> calls;
-        if (recovering) recoverFileSyntax(source, &calls);
+        if (recovering) scratch = recoverFileSyntax(source, &calls).syntax;
         else parseFile(scratch, source, file, &calls);
+        configureSyntax(scratch, source, file, package.configuration, calls);
         if (calls.empty()) break;
         if (depth == 32) throw at(source, calls.front().name.span, "LYM0002", "表达式宏嵌套超过 32 层");
         std::string text;
@@ -789,7 +793,10 @@ void expandExpressions(Source& source, std::size_t file, const MacroPackage& pac
             auto output = sourceText(fromUtf8(pathText(source.path) + "(#" + call.name.text + ")"), std::move(skeleton), source.moduleId);
             output.origin = source.site(site);
             output.macroDefinition = generated.definition;
-            validateMacroExpression(output);
+            std::vector<ExpressionExpansion> nested;
+            auto expression = parseMacroExpression(output, nested);
+            configureSyntax(expression, output, 0, package.configuration, nested);
+            if (!nested.empty()) throw at(output, nested.front().name.span, "LYM0002", "表达式宏不能生成新的宏调用");
             auto mark = output.origin->start.offset + 1;
             append("(", wrapper, false, mark, generated.definition);
             for (const auto& piece : generated.output.code) append(piece.text, piece.span.value_or(site), piece.copied, mark, generated.definition);
@@ -890,7 +897,8 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
         sources.push_back(std::move(output));
         auto start = syntax.functions.size(), records = syntax.aggregates.size(), imports = syntax.imports.size(), traits = syntax.traits.size(), enums = syntax.enums.size(), extensions = syntax.extensions.size(), exceptions = syntax.exceptions.size(), aliases = syntax.aliases.size();
         auto attachments = syntax.attachments.size();
-        parseFile(syntax, sources.back(), sources.size() - 1);
+        auto generatedSyntax = parseConfiguredFile(sources.back(), sources.size() - 1, package.configuration);
+        appendFileSyntax(syntax, generatedSyntax, sources.size() - 1);
         std::map<std::string, std::size_t> defaultReferences;
         for (auto field : generated.defaultFields) defaultReferences.emplace(fieldDefaultReference(field), fields[field].defaultValue->function);
         if (!defaultReferences.empty()) for (auto index = start; index < syntax.functions.size(); ++index) {
@@ -975,8 +983,7 @@ void expandMacros(Module& syntax, std::vector<Source>& sources, const std::map<s
             body.insert(body.begin(), {"fn hook(" + parameters[slot] + "): Unit {\n"});
             body.push_back({"\n{}\n}"});
             auto source = generatedSource(sources[prefix.file], prefix, body, generated.definition);
-            Module parsed;
-            parseFile(parsed, source, sources.size());
+            auto parsed = parseConfiguredFile(source, sources.size(), packages.at(source.moduleId).configuration);
             if (parsed.functions.size() != 1 || !parsed.aggregates.empty() || !parsed.imports.empty() || !parsed.expansions.empty() ||
                 !parsed.traits.empty() || !parsed.enums.empty() || !parsed.extensions.empty() || !parsed.exceptions.empty() || !parsed.aliases.empty())
                 throw at(sources[prefix.file], site, "LYM0002", "装饰器阶段只能生成块中的语句");

@@ -18,6 +18,7 @@ module;
 
 export module lyra.modules;
 import lyra.check;
+import lyra.configured_syntax;
 import lyra.generation;
 import lyra.generics;
 import lyra.packages;
@@ -28,18 +29,19 @@ import lyra.resources;
 import lyra.syntax;
 
 export namespace lyra {
-struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; bool expandedMacros{}; };
+struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; bool expandedMacros{}; std::string configurationKey{}; };
 
 enum class TestSuite { Tests, Benchmarks, Fuzz };
 const char* testDirectory(TestSuite suite);
 bool isTestEntry(const std::filesystem::path& root, const std::filesystem::path& path);
 std::vector<std::filesystem::path> testEntries(const std::filesystem::path& root, TestSuite suite = TestSuite::Tests);
+bool activeTestEntry(const std::filesystem::path& path, const Configuration& configuration);
 struct ParsedFileSyntax { std::string text; RecoveredSyntax parsed; };
 struct CachedAuthoredSyntax {
     std::string text;
     std::shared_ptr<const Module> syntax;
     std::optional<std::size_t> conversionFile;
-    bool expressionMacros, embeds;
+    std::vector<ExpressionExpansion> calls;
 };
 struct ParseStats { double parseMs{}; std::size_t parsedFiles{}, reusedFiles{}; };
 struct ParseCache {
@@ -54,8 +56,9 @@ struct ReferenceCatalog { std::map<std::string, ReferenceModule> modules; std::v
 Compilation loadProgram(const PackageGraph& graph, const std::string& entry, const std::optional<std::filesystem::path>& testFile = {}, const SourceOverlay* overlays = nullptr,
     ParseCache* parseCache = nullptr, bool editorProbe = false, AnalysisDiagnostics* diagnostics = nullptr, EditorProbeEnvironment* probe = nullptr,
     ReferenceCatalog* reference = nullptr);
-Compilation loadStandardReference(ReferenceCatalog& reference);
-Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* diagnostics = nullptr, ParseCache* parseCache = nullptr);
+Compilation loadStandardReference(ReferenceCatalog& reference, Configuration configuration = {});
+Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* diagnostics = nullptr, ParseCache* parseCache = nullptr,
+    Configuration configuration = {});
 struct EditorFileSyntax { std::string text; Module syntax; std::vector<ExpressionExpansion> expressions; std::optional<std::string> catalogKey{}; };
 struct EditorParseCache { std::map<std::filesystem::path, EditorFileSyntax> files; };
 struct EditorDeclaration { std::size_t file; std::string name; EditorSymbol symbol; bool visible; };
@@ -189,6 +192,7 @@ struct Linker {
     std::map<const Import*, Symbol> resolvedImports{};
     bool documenting{};
     mutable std::map<std::string, std::optional<std::string_view>> generatedModules{};
+    const Module* activeSyntax{};
 
     void declare(std::size_t file, Identifier& id, bool visible, bool rewriteName, SymbolKind kind = SymbolKind::Type) {
         auto scope = sources[file].moduleId;
@@ -263,7 +267,9 @@ struct Linker {
         if (!use.member) return {std::move(target.module), SymbolKind::Module, false, true, {}, SourceAnchor{use.file, use.alias.span}};
         if (auto symbol = exported(found->second, use.member->text, active)) return std::move(*symbol);
         if (auto symbol = deferred(target.module, use.member->text)) return std::move(*symbol);
-        throw at(source, use.member->span, code, "目标模块没有可用的公开声明：" + use.member->text);
+        auto error = at(source, use.member->span, code, "目标模块没有可用的公开声明：" + use.member->text);
+        if (activeSyntax) noteInactiveDeclaration(error, sources, *activeSyntax, target.module, use.member->text, true);
+        throw error;
     }
 
     Symbol resolve(const Import& use) const {
@@ -332,7 +338,9 @@ struct Linker {
             auto scope = lookup(file, alias);
             if (!scope || scope->kind != SymbolKind::Module) return {};
             if (auto symbol = exported(scope->name, name); symbol && (symbol->kind == SymbolKind::Type || symbol->kind == SymbolKind::Deferred)) return symbol;
-            throw at(sources[file], span, "LYN0003", "模块没有可用的公开类型：" + alias + '.' + name);
+            auto error = at(sources[file], span, "LYN0003", "模块没有可用的公开类型：" + alias + '.' + name);
+            if (activeSyntax) noteInactiveDeclaration(error, sources, *activeSyntax, scope->name, name, true);
+            throw error;
         };
         const bool dynamic = form.name.starts_with("$dyn:");
         auto name = dynamic ? form.name.substr(5) : form.name;
@@ -389,6 +397,7 @@ struct Linker {
     }
 
     void collect(Module& syntax, bool rewriteNames) {
+        activeSyntax = &syntax;
         for (auto& trait : syntax.traits) declare(trait.file, trait.name, trait.isPublic, rewriteNames);
         for (auto& record : syntax.aggregates) declare(record.file, record.name, record.isPublic, rewriteNames);
         for (auto& item : syntax.enums) declare(item.file, item.name, item.isPublic, rewriteNames);
@@ -782,62 +791,13 @@ const RecoveredSyntax& cachedFileSyntax(const Source& source, ParseCache& cache)
     return cache.files.insert_or_assign(std::move(key), ParsedFileSyntax{source.text, recoverFileSyntax(source)}).first->second.parsed;
 }
 
-void appendCachedSyntax(Module& target, const Module& cached, std::size_t file) {
-    const auto functionOffset = target.functions.size();
-    const auto aggregateOffset = target.aggregates.size();
-    const auto enumOffset = target.enums.size();
-    for (auto function : cached.functions) {
-        function.file = file;
-        target.functions.push_back(std::move(function));
-    }
-    for (auto aggregate : cached.aggregates) {
-        aggregate.file = file;
-        for (auto& field : aggregate.fields) if (field.defaultValue) field.defaultValue->function += functionOffset;
-        target.aggregates.push_back(std::move(aggregate));
-    }
-    for (auto import : cached.imports) {
-        import.file = file;
-        target.imports.push_back(std::move(import));
-    }
-    for (auto expansion : cached.expansions) {
-        expansion.file = file;
-        expansion.target += expansion.kind == ExpansionTarget::Aggregate ? aggregateOffset
-            : expansion.kind == ExpansionTarget::Enumeration ? enumOffset : functionOffset;
-        target.expansions.push_back(std::move(expansion));
-    }
-    for (auto trait : cached.traits) {
-        trait.file = file;
-        target.traits.push_back(std::move(trait));
-    }
-    for (auto item : cached.enums) {
-        item.file = file;
-        target.enums.push_back(std::move(item));
-    }
-    for (auto extension : cached.extensions) {
-        extension.file = file;
-        for (auto& property : extension.properties) property.getter += functionOffset;
-        target.extensions.push_back(std::move(extension));
-    }
-    for (auto exception : cached.exceptions) {
-        exception.file = file;
-        target.exceptions.push_back(std::move(exception));
-    }
-    for (auto alias : cached.aliases) {
-        alias.file = file;
-        target.aliases.push_back(std::move(alias));
-    }
-    for (auto attachment : cached.attachments) {
-        attachment.file = file;
-        target.attachments.push_back(std::move(attachment));
-    }
-}
-
 struct MacroImports {
     const std::vector<Source>& sources;
     const std::map<std::string, Space>& spaces;
     const std::map<std::string, const ResolvedPackage*>& packages;
     const std::map<std::string, std::string>& prefixes;
     const SourceOverlay* overlays;
+    const PackageGraph& graph;
     std::map<std::tuple<std::string, ImportKind, std::string>, const Import*> aliases{};
     std::map<std::pair<const Import*, MacroKind>, std::optional<MacroOrigin>> bindings{};
     std::map<fs::path, bool> exports{};
@@ -852,21 +812,21 @@ struct MacroImports {
         if (!present(path)) return {};
         auto relative = fs::weakly_canonical(path).lexically_relative(fs::canonical(package.root));
         if (relative.empty() || *relative.begin() == "..") throw at(source, name.span, "LYM0002", "宏实现必须位于声明包内");
-        if (imported) {
+        {
             auto found = exports.find(path);
             if (found == exports.end()) {
                 auto size = overlays && overlays->contains(path) ? overlays->at(path).size() : fs::file_size(path);
                 if (size > macroInputByteLimit) throw at(source, name.span, "LYM0002", "宏实现超过大小限制");
                 auto implementation = loadSource(path, {}, overlays);
-                Module code;
                 std::vector<ExpressionExpansion> calls;
-                parseFile(code, implementation, 0, &calls, true);
-                bool visible = std::ranges::any_of(code.functions, [&](const auto& fn) {
-                    return !fn.owner && !fn.extensionGroup && fn.name.text == name.text && fn.isPublic;
+                auto code = parseConfiguredFile(implementation, 0, graph.configurationFor(package), &calls, true);
+                auto entry = std::ranges::find_if(code.functions, [&](const auto& fn) {
+                    return !fn.owner && !fn.extensionGroup && fn.name.text == name.text;
                 });
-                found = exports.emplace(path, visible).first;
+                if (entry == code.functions.end()) return {};
+                found = exports.emplace(path, entry->isPublic).first;
             }
-            if (!found->second) return {};
+            if (imported && !found->second) return {};
         }
         return MacroOrigin{std::move(path), package.id, name.text, imported, false, kind == MacroKind::TypedDeclaration};
     }
@@ -977,6 +937,7 @@ struct MacroDependencies {
     const std::map<std::string, const ResolvedPackage*>& packages;
     const std::map<std::string, std::string>& prefixes;
     const SourceOverlay* overlays;
+    const PackageGraph& graph;
 
     std::string link(const MacroOrigin& origin, Module& syntax, std::vector<Source>& code) const {
         auto package = packages.at(origin.package);
@@ -986,7 +947,7 @@ struct MacroDependencies {
         std::set<std::string> read;
         auto append = [&](const Source& source, const Module& parsed) {
             code.push_back(source);
-            appendCachedSyntax(syntax, parsed, code.size() - 1);
+            appendFileSyntax(syntax, parsed, code.size() - 1);
         };
         auto appendModule = [&](const std::string& module) {
             scopes.emplace(module, Space{spaces.at(module).package});
@@ -1013,9 +974,8 @@ struct MacroDependencies {
                         for (auto input : loadSources(root)) {
                             input.moduleId = key;
                             if (overlays && overlays->contains(input.path)) input = loadSource(input.path, key, overlays);
-                            Module parsed;
                             std::vector<ExpressionExpansion> calls;
-                            parseFile(parsed, input, 0, &calls);
+                            auto parsed = parseConfiguredFile(input, 0, graph.configurationFor(stdPackage), &calls);
                             append(input, parsed);
                         }
                     }
@@ -1122,7 +1082,7 @@ struct ModuleCatalog {
     std::vector<Import> imports;
     std::optional<std::size_t> current;
     Linker linker{sources, spaces, prefixes, "", unusedReferences, true};
-    MacroImports macroImports{sources, spaces, packages, prefixes, &overlays};
+    MacroImports macroImports{sources, spaces, packages, prefixes, &overlays, graph};
     std::map<std::tuple<std::string, MacroKind, std::string>, EditorDefinition> authoredMacros;
     std::map<std::pair<MacroKind, std::string>, EditorDefinition> builtinMacros;
 
@@ -1152,7 +1112,9 @@ struct ModuleCatalog {
         auto file = sources.size() - 1;
         if (filePath == path) current = file;
         const auto& source = sources.back();
-        const auto& parsed = indexedFile(source, cache);
+        auto parsed = indexedFile(source, cache);
+        try { configureSyntax(parsed.syntax, source, 0, graph.configurationFor(*spaces.at(source.moduleId).package), parsed.expressions); }
+        catch (const Diagnostic&) { return; }
         for (auto use : parsed.syntax.imports) { use.file = file; imports.push_back(std::move(use)); }
         for (auto& declaration : editorDeclarations(parsed.syntax, std::span(&source, 1))) {
             auto kind = declaration.symbol.kind;
@@ -1565,15 +1527,38 @@ std::vector<fs::path> testEntries(const fs::path& root, TestSuite suite) {
     return sourcePaths(root / testDirectory(suite), nullptr, true, false);
 }
 
-Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* diagnostics, ParseCache* parseCache) {
+bool activeTestEntry(const fs::path& path, const Configuration& configuration) {
+    auto source = loadSource(path, {});
+    if (!source.text.contains("cfg")) return true;
+    std::vector<ExpressionExpansion> calls;
+    auto parsed = recoverFileSyntax(source, &calls);
+    auto main = [](const Function& fn) { return fn.name.text == "main" && !fn.owner && !fn.extensionGroup; };
+    auto authored = std::ranges::any_of(parsed.syntax.functions, main);
+    configureSyntax(parsed.syntax, source, 0, configuration, calls);
+    return !authored || std::ranges::any_of(parsed.syntax.functions, main);
+}
+
+Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* diagnostics, ParseCache* parseCache, Configuration configuration) {
     Compilation program{std::move(sources), {}};
-    if (!diagnostics) program.syntax = parse(program.sources);
-    else for (std::size_t file = 0; file < program.sources.size(); ++file) {
+    program.configurationKey = configuration.key();
+    for (std::size_t file = 0; file < program.sources.size(); ++file) {
         const auto& source = program.sources[file];
-        auto parsed = parseCache ? cachedFileSyntax(source, *parseCache) : recoverFileSyntax(source);
+        if (!diagnostics) {
+            appendFileSyntax(program.syntax, parseConfiguredFile(source, file, configuration), file);
+            continue;
+        }
+        std::vector<ExpressionExpansion> calls;
+        auto parsed = parseCache && !source.text.contains('#') ? cachedFileSyntax(source, *parseCache) : recoverFileSyntax(source, &calls);
         for (auto& error : parsed.errors) diagnostics->add(std::move(error));
         program.incompleteDeclaration |= parsed.incompleteDeclaration;
-        appendCachedSyntax(program.syntax, parsed.syntax, file);
+        try {
+            configureSyntax(parsed.syntax, source, file, configuration, calls);
+            if (!calls.empty()) throw at(source, calls.front().name.span, "LYM0001", "此处不能调用表达式宏 #" + calls.front().name.text);
+            appendFileSyntax(program.syntax, parsed.syntax, file);
+        } catch (const Diagnostic& error) {
+            diagnostics->add(error);
+            program.incompleteDeclaration = true;
+        }
     }
     for (const auto& use : program.syntax.imports) {
         auto error = at(program.sources[use.file], use.path.front().span, "LYN0003", "使用 import 需要包清单 lyra.json");
@@ -1585,19 +1570,20 @@ Compilation loadLooseProgram(std::vector<Source> sources, AnalysisDiagnostics* d
     auto root = standardRoot() / "core";
     ResolvedPackage package{coreModule, "core", "builtin", root, {}, true};
     std::vector<Source> sourcesCore{loadSource(root / "src/sums.ly", coreModule)};
-    Module core;
-    parseFile(core, sourcesCore.front(), 0);
+    auto core = parseConfiguredFile(sourcesCore.front(), 0, configuration);
     std::map<std::string, Space> spaces{{coreModule, {&package}}};
     std::map<std::string, std::string> prefixes{{coreModule, coreModule}};
     std::vector<NameReference> references;
     Linker{sourcesCore, spaces, prefixes, coreModule, references, false}.rewrite(core);
-    appendCachedSyntax(program.syntax, core, program.sources.size());
+    appendFileSyntax(program.syntax, core, program.sources.size());
     program.sources.push_back(std::move(sourcesCore.front()));
     return program;
 }
 
-Compilation loadStandardReference(ReferenceCatalog& reference) {
-    return loadProgram({}, {}, {}, nullptr, nullptr, false, nullptr, nullptr, &reference);
+Compilation loadStandardReference(ReferenceCatalog& reference, Configuration configuration) {
+    PackageGraph graph;
+    graph.configuration = configuration;
+    return loadProgram(graph, {}, {}, nullptr, nullptr, false, nullptr, nullptr, &reference);
 }
 
 Compilation loadProgram(const PackageGraph& graph, const std::string& entry, const std::optional<fs::path>& testFile, const SourceOverlay* overlays,
@@ -1616,6 +1602,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         if (reachable.insert(id).second) for (const auto& [alias, target] : packages.at(id)->dependencies) todo.push_back(target);
     }
     Compilation program;
+    program.configurationKey = graph.configurationKey();
     std::map<std::string, Space> spaces;
     for (const auto& id : reachable) {
         checkAnalysisCancellation();
@@ -1666,31 +1653,42 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             }
         }
     };
-    auto parseRecovering = [&](const Source& source, std::vector<ExpressionExpansion>* calls) {
-        auto parsed = parseCache && !source.previous && source.text.find_first_of("#@") == std::string::npos
-            ? cachedFileSyntax(source, *parseCache) : recoverFileSyntax(source, calls);
+    auto select = [&](Module& syntax, const Source& source, std::size_t file, std::vector<ExpressionExpansion>& calls) {
+        const auto& package = *spaces.at(source.moduleId).package;
+        try { configureSyntax(syntax, source, file, graph.configurationFor(package), calls); }
+        catch (const Diagnostic& error) {
+            if (!diagnostics) throw;
+            diagnostics->add(error);
+            program.incompleteDeclaration = true;
+            syntax = {};
+            calls.clear();
+        }
+        bindEmbeds(syntax, source);
+    };
+    auto parseRecovering = [&](const Source& source, std::vector<ExpressionExpansion>& calls) {
+        auto parsed = parseCache && !source.previous && !source.text.contains('#')
+            ? cachedFileSyntax(source, *parseCache) : recoverFileSyntax(source, &calls);
         for (auto& error : parsed.errors) diagnostics->add(std::move(error));
         program.incompleteDeclaration |= parsed.incompleteDeclaration;
         return std::move(parsed.syntax);
     };
-    auto parseStrict = [&](std::size_t file, bool allowExpressions) -> std::pair<std::shared_ptr<const Module>, bool> {
+    auto parseStrict = [&](std::size_t file) -> std::pair<std::shared_ptr<const Module>, bool> {
         const auto& source = program.sources[file];
         auto* stats = parseCache && parseCache->stats ? &*parseCache->stats : nullptr;
         auto* cache = parseCache && parseCache->authored && (!testFile || source.path != *testFile) ? &*parseCache->authored : nullptr;
-        auto materialize = [&](const CachedAuthoredSyntax& parsed) -> std::shared_ptr<const Module> {
-            const bool rebaseConversions = parsed.conversionFile && *parsed.conversionFile != file;
-            if (!parsed.embeds && !rebaseConversions) return parsed.syntax;
+        auto materialize = [&](const CachedAuthoredSyntax& parsed) -> std::pair<std::shared_ptr<const Module>, bool> {
             auto syntax = std::make_shared<Module>(*parsed.syntax);
-            if (rebaseConversions) for (auto& function : syntax->functions)
+            if (parsed.conversionFile && *parsed.conversionFile != file) for (auto& function : syntax->functions)
                 if (function.conversion) function.name.text = implicitConversionName(file, function.name.span);
-            if (parsed.embeds) bindEmbeds(*syntax, source);
-            return syntax;
+            auto calls = parsed.calls;
+            select(*syntax, source, file, calls);
+            return {std::move(syntax), !calls.empty()};
         };
         if (cache) {
-            auto found = cache->find({source.path, allowExpressions});
+            auto found = cache->find({source.path, true});
             if (found != cache->end() && found->second.text == source.text) {
                 if (stats) ++stats->reusedFiles;
-                return {materialize(found->second), found->second.expressionMacros};
+                return materialize(found->second);
             }
         }
         auto syntax = std::make_shared<Module>();
@@ -1698,22 +1696,16 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         {
             if (stats) ++stats->parsedFiles;
             PhaseTimer parsing(stats ? &stats->parseMs : nullptr);
-            parseFile(*syntax, source, file, allowExpressions ? &calls : nullptr);
+            parseFile(*syntax, source, file, &calls);
         }
         if (!cache) {
-            bindEmbeds(*syntax, source);
+            select(*syntax, source, file, calls);
             return {std::move(syntax), !calls.empty()};
         }
-        auto embeds = std::ranges::any_of(syntax->functions, [](const auto& function) {
-            return std::ranges::any_of(function.expressions, [](const auto& expression) {
-                return std::holds_alternative<EmbedExpression>(expression.node);
-            });
-        });
         // Implicit conversion names carry the file index from the parsing context.
         auto conversionFile = std::ranges::any_of(syntax->functions, &Function::conversion) ? std::optional(file) : std::nullopt;
-        auto stored = cache->insert_or_assign({source.path, allowExpressions},
-            CachedAuthoredSyntax{source.text, std::move(syntax), conversionFile, !calls.empty(), embeds});
-        return {materialize(stored.first->second), !calls.empty()};
+        auto stored = cache->insert_or_assign({source.path, true}, CachedAuthoredSyntax{source.text, std::move(syntax), conversionFile, std::move(calls)});
+        return materialize(stored.first->second);
     };
     auto parseAuthored = [&](std::size_t file) {
         checkAnalysisCancellation();
@@ -1726,15 +1718,13 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             if (probe) {
                 const auto& indexed = indexedFile(source, probe->cache);
                 *parsed = indexed.syntax;
-                hasExpressions = !indexed.expressions.empty();
-            } else {
-                *parsed = editorProbe ? indexFileSyntax(source, &calls) : parseRecovering(source, &calls);
-                hasExpressions = !calls.empty();
-            }
-            bindEmbeds(*parsed, source);
+                calls = indexed.expressions;
+            } else *parsed = editorProbe ? indexFileSyntax(source, &calls) : parseRecovering(source, calls);
+            select(*parsed, source, file, calls);
+            hasExpressions = !calls.empty();
             syntax = std::move(parsed);
-        } else std::tie(syntax, hasExpressions) = parseStrict(file, true);
-        appendCachedSyntax(authored, *syntax, file);
+        } else std::tie(syntax, hasExpressions) = parseStrict(file);
+        appendFileSyntax(authored, *syntax, file);
         fileSyntax.push_back(std::move(syntax));
         expressionMacros.push_back(hasExpressions);
     };
@@ -1759,11 +1749,16 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             program.sources.push_back(std::move(source));
             auto file = program.sources.size() - 1;
             if (handwritten) parseAuthored(file);
-            else if (diagnostics) {
-                auto syntax = parseRecovering(program.sources.back(), nullptr);
-                bindEmbeds(syntax, program.sources.back());
-                appendCachedSyntax(program.syntax, syntax, file);
-            } else appendCachedSyntax(program.syntax, *parseStrict(file, false).first, file);
+            else {
+                const auto& input = program.sources.back();
+                std::vector<ExpressionExpansion> calls;
+                Module syntax;
+                if (diagnostics) syntax = parseRecovering(input, calls);
+                else parseFile(syntax, input, file, &calls);
+                select(syntax, input, file, calls);
+                if (!calls.empty()) throw at(input, calls.front().name.span, "LYM0001", "此处不能调用表达式宏 #" + calls.front().name.text);
+                appendFileSyntax(program.syntax, syntax, file);
+            }
         }
     };
     auto loadBundled = [&](Module& syntax, bool handwritten) {
@@ -1814,14 +1809,13 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             auto meta = standard / "meta";
             if (allStandard) reference->modules.emplace("$std/meta", ReferenceModule{"std.meta", "std.meta", "builtin", meta, true});
             std::map<fs::path, std::optional<SourceAnchor>> macroDeclarations;
-            auto macroDeclaration = [&](const fs::path& path, const std::string& module) {
+            auto macroDeclaration = [&](const fs::path& path, const std::string& module, const Configuration& configuration) {
                 auto [found, inserted] = macroDeclarations.try_emplace(path);
                 if (!inserted) return found->second;
                 if (fs::file_size(path) > macroInputByteLimit) throw Diagnostic{"LYM0002", "宏实现超过大小限制：" + pathText(path)};
                 auto source = loadSource(path, module);
-                Module code;
                 std::vector<ExpressionExpansion> calls;
-                parseFile(code, source, 0, &calls, true);
+                auto code = parseConfiguredFile(source, 0, configuration, &calls, true);
                 auto name = pathText(path.stem());
                 auto fn = std::ranges::find_if(code.functions, [&](const auto& item) { return !item.owner && !item.extensionGroup && item.name.text == name; });
                 if (fn == code.functions.end() || (!fn->isPublic && module != "$std/meta")) return found->second;
@@ -1831,28 +1825,29 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
                 reference->macros.functions.push_back(std::move(*fn));
                 return found->second;
             };
-            auto scanMacros = [&](const fs::path& folder, const std::string& module, auto&& found) {
+            auto scanMacros = [&](const fs::path& folder, const std::string& module, const Configuration& configuration, auto&& found) {
                 for (auto kind : macroKinds) {
                     auto directory = folder / ((allStandard ? "" : ".") + std::string(macroDirectory(kind)));
-                    for (const auto& path : sourcePaths(directory, nullptr, true, false)) if (auto origin = macroDeclaration(path, module))
+                    for (const auto& path : sourcePaths(directory, nullptr, true, false)) if (auto origin = macroDeclaration(path, module, configuration))
                         found(ReferenceExport{module, pathText(path.stem()), *origin, {}, kind});
                 }
             };
             auto addMacro = [&](ReferenceExport item) { reference->exports.push_back(std::move(item)); };
-            if (allStandard) scanMacros(meta, "$std/meta", addMacro);
+            if (allStandard) scanMacros(meta, "$std/meta", graph.configuration, addMacro);
             else {
                 const auto& package = *packages.at(entry);
                 auto directory = package.root / "src";
-                scanMacros(directory, root, addMacro);
+                auto configuration = graph.configurationFor(package);
+                scanMacros(directory, root, configuration, addMacro);
                 if (fs::is_directory(directory)) for (auto folder = fs::recursive_directory_iterator(directory); folder != fs::recursive_directory_iterator{}; ++folder) {
                     if (!folder->is_directory()) continue;
                     if (pathText(folder->path().filename()).starts_with('.')) { folder.disable_recursion_pending(); continue; }
                     if (folder->is_symlink()) continue;
                     auto module = root + '/' + pathText(folder->path().lexically_relative(directory));
-                    scanMacros(folder->path(), module, [&](ReferenceExport item) { addModule(module, package); addMacro(std::move(item)); });
+                    scanMacros(folder->path(), module, configuration, [&](ReferenceExport item) { addModule(module, package); addMacro(std::move(item)); });
                 }
             }
-            MacroImports imports{program.sources, spaces, packages, prefixes, overlays};
+            MacroImports imports{program.sources, spaces, packages, prefixes, overlays, graph};
             imports.collect(program.syntax);
             for (const auto& use : program.syntax.imports) if (use.isPublic && use.kind != ImportKind::Runtime) {
                 const auto& module = program.sources[use.file].moduleId;
@@ -1865,7 +1860,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
                     auto owner = prefixes.at(package.id);
                     if (!relative.empty() && relative != ".") owner += '/' + pathText(relative);
                     addModule(owner, package);
-                    if (auto anchor = macroDeclaration(origin->path, owner))
+                    if (auto anchor = macroDeclaration(origin->path, owner, graph.configurationFor(package)))
                         reference->exports.push_back({module, use.alias.text, *anchor, SourceAnchor{use.file, use.alias.span}, kind, use.alias.documentation});
                 }
             }
@@ -1888,32 +1883,33 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         return program;
     }
     const auto authoredSources = program.sources;
-    MacroImports imports{authoredSources, spaces, packages, prefixes, overlays};
+    MacroImports imports{authoredSources, spaces, packages, prefixes, overlays, graph};
     imports.collect(authored);
-    MacroDependencies dependencies{authoredSources, fileSyntax, spaces, packages, prefixes, overlays};
+    MacroDependencies dependencies{authoredSources, fileSyntax, spaces, packages, prefixes, overlays, graph};
     const MacroResolver resolveMacro = [&](const auto& source, const auto& name, auto kind) { return imports.resolve(source, name, kind); };
     const MacroLinker linkMacro = [&](const auto& origin, auto& syntax, auto& sources) { return dependencies.link(origin, syntax, sources); };
-    const MacroEnvironment environment{resolveMacro, linkMacro};
+    const MacroConfiguration macroConfiguration = [&](const MacroOrigin& origin) {
+        return origin.bundled ? graph.configuration : graph.configurationFor(*packages.at(origin.package));
+    };
+    const MacroEnvironment environment{resolveMacro, linkMacro, macroConfiguration, program.configurationKey};
     std::map<std::string, MacroPackage> macroPackages;
     auto macroCache = overlays || allStandard ? fs::path{} : cacheOverride();
     if (!overlays && !allStandard) macroCache = (macroCache.empty() ? graph.workspace / ".lyra" / "cache" : macroCache) / "compiler" / "macros";
     for (const auto& [module, space] : spaces)
-        macroPackages.emplace(module, MacroPackage{space.package->root, space.package->id, space.package->macroInputs, overlays, macroCache});
+        macroPackages.emplace(module, MacroPackage{space.package->root, space.package->id, space.package->macroInputs, overlays, macroCache, graph.configurationFor(*space.package)});
     program.expandedMacros = !authored.expansions.empty() || hasExpressions;
     for (std::size_t file = 0; file < program.sources.size(); ++file) {
         auto& source = program.sources[file];
         if (expressionMacros[file]) {
             expandExpressions(source, file, macroPackages.at(source.moduleId), program.readOnlyInputs, environment, diagnostics && !diagnostics->errors.empty());
             Module syntax;
-            if (editorProbe) syntax = indexFileSyntax(source);
-            else if (diagnostics && !diagnostics->errors.empty()) {
-                std::vector<ExpressionExpansion> remaining;
-                syntax = parseRecovering(source, &remaining);
-            }
-            else parseFile(syntax, source, file);
-            bindEmbeds(syntax, source);
-            appendCachedSyntax(program.syntax, syntax, file);
-        } else appendCachedSyntax(program.syntax, *fileSyntax[file], file);
+            std::vector<ExpressionExpansion> calls;
+            if (editorProbe) syntax = indexFileSyntax(source, &calls);
+            else if (diagnostics && !diagnostics->errors.empty()) syntax = parseRecovering(source, calls);
+            else parseFile(syntax, source, file, &calls);
+            select(syntax, source, file, calls);
+            appendFileSyntax(program.syntax, syntax, file);
+        } else appendFileSyntax(program.syntax, *fileSyntax[file], file);
     }
     std::vector<TypedMacroUse> typed;
     if (!program.syntax.expansions.empty()) {

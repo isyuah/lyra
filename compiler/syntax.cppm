@@ -11,12 +11,14 @@ module;
 #include <vector>
 
 export module lyra.syntax;
+export import lyra.configuration;
 export import lyra.source;
 export import lyra.sums;
 
 export namespace lyra {
 
 using ExprId = std::size_t;
+using PredicateId = std::size_t;
 inline constexpr const char* macroSourceDirectories[] = {".macros", ".typedMacros", ".expressions", ".decorators"};
 inline bool macroSourceDirectory(const std::filesystem::path& directory) {
     for (const auto* name : macroSourceDirectories) if (directory == name) return true;
@@ -34,7 +36,7 @@ struct Identifier {
     bool internalReference{};
     std::optional<Span> documentation{};
 };
-struct Attribute { Identifier name; std::optional<Identifier> argument; };
+struct Attribute { Identifier name; std::optional<Identifier> argument; std::vector<PredicateId> when{}; };
 enum class Passing { Value, In, Ref };
 constexpr std::string_view passingName(Passing passing) {
     return passing == Passing::In ? "in" : passing == Passing::Ref ? "ref" : "";
@@ -106,7 +108,7 @@ struct RangeValue { ExprId start, end; bool inclusive; Span site{}; };
 enum class TypeOperator { Is, CheckedCast, InterfaceCast };
 struct TypeOperation { TypeOperator op; ExprId value; Identifier type; Span site; };
 struct Statement { ExprId expression; std::optional<Span> semicolon; };
-struct Block { std::vector<Statement> statements; Span end; };
+struct Block { std::vector<Statement> statements; Span end; std::optional<Span> cfgWithoutElse{}; };
 struct Binding { Identifier name; bool writable; std::optional<Identifier> annotation; ExprId value; bool constant{}; };
 struct Conditional { ExprId condition, yes; std::optional<ExprId> no; };
 struct Return { std::optional<ExprId> value; };
@@ -151,6 +153,7 @@ struct Jump { enum Kind { Break, Continue }; Kind kind; std::optional<Identifier
 struct Expr {
     Span span;
     std::variant<IntegerLiteral, RealLiteral, bool, StringLiteral, BytesLiteral, CharLiteral, DisplayValue, TextTemplate, Identifier, This, Call, Member, QualifiedMember, Unary, Binary, RangeValue, TypeOperation, Block, Binding, PatternBinding, Conditional, While, For, Return, Raise, Attempt, Jump, TaskOp, Blocking, UnsafeBlock, AsyncBlock, Deferred, EmptyOption, Propagate, Match, Select, ListLiteral, Index, Lambda, SavedOperand, EmbedExpression> node;
+    std::optional<std::size_t> configuration{};
 };
 
 struct Parameter { Identifier name, type; bool variadic{}; std::optional<ExprId> defaultValue{}; std::vector<Attribute> attributes{}; Passing passing{}; };
@@ -243,7 +246,7 @@ struct Import {
     std::optional<Identifier> generator{};
 };
 enum class ExpansionTarget { Function, Aggregate, Enumeration };
-struct Expansion { std::size_t file; Identifier name; std::optional<Identifier> argument; bool decorator; ExpansionTarget kind; std::size_t target; std::vector<Identifier> exports{}; bool publicMembers{}; };
+struct Expansion { std::size_t file; Identifier name; std::optional<Identifier> argument; bool decorator; ExpansionTarget kind; std::size_t target; std::vector<Identifier> exports{}; bool publicMembers{}; std::vector<PredicateId> when{}; };
 struct MacroArgument { Span span; std::optional<std::string> literal; };
 struct ExpressionExpansion { Identifier name; Span span, argumentsSpan; std::vector<MacroArgument> arguments; };
 struct SyntaxRef { std::size_t index; };
@@ -273,11 +276,36 @@ struct SyntaxCompletion {
     std::optional<Identifier> qualifier{};
     bool argumentLabel{}, incomplete{}, afterPublic{}, asynchronous{}, implicitReceiver{};
 };
-struct Module { std::vector<Function> functions; std::vector<Aggregate> aggregates; std::vector<Import> imports; std::vector<Expansion> expansions; std::vector<Trait> traits{}; std::vector<Enumeration> enums{}; std::vector<Extension> extensions{}; std::vector<std::vector<std::string>> importedExtensions{}; std::vector<ExceptionType> exceptions{}; std::vector<TypeAlias> aliases{}; std::vector<Attachment> attachments{}; };
-Module parse(const std::vector<Source>& sources);
+struct ConfigurationGuard { PredicateId predicate; std::vector<PredicateId> when; };
+struct ConfigurationItem { Span span; std::vector<ConfigurationGuard> guards; };
+struct ConfigurationExpression { Span span; PredicateId predicate; bool branch{}, hasElse{}; };
+struct ConfigurationSyntax {
+    std::vector<ConfigurationPredicate> predicates;
+    std::vector<ConfigurationItem> items;
+    std::vector<ConfigurationExpression> expressions;
+};
+struct ConfigurationRegion { SourceAnchor range; Span predicate; bool value, active; std::string configuration; };
+struct InactiveDeclaration { SourceAnchor name; Span predicate; std::string spelling; bool isPublic{}; };
+struct Module {
+    std::vector<Function> functions;
+    std::vector<Aggregate> aggregates;
+    std::vector<Import> imports;
+    std::vector<Expansion> expansions;
+    std::vector<Trait> traits{};
+    std::vector<Enumeration> enums{};
+    std::vector<Extension> extensions{};
+    std::vector<std::vector<std::string>> importedExtensions{};
+    std::vector<ExceptionType> exceptions{};
+    std::vector<TypeAlias> aliases{};
+    std::vector<Attachment> attachments{};
+    ConfigurationSyntax configuration{};
+    std::vector<ConfigurationRegion> configurationRegions{};
+    std::vector<InactiveDeclaration> inactiveDeclarations{};
+};
 struct RecoveredSyntax { Module syntax; std::vector<Diagnostic> errors{}; bool incompleteDeclaration{}; };
 void parseFile(Module& module, const Source& source, std::size_t file, std::vector<ExpressionExpansion>* expressions = nullptr, bool macroImplementation = false);
-void validateMacroExpression(const Source& generated);
+ConfigurationPredicate parseConfigurationPredicate(const Source& source);
+Module parseMacroExpression(const Source& generated, std::vector<ExpressionExpansion>& expansions);
 std::vector<SyntaxToken> syntaxTokens(const Source& source, bool comments = false, bool partial = false);
 std::vector<SyntaxToken> syntaxComments(const Source& source, bool partial);
 SyntaxCompletion completeSyntax(const Source& source, std::size_t offset);

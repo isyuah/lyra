@@ -948,7 +948,7 @@ struct Evaluation {
 
     EvalValue eval(const CheckedFunction& fn, ExprId id, Frame& frame) {
         const auto& info = fn.expressions[id];
-        const auto& [site, node] = fn.syntax.expressions[id];
+        const auto& [site, node, configuration] = fn.syntax.expressions[id];
         step(fn, site);
         auto sub = [&](ExprId child) { return eval(fn, child, frame); };
         if (auto assignment = fn.operatorAssignments.find(id); assignment != fn.operatorAssignments.end()) {

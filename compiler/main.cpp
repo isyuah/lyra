@@ -30,6 +30,7 @@ import lyra.build_cache;
 import lyra.c_import;
 import lyra.check;
 import lyra.check_cache;
+import lyra.configuration;
 import lyra.doc;
 import lyra.format;
 import lyra.lsp;
@@ -54,8 +55,9 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra import-c <头文件> [-I <包含目录>] [-D <宏[=值]>] [-o <新文件.ly> [--adapter <新文件.c> [--varargs <调用形状>]...]]\n"
                        "lyra new <目录> [--name <包名>] [--lib]\n"
                        "lyra check|build|run|test <包目录> [--locked] [--offline] [--diagnostics=json]\n"
-                       "lyra check <包目录> [--no-incremental] [--timings]\n"
-                       "lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timings] [--timeout-seconds <秒>]\n"
+                       "lyra check <包目录> [--target <目标>] [--release] [--test <ID>] [--no-incremental] [--timings]\n"
+                       "lyra check|build|run|test <包目录> [--cfg <键=值或包名:键=值>]...\n"
+                       "lyra test <包目录> [--list [--target <目标>]] [--filter <片段>] [--case <ID>]... [--format=json] [--timings] [--timeout-seconds <秒>]\n"
                        "lyra test <包目录> [--bench | --fuzz [--seed <UInt64>] [--iterations <轮数> | --iteration <从零开始的轮次>]]\n"
                        "lyra test <包目录> [--coverage <LCOV 报告路径>]\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
@@ -91,6 +93,8 @@ struct Options {
     std::optional<std::uint64_t> fuzzSeed{};
     std::optional<std::int64_t> fuzzIterations{}, fuzzIteration{};
     std::optional<fs::path> coverageOutput{};
+    ConfigurationOptions configuration{};
+    std::optional<std::string_view> checkTest{};
 };
 
 std::uint64_t decimalArgument(std::string_view value, std::string_view option) {
@@ -106,12 +110,19 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
     if (command != "check" && command != "build" && command != "run" && command != "test") throw Diagnostic{"LYC0001", usage};
     if (separator && command != "run") throw Diagnostic{"LYC0001", usage};
     Options result{command, {}, {}, {}, {}, arguments};
+    bool explicitTarget = false;
     result.buildProgress = command == "build" && !json;
     for (std::size_t index = 1; index < args.size(); ++index) {
         auto arg = args[index];
         if (arg == "--locked" && !result.packages.locked) result.packages.locked = true;
         else if (arg == "--offline" && !result.packages.offline) result.packages.offline = true;
         else if (arg == "--no-incremental" && command == "check" && !result.noIncremental) result.noIncremental = true;
+        else if (arg == "--target" && !explicitTarget && index + 1 < args.size()) {
+            result.configuration.target = &configurationTarget(args[++index]);
+            explicitTarget = true;
+        }
+        else if (arg == "--cfg" && index + 1 < args.size()) result.configuration.overrides.push_back(parseConfigurationOverride(args[++index]));
+        else if (arg == "--test" && command == "check" && !result.checkTest && index + 1 < args.size()) result.checkTest = args[++index];
         else if (arg == "--timings" && (command == "check" || command == "test") && !result.timings) result.timings = true;
         else if (arg == "--list" && command == "test" && !result.listTests) result.listTests = true;
         else if (arg == "--format=json" && command == "test" && !result.testJson) result.testJson = true;
@@ -136,7 +147,7 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
             auto [end, error] = std::from_chars(value.data(), last, result.testTimeout);
             if (error != std::errc{} || end != last || !result.testTimeout) throw Diagnostic{"LYC0001", "测试超时必须为正整数秒"};
         }
-        else if (arg == "--release" && command != "check" && !result.native.release) result.native.release = true;
+        else if (arg == "--release" && !result.native.release) result.native.release = true;
         else if (arg == "--debug-info" && command != "check" && !result.native.debugInfo) result.native.debugInfo = true;
         else if (arg == "--rebuild" && command != "check" && !result.rebuild) result.rebuild = true;
         else if (arg == "-o" && command == "build" && !result.output && index + 1 < args.size() && !args[index + 1].starts_with('-')) result.output = fromUtf8(args[++index]);
@@ -165,6 +176,9 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
     result.native.coverage = result.coverageOutput.has_value();
     result.native.taskSnapshot = result.testTimeout != 0;
     if (result.testSuite == TestSuite::Benchmarks) result.native.release = true;
+    result.configuration.release = result.native.release;
+    if (result.configuration.target != &nativeTarget && command != "check" && !result.listTests)
+        throw Diagnostic{"LYC0001", "原生编译和执行需要目标 SDK：" + std::string(result.configuration.target->name) + "，当前 SDK 为 " + nativePackageTarget};
     return result;
 }
 
@@ -223,6 +237,22 @@ void compileCached(const Options& opts, const fs::path& directory, const Package
 }
 
 struct TestEntry { std::string id, name, packageId; fs::path root, path; };
+
+std::vector<TestEntry> discoverTests(const PackageGraph& graph, TestSuite suite) {
+    std::vector<TestEntry> entries;
+    auto ids = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
+    for (const auto& id : ids) {
+        const auto& package = *std::ranges::find(graph.packages, id, &ResolvedPackage::id);
+        auto configuration = graph.configurationFor(package);
+        configuration.test = true;
+        for (const auto& path : testEntries(package.root, suite)) {
+            if (!activeTestEntry(path, configuration)) continue;
+            entries.push_back({pathText(path.lexically_relative(graph.workspace)), package.name + '/' + pathText(path.filename()), id, package.root, path});
+        }
+    }
+    std::ranges::sort(entries, {}, &TestEntry::id);
+    return entries;
+}
 
 std::optional<json::Object> readTaskSnapshot(const fs::path& path) {
     std::ifstream stream(path, std::ios::binary);
@@ -313,30 +343,16 @@ void publishCoverage(const CoverageFiles& files, const fs::path& destination) {
 
 int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
     if (!fs::is_regular_file(opts.directory / manifestFile)) throw Diagnostic{"LYK0001", "测试需要包清单 lyra.json"};
-    std::vector<TestEntry> entries;
-    auto append = [&](const fs::path& workspace, const fs::path& root, const std::string& name, const std::string& packageId) {
-        for (const auto& path : testEntries(root, opts.testSuite)) {
-            auto id = pathText(path.lexically_relative(workspace));
-            auto label = name + '/' + pathText(path.filename());
-            entries.push_back({std::move(id), std::move(label), packageId, root, path});
-        }
-    };
-    PackageGraph graph;
-    if (opts.listTests) {
-        auto local = localEntryPackages(opts.directory);
-        for (const auto& package : local.packages) append(local.workspace, package.root, package.name, {});
-    } else {
-        graph = resolvePackages(opts.directory, opts.packages);
+    auto packageOptions = opts.packages;
+    packageOptions.readOnly = opts.listTests;
+    auto graph = resolvePackages(opts.directory, packageOptions);
+    configurePackages(graph, opts.configuration);
+    if (!opts.listTests) {
         diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
         if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
         if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
-        auto ids = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
-        for (const auto& id : ids) {
-            const auto& package = *std::ranges::find(graph.packages, id, &ResolvedPackage::id);
-            append(graph.workspace, package.root, package.name, id);
-        }
     }
-    std::ranges::sort(entries, {}, &TestEntry::id);
+    auto entries = discoverTests(graph, opts.testSuite);
     for (auto id : opts.testCases) if (std::ranges::find(entries, id, &TestEntry::id) == entries.end())
         throw Diagnostic{"LYC0003", "找不到测试入口：" + std::string(id)};
     std::erase_if(entries, [&](const TestEntry& entry) {
@@ -399,6 +415,7 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
                 diagnostics.add(std::move(error));
             };
             try {
+                graph.testPackage = entry.packageId;
                 compileCached(opts, entry.root, &graph, entry.packageId, binary, false, diagnostics.warnings,
                     [&] { return loadProgram(graph, entry.packageId, entry.path, nullptr, &parseCache); },
                     entry.path, opts.timings ? &timings : nullptr);
@@ -509,18 +526,21 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     auto binary = [&](const fs::path& root) { return opts.output.value_or(executablePath(root / "build" / (opts.native.release ? "release" : "debug") / "app")); };
     if (!fs::exists(opts.directory / manifestFile)) {
         if (opts.packages.locked || opts.packages.offline) throw Diagnostic{"LYK0001", "此操作需要包清单 lyra.json"};
+        if (opts.checkTest || !opts.configuration.overrides.empty()) throw Diagnostic{"LYK0001", "自定义 cfg 和测试需要包清单 lyra.json"};
+        Configuration configuration{opts.configuration.target, opts.configuration.release};
         if (opts.command == "check") {
-            analyze(opts.directory, false, nullptr, {}, [&](auto& current) { return loadLooseProgram(loadSources(opts.directory), &current); });
+            analyze(opts.directory, false, nullptr, {}, [&](auto& current) { return loadLooseProgram(loadSources(opts.directory), &current, nullptr, configuration); });
             return !diagnostics.errors.empty();
         }
         auto output = binary(opts.directory);
         compileCached(opts, opts.directory, nullptr, {}, output, false, diagnostics.warnings, [&]() -> Compilation {
-            return loadLooseProgram(loadSources(opts.directory));
+            return loadLooseProgram(loadSources(opts.directory), nullptr, nullptr, configuration);
         });
         return opts.command == "build" ? 0 : execute(output, opts.arguments);
     }
     if (opts.buildProgress) llvm::errs() << "==> 正在解析包依赖…\n";
     auto graph = resolvePackages(opts.directory, opts.packages);
+    configurePackages(graph, opts.configuration);
     diagnostics.warnings.insert(diagnostics.warnings.end(), graph.warnings.begin(), graph.warnings.end());
     if (!graph.missingOutputs.empty()) throw Diagnostic{"LYK0007", "未执行构建脚本，" + graph.missingOutputs.front()};
     if (!graph.generationErrors.empty()) throw graph.generationErrors.front();
@@ -528,6 +548,19 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     if (opts.output && fs::exists(*opts.output)) {
         for (const auto& package : graph.packages) if (fs::equivalent(*opts.output, package.root / manifestFile)) throw Diagnostic{"LYI0001", "输出不能覆盖包清单"};
         if (fs::equivalent(*opts.output, graph.workspace / "lyra.lock")) throw Diagnostic{"LYI0001", "输出不能覆盖包锁"};
+    }
+    if (opts.checkTest) {
+        for (auto suite : {TestSuite::Tests, TestSuite::Benchmarks, TestSuite::Fuzz}) {
+            auto tests = discoverTests(graph, suite);
+            auto test = std::ranges::find(tests, *opts.checkTest, &TestEntry::id);
+            if (test == tests.end()) continue;
+            graph.testPackage = test->packageId;
+            analyze(test->root, false, &graph, test->packageId, [&](auto& current) {
+                return loadProgram(graph, test->packageId, test->path, nullptr, nullptr, false, &current);
+            });
+            return !diagnostics.errors.empty();
+        }
+        throw Diagnostic{"LYC0003", "当前配置下找不到测试入口：" + std::string(*opts.checkTest)};
     }
     auto entries = graph.entry.empty() ? graph.members : std::vector<std::string>{graph.entry};
     for (const auto& id : entries) {

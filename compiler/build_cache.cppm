@@ -384,6 +384,7 @@ private:
             llvm::BLAKE3 digest;
             auto text = [&](llvm::StringRef value) { digest.update(std::to_string(value.size())); digest.update(":"); digest.update(value); };
             text("lyra-build-v1"); text(entry); text(pathText(directory)); text(pathText(output)); text(nativeTriple);
+            if (graph) text(graph->configurationKey());
             text(options.release ? "release" : "debug"); text(options.debugInfo ? "symbols" : "default-symbols");
             if (options.coverage) text("line-coverage");
             if (options.taskSnapshot) text("task-snapshot");

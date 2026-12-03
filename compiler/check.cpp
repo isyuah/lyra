@@ -23,6 +23,7 @@ module;
 #include <vector>
 
 module lyra.check;
+import lyra.configured_syntax;
 import lyra.generics;
 import lyra.foreign;
 import lyra.conversions;
@@ -2524,7 +2525,7 @@ struct Checker {
         auto type = inspect(id, expected, discard);
         type = fit(id, type, expected);
         if (discard && reachable && !probing && !inferredReturn && (type.kind == Type::Task || type.kind == Type::Result)) {
-            const auto& [site, node] = fn.syntax.expressions[id];
+            const auto& [site, node, configuration] = fn.syntax.expressions[id];
             const auto* task = std::get_if<TaskOp>(&node);
             const auto* block = std::get_if<AsyncBlock>(&node);
             if (!(task && task->spawn) && !(block && block->kind == AsyncBlock::Parallel)) {
@@ -2548,7 +2549,7 @@ struct Checker {
 
     Type yield(ExprId id, std::optional<Type> expected, bool discard, ValueJoin* values) {
         if (!values || discard) return visit(id, expected, discard);
-        const auto& [site, node] = fn.syntax.expressions[id];
+        const auto& [site, node, configuration] = fn.syntax.expressions[id];
         if (branchJoin(id) || std::holds_alternative<Block>(node) || std::holds_alternative<UnsafeBlock>(node)) {
             auto previous = std::exchange(collectingTail, std::pair{id, values});
             auto result = visit(id);
@@ -5219,6 +5220,12 @@ struct Checker {
     }
 
     Type infer(ExprId id, const Block& block, std::optional<Type> expected, bool discard) {
+        if (block.cfgWithoutElse) {
+            if (!discard && expected != Type::Unit)
+                throw at(source, *block.cfgWithoutElse, "LYCFG0002", "值位置的 #if 需要 else 分支");
+            discard = true;
+            expected.reset();
+        }
         if (id != fn.syntax.body) scopes.emplace_back();
         auto* values = collecting(id);
         auto entered = reachable;
@@ -5445,7 +5452,7 @@ const Identifier& Symbols::resultAnnotation(const Callable& candidate, const Sou
 
 static CheckedModule checkProgram(Module module, const std::vector<Source>& sources, bool requireEntry, MacroExecution* macro, EditorIndex* editor,
     AnalysisDiagnostics* diagnostics, std::map<std::size_t, MacroTypeQuery>* queries = nullptr, BodyCheckSession* bodies = nullptr,
-    ReferenceOverloads* reference = nullptr) {
+    ReferenceOverloads* reference = nullptr) try {
     if (!module.expansions.empty()) {
         auto& use = module.expansions.front();
         throw at(sources[use.file], use.name.span, "LYM0001", "声明前缀未展开：" + use.name.text);
@@ -5938,7 +5945,10 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
             if (retainsEffects) *retainsEffects = transaction.retainsEffects();
             transaction.types.committed = true;
             return true;
-        } catch (const Diagnostic& error) { diagnostics->add(error); }
+        } catch (Diagnostic& error) {
+            noteMissingConfiguration(error, sources, module);
+            diagnostics->add(error);
+        }
         catch (const BlockedAnalysis&) {}
         return false;
     };
@@ -6203,6 +6213,9 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
     checked.matchCoverage.clear();
     if (diagnostics) diagnostics->warnings = std::move(checked.warnings);
     return checked;
+} catch (Diagnostic& error) {
+    noteMissingConfiguration(error, sources, module);
+    throw;
 }
 
 CheckedModule check(Module module, const std::vector<Source>& sources, bool requireEntry, MacroExecution* macro, EditorIndex* editor) {

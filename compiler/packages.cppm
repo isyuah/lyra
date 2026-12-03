@@ -33,6 +33,7 @@ module;
 #include "semver.hpp"
 
 export module lyra.packages;
+import lyra.configuration;
 import lyra.generation;
 import lyra.platform;
 import lyra.registry;
@@ -74,6 +75,7 @@ struct ResolvedPackage {
     NativePackage native{};
     std::shared_ptr<const ResourceTree> resources{};
     std::shared_ptr<const GenerationState> generation{};
+    ConfiguredPackage configuration{};
 };
 struct PackageGraph {
     std::filesystem::path workspace;
@@ -85,12 +87,20 @@ struct PackageGraph {
     std::vector<std::shared_ptr<GenerationLock>> generationLocks{};
     std::vector<Diagnostic> generationErrors{};
     std::vector<std::shared_ptr<FileLock>> cacheLeases{};
+    Configuration configuration{};
+    std::string testPackage{};
+
+    Configuration configurationFor(const ResolvedPackage& package) const {
+        return {configuration.target, configuration.release, package.id == testPackage, &package.configuration};
+    }
+    std::string configurationKey() const;
 };
 struct LocalPackage { std::filesystem::path root; std::string name; };
 struct LocalPackageLayout { std::filesystem::path workspace; std::vector<LocalPackage> packages; };
 struct ManifestCompletion { Span replacement; std::string label, text, detail; bool value{}; };
 
 PackageGraph resolvePackages(const std::filesystem::path& directory, PackageOptions options = {});
+void configurePackages(PackageGraph& graph, const ConfigurationOptions& options, std::string_view testPackage = {});
 PackageGraph indexPackages(const std::filesystem::path& directory);
 std::vector<std::filesystem::path> indexLocalPackageRoots(const std::filesystem::path& directory);
 LocalPackageLayout localEntryPackages(const std::filesystem::path& directory);
@@ -397,6 +407,7 @@ struct Manifest {
     std::map<string, std::map<string, fs::path>> macroInputs{};
     NativePackage native{};
     GenerationTasks generation{};
+    ConfigurationSchema configuration{};
 };
 
 GenerationTasks generationFrom(const json::Value& value, const string& where, const ManifestSites* sites) {
@@ -501,6 +512,28 @@ Manifest manifestFromObject(const json::Object& obj, const string& where, const 
         if (std::ranges::find(packageKinds, kind) == packageKinds.end()) invalid(where + "：kind 只能是 app 或 lib");
         manifest.library = kind == "lib";
     });
+    if (auto cfg = obj.get("cfg")) {
+        const auto& entries = validateField(sites, {"cfg"}, [&]() -> const json::Object& { return asObject(*cfg, where + ": cfg"); });
+        for (const auto& [key, raw] : entries) {
+            auto name = key.str();
+            validateField(sites, {"cfg", name}, [&] {
+                if (!customConfigurationKey(name)) invalid(where + "：cfg 键无效或保留：" + name);
+                if (auto initial = raw.getAsBoolean()) {
+                    manifest.configuration.emplace(name, *initial);
+                    return;
+                }
+                auto label = where + ": cfg." + name;
+                const auto& enumeration = asObject(raw, label);
+                ConfigurationEnum option;
+                for (const auto& value : stringList(enumeration, "values", label))
+                    if (value.empty() || value.contains('\0') || !option.values.insert(value).second)
+                        invalid(label + "：cfg 枚举值必须非空且互不重复");
+                option.initial = required(enumeration, "default", label);
+                if (!option.values.contains(option.initial)) invalid(label + "：默认值必须属于 values");
+                manifest.configuration.emplace(name, std::move(option));
+            });
+        }
+    }
     if (auto value = obj.get("dependencies")) {
         auto& dependencies = validateField(sites, {"dependencies"}, [&]() -> const json::Object& { return asObject(*value, where + ": dependencies"); });
         for (const auto& [key, item] : dependencies) {
@@ -1758,7 +1791,8 @@ struct Resolution {
                 generation = std::move(current);
             }
             ResolvedPackage package{id, node->name, node->version, root, {}, manifest.library,
-                std::move(manifest.macroInputs), std::move(manifest.native), std::move(resources), std::move(generation)};
+                std::move(manifest.macroInputs), std::move(manifest.native), std::move(resources), std::move(generation),
+                {std::move(manifest.configuration)}};
             for (const auto& [alias, dep] : manifest.dependencies) {
                 auto req = store.dependency(node->source, root, dep);
                 package.dependencies.emplace(alias, identity(req.source, req.name));
@@ -1775,6 +1809,40 @@ struct Resolution {
         return graph;
     }
 };
+}
+
+std::string PackageGraph::configurationKey() const {
+    llvm::SHA256 digest;
+    auto append = [&](std::string_view value) { digest.update(std::to_string(value.size()) + ':'); digest.update(value); };
+    append(configuration.key());
+    append(testPackage);
+    for (const auto& package : packages) {
+        append(package.id);
+        append(configurationFor(package).key());
+    }
+    return llvm::toHex(digest.final(), true);
+}
+
+void configurePackages(PackageGraph& graph, const ConfigurationOptions& options, std::string_view testPackage) {
+    graph.configuration = {options.target, options.release};
+    graph.testPackage = testPackage;
+    for (auto& package : graph.packages) package.configuration.overrides.clear();
+    for (const auto& input : options.overrides) {
+        if (input.package.empty() && graph.entry.empty())
+            throw Diagnostic{"LYCFG0001", "工作区中的 cfg 覆写需要限定包名：" + input.key};
+        ResolvedPackage* selected = nullptr;
+        for (auto& package : graph.packages) {
+            bool match = input.package.empty() ? package.id == graph.entry : package.name == input.package;
+            if (!match) continue;
+            if (selected) throw Diagnostic{"LYCFG0001", "cfg 覆写的包名有歧义：" + input.package};
+            selected = &package;
+        }
+        if (!selected) throw Diagnostic{"LYCFG0001", "找不到 cfg 覆写的包：" + input.package};
+        auto& config = selected->configuration;
+        auto value = configurationOverrideValue(config.options, input);
+        if (!config.overrides.emplace(input.key, std::move(value)).second)
+            throw Diagnostic{"LYCFG0001", "重复的 cfg 覆写：" + selected->name + ':' + input.key};
+    }
 }
 
 PackageGraph resolvePackages(const fs::path& directory, PackageOptions options) {

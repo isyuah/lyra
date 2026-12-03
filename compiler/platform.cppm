@@ -1,5 +1,6 @@
 module;
 #include <cstdlib>
+#include <cstddef>
 #include <filesystem>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/FileSystem.h>
@@ -48,38 +49,50 @@ HANDLE acquirePublishGuard(const std::filesystem::path& output) {
 
 export namespace lyra {
 
+struct TargetDefinition {
+    const char* name;
+    const char* os;
+    const char* arch;
+    const char* environment;
+    const char* endian;
+    const char* pointerWidth;
+    const char* triple;
+    const char* clangTarget;
+    const char* cpu;
+    const char* releaseSuffix;
+};
+
+inline constexpr TargetDefinition supportedTargets[] = {
+    {"windows-x64", "windows", "x86_64", "msvc", "little", "64", "x86_64-pc-windows-msvc", "--target=x86_64-w64-windows-gnu", "x86-64", "windows-x64.zip"},
+    {"linux-x64", "linux", "x86_64", "gnu", "little", "64", "x86_64-pc-linux-gnu", "--target=x86_64-pc-linux-gnu", "x86-64", "ubuntu22.04-x86_64.tar.gz"},
+    {"linux-arm64", "linux", "aarch64", "gnu", "little", "64", "aarch64-unknown-linux-gnu", "--target=aarch64-linux-gnu", "generic", "ubuntu22.04-aarch64.tar.gz"},
+};
+
+constexpr const TargetDefinition* findTarget(std::string_view name) {
+    for (const auto& target : supportedTargets) if (target.name == name) return &target;
+    return nullptr;
+}
+
 #ifdef _WIN32
-inline constexpr bool windows = true;
-inline constexpr auto nativeTriple = "x86_64-pc-windows-msvc";
-inline constexpr auto nativeClangTarget = "--target=x86_64-w64-windows-gnu";
-inline constexpr auto nativePackageTarget = "windows-x64";
-inline constexpr auto sdkReleaseSuffix = "windows-x64.zip";
-inline constexpr auto nativeEntry = "wmain";
-inline constexpr auto targetCpu = "x86-64";
+inline constexpr auto& nativeTarget = supportedTargets[0];
+#elif defined(__aarch64__)
+inline constexpr auto& nativeTarget = supportedTargets[2];
 #else
-inline constexpr bool windows = false;
-inline constexpr auto nativeEntry = "main";
-#if defined(__aarch64__)
-inline constexpr auto nativeTriple = "aarch64-unknown-linux-gnu";
-inline constexpr auto nativeClangTarget = "--target=aarch64-linux-gnu";
-inline constexpr auto nativePackageTarget = "linux-arm64";
-inline constexpr auto sdkReleaseSuffix = "ubuntu22.04-aarch64.tar.gz";
-inline constexpr auto targetCpu = "generic";
-#else
-inline constexpr auto nativeTriple = "x86_64-pc-linux-gnu";
-inline constexpr auto nativeClangTarget = "--target=x86_64-pc-linux-gnu";
-inline constexpr auto nativePackageTarget = "linux-x64";
-inline constexpr auto sdkReleaseSuffix = "ubuntu22.04-x86_64.tar.gz";
-inline constexpr auto targetCpu = "x86-64";
+inline constexpr auto& nativeTarget = supportedTargets[1];
 #endif
-#endif
+inline constexpr bool windows = std::string_view(nativeTarget.os) == "windows";
+inline constexpr bool arm64 = std::string_view(nativeTarget.arch) == "aarch64";
+inline constexpr auto nativeEntry = windows ? "wmain" : "main";
+inline constexpr auto nativeTriple = nativeTarget.triple;
+inline constexpr auto nativeClangTarget = nativeTarget.clangTarget;
+inline constexpr auto nativePackageTarget = nativeTarget.name;
+inline constexpr auto sdkReleaseSuffix = nativeTarget.releaseSuffix;
+inline constexpr auto targetCpu = nativeTarget.cpu;
 #if defined(__aarch64__)
-inline constexpr bool arm64 = true;
 inline constexpr auto linuxLinkEmulation = "aarch64linux";
 inline constexpr auto linuxHeaderTriple = "aarch64-linux-gnu";
 inline constexpr std::string_view linuxLoader = "/lib/ld-linux-aarch64.so.1";
 #else
-inline constexpr bool arm64 = false;
 inline constexpr auto linuxLinkEmulation = "elf_x86_64";
 inline constexpr auto linuxHeaderTriple = "x86_64-linux-gnu";
 inline constexpr std::string_view linuxLoader = "/lib64/ld-linux-x86-64.so.2";

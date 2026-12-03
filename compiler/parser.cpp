@@ -349,11 +349,13 @@ public:
           macros(expressions), macroImplementation(macroImplementation), completion(completion), recovery(recovery) {}
 
     void appendTo(Module& module) {
+        syntax = &module;
         while (token.kind != Kind::End) {
             if (completion) completion->names.clear();
             auto start = token.span.begin;
             auto functions = module.functions.size(), expansions = module.expansions.size();
             auto exceptions = module.exceptions.size(), calls = macros ? macros->size() : 0;
+            auto predicates = module.configuration.predicates.size(), items = module.configuration.items.size();
             try { appendDeclaration(module); }
             catch (const Diagnostic& error) {
                 if (!editorTokens) throw;
@@ -365,6 +367,7 @@ public:
                 module.functions.resize(functions);
                 module.expansions.resize(expansions);
                 module.exceptions.resize(exceptions);
+                rollbackConfiguration(start, predicates, items);
                 if (macros) macros->resize(calls);
                 selfType.clear();
                 nodes.clear();
@@ -374,16 +377,36 @@ public:
         }
     }
 
-    void expansionExpression() {
-        expression(true);
+    void expansionExpression(Module& module) {
+        syntax = &module;
+        auto body = expression(true);
         if (token.kind != Kind::End) throw at(source, token.span, "LYM0002", "表达式宏需要恰好一个表达式");
+        module.functions.push_back({file, {"$expression", {}}, {}, {}, std::exchange(nodes, {}), body});
+    }
+
+    ConfigurationPredicate standalonePredicate() {
+        auto result = predicate();
+        if (token.kind != Kind::End) throw at(source, token.span, "LYCFG0001", "cfg 条件后需要结束");
+        return result;
     }
 
 private:
+    enum class PrefixPlace { Declaration, AggregateMember, Field, Parameter, GuardOnly };
+    struct Prefixes {
+        std::size_t begin, firstExpansion;
+        std::vector<ConfigurationGuard> guards{};
+        std::vector<Attribute> marks{};
+    };
+
     void appendDeclaration(Module& module) {
-            completeAt(CompletionPlace::TopLevel);
-            auto documentation = token.documentation;
-            auto firstPrefix = prefixes(module);
+        completeAt(CompletionPlace::TopLevel);
+        auto documentation = token.documentation;
+        auto prefix = prefixes(PrefixPlace::Declaration);
+        declaration(module, prefix.firstExpansion, documentation);
+        finishPrefixes(prefix);
+    }
+
+    void declaration(Module& module, std::size_t firstPrefix, std::optional<Span> documentation) {
             bool pub = visibility();
             if (token.kind == Kind::Hole && completion) completion->result.afterPublic = pub;
             completeAt(CompletionPlace::TopLevel);
@@ -498,6 +521,8 @@ private:
     CompletionScope* completion{};
     RecoveredSyntax* recovery{};
     std::size_t bodyFailures{};
+    std::size_t lastEnd{};
+    Module* syntax{};
     std::vector<Expr> nodes;
     std::optional<Span> pendingExpansion;
     std::string selfType;
@@ -621,9 +646,7 @@ private:
 
     bool completingBlock() const { return completion && is("{") && completion->contains(token.span.begin); }
 
-    std::size_t prefixes(Module& module) {
-        auto first = module.expansions.size();
-        while (is("@") || is("#")) {
+    void macroPrefix(const std::vector<PredicateId>& when) {
             bool decorator = text(consume()) == "@";
             completeAt(decorator ? CompletionPlace::Decorator : CompletionPlace::DeclarationMacro);
             auto name = identifier();
@@ -651,17 +674,114 @@ private:
                 }
                 require(")");
             }
-            module.expansions.push_back({file, name, std::move(argument), decorator, ExpansionTarget::Function, 0, exports, publicMembers});
-            for (auto& item : extra) module.expansions.push_back({file, name, std::move(item), decorator, ExpansionTarget::Function, 0, exports, publicMembers});
+            syntax->expansions.push_back({file, name, std::move(argument), decorator, ExpansionTarget::Function, 0, exports, publicMembers, when});
+            for (auto& item : extra) syntax->expansions.push_back({file, name, std::move(item), decorator, ExpansionTarget::Function, 0, exports, publicMembers, when});
+    }
+
+    ConfigurationPredicate predicate(unsigned depth = 0) {
+        using enum ConfigurationPredicate::Kind;
+        auto site = token.span;
+        if (depth == 128) throw at(source, site, "LYCFG0001", "cfg 条件嵌套超过 128 层");
+        if (is("true") || is("false")) return {Literal, site, std::string(text(consume()))};
+        if (token.kind != Kind::Name) throw at(source, site, "LYCFG0001", "此处需要 cfg 键或条件");
+        auto key = std::string(text(consume()));
+        if (key == "all" || key == "any" || key == "not") {
+            ConfigurationPredicate result{key == "all" ? All : key == "any" ? Any : Not, site, key};
+            require("(");
+            while (!is(")")) {
+                result.operands.push_back(predicate(depth + 1));
+                if (!is(",")) break;
+                consume();
+            }
+            result.span.end = require(")").span.end;
+            if (result.kind == Not && result.operands.size() != 1)
+                throw at(source, result.span, "LYCFG0001", "not 需要恰好一个 cfg 条件");
+            return result;
         }
-        return first;
+        if (!is("=")) return {Key, site, std::move(key)};
+        consume();
+        if (token.kind != Kind::String) throw at(source, token.span, "LYCFG0001", "cfg 比较值需要字符串字面量");
+        auto literal = stringLiteral();
+        return {Equal, {site.begin, literal.span.end}, std::move(key), std::move(literal.text), literal.span};
+    }
+
+    PredicateId configurationPredicate() {
+        auto& predicates = syntax->configuration.predicates;
+        predicates.push_back(predicate());
+        return predicates.size() - 1;
+    }
+
+    bool startsConfiguration() const {
+        if (!is("[") || (text(next) != "cfg" && text(next) != "cfgAttr")) return false;
+        Parser look(*this, Lookahead{});
+        look.consume();
+        return look.text(look.next) == "(";
+    }
+
+    void readPrefix(Prefixes& result, PrefixPlace place, std::vector<PredicateId>& when) {
+        if (is("#") || is("@")) {
+            if (place != PrefixPlace::Declaration && place != PrefixPlace::AggregateMember)
+                throw at(source, token.span, "LYP0001", "此处不能使用宏或装饰器前缀");
+            macroPrefix(when);
+            return;
+        }
+        require("[");
+        if (is("cfg") || is("cfgAttr")) {
+            auto attribute = consume();
+            bool guard = text(attribute) == "cfg";
+            if (guard && place == PrefixPlace::Parameter)
+                throw at(source, attribute.span, "LYCFG0001", "请对整个声明使用 cfg 来切换形参");
+            if (when.size() == 128) throw at(source, attribute.span, "LYCFG0001", "cfgAttr 嵌套超过 128 层");
+            require("(");
+            auto condition = configurationPredicate();
+            if (guard) result.guards.push_back({condition, when});
+            else {
+                when.push_back(condition);
+                require(",");
+                do {
+                    readPrefix(result, place, when);
+                    if (!is(",")) break;
+                    consume();
+                } while (!is(")"));
+                when.pop_back();
+            }
+            require(")");
+        } else {
+            if (place != PrefixPlace::Field && place != PrefixPlace::AggregateMember && place != PrefixPlace::Parameter)
+                throw at(source, token.span, "LYP0001", "此处没有可用的标记");
+            Attribute attribute{identifier(), {}, when};
+            if (is("(")) { consume(); attribute.argument = metadataValue(); require(")"); }
+            result.marks.push_back(std::move(attribute));
+        }
+        require("]");
+    }
+
+    Prefixes prefixes(PrefixPlace place) {
+        Prefixes result{token.span.begin, syntax->expansions.size()};
+        bool allowMarks = place == PrefixPlace::Field || place == PrefixPlace::AggregateMember || place == PrefixPlace::Parameter;
+        bool allowMacros = place == PrefixPlace::Declaration || place == PrefixPlace::AggregateMember;
+        std::vector<PredicateId> when;
+        while ((allowMarks && is("[")) || (allowMacros && (is("#") || is("@"))) || startsConfiguration())
+            readPrefix(result, place, when);
+        return result;
+    }
+
+    void finishPrefixes(Prefixes& prefix) {
+        if (!prefix.guards.empty()) syntax->configuration.items.push_back({{prefix.begin, lastEnd}, std::move(prefix.guards)});
+    }
+
+    void rollbackConfiguration(std::size_t start, std::size_t predicates, std::size_t items) {
+        auto& configuration = syntax->configuration;
+        configuration.predicates.resize(predicates);
+        configuration.items.resize(items);
+        while (!configuration.expressions.empty() && configuration.expressions.back().span.begin >= start)
+            configuration.expressions.pop_back();
     }
 
     void appendFunction(Module& module, Function fn, std::size_t firstPrefix, std::optional<Span> documentation) {
         for (auto index = firstPrefix; index < module.expansions.size(); ++index) {
             auto& prefix = module.expansions[index];
             prefix.target = module.functions.size();
-            if (prefix.decorator) fn.pendingExpansion = prefix.name.span;
         }
         fn.name.documentation = documentation;
         module.functions.push_back(std::move(fn));
@@ -669,6 +789,7 @@ private:
 
     Token consume() {
         auto previous = token;
+        lastEnd = previous.span.end;
         token = next;
         next = readToken();
         return previous;
@@ -723,19 +844,6 @@ private:
         return add({begin, segment.span.end}, std::move(result));
     }
     Identifier metadataValue() { return token.kind == Kind::String ? stringLiteral() : identifier(); }
-    std::vector<Attribute> attributes() {
-        std::vector<Attribute> result;
-        while (is("[")) {
-            consume();
-            Attribute attribute{identifier(), {}};
-            if (std::ranges::any_of(result, [&](const auto& other) { return other.name.text == attribute.name.text; }))
-                throw at(source, attribute.name.span, "LYM0003", "重复标记：" + attribute.name.text);
-            if (is("(")) { consume(); attribute.argument = metadataValue(); require(")"); }
-            require("]");
-            result.push_back(std::move(attribute));
-        }
-        return result;
-    }
     ExprId add(Span span, auto node) {
         nodes.push_back({span, std::move(node)});
         return nodes.size() - 1;
@@ -876,14 +984,15 @@ private:
         require("{");
         while (!is("}")) {
             completeAt(CompletionPlace::TraitDeclaration);
+            auto documentation = token.documentation;
+            auto prefix = prefixes(PrefixPlace::GuardOnly);
+            completeAt(CompletionPlace::TraitDeclaration);
             if (is(Contextual::Type)) {
-                auto documentation = token.documentation;
                 consume();
                 declaration.associated.push_back(identifier());
                 declaration.associated.back().documentation = documentation;
             } else {
                 auto begin = token.span.begin;
-                auto documentation = token.documentation;
                 bool staticMember = is("static");
                 if (staticMember) consume();
                 bool asynchronous = is("async");
@@ -950,6 +1059,7 @@ private:
             }
             if (is(";")) consume();
             else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "结构约束成员之间需要换行或分号");
+            finishPrefixes(prefix);
         }
         declaration.span = {start, consume().span.end};
         return declaration;
@@ -1010,6 +1120,7 @@ private:
         if (is("}") || is(";")) throw at(source, token.span, "LYP0001", "enum 至少声明一个分支");
         while (!is("}") && !is(";")) {
             auto documentation = token.documentation;
+            auto prefix = prefixes(PrefixPlace::GuardOnly);
             EnumCase entry{identifier(), {}};
             entry.name.documentation = documentation;
             entry.span = entry.name.span;
@@ -1025,6 +1136,7 @@ private:
                 entry.span.end = require(")").span.end;
             }
             result.cases.push_back(std::move(entry));
+            finishPrefixes(prefix);
             if (is(",")) consume();
             else if (!token.newlineBefore) break;
         }
@@ -1032,15 +1144,16 @@ private:
             consume();
             while (!is("}")) {
                 auto documentation = token.documentation;
-                auto firstPrefix = prefixes(module);
+                auto prefix = prefixes(PrefixPlace::Declaration);
                 auto publicMember = visibility();
                 completeAt(CompletionPlace::EnumMethod);
                 bool staticMember = is("static");
                 if (staticMember) consume();
                 if (!is("fn") && !is("async")) throw at(source, token.span, "LYP0001", "enum 分支之后只允许方法");
-                appendFunction(module, function(result.name, publicMember, result.typeParameters, false, staticMember, result.bounds), firstPrefix, documentation);
+                appendFunction(module, function(result.name, publicMember, result.typeParameters, false, staticMember, result.bounds), prefix.firstExpansion, documentation);
                 if (is(";")) consume();
                 else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "成员之间需要换行或分号");
+                finishPrefixes(prefix);
             }
         }
         result.span = {start, require("}").span.end};
@@ -1078,32 +1191,6 @@ private:
         record.fields.push_back(std::move(member));
     }
 
-    void bindFieldDefaults(Module& module, const Aggregate& record, Function* init) {
-        std::vector<Parameter> earlier;
-        std::vector<Statement> assignments;
-        for (const auto& member : record.fields) {
-            if (member.defaultValue) {
-                auto& helper = module.functions[member.defaultValue->function];
-                helper.parameters = earlier;
-                if (init) {
-                    auto site = member.name.span;
-                    auto append = [&](auto node) { init->expressions.push_back({site, std::move(node)}); return init->expressions.size() - 1; };
-                    auto receiver = append(This{});
-                    Call call{helper.name, {}, {}, record.typeParameters};
-                    for (const auto& parameter : earlier) call.arguments.push_back({{}, append(Member{receiver, parameter.name})});
-                    auto field = append(Member{receiver, member.name});
-                    auto value = append(std::move(call));
-                    assignments.push_back({append(Binary{Op::Set, site, field, value}), site});
-                }
-            }
-            if (!init || member.defaultValue) earlier.push_back({member.name, member.type});
-        }
-        if (!assignments.empty()) {
-            auto& statements = std::get<Block>(init->expressions[init->body].node).statements;
-            statements.insert(statements.begin(), assignments.begin(), assignments.end());
-        }
-    }
-
     void aggregate(Module& module, bool pub) {
         auto start = consume();
         bool reference = text(start) == "class";
@@ -1112,16 +1199,16 @@ private:
         selfType = nominalAnnotation(decl).text;
         bool primary = is("(");
         auto end = decl.name.span.end;
-        std::optional<std::size_t> initializer;
         if (primary) {
             consume();
             while (!is(")")) {
                 auto documentation = token.documentation;
-                auto marks = attributes();
+                auto prefix = prefixes(PrefixPlace::Field);
                 auto publicField = visibility();
                 if (token.kind == Kind::Hole && completion) completion->result.afterPublic = publicField;
                 completeAt(CompletionPlace::FieldDeclaration);
-                field(module, decl, publicField, std::move(marks), true, documentation);
+                field(module, decl, publicField, std::move(prefix.marks), true, documentation);
+                finishPrefixes(prefix);
                 if (!is(",")) break;
                 consume();
             }
@@ -1131,8 +1218,9 @@ private:
             require("{");
             while (!is("}")) {
                 auto documentation = token.documentation;
-                auto firstPrefix = prefixes(module);
-                auto marks = attributes();
+                auto prefix = prefixes(PrefixPlace::AggregateMember);
+                auto firstPrefix = prefix.firstExpansion;
+                auto& marks = prefix.marks;
                 bool publicMember = visibility();
                 if (token.kind == Kind::Hole && completion) completion->result.afterPublic = publicMember;
                 completeAt(CompletionPlace::MemberDeclaration);
@@ -1146,10 +1234,9 @@ private:
                     require("=");
                     decl.associated.push_back({std::move(name), type(), publicMember});
                 } else if (is(Contextual::Init)) {
-                    if (!reference || primary || initializer)
+                    if (!reference || primary)
                         throw at(source, token.span, "LYP0001", "仅没有主构造参数列表的 class 可以声明一个 init 构造函数");
                     if (!marks.empty()) throw at(source, marks.front().name.span, "LYM0003", "此处的标记只适用于字段和形参");
-                    initializer = module.functions.size();
                     module.functions.push_back(function(decl.name, publicMember, decl.typeParameters, true, false, decl.bounds));
                     module.functions.back().name.documentation = documentation;
                 } else if (is("fn") || is("async") || is("extern") || is("static")) {
@@ -1160,10 +1247,10 @@ private:
                 } else field(module, decl, publicMember, std::move(marks), false, documentation);
                 if (is(";")) consume();
                 else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "成员之间需要换行或分号");
+                finishPrefixes(prefix);
             }
             end = consume().span.end;
         }
-        bindFieldDefaults(module, decl, initializer ? &module.functions[*initializer] : nullptr);
         decl.span = {start.span.begin, end};
         selfType.clear();
         module.aggregates.push_back(std::move(decl));
@@ -1201,7 +1288,8 @@ private:
         require("{");
         while (!is("}")) {
             auto documentation = token.documentation;
-            auto firstPrefix = prefixes(module);
+            auto prefix = prefixes(PrefixPlace::Declaration);
+            auto firstPrefix = prefix.firstExpansion;
             auto pub = visibility();
             if (token.kind == Kind::Hole && completion) completion->result.afterPublic = pub;
             completeAt(CompletionPlace::AttachedDeclaration);
@@ -1224,6 +1312,7 @@ private:
             module.functions.back().attached = true;
             if (is(";")) consume();
             else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "成员之间需要换行或分号");
+            finishPrefixes(prefix);
         }
         declaration.span = {start, consume().span.end};
         selfType.clear();
@@ -1241,11 +1330,11 @@ private:
         while (!is("}")) {
             completeAt(CompletionPlace::ExtensionDeclaration);
             auto documentation = token.documentation;
+            auto prefix = prefixes(PrefixPlace::GuardOnly);
+            completeAt(CompletionPlace::ExtensionDeclaration);
             if (is("val")) {
                 auto begin = consume().span.begin;
                 auto name = identifier();
-                if (std::ranges::any_of(decl.properties, [&](const auto& property) { return property.name.text == name.text; }))
-                    throw at(source, name.span, "LYN0002", "扩展属性重复：" + name.text);
                 require(":");
                 auto result = type();
                 auto getter = module.functions.size();
@@ -1261,6 +1350,7 @@ private:
             module.functions.back().name.documentation = documentation;
             if (is(";")) consume();
             else if (!is("}") && !token.newlineBefore) throw at(source, token.span, "LYP0001", "成员之间需要换行或分号");
+            finishPrefixes(prefix);
         }
         decl.span = {start, consume().span.end};
         module.extensions.push_back(std::move(decl));
@@ -1348,7 +1438,7 @@ private:
             if (!parameters.empty() && parameters.back().variadic) throw at(source, token.span, "LYP0001", "变长形参 " + parameters.back().name.text + " 必须放在最后");
             if (is("...")) throw at(source, token.span, "LYP0001", "变长形参写在类型之后，例如 values: Int...");
             auto documentation = token.documentation;
-            auto marks = attributes();
+            auto prefix = prefixes(PrefixPlace::Parameter);
             auto modeSite = token.span;
             auto mode = passing();
             if (mode != Passing::Value && (isAsync || foreign || conversion || initializer || (!owner && !extension && name.text == "main")))
@@ -1357,7 +1447,7 @@ private:
             parameter.documentation = documentation;
             require(":");
             Parameter item{std::move(parameter), type()};
-            item.attributes = std::move(marks);
+            item.attributes = std::move(prefix.marks);
             item.passing = mode;
             if (is("...")) { consume(); item.variadic = true; }
             if (is("=")) {
@@ -1431,7 +1521,10 @@ private:
             }
             auto statementStart = token.span.begin, saved = nodes.size();
             auto calls = macros ? macros->size() : 0;
+            auto predicates = syntax->configuration.predicates.size(), items = syntax->configuration.items.size();
             try {
+                completeAt(CompletionPlace::Statement);
+                auto prefix = prefixes(PrefixPlace::GuardOnly);
                 auto value = statement();
                 std::optional<Span> semi;
                 if (is(";")) semi = consume().span;
@@ -1442,6 +1535,7 @@ private:
                     if (const auto* binding = std::get_if<PatternBinding>(&nodes[value].node)) completion->add(binding->pattern);
                 }
                 body.statements.push_back({value, semi});
+                finishPrefixes(prefix);
             } catch (const Diagnostic& error) {
                 if (!editorTokens) throw;
                 if (completion) completion->result.incomplete = true;
@@ -1451,6 +1545,7 @@ private:
                 }
                 nodes.resize(saved);
                 if (macros) macros->resize(calls);
+                rollbackConfiguration(statementStart, predicates, items);
                 recover(statementStart, false);
             }
         }
@@ -1966,7 +2061,7 @@ private:
     ExprId constInitializer() {
         if (!is("#") || (text(next) != "embed" && text(next) != "`embed`")) return synchronousWorkerExpression();
         auto start = consume().span.begin;
-        auto name = identifier();
+        identifier();
         require("(");
         auto literal = [&] {
             if (token.kind != Kind::String) throw at(source, token.span, "LYEM0001", "#embed 需要字符串字面量");
@@ -1990,9 +2085,37 @@ private:
             require("]");
         }
         auto span = Span{start, require(")").span.end};
-        if (macroImplementation || !source.authoredSpan(span))
-            throw at(source, name.span, "LYEM0001", "#embed 必须直接声明在 Lyra 源文件中");
         return add(span, std::move(embed));
+    }
+
+    ExprId configurationExpression() {
+        auto start = require("#").span.begin;
+        bool branch = is("if");
+        consume();
+        require("(");
+        auto condition = configurationPredicate();
+        auto close = require(")").span.end;
+        bool hasElse = false;
+        ExprId id;
+        if (branch) {
+            auto yes = block();
+            std::optional<ExprId> no;
+            if (is("else")) {
+                consume();
+                if (is("#") && text(next) == "if") {
+                    no = configurationExpression();
+                    hasElse = syntax->configuration.expressions[*nodes[*no].configuration].hasElse;
+                } else {
+                    no = block();
+                    hasElse = true;
+                }
+            }
+            id = add({start, nodes[no.value_or(yes)].span.end}, Conditional{0, yes, no});
+        } else id = add({start, close}, false);
+        auto& expressions = syntax->configuration.expressions;
+        nodes[id].configuration = expressions.size();
+        expressions.push_back({nodes[id].span, condition, branch, hasElse});
+        return id;
     }
 
     ExprId macroExpression() {
@@ -2095,7 +2218,7 @@ private:
             if (!is("(") || token.newlineBefore) throw at(source, token.span, "LYP0001", "标签后需要同行的 lambda");
             return lambda(async, std::move(label));
         }
-        if (is("#")) return macroExpression();
+        if (is("#")) return text(next) == "cfg" || text(next) == "if" ? configurationExpression() : macroExpression();
         if (macroImplementation && is(Contextual::Quote) && text(next) == "{") return quotedSyntax();
         if (is("async")) {
             auto site = consume().span;
@@ -2170,6 +2293,7 @@ private:
             Match match{expression(false, 1, false), {}};
             require("{");
             while (!is("}")) {
+                auto prefix = prefixes(PrefixPlace::GuardOnly);
                 auto branch = pattern();
                 std::optional<ExprId> guard;
                 if (is("if")) { consume(); guard = expression(false, 1, false); }
@@ -2179,6 +2303,7 @@ private:
                 auto value = statement();
                 if (completion && nodes[value].span.begin <= completion->offset && completion->offset <= nodes[value].span.end) completion->add(branch);
                 match.arms.push_back({std::move(branch), value, guard});
+                finishPrefixes(prefix);
                 if (!is(",")) break;
                 consume();
             }
@@ -2254,12 +2379,6 @@ private:
 
 }
 
-Module parse(const std::vector<Source>& sources) {
-    Module functions;
-    for (std::size_t index = 0; index < sources.size(); ++index) Parser(sources[index], index).appendTo(functions);
-    return functions;
-}
-
 std::vector<std::string_view> syntaxKeywords() { return {std::begin(keywords), std::end(keywords)}; }
 
 std::vector<std::string_view> syntaxContextualKeywords() {
@@ -2277,9 +2396,15 @@ void parseFile(Module& module, const Source& source, std::size_t file, std::vect
     Parser(source, file, expressions, macroImplementation).appendTo(module);
 }
 
-void validateMacroExpression(const Source& generated) {
-    try { Parser(generated, 0).expansionExpression(); }
+ConfigurationPredicate parseConfigurationPredicate(const Source& source) {
+    return Parser(source, 0).standalonePredicate();
+}
+
+Module parseMacroExpression(const Source& generated, std::vector<ExpressionExpansion>& calls) {
+    Module result;
+    try { Parser(generated, 0, &calls).expansionExpression(result); }
     catch (Diagnostic& failure) { failure.code = "LYM0002"; throw; }
+    return result;
 }
 
 std::vector<SyntaxToken> syntaxTokens(const Source& source, bool comments, bool partial) {

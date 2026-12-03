@@ -73,6 +73,7 @@ public:
         field(*compilerIdentity());
         field(requireEntry ? "app" : "library");
         field(entry);
+        field(program.configurationKey);
         field(std::to_string(graph ? graph->packages.size() : 0));
         if (graph) for (const auto& package : graph->packages) {
             field(package.id);

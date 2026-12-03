@@ -2130,7 +2130,7 @@ struct Emitter {
         auto mark = id == bodyId() ? nullptr : cleanupMark();
         Value tail = unit();
         for (const auto& statement : block.statements) {
-            tail = emit(statement.expression, !statement.semicolon && &statement == &block.statements.back() ? destination : nullptr);
+            tail = emit(statement.expression, !block.cfgWithoutElse && !statement.semicolon && &statement == &block.statements.back() ? destination : nullptr);
             if (!live()) break;
             if (statement.semicolon) tail = unit();
         }
