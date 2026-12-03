@@ -128,6 +128,7 @@ export NativeLibraries buildNativePackages(const PackageGraph& graph, std::strin
             std::vector<std::string> flags{"--no-default-config", "-fno-autolink", "-fintegrated-as", "-fno-crash-diagnostics", "-fPIC", "-Werror=date-time", options.release ? "-O2" : "-O0",
                 "-fdebug-compilation-dir=.",
                 "-ffile-prefix-map=" + pathText(root) + '=' + pathText(package.root), "-I", pathText(root / "native")};
+            if (options.release) flags.insert(flags.end(), {"-ffunction-sections", "-fdata-sections"});
             if (!options.release || options.debugInfo) {
                 flags.emplace_back("-g");
                 if constexpr (windows) flags.emplace_back("-gcodeview");

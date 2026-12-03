@@ -62,7 +62,10 @@ std::unique_ptr<llvm::TargetMachine> nativeMachine(bool release) {
         if (!target) throw Diagnostic{"LYB0001", "无法选择 LLVM 目标：" + reason};
         return *target;
     }();
-    return std::unique_ptr<llvm::TargetMachine>(target.createTargetMachine(nativeTriple, targetCpu, "", {}, llvm::Reloc::PIC_,
+    llvm::TargetOptions options;
+    options.FunctionSections = release;
+    options.DataSections = release;
+    return std::unique_ptr<llvm::TargetMachine>(target.createTargetMachine(nativeTriple, targetCpu, "", options, llvm::Reloc::PIC_,
         std::nullopt, release ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None));
 }
 
@@ -71,7 +74,7 @@ std::string objectKey(const llvm::Module& module, bool release) {
     llvm::raw_string_ostream stream(ir);
     module.print(stream, nullptr);
     llvm::SHA256 digest;
-    digest.update("lyra-native-v2\n" LLVM_VERSION_STRING "\n");
+    digest.update("lyra-native-v3\n" LLVM_VERSION_STRING "\n");
     digest.update(nativeTriple);
     digest.update("\n");
     digest.update(targetCpu);
@@ -183,6 +186,7 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
     if constexpr (windows) {
         link = {"/lldmingw", "/lldignoreenv", "/machine:x64", "/subsystem:console", "/entry:mainCRTStartup",
             "/nodefaultlib", "/alternatename:__chkstk=___chkstk_ms", "/out:" + pathText(executable)};
+        if (release) link.push_back("/opt:ref,noicf");
         if (symbols) {
             llvm::SmallString<128> name;
             llvm::sys::fs::createUniquePath(pathText(executable.stem()) + ".%%%%%%%%%%%%%%%%.pdb", name, false);
@@ -193,6 +197,7 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
     } else {
         link = {"-m", linuxLinkEmulation, "-pie", "--eh-frame-hdr", "--build-id", "-z", "relro", "--hash-style=gnu",
             "--dynamic-linker", std::string(linuxLoader), "--as-needed", "-o", pathText(executable)};
+        if (release) link.insert(link.end(), {"--gc-sections", "-z", "nostart-stop-gc"});
         append(target, {"Scrt1.o", "crti.o", "crtbeginS.o"});
     }
     link.push_back(objectText);

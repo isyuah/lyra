@@ -395,6 +395,45 @@ extern "C" int32_t nativeCount(int32_t amount) noexcept {
                 ran = self.command('run', app, '--offline', *options, compiler=compiler, environment=cached_environment)
                 self.assertEqual(ran.stdout.splitlines(), ['44', '-1'])
 
+    def test_release_discards_unused_native_sections_and_keeps_function_addresses(self):
+        native = self.root / 'native'
+        native.mkdir()
+        marker = b'lyra-unused-native-data-51d97d'
+        (native / 'fixture.c').write_text(f'''char unused_native_data[] = "{marker.decode()}";
+int identicalOne(void) {{ return 5; }}
+int identicalTwo(void) {{ return 5; }}
+static int (*volatile first)(void) = identicalOne;
+static int (*volatile second)(void) = identicalTwo;
+static int initialized;
+__attribute__((constructor)) static void initialize(void) {{ initialized = 7; }}
+#ifndef _WIN32
+__attribute__((used, section("lyra_probes"))) static int registration = 3;
+extern int __start_lyra_probes[];
+#endif
+int sectionsProbe(void) {{
+    if (first == second) return -1;
+#ifndef _WIN32
+    return initialized + first() + second() + *__start_lyra_probes;
+#else
+    return initialized + first() + second();
+#endif
+}}
+''')
+        (self.root / 'lyra.json').write_text(json.dumps(dict(name='test/native-sections', version='1.0.0', native={
+            'sources': ['native/fixture.c'],
+        })))
+        self.main.write_text('extern fn sectionsProbe(): Int32;\nfn main(): Unit { print(sectionsProbe()) }')
+        output = executable(self.root / 'app')
+        self.command('build', self.root, '-o', output)
+        self.assertIn(marker, output.read_bytes())
+        expected = b'17\n' if WINDOWS else b'20\n'
+        for flags in ((), ('--debug-info',)):
+            with self.subTest(flags=flags):
+                self.command('build', self.root, '--release', '-o', output, *flags)
+                self.assertNotIn(marker, output.read_bytes())
+                ran = subprocess.run([output], capture_output=True, timeout=10)
+                self.assertEqual((ran.returncode, ran.stdout), (0, expected))
+
     def test_native_archive_requires_a_valid_archive_for_this_target(self):
         current = 'windows-x64' if WINDOWS else ('linux-arm64' if platform.machine() == 'aarch64' else 'linux-x64')
         other = 'linux-x64' if WINDOWS else 'windows-x64'
