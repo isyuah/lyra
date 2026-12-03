@@ -78,7 +78,9 @@ async fn main(): Result<Unit, Error> {
 
 ## 编码与使用注意
 
-`std.encoding` 的 `Hex` 输出小写并接受大小写输入；`Base32` 和 `Base64` 使用 RFC 4648 字母表，按配置检查填充和未使用位，Base64 还提供 URL-safe 字母表。PEM 用 `PemBlock` 表示带标签的块，输出按 64 列折行。`RadixCodec` 提供 `encodeInto`、`decodeInto` 以及增量编码器和解码器：`convert` 返回本次消费与产出的字节数，`outputFull` 为真时带着剩余输入和新输出空间继续，输入结束后反复 `finish` 直到尾块通过校验。`transformStream`/`transformStreamAsync` 把编解码接到现有 I/O 接口，`transcode` 系列在严格 UTF-8、UTF-16 和 UTF-32 之间转换。`readUInt`/`writeUInt` 处理 1、2、4、8 字节整数并指定 `ByteOrder`，`readVarUInt`/`writeVarUInt` 使用规范 LEB128，`readVarInt`/`writeVarInt` 在其上使用 zigzag。
+`std.encoding` 的 `Hex` 输出小写并接受大小写输入；`Base32` 和 `Base64` 使用 RFC 4648 字母表，按配置检查填充和未使用位，Base64 还提供 URL-safe 字母表。PEM 用 `PemBlock` 表示带标签的块，输出按 64 列折行。`RadixCodec` 提供 `encodeInto`、`decodeInto` 以及增量编码器和解码器：`convert` 返回本次消费与产出的字节数，`outputFull` 为真时带着剩余输入和新输出空间继续，输入结束后反复 `finish` 直到尾块通过校验。`transformStream`/`transformStreamAsync` 把编解码接到现有 I/O 接口。`readUInt`/`writeUInt` 处理 1、2、4、8 字节整数并指定 `ByteOrder`，`readVarUInt`/`writeVarUInt` 使用规范 LEB128，`readVarInt`/`writeVarInt` 在其上使用 zigzag。
+
+用 `encodeText`、`decodeText` 或 `transcode` 处理指定字符编码。`TextEncoding` 包含 UTF-8、UTF-16、UTF-32、Windows-1252、ISO-8859、GBK、GB 18030-2022、Shift-JIS、EUC-KR 和 Big5。`detectBom` 会给出匹配的 Unicode 编码及开头标记的字节数。若文件约定去掉 BOM，从该字节数之后开始解码。
 
 日常使用中最容易犯的几类错误：把 Base64 当成加密，把校验和当成防篡改，用 `Random(seed)` 生成令牌，复用 AEAD nonce，用普通 `==` 比较认证标签，把密钥、口令、会话令牌或完整的授权头写进日志。日志里只保留请求 ID、用户 ID、密钥指纹或脱敏后的摘要；需要比较秘密时用 `verifyHmac` 或 `constantTimeEqual`；派生参数和信任根应作为配置显式管理，而不是散落在调用点。
 

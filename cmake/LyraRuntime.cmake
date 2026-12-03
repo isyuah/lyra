@@ -15,7 +15,7 @@ function(lyra_add_runtime)
     add_compile_options("$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-ffunction-sections;-fdata-sections>")
     set(runtime "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime")
     set(include "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include")
-    set(sources core strings text text_parse time decimal math managed tasks task_snapshot io byte_buffer binary encoding checksum io_args
+    set(sources core strings text text_parse time decimal math managed tasks task_snapshot io byte_buffer binary encoding encoding_legacy checksum io_args
         fs_mapping fs_watch process system_info signals terminal user_accounts windows_acl json json_read json_write csv cbor cbor_read cbor_write
         lists errors exceptions context net net_async dns url sync reflection backtrace http_multipart)
     list(TRANSFORM sources PREPEND "${runtime}/")
@@ -120,6 +120,7 @@ function(lyra_add_runtime)
     endif()
     install(TARGETS lyraCompression ARCHIVE DESTINATION lib)
     install(TARGETS lyraRuntime ARCHIVE DESTINATION lib)
+    install(FILES "${runtime}/encoding-data/UNICODE-LICENSE" DESTINATION share/lyra/licenses/encoding-data)
     if(BUILD_TESTING)
         lyra_build_runtime_tests()
     endif()

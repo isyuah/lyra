@@ -1,9 +1,12 @@
 import std.io.{ByteView, MutableByteView}
+import std.text.{BytesOps}
 
 extern fn lyraEncodingCreate(source: Int, target: Int, decode: Bool, padded: Bool): ManagedHandle;
 extern fn lyraEncodingConvert(state: ManagedHandle, source: ManagedHandle, destination: ManagedHandle): ManagedHandle;
 extern fn lyraEncodingFinish(state: ManagedHandle, destination: ManagedHandle): ManagedHandle;
 extern fn lyraEncodingWhole(source: Int, target: Int, decode: Bool, padded: Bool, input: Bytes): ManagedHandle;
+extern fn lyraTextEncodingCreate(source: Int, target: Int): ManagedHandle;
+extern fn lyraTextEncodingWhole(source: Int, target: Int, input: Bytes): ManagedHandle;
 extern fn lyraEncodingStatus(result: ManagedHandle): Int;
 extern fn lyraEncodingConsumed(result: ManagedHandle): Int;
 extern fn lyraEncodingProduced(result: ManagedHandle): Int;
@@ -40,6 +43,42 @@ pub enum UnicodeEncoding {
     Utf32BE,
 }
 
+/// Character encodings accepted by the text converter. Unicode byte order is explicit.
+pub enum TextEncoding {
+    Utf8,
+    Utf16LE,
+    Utf16BE,
+    Utf32LE,
+    Utf32BE,
+    /// Windows Western European code page 1252.
+    Windows1252,
+    Iso8859_1,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_5,
+    Iso8859_6,
+    Iso8859_7,
+    Iso8859_8,
+    Iso8859_9,
+    Iso8859_10,
+    Iso8859_11,
+    Iso8859_13,
+    Iso8859_14,
+    Iso8859_15,
+    Iso8859_16,
+    /// GBK with Windows code page 936 mappings.
+    Gbk,
+    /// GB 18030-2022, including supplementary scalars.
+    Gb18030,
+    /// Shift-JIS for JIS X 0201 and JIS X 0208 with ASCII byte values.
+    ShiftJis,
+    /// EUC-KR for the KS X 1001 repertoire.
+    EucKr,
+    /// Traditional Chinese Big5.
+    Big5,
+}
+
 fn radixFormat(alphabet: RadixAlphabet): Int {
     match alphabet { Hex => 0, Base32 => 1, Base32Hex => 2, Base64 => 3, Base64Url => 4, Ascii85 => 5 }
 }
@@ -51,6 +90,32 @@ fn radixName(alphabet: RadixAlphabet): String {
 
 fn unicodeFormat(encoding: UnicodeEncoding): Int {
     match encoding { Utf8 => 6, Utf16LE => 7, Utf16BE => 8, Utf32LE => 9, Utf32BE => 10 }
+}
+
+fn textFormat(encoding: TextEncoding): Int {
+    match encoding {
+        Utf8 => 6, Utf16LE => 7, Utf16BE => 8, Utf32LE => 9, Utf32BE => 10, Windows1252 => 11,
+        Iso8859_1 => 12, Iso8859_2 => 13, Iso8859_3 => 14, Iso8859_4 => 15, Iso8859_5 => 16, Iso8859_6 => 17,
+        Iso8859_7 => 18, Iso8859_8 => 19, Iso8859_9 => 20, Iso8859_10 => 21, Iso8859_11 => 22, Iso8859_13 => 23,
+        Iso8859_14 => 24, Iso8859_15 => 25, Iso8859_16 => 26, Gbk => 27, Gb18030 => 28, ShiftJis => 29, EucKr => 30, Big5 => 31,
+    }
+}
+
+/// An initial Unicode byte order mark and the length of its byte sequence.
+pub struct TextBom(
+    pub val encoding: TextEncoding,
+    pub val byteCount: Int,
+) {}
+
+/// Recognize a complete UTF-8, UTF-16 or UTF-32 BOM at the start of `input`.
+/// The longest complete match wins. Subsequent conversion preserves the mark unless the caller skips its bytes.
+pub fn detectBom(input: Bytes): TextBom? {
+    if input.startsWith(b"\xff\xfe\0\0") { Some(TextBom(TextEncoding.Utf32LE, 4)) }
+    else if input.startsWith(b"\0\0\xfe\xff") { Some(TextBom(TextEncoding.Utf32BE, 4)) }
+    else if input.startsWith(b"\xef\xbb\xbf") { Some(TextBom(TextEncoding.Utf8, 3)) }
+    else if input.startsWith(b"\xff\xfe") { Some(TextBom(TextEncoding.Utf16LE, 2)) }
+    else if input.startsWith(b"\xfe\xff") { Some(TextBom(TextEncoding.Utf16BE, 2)) }
+    else { None }
 }
 
 /// A byte conversion or binary encoding failure.
@@ -67,11 +132,14 @@ pub enum EncodingErrorKind {
     Closed,
     /// A value or the accumulated input length exceeds the supported range.
     Overflow,
+    /// A decoded scalar has no mapping in the target character encoding.
+    Unrepresentable,
 }
 
 fn encodingErrorKind(status: Int): EncodingErrorKind {
     match status { 1 => EncodingErrorKind.OutputFull, 2 => EncodingErrorKind.Busy, 3 => EncodingErrorKind.Invalid,
-        4 => EncodingErrorKind.Truncated, 5 => EncodingErrorKind.Closed, _ => EncodingErrorKind.Overflow }
+        4 => EncodingErrorKind.Truncated, 5 => EncodingErrorKind.Closed, 7 => EncodingErrorKind.Unrepresentable,
+        _ => EncodingErrorKind.Overflow }
 }
 
 /// Progress made during this conversion, in bytes.
@@ -84,7 +152,7 @@ pub struct CodecProgress(
     pub val outputFull: Bool,
 ) {}
 
-/// Partial progress and the source byte position when the format is invalid or truncated.
+/// Partial progress and the source byte position of an invalid, truncated, or unrepresentable value.
 pub struct CodecFailure(
     /// The category for programmatic error handling.
     pub val kind: EncodingErrorKind,
@@ -100,13 +168,14 @@ pub struct CodecFailure(
         val detail = match kind {
             OutputFull => "destination is too small", Busy => "byte range is busy", Invalid => "invalid encoding",
             Truncated => "incomplete encoded input", Closed => "converter has finished", Overflow => "value exceeds encoding range",
+            Unrepresentable => "character cannot be represented in the target encoding",
         }
         if let Some(offset) = byteOffset { "${detail} at byte ${offset}" } else { detail }
     }
 }
 
 fn conversionFailure(result: ManagedHandle, status: Int): CodecFailure {
-    val position: Int? = if status == 3 || status == 4 { Some(lyraEncodingOffset(result)) } else { None }
+    val position: Int? = if status == 3 || status == 4 || status == 7 { Some(lyraEncodingOffset(result)) } else { None }
     CodecFailure(encodingErrorKind(status), lyraEncodingConsumed(result), lyraEncodingProduced(result), position)
 }
 
@@ -193,7 +262,10 @@ pub fn transcoder(source: UnicodeEncoding, target: UnicodeEncoding): CodecTransf
 
 /// Convert an entire Unicode byte sequence. Malformed input reports its byte offset.
 pub fn transcode(input: Bytes, source: UnicodeEncoding, target: UnicodeEncoding): Result<Bytes, CodecFailure> {
-    val result = lyraEncodingWhole(unicodeFormat(source), unicodeFormat(target), false, false, input)
+    conversionBytes(lyraEncodingWhole(unicodeFormat(source), unicodeFormat(target), false, false, input))
+}
+
+fn conversionBytes(result: ManagedHandle): Result<Bytes, CodecFailure> {
     val status = lyraEncodingStatus(result)
     if status == 0 { Ok(lyraEncodingValue(result)) } else { Err(conversionFailure(result, status)) }
 }
@@ -202,4 +274,31 @@ pub fn transcode(input: Bytes, source: UnicodeEncoding, target: UnicodeEncoding)
 pub fn transcodeInto(input: ByteView, destination: MutableByteView, source: UnicodeEncoding,
     target: UnicodeEncoding): Result<Int, CodecFailure> {
     transformInto(transcoder(source, target), input, destination)
+}
+
+/// Create an incremental character converter. It preserves any decoded BOM as an ordinary scalar.
+pub fn transcoder(source: TextEncoding, target: TextEncoding): CodecTransform {
+    CodecTransform(lyraTextEncodingCreate(textFormat(source), textFormat(target)))
+}
+
+/// Convert a complete byte sequence. Malformed or unrepresentable characters produce an error with a source byte offset.
+pub fn transcode(input: Bytes, source: TextEncoding, target: TextEncoding): Result<Bytes, CodecFailure> {
+    conversionBytes(lyraTextEncodingWhole(textFormat(source), textFormat(target), input))
+}
+
+/// Convert a complete text byte sequence into caller-provided storage.
+pub fn transcodeInto(input: ByteView, destination: MutableByteView, source: TextEncoding,
+    target: TextEncoding): Result<Int, CodecFailure> {
+    transformInto(transcoder(source, target), input, destination)
+}
+
+/// Encode a string using the specified character encoding, without adding a BOM.
+pub fn encodeText(text: String, encoding: TextEncoding): Result<Bytes, CodecFailure> {
+    transcode(text.toBytes(), TextEncoding.Utf8, encoding)
+}
+
+/// Decode bytes in the specified character encoding into a string.
+pub fn decodeText(input: Bytes, encoding: TextEncoding): Result<String, CodecFailure> {
+    val utf8 = transcode(input, encoding, TextEncoding.Utf8)?
+    Ok(utf8.toString().unwrap())
 }

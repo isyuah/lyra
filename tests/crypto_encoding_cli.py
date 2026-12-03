@@ -109,6 +109,74 @@ async fn main(): Result<Unit, Error> {
         ascii85 = base64.a85encode(b'Hello, world!').decode('ascii')
         self.run_lyra(source.replace('EXPECTED_ASCII85_TAIL', ascii85).replace('EXPECTED_ASCII85', 'z' + ascii85))
 
+    def test_legacy_character_mappings_and_bom(self):
+        def literal(data):
+            return 'b"' + ''.join(f'\\x{byte:02x}' for byte in data) + '"'
+
+        variants = [('Windows1252', 'cp1252')]
+        variants += [(f'Iso8859_{part}', f'iso8859_{part}') for part in range(1, 17) if part != 12]
+        vectors = []
+        for name, codec in variants:
+            text = bytes(range(256)).decode(codec, errors='ignore')
+            vectors.append((name, text.encode(codec), text.encode('utf-8')))
+        for name, codec, text in [('Gbk', 'gbk', '简体中文'), ('Gb18030', 'gb18030', '简体中文🦊'),
+                                  ('ShiftJis', 'shift_jis', '日本語ｶ、〜'), ('EucKr', 'euc_kr', '한글'),
+                                  ('Big5', 'big5', '繁體中文')]:
+            vectors.append((name, text.encode(codec), text.encode('utf-8')))
+        checks = '\n    '.join(f'roundTrip(TextEncoding.{name}, {literal(encoded)}, {literal(utf8)})?'
+                               for name, encoded, utf8 in vectors)
+        self.run_lyra(r'''
+import std.encoding.{CodecFailure, EncodingErrorKind, TextBom, TextEncoding, decodeText, detectBom, encodeText, transcode, transcodeInto, transcoder, transformStream}
+import std.io.{BufferWriter, ByteBuffer, ByteView, MemoryReader}
+
+fn roundTrip(encoding: TextEncoding, encoded: Bytes, utf8: Bytes): Result<Unit, CodecFailure> {
+    #assert((decodeText(encoded, encoding)?).toBytes() == utf8)
+    #assert(encodeText(utf8.toString().unwrap(), encoding)? == encoded)
+    Ok({})
+}
+
+async fn main(): Result<Unit, Error> {
+    TRIPS
+    #assert(decodeText(b"\xfe\x59\xa6\xd9", TextEncoding.Gb18030)? == "龴︐")
+    #assert(encodeText("龴︐", TextEncoding.Gb18030)? == b"\xfe\x59\xa6\xd9")
+    #assert(decodeText(b"\x82\x35\x90\x37", TextEncoding.Gb18030)? == "龴")
+
+    #assert(detectBom(b"\xff\xfe\0\0A\0\0\0") == Some(TextBom(TextEncoding.Utf32LE, 4)))
+    #assert(detectBom(b"\0\0\xfe\xff") == Some(TextBom(TextEncoding.Utf32BE, 4)))
+    #assert(detectBom(b"\xef\xbb\xbfA") == Some(TextBom(TextEncoding.Utf8, 3)))
+    #assert(detectBom(b"\xff\xfeA\0") == Some(TextBom(TextEncoding.Utf16LE, 2)))
+    #assert(detectBom(b"\xfe\xff\0A") == Some(TextBom(TextEncoding.Utf16BE, 2)))
+    #assert(detectBom(b"\xef\xbb") == None && detectBom(b"A\xfe\xff") == None)
+    #assert((decodeText(b"\xfe\xff\0A", TextEncoding.Utf16BE)?).toBytes() == b"\xef\xbb\xbfA")
+
+    #assert(match decodeText(b"a\x81", TextEncoding.Windows1252) {
+        Err(error) => error.kind == EncodingErrorKind.Invalid && error.byteOffset == Some(1), _ => false,
+    })
+    #assert(match decodeText(b"a\x81\x30\x81", TextEncoding.Gb18030) {
+        Err(error) => error.kind == EncodingErrorKind.Truncated && error.byteOffset == Some(1), _ => false,
+    })
+    #assert(match decodeText(b"a\x81\x30\xff", TextEncoding.Gb18030) {
+        Err(error) => error.kind == EncodingErrorKind.Invalid && error.byteOffset == Some(3), _ => false,
+    })
+    #assert(match decodeText(b"\xe2\x28", TextEncoding.Utf8) {
+        Err(error) => error.kind == EncodingErrorKind.Invalid && error.byteOffset == Some(1), _ => false,
+    })
+    #assert(match encodeText("PREFIX🦊", TextEncoding.Gbk) {
+        Err(error) => error.kind == EncodingErrorKind.Unrepresentable && error.byteOffset == Some(5000) &&
+            error.produced == 5000 && error.consumed == 5004, _ => false,
+    })
+
+    val text = "中🦊".toBytes()
+    val encoded = transcode(text, TextEncoding.Utf8, TextEncoding.Gb18030)?
+    val workspace = ByteBuffer(text.size)
+    val count = transformStream(transcoder(TextEncoding.Gb18030, TextEncoding.Utf8), MemoryReader(encoded),
+        BufferWriter(workspace.writable()), ByteBuffer(1), ByteBuffer(1))?
+    #assert(count == text.size && workspace.view().snapshot()? == text)
+    #assert(transcodeInto(ByteView.of(encoded), workspace.writable(), TextEncoding.Gb18030, TextEncoding.Utf8)? == text.size)
+    Ok({})
+}
+'''.replace('TRIPS', checks).replace('PREFIX', 5000 * 'x'))
+
     def test_digests_and_checksums(self):
         algorithms = {
             'Sha224': 'sha224', 'Sha256': 'sha256', 'Sha384': 'sha384', 'Sha512': 'sha512',

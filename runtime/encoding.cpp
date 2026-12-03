@@ -1,7 +1,10 @@
 #include "byte_buffer.h"
+#include "encoding_legacy.h"
 #include "locks.h"
 #include "managed.h"
 #include "strings.h"
+
+#include <lyra/utf8.hpp>
 
 #include <algorithm>
 #include <array>
@@ -15,8 +18,9 @@
 
 namespace {
 
-enum class Format { Hex, Base32, Base32Hex, Base64, Base64Url, Ascii85, Utf8, Utf16LE, Utf16BE, Utf32LE, Utf32BE };
-enum class Status { Ok, OutputFull, Busy, Invalid, Truncated, Closed, Overflow };
+using namespace lyraRuntime::encoding;
+
+enum class Status { Ok, OutputFull, Busy, Invalid, Truncated, Closed, Overflow, Unrepresentable };
 
 struct Alphabet {
     std::string_view symbols;
@@ -43,6 +47,7 @@ struct State {
     uv_mutex_t mutex{};
     Format source, target;
     bool decode, padded;
+    const LegacyCodecOps* legacyOps;
     std::array<char, 8> input{}, output{};
     std::array<std::size_t, 8> positions{};
     std::size_t inputSize{}, outputStart{}, outputEnd{}, offset{};
@@ -53,7 +58,8 @@ struct State {
 
 unsigned unsignedByte(char value) { return static_cast<unsigned char>(value); }
 
-bool utf(Format format) { return format >= Format::Utf8; }
+bool text(Format format) { return format >= Format::Utf8; }
+bool legacy(Format format) { return format >= Format::Windows1252; }
 bool littleEndian(Format format) { return format == Format::Utf16LE || format == Format::Utf32LE; }
 
 std::uint32_t readWord(const char* bytes, std::size_t size, bool little) {
@@ -97,7 +103,8 @@ bool asciiSpace(char value) {
 }
 
 std::size_t sourceWidth(const State& state) {
-    if (utf(state.source)) return unicodeWidth(state);
+    if (legacy(state.source)) return state.legacyOps->width(state.source, {state.input.data(), state.inputSize});
+    if (text(state.source)) return unicodeWidth(state);
     if (state.source == Format::Ascii85) {
         if (state.decode && state.inputSize && state.input[0] == 'z') return 1;
         return state.decode ? 5 : 4;
@@ -112,14 +119,7 @@ bool shouldConvert(const State& state) {
 
 void encodeUnicode(State& state, std::uint32_t scalar) {
     if (state.target == Format::Utf8) {
-        std::size_t size = scalar < 0x80 ? 1 : scalar < 0x800 ? 2 : scalar < 0x10000 ? 3 : 4;
-        state.outputEnd = size;
-        while (size > 1) {
-            state.output[--size] = static_cast<char>(0x80 | (scalar & 0x3f));
-            scalar >>= 6;
-        }
-        constexpr unsigned prefixes[] = {0, 0, 0xc0, 0xe0, 0xf0};
-        state.output[0] = static_cast<char>(prefixes[state.outputEnd] | scalar);
+        state.outputEnd = lyra::utf8::encode(scalar, state.output.data());
         return;
     }
     const auto little = littleEndian(state.target);
@@ -137,15 +137,14 @@ void encodeUnicode(State& state, std::uint32_t scalar) {
     }
 }
 
-Status transcodeUnicode(State& state, std::size_t first, std::size_t& invalid) {
-    if (!shouldConvert(state)) return Status::Truncated;
-    std::uint32_t scalar = 0;
+Status decodeUnicode(const State& state, std::size_t first, std::size_t& invalid, std::uint32_t& scalar) {
+    const auto width = unicodeWidth(state);
     if (state.source == Format::Utf8) {
         const auto leading = unsignedByte(state.input[0]);
         constexpr unsigned masks[] = {0, 0x7f, 0x1f, 0x0f, 0x07};
         constexpr unsigned minimum[] = {0, 0, 0x80, 0x800, 0x10000};
-        if (leading >= 0x80 && state.inputSize == 1) return Status::Invalid;
-        scalar = leading & masks[state.inputSize];
+        if (leading >= 0x80 && width == 1) return Status::Invalid;
+        scalar = leading & masks[width];
         for (std::size_t index = 1; index < state.inputSize; ++index) {
             const auto continuation = unsignedByte(state.input[index]);
             if ((continuation & 0xc0) != 0x80) {
@@ -154,20 +153,50 @@ Status transcodeUnicode(State& state, std::size_t first, std::size_t& invalid) {
             }
             scalar = (scalar << 6) | (continuation & 0x3f);
         }
-        if (scalar < minimum[state.inputSize]) return Status::Invalid;
-    } else if (state.source == Format::Utf16LE || state.source == Format::Utf16BE) {
-        const auto little = littleEndian(state.source);
-        scalar = readWord(state.input.data(), 2, little);
-        if (state.inputSize == 4) {
-            const auto low = readWord(state.input.data() + 2, 2, little);
-            if (!isLowSurrogate(low)) {
-                invalid = first + 2;
-                return Status::Invalid;
+        if (state.inputSize < width) {
+            if (state.inputSize > 1) {
+                const auto second = unsignedByte(state.input[1]);
+                if ((leading == 0xe0 && second < 0xa0) || (leading == 0xed && second >= 0xa0) ||
+                    (leading == 0xf0 && second < 0x90) || (leading == 0xf4 && second > 0x8f)) return Status::Invalid;
             }
-            scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
+            return Status::Truncated;
         }
-    } else scalar = readWord(state.input.data(), 4, littleEndian(state.source));
-    if (scalar > 0x10ffff || isHighSurrogate(scalar) || isLowSurrogate(scalar)) return Status::Invalid;
+        if (scalar < minimum[width]) return Status::Invalid;
+    } else {
+        if (state.inputSize < width) return Status::Truncated;
+        const auto little = littleEndian(state.source);
+        if (state.source == Format::Utf16LE || state.source == Format::Utf16BE) {
+            scalar = readWord(state.input.data(), 2, little);
+            if (width == 4) {
+                const auto low = readWord(state.input.data() + 2, 2, little);
+                if (!isLowSurrogate(low)) {
+                    invalid = first + 2;
+                    return Status::Invalid;
+                }
+                scalar = 0x10000 + ((scalar - 0xd800) << 10) + (low - 0xdc00);
+            }
+        } else scalar = readWord(state.input.data(), 4, little);
+    }
+    return lyra::utf8::scalar(scalar) ? Status::Ok : Status::Invalid;
+}
+
+Status transcodeText(State& state, std::size_t first, std::size_t& invalid) {
+    std::uint32_t scalar;
+    if (legacy(state.source)) {
+        const std::span input{state.input.data(), state.inputSize};
+        if (const auto offset = state.legacyOps->invalidByte(state.source, input); offset != std::string_view::npos) {
+            invalid = first + offset;
+            return Status::Invalid;
+        }
+        if (state.inputSize != state.legacyOps->width(state.source, input)) return Status::Truncated;
+        scalar = state.legacyOps->decode(state.source, input);
+        if (scalar == invalidScalar) return Status::Invalid;
+    } else if (const auto status = decodeUnicode(state, first, invalid, scalar); status != Status::Ok) return status;
+
+    if (legacy(state.target)) {
+        state.outputEnd = state.legacyOps->encode(state.target, scalar, state.output.data());
+        return state.outputEnd ? Status::Ok : Status::Unrepresentable;
+    }
     encodeUnicode(state, scalar);
     return Status::Ok;
 }
@@ -265,7 +294,7 @@ Status ascii85(State& state, std::size_t& invalid) {
 Status prepare(State& state, std::size_t first, std::size_t& invalid) {
     state.outputStart = 0;
     state.outputEnd = 0;
-    if (utf(state.source)) return transcodeUnicode(state, first, invalid);
+    if (text(state.source)) return transcodeText(state, first, invalid);
     if (state.source == Format::Ascii85) return ascii85(state, invalid);
     const auto& alphabet = alphabets[static_cast<std::size_t>(state.source)];
     if (state.decode) return decodeRadix(state, alphabet, first, invalid);
@@ -331,13 +360,21 @@ bool validSize(std::size_t size) { return size == 1 || size == 2 || size == 4 ||
 
 }
 
-extern "C" State* lyraEncodingCreate(int64_t source, int64_t target, uint8_t decode, uint8_t padded) {
-    auto* state = ::new (lyraGcAllocAtomic(sizeof(State))) State{.source = static_cast<Format>(source),
-        .target = static_cast<Format>(target), .decode = decode != 0, .padded = padded != 0};
+static State* makeConverter(Format source, Format target, bool decode, bool padded, const LegacyCodecOps* codecs = nullptr) {
+    auto* state = ::new (lyraGcAllocAtomic(sizeof(State))) State{.source = source,
+        .target = target, .decode = decode, .padded = padded, .legacyOps = codecs};
     lyraRuntime::GcNativeRoots roots(state);
     lyraRuntime::initMutex(state->mutex);
     lyraGcFinalizeUnordered(state, [](void* object, void*) { uv_mutex_destroy(&static_cast<State*>(object)->mutex); });
     return state;
+}
+
+extern "C" State* lyraEncodingCreate(int64_t source, int64_t target, uint8_t decode, uint8_t padded) {
+    return makeConverter(static_cast<Format>(source), static_cast<Format>(target), decode != 0, padded != 0);
+}
+
+void* lyraRuntime::encoding::createTextConverter(Format source, Format target, const LegacyCodecOps& codecs) {
+    return makeConverter(source, target, false, false, &codecs);
 }
 
 extern "C" Step* lyraEncodingConvert(State* state, const LyraByteSlice* input, const LyraByteSlice* output) {
@@ -358,9 +395,9 @@ extern "C" Step* lyraEncodingFinish(State* state, const LyraByteSlice* output) {
     return result(state->advance({}, {write.writableData(), output->size}, true));
 }
 
-extern "C" Step* lyraEncodingWhole(int64_t source, int64_t target, uint8_t decode, uint8_t padded, const void* input) {
-    State state{.source = static_cast<Format>(source), .target = static_cast<Format>(target),
-        .decode = decode != 0, .padded = padded != 0};
+static Step* wholeConverter(Format source, Format target, bool decode, bool padded, const void* input,
+                            const LegacyCodecOps* codecs = nullptr) {
+    State state{.source = source, .target = target, .decode = decode, .padded = padded, .legacyOps = codecs};
     const std::span bytes{lyraStringBytes(input), lyraStringLength(input)};
     std::array<char, 4096> output;
     std::string value;
@@ -368,13 +405,25 @@ extern "C" Step* lyraEncodingWhole(int64_t source, int64_t target, uint8_t decod
     bool finish = false;
     while (true) {
         auto step = state.advance(bytes.subspan(consumed), output, finish);
-        if (step.status != Status::Ok && step.status != Status::OutputFull) return result(step);
+        if (step.status != Status::Ok && step.status != Status::OutputFull) {
+            step.consumed += consumed;
+            step.produced += value.size();
+            return result(step);
+        }
         value.append(output.data(), step.produced);
         consumed += step.consumed;
         if (step.status == Status::OutputFull) continue;
         if (finish) return result({.value = lyraStringFromBytes(value.data(), value.size())});
         finish = true;
     }
+}
+
+extern "C" Step* lyraEncodingWhole(int64_t source, int64_t target, uint8_t decode, uint8_t padded, const void* input) {
+    return wholeConverter(static_cast<Format>(source), static_cast<Format>(target), decode != 0, padded != 0, input);
+}
+
+void* lyraRuntime::encoding::convertText(Format source, Format target, const void* input, const LegacyCodecOps& codecs) {
+    return wholeConverter(source, target, false, false, input, &codecs);
 }
 
 extern "C" int64_t lyraEncodingStatus(const Step* step) { return static_cast<int64_t>(step->status); }
