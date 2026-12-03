@@ -617,6 +617,89 @@ double sum(int32_t count, ...) {
             result = self.command('run', self.root, *mode, environment=environment)
             self.assertEqual(result.stdout.splitlines(), ['10', '2.25', '5', '9', '11', '42', '1.5'])
 
+    def test_import_adapter_copies_nested_structs_and_fixed_arrays_by_value(self):
+        native = self.root / 'native'
+        native.mkdir()
+        header = native / 'header.h'
+        header.write_text('''#include <stdint.h>
+typedef struct Point { int32_t x; double y; } Point;
+typedef uint16_t Grid[2][3];
+#pragma pack(push, 1)
+typedef struct Packet {
+    uint8_t tag;
+    Point point;
+    Grid grid;
+    Point route[2];
+    struct { int16_t count; _Bool valid; } details;
+} Packet;
+#pragma pack(pop)
+Packet transform(Packet value);
+int calls(void);
+typedef struct Aligned { _Alignas(32) int32_t marker; const uint16_t preserved[2]; } Aligned;
+Aligned bump(Aligned value);
+struct Flexible { int size; int values[]; };
+void skipFlexible(struct Flexible value);
+struct Bits { unsigned value : 1; };
+void skipBits(struct Bits value);
+''', encoding='utf-8')
+        (native / 'fixture.c').write_text('''#include "header.h"
+static int count;
+int calls(void) { return count; }
+Aligned bump(Aligned value) { return (Aligned){ value.marker + 7, { value.preserved[1], value.preserved[0] } }; }
+Packet transform(Packet value) {
+    ++count;
+    value.tag += 1;
+    value.point.y += value.point.x;
+    value.grid[1][2] += value.grid[0][1];
+    value.route[0] = value.route[1];
+    value.details.count += 4;
+    value.details.valid = !value.details.valid;
+    return value;
+}
+''', encoding='utf-8')
+        bindings, adapter = self.src / 'bindings.ly', native / 'bridge.c'
+        imported = self.command('import-c', header, '-o', bindings, '--adapter', adapter, '--diagnostics=json')
+        warnings = json.loads(imported.stderr)
+        self.assertEqual([warning['code'] for warning in warnings], ['LYF0004', 'LYF0004'])
+        self.assertIn('skipFlexible', warnings[0]['message'])
+        self.assertIn('skipBits', warnings[1]['message'])
+        (self.root / 'lyra.json').write_text(json.dumps(dict(name='test/aggregate', version='1.0.0', native={
+            'sources': ['native/bridge.c', 'native/fixture.c'], 'headers': ['native/header.h'],
+        })))
+        self.main.write_text('''fn main(): Unit {
+    val row1: FrozenList<UInt16> = FrozenList([1, 2, 3])
+    val row2: FrozenList<UInt16> = FrozenList([4, 5, 6])
+    val short: FrozenList<UInt16> = FrozenList([8])
+    val route = FrozenList([CRecordPoint(7, 1.25), CRecordPoint(9, 2.5)])
+    val details = CRecordPacket_details(12, true)
+    val point = CRecordPoint(3, 0.5)
+    try {
+        val _ = transform(CRecordPacket(1, point, FrozenList([row1, short]), route, details))
+        #assert(false, "short C array passed validation")
+    } catch e: BoundsError { print(e.message) }
+    #assert(calls() == 0)
+    val original = CRecordPacket(1, point, FrozenList([row1, row2]), route, details)
+    val result = transform(original)
+    #assert(calls() == 1)
+    #assert(result.tag == 2 && result.point.x == 3 && result.point.y == 3.5)
+    #assert(result.grid.size == 2 && result.grid[1].size == 3 && result.grid[1][2] == 8)
+    #assert(result.route[0].x == 9 && result.route[0].y == 2.5)
+    #assert(result.details.count == 16 && !result.details.valid)
+    #assert(original.grid[1][2] == 6 && original.route[0].x == 7 && original.details.valid)
+    val preserved: FrozenList<UInt16> = FrozenList([15, 25])
+    val aligned = bump(CRecordAligned(5, preserved))
+    #assert(aligned.marker == 12 && aligned.preserved[0] == 25 && aligned.preserved[1] == 15)
+    print("round trip")
+}
+''', encoding='utf-8')
+        for mode in ([], ['--release']):
+            with self.subTest(mode=mode):
+                result = self.command('run', self.root, *mode)
+                self.assertEqual(result.stdout.splitlines(), ['CRecordPacket.grid requires 3 elements at dimension 2', 'round trip'])
+        header.write_text(header.read_text(encoding='utf-8').replace('Grid[2][3]', 'Grid[2][4]'), encoding='utf-8')
+        stale = self.command('build', self.root, '--release', success=False)
+        self.assertIn('C array length differs; regenerate the bindings', stale.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

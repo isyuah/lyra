@@ -213,9 +213,11 @@ lyra build . --link /path/to/libapi.a
 lyra import-c native/api.h -o src/bindings.ly --adapter native/bridge.c --varargs 'sum=sumValues(Int16,Float32)'
 ```
 
-适配器为仅含标量和指针字段的 POD Struct 生成 `CRecord类型名` 值类型，使用目标 Clang 完成字段布局、按值参数和返回值的 ABI 处理。全局变量生成同名读取函数，可写变量另有一个接收新值的重载。有定义的 `static inline` 在 C 适配单元内调用。每个 `--varargs` 指定一个明确的额外参数列表，由 Clang 执行整数和浮点的默认参数提升，可为同一 C 函数指定多个 Lyra 名称。生成的私有 C 符号使用内容摘要前缀，也可用 `--prefix` 明确指定。
+适配器为字段可映射的 C struct 生成 `CRecord类型名` 值类型。支持标量、指针、嵌套 struct 和固定长度数组；数组每一维映射为一层 `FrozenList<T>`，例如 `uint16_t grid[2][3]` 对应 `FrozenList<FrozenList<UInt16>>`。调用前逐层检查长度，长度不符会抛出 `BoundsError`。结构体和数组按值复制，内部指针保留原地址。目标 Clang 负责字段偏移、数组步长、按值传参和返回，生成的适配层也会核对字段宽度和数组长度。
 
-嵌套 Record、Union、数组和位域的按值映射、C++、非默认调用约定仍需手写适配。无法映射的声明报带头文件位置的 `LYF0004` 警告，仍输出其余绑定；C 解析错误报 `LYF0003` 并停止生成。可通过 `--diagnostics=json` 获取诊断。省略 `-o` 输出到 stdout，`-o` 和 `--adapter` 只创建新文件；可从生成的普通 Lyra 源码继续手写 `extern` 或包装 API。
+全局变量生成同名读取函数，可写变量另有一个接收新值的重载。有定义的 `static inline` 在 C 适配单元内调用。每个 `--varargs` 指定一个明确的额外参数列表，由 Clang 执行整数和浮点的默认参数提升，可为同一 C 函数指定多个 Lyra 名称。生成的私有 C 符号使用内容摘要前缀，也可用 `--prefix` 明确指定。
+
+Union、柔性数组成员、位域、C++ 和非默认调用约定仍需手写适配。无法映射的声明报带头文件位置的 `LYF0004` 警告，仍输出其余绑定。C 解析错误报 `LYF0003` 并停止生成。可通过 `--diagnostics=json` 获取诊断。省略 `-o` 输出到 stdout，`-o` 和 `--adapter` 只创建新文件。
 
 ## 标准库与诊断
 

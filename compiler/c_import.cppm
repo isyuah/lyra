@@ -167,6 +167,8 @@ struct ClangApi {
     LYRA_CLANG(clang_Cursor_getArgument);
     LYRA_CLANG(clang_getTypeSpelling);
     LYRA_CLANG(clang_Type_getSizeOf);
+    LYRA_CLANG(clang_getArraySize);
+    LYRA_CLANG(clang_getArrayElementType);
 #undef LYRA_CLANG
 
     std::string text(CXString value) const {
@@ -192,19 +194,31 @@ struct MappedType {
     std::string lyra, bridge, original;
     const CRecord* record{};
     std::string cArgument(const std::string& name) const {
-        if (record) return "*(const " + original + " *)" + name;
         return lyra == "CPtr" && !original.empty() ? "(" + original + ")" + name : name;
     }
     std::string cResult(const std::string& value) const { return lyra == "CPtr" ? "(void *)(" + value + ')' : value; }
 };
 
 struct CParameter { std::string name; MappedType type; };
-struct CRecord { std::string name, native, symbol; std::vector<CParameter> fields; };
+struct CField {
+    std::string name;
+    MappedType element;
+    std::vector<long long> dimensions;
+
+    std::string lyraType(std::size_t depth = 0) const {
+        const auto count = dimensions.size() - depth;
+        std::string result;
+        for (std::size_t level = 0; level < count; ++level) result += "FrozenList<";
+        return result + element.lyra + std::string(count, '>');
+    }
+};
+struct CRecord { std::string name, native, symbol; std::vector<CField> fields; };
 
 struct Adapter {
     std::string prefix, source, bindings;
     std::map<std::string, CRecord> records;
     std::set<std::string> recordNames;
+    std::set<std::string> emittedRecords;
     std::size_t serial{};
 
     explicit Adapter(const ImportOptions& opts) {
@@ -233,35 +247,98 @@ struct Adapter {
 
     std::string symbol() { return prefix + std::to_string(++serial); }
 
+    void fieldAccess(const CRecord& owner, const CField& field, const std::string& symbol) {
+        auto element = "((" + owner.native + " *)0)->" + field.name;
+        auto offset = "offsetof(" + owner.native + ", " + field.name + ')';
+        std::string cIndexes, lyIndexes;
+        for (std::size_t depth = 0; depth < field.dimensions.size(); ++depth) {
+            auto index = "i" + std::to_string(depth);
+            const auto array = element;
+            element += "[0]";
+            source += "_Static_assert(sizeof(" + array + ") / sizeof(" + element + ") == " + std::to_string(field.dimensions[depth]) +
+                ", \"C array length differs; regenerate the bindings\");\n";
+            offset += " + (size_t)" + index + " * sizeof(" + element + ')';
+            cIndexes += ", int64_t " + index;
+            lyIndexes += ", " + index + ": Int";
+        }
+        const auto address = "(unsigned char *)storage + " + offset;
+        const auto& type = field.element;
+        if (type.record) {
+            source += "void *" + symbol + "Address(void *storage" + cIndexes + ") { return " + address + "; }\n";
+            bindings += "extern fn " + symbol + "Address(storage: CPtr" + lyIndexes + "): CPtr;\n";
+            return;
+        }
+        source += "_Static_assert(sizeof(" + element + ") == sizeof(" + type.bridge + "), \"C field width differs; regenerate the bindings for this target\");\n";
+        // Access the representation through bytes because a containing struct may be packed.
+        auto actual = "__typeof__(" + element + ')';
+        source += type.bridge + ' ' + symbol + "Read(void *storage" + cIndexes + ") { __auto_type value = (" + actual +
+            ")0; memcpy(&value, " + address + ", sizeof value); return " + type.cResult("value") + "; }\n";
+        source += "void " + symbol + "Write(void *storage" + cIndexes + ", " + type.bridge + " input) { " + actual +
+            " value = " + type.cArgument("input") + "; memcpy(" + address + ", &value, sizeof value); }\n";
+        bindings += "extern fn " + symbol + "Read(storage: CPtr" + lyIndexes + "): " + type.lyra + ";\n";
+        bindings += "extern fn " + symbol + "Write(storage: CPtr" + lyIndexes + ", value: " + type.lyra + "): Unit;\n";
+    }
+
+    void packField(const CRecord& owner, const CField& field, const std::string& symbol, std::string& out) {
+        auto value = "value." + escaped(field.name);
+        std::string args = "storage";
+        for (std::size_t depth = 0; depth < field.dimensions.size(); ++depth) {
+            auto count = std::to_string(field.dimensions[depth]);
+            auto index = "i" + std::to_string(depth);
+            out += "if " + value + ".size != " + count + " { throw BoundsError(\"" + owner.name + '.' + field.name +
+                " requires " + count + " elements at dimension " + std::to_string(depth + 1) + "\") }; ";
+            out += "for " + index + " in 0..<" + count + " { ";
+            value += '[' + index + ']';
+            args += ", " + index;
+        }
+        if (auto* nested = field.element.record) out += nested->symbol + "Pack(" + value + ", " + symbol + "Address(" + args + ")); ";
+        else out += symbol + "Write(" + args + ", " + value + "); ";
+        for (std::size_t depth = 0; depth < field.dimensions.size(); ++depth) out += "}; ";
+    }
+
+    std::string unpackField(const CField& field, const std::string& symbol, std::size_t slot, std::string& out) {
+        std::string args = "storage";
+        auto items = [slot](std::size_t depth) { return "items" + std::to_string(slot) + '_' + std::to_string(depth); };
+        for (std::size_t depth = 0; depth < field.dimensions.size(); ++depth) {
+            auto index = "i" + std::to_string(depth);
+            out += "val " + items(depth) + ": List<" + field.lyraType(depth + 1) + "> = []; ";
+            out += "for " + index + " in 0..<" + std::to_string(field.dimensions[depth]) + " { ";
+            args += ", " + index;
+        }
+        auto value = field.element.record ? field.element.record->symbol + "Unpack(" + symbol + "Address(" + args + "))" : symbol + "Read(" + args + ')';
+        for (std::size_t depth = field.dimensions.size(); depth > 0; --depth) {
+            auto list = items(depth - 1);
+            out += list + ".add(" + value + "); }; ";
+            value = "FrozenList(" + list + ')';
+        }
+        return value;
+    }
+
     void record(const CRecord& type) {
+        if (!emittedRecords.insert(type.symbol).second) return;
+        for (const auto& field : type.fields) if (field.element.record) record(*field.element.record);
         const auto& key = type.symbol;
         bindings += "pub struct " + type.name + '(';
-        std::string initializer, packC = "void " + key + "Pack(void *destination", packLy = "extern fn " + key + "Pack(destination: CPtr";
-        std::string readers, readBindings;
+        std::string pack, unpack, values;
         for (std::size_t index = 0; index < type.fields.size(); ++index) {
             const auto& field = type.fields[index];
-            if (index) { bindings += ", "; initializer += ", "; }
-            const auto incoming = "field" + std::to_string(index);
-            bindings += "pub val " + escaped(field.name) + ": " + field.type.lyra;
-            initializer += '.' + field.name + " = " + field.type.cArgument(incoming);
-            packC += ", " + field.type.bridge + ' ' + incoming;
-            packLy += ", " + incoming + ": " + field.type.lyra;
-            auto read = key + "Read" + std::to_string(index);
-            readers += field.type.bridge + ' ' + read + "(const void *source) { return " +
-                field.type.cResult("((const " + type.native + " *)source)->" + field.name) + "; }\n";
-            readBindings += "extern fn " + read + "(source: CPtr): " + field.type.lyra + ";\n";
-            source += "_Static_assert(sizeof(((" + type.native + " *)0)->" + field.name + ") == sizeof(" + field.type.bridge +
-                "), \"C field width differs; regenerate the bindings for this target\");\n";
+            if (index) { bindings += ", "; values += ", "; }
+            bindings += "pub val " + escaped(field.name) + ": " + field.lyraType();
+            auto symbol = key + "Field" + std::to_string(index);
+            packField(type, field, symbol, pack);
+            values += unpackField(field, symbol, index, unpack);
         }
-        bindings += ")\nextern fn " + key + "Size(): Int;\n" + packLy + "): Unit;\n" + readBindings;
-        source += "_Static_assert(_Alignof(" + type.native + ") <= _Alignof(max_align_t), \"C record alignment exceeds malloc alignment\");\n";
+        bindings += ")\nextern fn " + key + "Size(): Int;\nextern fn " + key + "Clear(storage: CPtr): Unit;\n";
+        for (std::size_t index = 0; index < type.fields.size(); ++index) fieldAccess(type, type.fields[index], key + "Field" + std::to_string(index));
+        bindings += "fn " + key + "Pack(value: " + type.name + ", storage: CPtr): Unit { " + pack + "}\n";
+        bindings += "fn " + key + "Unpack(storage: CPtr): " + type.name + " { " + unpack + type.name + '(' + values + ") }\n";
         source += "int64_t " + key + "Size(void) { return sizeof(" + type.native + "); }\n";
-        source += packC + ") { " + type.native + " packed = { " + initializer + " }; memcpy(destination, &packed, sizeof packed); }\n" + readers;
+        source += "void " + key + "Clear(void *storage) { memset(storage, 0, sizeof(" + type.native + ")); }\n";
     }
 
     void callable(std::string cExpression, const std::string& publicName, const std::vector<CParameter>& params, const MappedType& result) {
         auto entry = symbol();
-        std::string cParams, lyParams, publicParams, cArgs, lyArgs, prologue;
+        std::string cParams, lyParams, publicParams, cArgs, lyArgs, cPrologue, prologue;
         std::set<std::string> names;
         for (const auto& param : params) names.insert(param.name);
         auto fresh = [&](std::string name) {
@@ -276,19 +353,25 @@ struct Adapter {
             cParams += param.type.bridge + ' ' + input;
             lyParams += input + ": " + (param.type.record ? "CPtr" : param.type.lyra);
             publicParams += name + ": " + param.type.lyra;
-            cArgs += param.type.cArgument(input);
             if (const auto* type = param.type.record) {
+                record(*type);
+                // Give Clang an aligned, declared object for the native by-value argument.
+                auto local = input + "Record";
+                cPrologue += param.type.original + ' ' + local + "; memcpy(&" + local + ", " + input + ", sizeof " + local + "); ";
+                cArgs += local;
                 auto storage = fresh("c" + input);
                 prologue += "val " + storage + " = CPtr.alloc(" + type->symbol + "Size()); defer " + storage + ".free(); " +
-                    type->symbol + "Pack(" + storage;
-                for (const auto& field : type->fields) prologue += ", " + name + '.' + escaped(field.name);
-                prologue += "); ";
+                    type->symbol + "Clear(" + storage + "); " + type->symbol + "Pack(" + name + ", " + storage + "); ";
                 lyArgs += storage;
-            } else lyArgs += name;
+            } else {
+                cArgs += param.type.cArgument(input);
+                lyArgs += name;
+            }
         }
         if (auto marker = cExpression.find('$'); marker != cExpression.npos) cExpression.replace(marker, 1, cArgs);
         std::string cBody, lyBody, cResult = result.bridge, lyResult = result.lyra;
         if (const auto* type = result.record) {
+            record(*type);
             auto storage = fresh("cOutput");
             if (!params.empty()) { cParams += ", "; lyParams += ", "; lyArgs += ", "; }
             cParams += "void *output";
@@ -298,17 +381,12 @@ struct Adapter {
             lyResult = "Unit";
             cBody = result.original + " value = " + cExpression + "; memcpy(output, &value, sizeof value);";
             prologue += "val " + storage + " = CPtr.alloc(" + type->symbol + "Size()); defer " + storage + ".free(); ";
-            lyBody = entry + '(' + lyArgs + "); " + type->name + '(';
-            for (std::size_t index = 0; index < type->fields.size(); ++index) {
-                if (index) lyBody += ", ";
-                lyBody += type->symbol + "Read" + std::to_string(index) + '(' + storage + ')';
-            }
-            lyBody += ')';
+            lyBody = entry + '(' + lyArgs + "); " + type->symbol + "Unpack(" + storage + ')';
         } else {
             cBody = std::string(result.lyra == "Unit" ? "" : "return ") + result.cResult(cExpression) + ';';
             lyBody = entry + '(' + lyArgs + ')';
         }
-        source += cResult + ' ' + entry + '(' + (cParams.empty() ? "void" : cParams) + ") { " + cBody + " }\n";
+        source += cResult + ' ' + entry + '(' + (cParams.empty() ? "void" : cParams) + ") { " + cPrologue + cBody + " }\n";
         bindings += "extern fn " + entry + '(' + lyParams + "): " + lyResult + ";\npub fn " + escaped(publicName) + '(' + publicParams + "): " + result.lyra + " { ";
         bindings += prologue.empty() ? lyBody : "unsafe { " + prologue + lyBody + " }";
         bindings += " }\n";
@@ -387,7 +465,7 @@ struct Importer {
         return MappedType{*name, scalarC(*name), std::move(spelling)};
     }
 
-    std::optional<MappedType> mapped(CXType type, bool result = false) {
+    std::optional<MappedType> mapped(CXType type, bool result = false, std::string derivedName = {}, std::string memberType = {}) {
         if (auto basic = scalar(type, result)) return basic;
         if (!adapter) return {};
         type = api.clang_getUnqualifiedType(type);
@@ -396,32 +474,46 @@ struct Importer {
         auto decl = api.clang_getCursorDefinition(api.clang_getTypeDeclaration(canonical));
         if (decl.kind != CXCursor_StructDecl) return {};
         auto identity = api.text(api.clang_getCursorUSR(decl));
+        auto native = api.text(api.clang_getTypeSpelling(type));
+        std::string label(native);
+        if (label.starts_with("struct ")) label.erase(0, 7);
+        if (!identifier(label)) {
+            if (derivedName.empty()) return {};
+            label = std::move(derivedName);
+            native = "__typeof__(" + memberType + ')';
+        }
         if (auto known = adapter->records.find(identity); known != adapter->records.end()) {
             const auto& record = known->second;
-            return MappedType{record.name, "const void *", record.native, &record};
+            return MappedType{record.name, "const void *", std::move(native), &record};
         }
-        auto native = api.text(api.clang_getTypeSpelling(type));
-        std::string_view label(native);
-        if (label.starts_with("struct ")) label.remove_prefix(7);
-        if (!identifier(label)) return {};
         std::vector<CXCursor> children;
         api.clang_visitChildren(decl, [](CXCursor field, CXCursor, CXClientData data) {
             if (field.kind == CXCursor_FieldDecl) static_cast<std::vector<CXCursor>*>(data)->push_back(field);
             return CXChildVisit_Continue;
         }, &children);
         if (children.empty()) return {};
-        std::vector<CParameter> fields;
+        std::vector<CField> fields;
         for (auto field : children) {
             auto name = api.text(api.clang_getCursorSpelling(field));
-            auto member = scalar(api.clang_getCursorType(field));
-            if (!identifier(name) || !member || api.clang_Cursor_isBitField(field)) return {};
-            fields.push_back({std::move(name), std::move(*member)});
+            if (!identifier(name) || api.clang_Cursor_isBitField(field)) return {};
+            auto member = api.clang_getCursorType(field);
+            std::vector<long long> dimensions;
+            auto selection = "((" + native + " *)0)->" + name;
+            for (auto array = api.clang_getCanonicalType(member); array.kind == CXType_ConstantArray; array = api.clang_getCanonicalType(member)) {
+                auto count = api.clang_getArraySize(array);
+                if (count <= 0) return {};
+                dimensions.push_back(count);
+                selection += "[0]";
+                member = api.clang_getArrayElementType(array);
+            }
+            auto element = mapped(member, false, label + '_' + name, std::move(selection));
+            if (!element) return {};
+            fields.push_back({std::move(name), std::move(*element), std::move(dimensions)});
         }
-        auto lyraName = "CRecord" + std::string(label);
+        auto lyraName = "CRecord" + label;
         while (!adapter->recordNames.insert(lyraName).second) lyraName += '_';
         const auto& record = adapter->records.emplace(std::move(identity),
             CRecord{std::move(lyraName), std::move(native), adapter->symbol(), std::move(fields)}).first->second;
-        adapter->record(record);
         return MappedType{record.name, "const void *", record.native, &record};
     }
 
