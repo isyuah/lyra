@@ -94,7 +94,7 @@ def workspace(root, count, functions):
 def measure(compiler, root, count, functions, runs, warmups, timeout):
     app, entry, library = workspace(root, count, functions)
     environment = {**os.environ, 'LYRA_CACHE': str(root / 'cache')}
-    baseline_ms, _ = command([compiler, 'check', app, '--offline'], environment, timeout)
+    baseline_ms, _ = command([compiler, 'check', app, '--offline', '--no-incremental'], environment, timeout)
     target = library.as_uri()
     initial = library.read_text(encoding='utf-8')
     samples = []
@@ -128,7 +128,7 @@ def measure(compiler, root, count, functions, runs, warmups, timeout):
             if index >= warmups:
                 samples.append(elapsed)
     library.write_text(text, encoding='utf-8')
-    command([compiler, 'check', app, '--offline'], environment, timeout)
+    command([compiler, 'check', app, '--offline', '--no-incremental'], environment, timeout)
     return {'packages': count + 1, 'functions': count * functions + 1, 'openDocuments': 2,
             'fullCheckMs': baseline_ms, 'editToDiagnosticsMs': distribution(samples)}
 

@@ -27,7 +27,7 @@ import lyra.resources;
 import lyra.syntax;
 
 export namespace lyra {
-struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; };
+struct Compilation { std::vector<Source> sources; Module syntax; std::vector<std::filesystem::path> readOnlyInputs{}; std::vector<NameReference> references{}; bool incompleteDeclaration{}; std::vector<EmbedInput> embeddedInputs{}; bool expandedMacros{}; };
 
 enum class TestSuite { Tests, Benchmarks, Fuzz };
 const char* testDirectory(TestSuite suite);
@@ -1836,6 +1836,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
     if (!overlays && !allStandard) macroCache = (macroCache.empty() ? graph.workspace / ".lyra" / "cache" : macroCache) / "compiler" / "macros";
     for (const auto& [module, space] : spaces)
         macroPackages.emplace(module, MacroPackage{space.package->root, space.package->id, space.package->macroInputs, overlays, macroCache});
+    program.expandedMacros = !authored.expansions.empty() || hasExpressions;
     for (std::size_t file = 0; file < program.sources.size(); ++file) {
         auto& source = program.sources[file];
         if (expressionMacros[file]) {

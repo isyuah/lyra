@@ -63,6 +63,8 @@ description: Lyra CLI 的命令、常用选项、退出码、诊断 JSON 和环�
 | `--release` | 用于 `build`、`run`、`test`，以 `-O2` 构建到 `build/release/`。默认 Debug 使用 `-O0` 并带源码级调试信息。 |
 | `--debug-info` | 用于 `build`、`run`、`test`。与 `--release` 同用时保留优化版符号；Windows 的 `.pdb` 要和 `.exe` 放在同一目录。 |
 | `--diagnostics=json` | 把诊断数组写到标准错误；成功时为 `[]`。`check`、`build`、`run`、`test`、`doc` 等命令都支持。 |
+| `--no-incremental` | `check` 执行全量类型检查，跳过函数体缓存的读取和写入。 |
+| `--timings` | `check` 为每个入口包向标准输出写一行 JSON，包含加载与模块链接耗时 `loadMs`、类型检查与缓存耗时 `checkMs`、本轮检查和复用的具体函数体数量。 |
 | `--format=json` | `test` 把测试结果写到标准输出；失败时仍输出报告，并以非零状态退出。 |
 | `--package <成员>` | 在 workspace 根为依赖命令或 `generate` 指定成员目录。 |
 | `--json` | 让 `tree`、`why`、`outdated` 和 `cache` 命令输出结构化 JSON。 |
@@ -143,7 +145,7 @@ lyra check examples/compiler-smoke/fail --diagnostics=json
 
 | 变量 | 作用 |
 | --- | --- |
-| `LYRA_CACHE` | 指定共享缓存根。包缓存默认在 Windows 的 `%LOCALAPPDATA%\Lyra\cache`、Linux 的 `$XDG_CACHE_HOME/lyra` 或 `~/.cache/lyra`；构建记录和目标文件缓存默认在输出目录的 `.lyra-cache/` 下，设置后改到 `<LYRA_CACHE>/compiler/`。 |
+| `LYRA_CACHE` | 指定共享缓存根。包缓存默认在 Windows 的 `%LOCALAPPDATA%\Lyra\cache`、Linux 的 `$XDG_CACHE_HOME/lyra` 或 `~/.cache/lyra`。构建记录和目标文件缓存默认在输出目录的 `.lyra-cache/` 下，函数体缓存默认在入口包的 `.lyra/cache/compiler/checks/` 下。设置后编译器缓存放在 `<LYRA_CACHE>/compiler/`。 |
 | `LYRA_PARALLEL_WORKERS` | 运行时 CPU 并行 Worker 数，范围 1 至 64，默认按可用逻辑 CPU 数选取并限制在此范围。调用 `main` 的根线程独立计数。首次使用时读取，进程内固定，非法值会报运行时配置错误。 |
 | `LYRA_NATIVE_BACKTRACE` | 设为 `1` 时，未捕获异常在 Lyra 源码链后打印原生帧；其他值不启用。 |
 | `LYRA_GC_MARK_THREADS` | 精确 GC 的标记线程数，范围 1 至 64，包含触发回收的线程。默认按可用 CPU 选取 1 至 4 个。年轻代和整堆回收按工作量启用辅助线程。 |

@@ -159,7 +159,10 @@ struct EditorIndex {
     EditorProbe* probe{};
 };
 struct EditorBodyCache;
-struct EditorBodyRequired {};
+struct FunctionBodyRequired {};
+struct FunctionBodyRange { SourceAnchor name; Span body; };
+using CheckedBodyCalls = std::map<SourceAnchor, std::vector<SourceAnchor>>;
+struct BodyCheckStats { std::size_t checked{}, reused{}; };
 struct EditorBodyAnalysis {
     std::shared_ptr<const EditorBodyCache> cache;
     std::size_t checked{}, reused{};
@@ -185,6 +188,9 @@ std::optional<Type> hiddenType(const CheckedModule& module, Type type);
 CheckedModule check(Module module, const std::vector<Source>& sources, bool requireEntry = true, MacroExecution* macro = nullptr, EditorIndex* editor = nullptr);
 void checkMacroTypes(Module module, const std::vector<Source>& sources, std::map<std::size_t, MacroTypeQuery>& queries);
 void checkForDiagnostics(Module module, const std::vector<Source>& sources, bool requireEntry, AnalysisDiagnostics& diagnostics, EditorIndex* editor = nullptr);
+std::vector<std::vector<FunctionBodyRange>> checkBodyRanges(const Module& module, std::span<const Source> sources);
+BodyCheckStats checkIncrementally(Module module, const std::vector<Source>& sources, bool requireEntry, AnalysisDiagnostics& diagnostics,
+    const CheckedBodyCalls* previous = nullptr, CheckedBodyCalls* checked = nullptr);
 EditorBodyAnalysis checkForEditor(Module module, const std::vector<Source>& sources, bool requireEntry, AnalysisDiagnostics& diagnostics,
     EditorIndex& editor, const EditorBodyBaseline& previous);
 }

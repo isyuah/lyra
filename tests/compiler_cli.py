@@ -48,6 +48,108 @@ class PackageTest(unittest.TestCase):
 
 
 class Frontend(PackageTest):
+    def check_with_timings(self, *options, env=None):
+        result = self.cli('check', '--timings', '--diagnostics=json', *options, env=env)
+        timing, = [json.loads(line) for line in result.stdout.splitlines()]
+        return (result.returncode, json.loads(result.stderr)), timing
+
+    def test_incremental_check_reuses_dependency_bodies_and_rechecks_public_changes(self):
+        lib = self.package.parent / 'lib'
+        (lib / 'src').mkdir(parents=True)
+        source = lib / 'src' / 'api.ly'
+        manifest = {'name': 'test/lib', 'version': '1.0.0', 'kind': 'lib'}
+        (lib / 'lyra.json').write_text(json.dumps(manifest), encoding='utf-8')
+        (self.package / 'lyra.json').write_text(json.dumps({
+            'name': 'test/app', 'version': '1.0.0',
+            'dependencies': {'lib': {'name': 'test/lib', 'version': '^1.0.0', 'path': '../lib'}},
+        }), encoding='utf-8')
+        self.main.write_text('import lib\nfn main(): Unit { val value: Int = lib.choose(1); print(value) }\n', encoding='utf-8')
+        original = 'pub fn choose(value: Int8): Int { 3 }\npub fn extra(): Int { 2 }\n'
+        source.write_text(original, encoding='utf-8')
+        environment = {**os.environ, 'LYRA_CACHE': str(self.package.parent / 'cache')}
+
+        def compare():
+            incremental, timing = self.check_with_timings('--offline', env=environment)
+            full, _ = self.check_with_timings('--offline', '--no-incremental', env=environment)
+            self.assertEqual(incremental, full)
+            return incremental, timing
+
+        status, cold = compare()
+        self.assertEqual(status, (0, []))
+        self.assertEqual(cold['reusedBodies'], 0)
+        source.write_text(original.replace('{ 3 }', '{ val text = "多字节"; 300 }'), encoding='utf-8')
+        status, edited = compare()
+        self.assertEqual(status, (0, []))
+        self.assertGreater(edited['reusedBodies'], 0)
+        self.assertLess(edited['checkedBodies'], cold['checkedBodies'])
+
+        source.write_text(original.replace('Int8): Int { 3 }', 'Int8): String { "wrong" }'), encoding='utf-8')
+        (code, errors), changed = compare()
+        self.assertEqual((code, [error['code'] for error in errors]), (1, ['LYT0001']))
+        self.assertEqual(changed['reusedBodies'], 0)
+
+        source.write_text(original + 'pub fn choose(value: UInt8): Int { 4 }\n', encoding='utf-8')
+        (code, errors), overloaded = compare()
+        self.assertEqual((code, [error['code'] for error in errors]), (1, ['LYT0019']))
+        self.assertEqual(overloaded['reusedBodies'], 0)
+
+        source.write_text(original, encoding='utf-8')
+        self.assertEqual(compare()[0], (0, []))
+        record, = (Path(environment['LYRA_CACHE']) / 'compiler' / 'checks').glob('*.bin')
+        record.write_bytes(b'damaged cache')
+        status, repaired = compare()
+        self.assertEqual(status, (0, []))
+        self.assertEqual(repaired['reusedBodies'], 0)
+        self.assertGreater(compare()[1]['reusedBodies'], 0)
+
+    def test_incremental_check_keeps_call_edges_for_recursive_return_inference(self):
+        self.main.write_text('''fn seed(): Int { 3 }
+fn inferred() { seed() }
+fn relay(): Int { inferred() }
+fn main(): Unit { print(relay()) }
+''', encoding='utf-8')
+        self.assertEqual(self.check_with_timings()[0], (0, []))
+        content = self.main.read_text(encoding='utf-8').replace('{ 3 }', '{\n    relay()\n}')
+        self.main.write_text(content, encoding='utf-8')
+        incremental, timing = self.check_with_timings()
+        full, _ = self.check_with_timings('--no-incremental')
+        self.assertEqual(incremental, full)
+        self.assertEqual((full[0], [error['code'] for error in full[1]]), (1, ['LYT0020']))
+        self.assertGreater(timing['reusedBodies'], 0)
+
+    def test_incremental_check_materializes_a_body_newly_needed_by_a_constant(self):
+        original = '''fn seed(): Int { 3 }
+fn compute(): Int { 0 }
+fn main(): Unit { print(compute()) }
+'''
+        self.main.write_text(original, encoding='utf-8')
+        self.assertEqual(self.check_with_timings()[0], (0, []))
+        self.assertGreater(self.check_with_timings()[1]['reusedBodies'], 0)
+
+        content = original.replace('{ 0 }', '{ const answer: Int = seed(); answer }')
+        self.main.write_text(content, encoding='utf-8')
+        incremental, _ = self.check_with_timings()
+        full, _ = self.check_with_timings('--no-incremental')
+        self.assertEqual(incremental, full)
+        self.assertEqual(incremental, (0, []))
+        self.assertGreater(self.check_with_timings()[1]['reusedBodies'], 0)
+
+    def test_incremental_check_invalidates_when_embedded_bytes_change(self):
+        (self.package / 'lyra.json').write_text('{"name":"test/embed","version":"1.0.0"}', encoding='utf-8')
+        self.main.write_text('const Label: String = #embed("label.txt")\nfn main(): Unit { print(Label) }\n', encoding='utf-8')
+        resource = self.package / 'label.txt'
+        resource.write_bytes(b'old')
+        self.assertEqual(self.check_with_timings('--offline')[0], (0, []))
+        self.assertGreater(self.check_with_timings('--offline')[1]['reusedBodies'], 0)
+        resource.write_bytes(b'new')
+        status, timing = self.check_with_timings('--offline')
+        self.assertEqual(status, (0, []))
+        self.assertEqual(timing['reusedBodies'], 0)
+        resource.write_bytes(b'\xff')
+        incremental, _ = self.check_with_timings('--offline')
+        self.assertEqual(incremental, self.check_with_timings('--offline', '--no-incremental')[0])
+        self.assertEqual((incremental[0], [error['code'] for error in incremental[1]]), (1, ['LYEM0003']))
+
     def test_check_recovers_across_files_without_cascading_from_a_failed_inference(self):
         self.main.write_text('''fn broken() { missingValue }
 fn dependent(): Int { broken() }

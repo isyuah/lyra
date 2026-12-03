@@ -229,9 +229,8 @@ std::vector<EditorSymbol> editorBuiltins(bool types, bool constraints) {
 }
 
 struct EditorBodyCache {
-    struct Frame { SourceAnchor name; Span body; };
     struct Body { EditorIndex editor; std::vector<SourceAnchor> calls; };
-    std::vector<std::vector<Frame>> frames;
+    std::vector<std::vector<FunctionBodyRange>> frames;
     std::map<SourceAnchor, Body> bodies;
 };
 
@@ -306,28 +305,32 @@ void builtinEnumerations(auto&& accept) {
 
 SourceAnchor functionAnchor(const Function& fn) { return {fn.file, fn.name.span}; }
 
-bool tracksEditorBody(const Function& fn) {
+bool tracksBody(const Function& fn) {
     auto name = std::string_view(fn.name.text);
     if (auto separator = name.rfind("::"); separator != name.npos) name.remove_prefix(separator + 2);
     return !fn.result.text.empty() && fn.typeParameters.empty() && fn.constant == ConstKind::None && !fn.pendingExpansion &&
         !name.contains('$') && !fn.expressions.empty() && std::holds_alternative<Block>(fn.expressions[fn.body].node);
 }
 
-struct EditorBodySession {
+struct BodyCheckSession {
     struct Change { Span before, after; };
     std::shared_ptr<EditorBodyCache> cache;
     std::map<SourceAnchor, const EditorBodyCache::Body*> candidates;
     std::vector<std::vector<Change>> changes;
-    std::size_t checked{}, reused{};
+    const CheckedBodyCalls* previousChecks{};
+    CheckedBodyCalls* currentChecks{};
+    BodyCheckStats stats;
 
-    EditorBodySession(const Module& module, std::span<const Source> sources, const EditorBodyBaseline& previous) {
+    BodyCheckSession(const CheckedBodyCalls* previous, CheckedBodyCalls* checked) : previousChecks(previous), currentChecks(checked) {}
+
+    BodyCheckSession(const Module& module, std::span<const Source> sources, const EditorBodyBaseline& previous) {
         if (!module.expansions.empty() || std::ranges::any_of(module.imports, [](const auto& use) { return use.kind != ImportKind::Runtime; }) ||
             std::ranges::any_of(sources, [](const Source& source) { return source.origin || source.previous; })) return;
         cache = std::make_shared<EditorBodyCache>();
         cache->frames.resize(sources.size());
-        for (const auto& fn : module.functions) if (tracksEditorBody(fn))
+        for (const auto& fn : module.functions) if (tracksBody(fn))
             cache->frames[fn.file].push_back({functionAnchor(fn), fn.expressions[fn.body].span});
-        for (auto& frames : cache->frames) std::ranges::sort(frames, {}, &EditorBodyCache::Frame::body);
+        for (auto& frames : cache->frames) std::ranges::sort(frames, {}, &FunctionBodyRange::body);
         if (!previous.cache || previous.sources.size() != sources.size() || previous.cache->bodies.empty()) return;
 
         changes.resize(sources.size());
@@ -372,7 +375,24 @@ struct EditorBodySession {
         return true;
     }
 
+    bool tracksResults() const { return cache || currentChecks; }
+
+    void remember(SourceAnchor name, EditorBodyCache::Body body) {
+        if (cache) cache->bodies.emplace(name, std::move(body));
+        else currentChecks->emplace(name, std::move(body.calls));
+    }
+
+    void requireBody(SourceAnchor name) {
+        if (cache) cache->bodies.erase(name);
+        else currentChecks->erase(name);
+    }
+
     std::optional<EditorBodyCache::Body> find(SourceAnchor name) const {
+        if (previousChecks) {
+            auto found = previousChecks->find(name);
+            if (found == previousChecks->end()) return {};
+            return EditorBodyCache::Body{{}, found->second};
+        }
         auto found = candidates.find(name);
         if (found == candidates.end()) return {};
         const auto& old = *found->second;
@@ -5376,7 +5396,7 @@ const Identifier& Symbols::resultAnnotation(const Callable& candidate, const Sou
 }
 
 static CheckedModule checkProgram(Module module, const std::vector<Source>& sources, bool requireEntry, MacroExecution* macro, EditorIndex* editor,
-    AnalysisDiagnostics* diagnostics, std::map<std::size_t, MacroTypeQuery>* queries = nullptr, EditorBodySession* bodies = nullptr,
+    AnalysisDiagnostics* diagnostics, std::map<std::size_t, MacroTypeQuery>* queries = nullptr, BodyCheckSession* bodies = nullptr,
     ReferenceOverloads* reference = nullptr) {
     if (!module.expansions.empty()) {
         auto& use = module.expansions.front();
@@ -5956,29 +5976,29 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
         checkAnalysisCancellation();
         if (diagnostics->full()) return;
         if (fn.syntax.incompleteBody || failedInferences.contains(index) || failedGenerics.contains({fn.syntax.file, fn.syntax.name.span.begin})) return;
-        const auto track = bodies && bodies->cache && index < declaredFunctions && tracksEditorBody(fn.syntax);
+        const auto track = bodies && bodies->tracksResults() && index < declaredFunctions && tracksBody(fn.syntax);
         const auto anchor = functionAnchor(fn.syntax);
         if (track) if (auto cached = bodies->find(anchor)) {
             rememberCalls(anchor, cached->calls);
-            appendEditorBody(*editor, cached->editor);
-            bodies->cache->bodies.emplace(anchor, std::move(*cached));
+            if (editor) appendEditorBody(*editor, cached->editor);
+            bodies->remember(anchor, std::move(*cached));
             fn.expressions.clear();
-            ++bodies->reused;
+            ++bodies->stats.reused;
             return;
         }
         EditorBodyCache::Body result;
         bool retainsEffects = false;
         const auto success = analyzeBody([&] {
             auto body = fn;
-            if (bodies && !body.syntax.expressions.empty()) ++bodies->checked;
-            visit(body, track ? &result.editor : editor);
+            if (bodies && !body.syntax.expressions.empty()) ++bodies->stats.checked;
+            visit(body, track && editor ? &result.editor : editor);
             fn = std::move(body);
         }, track ? &retainsEffects : nullptr);
         if (track) {
-            appendEditorBody(*editor, result.editor);
+            if (editor) appendEditorBody(*editor, result.editor);
             if (success && !retainsEffects) {
                 result.calls = fn.calls;
-                bodies->cache->bodies.emplace(anchor, std::move(result));
+                bodies->remember(anchor, std::move(result));
             }
         }
     };
@@ -6085,8 +6105,8 @@ static CheckedModule checkProgram(Module module, const std::vector<Source>& sour
     for (std::size_t id = 0; id < checked.aggregates.size(); ++id) layout(layout, id);
     validateForeignDeclarations(checked, sources);
     if (requireEntry && !checked.entry) throw Diagnostic{"LYN0001", "可执行包缺少入口 fn main()"};
-    if (!macro && bodies && bodies->cache) evaluateConstants(checked, sources, [&](auto index) {
-        bodies->cache->bodies.erase(functionAnchor(checked.functions[index].syntax));
+    if (!macro && bodies && bodies->tracksResults()) evaluateConstants(checked, sources, [&](auto index) {
+        bodies->requireBody(functionAnchor(checked.functions[index].syntax));
     });
     else if (!macro) evaluateConstants(checked, sources);
     for (const auto& deferred : checked.deferredPatternChecks) {
@@ -6251,17 +6271,44 @@ void checkForDiagnostics(Module module, const std::vector<Source>& sources, bool
     catch (const BlockedAnalysis&) {}
 }
 
+std::vector<std::vector<FunctionBodyRange>> checkBodyRanges(const Module& module, std::span<const Source> sources) {
+    std::vector<std::vector<FunctionBodyRange>> result(sources.size());
+    for (const auto& fn : module.functions) {
+        const auto& source = sources[fn.file];
+        if (source.previous || source.origin || !tracksBody(fn)) continue;
+        const auto span = fn.expressions[fn.body].span;
+        auto text = std::string_view(source.text).substr(span.begin, span.end - span.begin);
+        if (span.begin >= fn.name.span.end && text.starts_with('{') && text.ends_with('}'))
+            result[fn.file].push_back({functionAnchor(fn), span});
+    }
+    for (auto& ranges : result) {
+        std::ranges::sort(ranges, {}, &FunctionBodyRange::body);
+        if (std::ranges::adjacent_find(ranges, [](const auto& left, const auto& right) { return left.body.end > right.body.begin; }) != ranges.end())
+            ranges.clear();
+    }
+    return result;
+}
+
+BodyCheckStats checkIncrementally(Module module, const std::vector<Source>& sources, bool requireEntry, AnalysisDiagnostics& diagnostics,
+    const CheckedBodyCalls* previous, CheckedBodyCalls* checked) {
+    BodyCheckSession bodies{previous, checked};
+    try { checkProgram(std::move(module), sources, requireEntry, nullptr, nullptr, &diagnostics, nullptr, &bodies); }
+    catch (const Diagnostic& error) { diagnostics.add(error); }
+    catch (const BlockedAnalysis&) {}
+    return bodies.stats;
+}
+
 EditorBodyAnalysis checkForEditor(Module module, const std::vector<Source>& sources, bool requireEntry, AnalysisDiagnostics& diagnostics,
     EditorIndex& editor, const EditorBodyBaseline& previous) {
     if (!diagnostics.errors.empty()) {
         checkForDiagnostics(std::move(module), sources, requireEntry, diagnostics, &editor);
         return {};
     }
-    EditorBodySession bodies{module, sources, previous};
+    BodyCheckSession bodies{module, sources, previous};
     try { checkProgram(std::move(module), sources, requireEntry, nullptr, &editor, &diagnostics, nullptr, &bodies); }
     catch (const Diagnostic& error) { diagnostics.add(error); }
     catch (const BlockedAnalysis&) {}
-    return {std::move(bodies.cache), bodies.checked, bodies.reused};
+    return {std::move(bodies.cache), bodies.stats.checked, bodies.stats.reused};
 }
 
 }

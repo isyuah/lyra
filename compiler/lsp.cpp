@@ -1790,7 +1790,7 @@ private:
         trace("Lyra analysis: rebuilt workspace and reran semantic checks for " + label);
         auto workspace = [&] {
             try { return loadWorkspace(view.root, overlays, base->graph, parseCache, nullptr, view.test, &previousBodies); }
-            catch (const EditorBodyRequired&) {
+            catch (const FunctionBodyRequired&) {
                 trace("Lyra analysis: compiling a new constant requires an uncached check for " + label);
                 const EditorBodyBaseline fresh;
                 return loadWorkspace(view.root, overlays, base->graph, parseCache, nullptr, view.test, &fresh);

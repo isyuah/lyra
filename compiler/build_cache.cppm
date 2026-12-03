@@ -17,12 +17,6 @@ module;
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/MemoryBuffer.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/stat.h>
-#endif
-
 export module lyra.build_cache;
 import lyra.build;
 import lyra.packages;
@@ -35,32 +29,6 @@ namespace lyra {
 namespace fs = std::filesystem;
 namespace json = llvm::json;
 namespace {
-
-std::optional<std::string> fileStamp(const fs::path& file) {
-#ifdef _WIN32
-    auto handle = CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return {};
-    FILE_ID_INFO identity;
-    FILE_BASIC_INFO times;
-    FILE_STANDARD_INFO standard;
-    wchar_t filesystem[16];
-    auto ok = GetFileInformationByHandleEx(handle, FileIdInfo, &identity, sizeof(identity)) &&
-        GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times)) &&
-        GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) &&
-        GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr, nullptr, filesystem, 16);
-    CloseHandle(handle);
-    if (!ok || (std::wstring_view(filesystem) != L"NTFS" && std::wstring_view(filesystem) != L"ReFS") || times.ChangeTime.QuadPart <= 0) return {};
-    return llvm::toHex(llvm::ArrayRef(identity.FileId.Identifier), true) + ':' + std::to_string(identity.VolumeSerialNumber) + ':' +
-        std::to_string(standard.EndOfFile.QuadPart) + ':' + std::to_string(times.ChangeTime.QuadPart) + ':' + std::to_string(times.LastWriteTime.QuadPart);
-#else
-    struct stat status;
-    if (stat(file.c_str(), &status) != 0 || !S_ISREG(status.st_mode) || !status.st_ctim.tv_sec) return {};
-    return std::to_string(status.st_dev) + ':' + std::to_string(status.st_ino) + ':' + std::to_string(status.st_size) + ':' +
-        std::to_string(status.st_ctim.tv_sec) + ':' + std::to_string(status.st_ctim.tv_nsec) + ':' +
-        std::to_string(status.st_mtim.tv_sec) + ':' + std::to_string(status.st_mtim.tv_nsec);
-#endif
-}
 
 std::optional<json::Value> loadRecord(const fs::path& record) {
     std::error_code error;
@@ -299,13 +267,13 @@ private:
     }
 
     std::optional<std::string> sdkDigest(const fs::path& file) {
-        auto before = fileStamp(file);
+        auto before = fileChangeStamp(file);
         auto name = pathText(file);
         if (before) if (auto* prior = sdkDigests.getObject(name); prior && prior->getString("stamp") == *before) {
             if (auto hash = prior->getString("hash"); hash && hash->size() == 64) return hash->str();
         }
         auto digest = fileContentKey(file);
-        if (digest && before && fileStamp(file) == before) {
+        if (digest && before && fileChangeStamp(file) == before) {
             sdkDigests[name] = json::Object{{"stamp", *before}, {"hash", *digest}};
             sdkChanged = true;
         }

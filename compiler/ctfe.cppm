@@ -286,7 +286,7 @@ struct Validator {
     }
 
     void run() const {
-        if (fn.expressions.empty() && !fn.syntax.expressions.empty()) throw EditorBodyRequired{};
+        if (fn.expressions.empty() && !fn.syntax.expressions.empty()) throw FunctionBodyRequired{};
         if (fn.syntax.constant == ConstKind::Value && !state.types.supports(fn.result, false))
             reject(fn.syntax.result.span, "编译期常量必须是不可变值类型；函数值、Class 和 List 只能作为编译期临时值");
         if (!state.types.supports(fn.result)) reject(fn.syntax.result.span, "编译期函数返回类型不受支持");
@@ -667,7 +667,7 @@ struct Evaluation {
     }
 
     EvalValue invoke(const CheckedFunction& fn, std::vector<EvalValue> args, const CheckedFunction& caller, Span call, const Closure* closure = nullptr, const BlockConstant* block = nullptr) {
-        if (fn.expressions.empty() && !fn.syntax.expressions.empty()) throw EditorBodyRequired{};
+        if (fn.expressions.empty() && !fn.syntax.expressions.empty()) throw FunctionBodyRequired{};
         if (macro && fn.syntax.file == macro->prelude) {
             auto name = std::string_view(fn.syntax.name.text);
             if (auto separator = name.rfind("::"); separator != name.npos) name.remove_prefix(separator + 2);

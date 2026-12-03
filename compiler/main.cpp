@@ -28,6 +28,7 @@ import lyra.build;
 import lyra.build_cache;
 import lyra.c_import;
 import lyra.check;
+import lyra.check_cache;
 import lyra.doc;
 import lyra.format;
 import lyra.lsp;
@@ -51,6 +52,7 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra import-c <头文件> [-I <包含目录>] [-D <宏[=值]>] [-o <新文件.ly> [--adapter <新文件.c> [--varargs <调用形状>]...]]\n"
                        "lyra new <目录> [--name <包名>] [--lib]\n"
                        "lyra check|build|run|test <包目录> [--locked] [--offline] [--diagnostics=json]\n"
+                       "lyra check <包目录> [--no-incremental] [--timings]\n"
                        "lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timeout-seconds <秒>]\n"
                        "lyra test <包目录> [--bench | --fuzz [--seed <UInt64>] [--iterations <轮数> | --iteration <从零开始的轮次>]]\n"
                        "lyra test <包目录> [--coverage <LCOV 报告路径>]\n"
@@ -79,6 +81,7 @@ struct Options {
     std::vector<std::string_view> arguments{};
     std::vector<fs::path> libraries{};
     bool listTests{}, testJson{}, rebuild{}, buildProgress{};
+    bool noIncremental{}, timings{};
     std::optional<std::string_view> testFilter{};
     std::vector<std::string_view> testCases{};
     unsigned testTimeout{};
@@ -106,6 +109,8 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
         auto arg = args[index];
         if (arg == "--locked" && !result.packages.locked) result.packages.locked = true;
         else if (arg == "--offline" && !result.packages.offline) result.packages.offline = true;
+        else if (arg == "--no-incremental" && command == "check" && !result.noIncremental) result.noIncremental = true;
+        else if (arg == "--timings" && command == "check" && !result.timings) result.timings = true;
         else if (arg == "--list" && command == "test" && !result.listTests) result.listTests = true;
         else if (arg == "--format=json" && command == "test" && !result.testJson) result.testJson = true;
         else if (arg == "--filter" && command == "test" && !result.testFilter && index + 1 < args.size()) result.testFilter = args[++index];
@@ -376,12 +381,35 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
 
 int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     if (opts.command == "test") return runTests(opts, diagnostics);
-    auto analyze = [&](bool library, auto&& load) {
+    auto analyze = [&](const fs::path& root, bool library, const PackageGraph* graph, std::string_view entry, auto&& load) {
         AnalysisDiagnostics current;
-        try {
+        using Clock = std::chrono::steady_clock;
+        std::chrono::duration<double, std::milli> loadTime{}, checkTime{};
+        BodyCheckStats stats;
+        auto run = [&](CheckCacheMode mode) {
+            const auto start = Clock::now();
             auto program = load(current);
-            if (!program.incompleteDeclaration) checkForDiagnostics(std::move(program.syntax), program.sources, !library, current);
+            const auto loaded = Clock::now();
+            loadTime += loaded - start;
+            try { stats = checkCompilation(std::move(program), !library, current, root, graph, entry, mode); }
+            catch (const FunctionBodyRequired&) {
+                checkTime += Clock::now() - loaded;
+                throw;
+            }
+            checkTime += Clock::now() - loaded;
+        };
+        try {
+            try { run(opts.noIncremental ? CheckCacheMode::Full : CheckCacheMode::Incremental); }
+            catch (const FunctionBodyRequired&) {
+                current = {};
+                run(CheckCacheMode::Refresh);
+            }
         } catch (const Diagnostic& error) { current.add(error); }
+        if (opts.timings) {
+            auto result = json::Object{{"package", pathText(root)}, {"loadMs", loadTime.count()}, {"checkMs", checkTime.count()},
+                {"checkedBodies", stats.checked}, {"reusedBodies", stats.reused}};
+            std::cout << llvm::formatv("{0}\n", json::Value(std::move(result))).str();
+        }
         for (auto& error : current.errors) diagnostics.errors.push_back(std::move(error));
         for (auto& warning : current.warnings) diagnostics.warnings.push_back(std::move(warning));
     };
@@ -389,7 +417,7 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     if (!fs::exists(opts.directory / manifestFile)) {
         if (opts.packages.locked || opts.packages.offline) throw Diagnostic{"LYK0001", "此操作需要包清单 lyra.json"};
         if (opts.command == "check") {
-            analyze(false, [&](auto& current) { return loadLooseProgram(loadSources(opts.directory), &current); });
+            analyze(opts.directory, false, nullptr, {}, [&](auto& current) { return loadLooseProgram(loadSources(opts.directory), &current); });
             return !diagnostics.errors.empty();
         }
         auto output = binary(opts.directory);
@@ -412,7 +440,7 @@ int project(const Options& opts, AnalysisDiagnostics& diagnostics) {
     for (const auto& id : entries) {
         const auto& package = *std::ranges::find(graph.packages, id, &ResolvedPackage::id);
         if (opts.command == "check") {
-            analyze(package.library, [&](auto& current) { return loadProgram(graph, id, {}, nullptr, nullptr, false, &current); });
+            analyze(package.root, package.library, &graph, id, [&](auto& current) { return loadProgram(graph, id, {}, nullptr, nullptr, false, &current); });
             continue;
         }
         auto output = binary(package.root);
