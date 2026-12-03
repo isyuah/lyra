@@ -51,18 +51,24 @@ class Modules(unittest.TestCase):
         cases.mkdir()
         (cases / 'bad.ly').write_text('fn main(): Unit { print(missing) }')
         (cases / 'runtime.ly').write_text('fn main(): Int { print("ran"); 7 }')
+        (cases / 'syntax.ly').write_text('fn main(): Unit {\n    val x = ;\n}\n')
         (cases / 'working.ly').write_text('fn main(): Unit { print(42) }')
         (self.root / 'lyra.json').write_text('{"workspace":{"members":["app","lib"]}}')
         listed = json.loads(self.command('test', self.root, '--list', '--format=json').stdout)['tests']
-        self.assertEqual([entry['id'] for entry in listed], ['app/tests/bad.ly', 'app/tests/runtime.ly', 'app/tests/working.ly'])
+        self.assertEqual([entry['id'] for entry in listed], [f'app/tests/{case}.ly' for case in ('bad', 'runtime', 'syntax', 'working')])
         self.assertTrue(all(entry['status'] == 'listed' for entry in listed))
         self.assertFalse((self.root / 'lyra.lock').exists())
         self.assertFalse((self.app / 'build').exists())
 
-        run = self.command('test', self.root, '--format=json', ok=False)
-        bad, runtime, working = json.loads(run.stdout)['tests']
+        run = self.command('test', self.root, '--format=json', '--timings', '--diagnostics=json', ok=False)
+        bad, runtime, syntax, working = json.loads(run.stdout)['tests']
         self.assertEqual((bad['status'], bad['error']['code'], bad['error']['phase']), ('failed', 'LYN0001', 'build'))
         self.assertEqual((runtime['status'], runtime['exitCode'], runtime['stdout']), ('failed', 7, 'ran\n'))
+        self.assertEqual((syntax['status'], syntax['error']['code'], syntax['error']['phase']), ('failed', 'LYP0001', 'build'))
+        self.assertEqual((syntax['error']['line'], syntax['error']['column']), (2, 13))
+        self.assertEqual(Path(syntax['error']['file']), cases / 'syntax.ly')
+        self.assertEqual((syntax['timings']['checkMs'], syntax['timings']['runMs']), (0, 0))
+        self.assertEqual({record['code'] for record in json.loads(run.stderr)}, {'LYN0001', 'LYP0001', 'LYC0003'})
         self.assertEqual((working['status'], working['stdout']), ('passed', '42\n'))
         self.assertEqual(self.command('test', self.app, '--list', '--filter', 'working').stdout, 'app/tests/working.ly\n')
         selected = json.loads(self.command('test', self.app, '--case', 'app/tests/working.ly', '--format=json').stdout)['tests']
@@ -72,6 +78,61 @@ class Modules(unittest.TestCase):
         timed = self.command('test', self.app, '--case', 'app/tests/timeout.ly', '--timeout-seconds', '1', '--format=json', ok=False)
         result, = json.loads(timed.stdout)['tests']
         self.assertEqual((result['status'], result['error']['code'], result['error']['phase']), ('failed', 'LYB0003', 'run'))
+
+    def test_timings_and_shared_syntax_with_changes_between_entries(self):
+        base = self.lib / 'src/net/defaults.ly'
+        source = 'fn hidden(): Int { 20 }\npub fn port(): Int { hidden() + 1 }\n'
+        base.write_bytes(source.encode('utf-8'))
+        label = self.app / 'label.txt'
+        label.write_text('before', encoding='utf-8')
+        (self.app / 'src/reading.ly').write_text('''implicit (value: Reading): Int { value.number }
+struct Reading(pub val number: Int)
+''', encoding='utf-8')
+        added = self.app / 'src/other.ly'
+        added_source = '''implicit (value: Note): String { value.text }
+struct Note(pub val text: String)
+pub fn note(): String { Note("new") }
+'''
+        expressions = self.app / 'src/.expressions'
+        expressions.mkdir()
+        (expressions / 'increment.ly').write_text('''fn increment(target: String, argument: String): Syntax {
+    quote { splice(syntaxArgument(0)) + 1 }
+}
+''', encoding='utf-8')
+        (self.app / 'src/shared.ly').write_text('''import cfg.{defaultPort}
+const Label: String = #embed("label.txt")
+
+pub fn report(): String {
+    val port: Int = Reading(#increment(defaultPort()))
+    "${Label}:${port}"
+}
+''', encoding='utf-8')
+        cases = self.app / 'tests'
+        cases.mkdir()
+        rewritten = json.dumps(source.replace('20', '30'))
+        (cases / 'mutate.ly').write_text(f'''import self.{{report}}
+import std.io.{{writeFile}}
+
+fn main(): Unit {{
+    print(report())
+    writeFile({json.dumps(base.as_posix(), ensure_ascii=False)}, {rewritten}).unwrap()
+    writeFile({json.dumps(label.as_posix(), ensure_ascii=False)}, "after").unwrap()
+    writeFile({json.dumps(added.as_posix(), ensure_ascii=False)}, {json.dumps(added_source)}).unwrap()
+}}
+''', encoding='utf-8')
+        (cases / 'read.ly').write_text('import self.{note, report}\nfn main(): Unit { print(report()); print(note()) }\n', encoding='utf-8')
+
+        options = ('test', self.app, '--release', '--format=json', '--timings')
+        mutate, read = json.loads(self.command(*options).stdout)['tests']
+        self.assertEqual((mutate['stdout'], read['stdout']), ('before:22\n', 'after:32\nnew\n'))
+        self.assertFalse(read['timings']['reusedBuild'])
+        self.assertGreater(read['timings']['reusedFiles'], 0)
+
+        cached, = json.loads(self.command(*options, '--case', 'tests/read.ly').stdout)['tests']
+        self.assertEqual(cached['stdout'], 'after:32\nnew\n')
+        self.assertTrue(cached['timings']['reusedBuild'])
+        for phase in ('loadMs', 'parseMs', 'checkMs', 'codegenMs', 'linkMs', 'parsedFiles', 'reusedFiles'):
+            self.assertEqual(cached['timings'][phase], 0)
 
     def test_benchmark_and_fuzz_suites_and_seeded_replay(self):
         (self.root / 'lyra.json').write_text('{"workspace":{"members":["app","lib"]}}')
@@ -169,7 +230,10 @@ async fn main(): Unit {
 
         self.command('test', self.app, '--coverage', report, '--case', 'tests/left.ly')
         self.assertEqual(lines(), {2: 1, 3: 1, 5: 0, 10: 0})
-        self.command('test', self.app, '--coverage', report, '--release')
+        run = self.command('test', self.app, '--coverage', report, '--release', '--timings', '--format=json')
+        left, right = json.loads(run.stdout)['tests']
+        self.assertEqual((left['status'], right['status']), ('passed', 'passed'))
+        self.assertGreater(right['timings']['reusedFiles'], 0)
         self.assertEqual(lines(), {2: 2, 3: 1, 5: 1, 10: 0})
         workers = lines('workers.ly')
         self.assertEqual({line: workers[line] for line in (3, 6)}, {3: 2, 6: 2})

@@ -140,10 +140,13 @@ lyra test demo/app --list
 lyra test demo/app --filter endpoint
 lyra test demo/app --case app/tests/endpoint.ly
 lyra test demo/app --format=json
+lyra test demo/app --timings --format=json
 lyra test demo/app --timeout-seconds 30
 ```
 
 `--list` 只列出测试，不构建也不写锁；`--filter` 按路径子串筛选；`--case` 按相对 workspace 根的测试 ID 精确选择；`--format=json` 输出每个测试的状态、退出码和标准输出。测试程序返回 `Int` 时，非零退出码算失败；超时也算失败，并在 JSON 结果里给出 `LYB0003`。
+
+同一次 `lyra test` 中，多个入口可以复用包源码、依赖和标准库的文件语法。每个入口仍根据当前源码字节查找缓存，独立绑定 `#embed`、展开宏、检查类型并运行。`--timings` 报告每个入口的构建和执行耗时，以及文件解析的次数和复用量。与 `--format=json` 一起使用时，这些数据写入各项的 `timings` 字段，`reusedBuild` 表示直接复用了可执行产物。
 
 把性能测试放进包的 `benchmarks/*.ly`，用 `lyra test demo/app --bench` 在 Release 下执行。`std.testing.benchmark` 用单调时钟计量回调，支持预热和每轮平均耗时。JSON 报告的 `runDurationNs` 是整个测试进程的耗时，回调的结果可以输出到 `stdout`。
 

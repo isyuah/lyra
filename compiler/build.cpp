@@ -22,6 +22,7 @@ module;
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <system_error>
 #include <vector>
+#include "timing.hpp"
 
 module lyra.build;
 import lyra.async;
@@ -164,7 +165,7 @@ void storeCachedNative(const fs::path& cache, std::string_view key, const fs::pa
 namespace {
 
 std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMachine& machine, const fs::path& output, bool release, bool symbols,
-                    const std::vector<fs::path>& libraries) {
+                    const std::vector<fs::path>& libraries, NativeBuildTimings* timings) {
     auto sdk = sdkRoot();
     auto lib = sdk / "lib";
     auto target = lib / "lyra/target";
@@ -174,12 +175,14 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
     auto executable = executablePath(staging.path / "linked" / output.filename());
     fs::create_directory(executable.parent_path());
     auto log = pathText(staging.path / "link.log");
+    PhaseTimer objectTime(timings ? &timings->codegenMs : nullptr);
     auto cacheKey = objectKey(module, release);
     auto cacheBase = cacheOverride();
     auto cacheRoot = cacheBase.empty() ? output.parent_path() / ".lyra-cache" / "objects" : cacheBase / "compiler" / "objects";
     auto cacheObject = cacheRoot / fromUtf8(cacheKey + ".object");
     bool cacheMiss = !restoreCachedNative(cacheObject, cacheKey, object);
     if (cacheMiss) emitObject(module, machine, object, release);
+    objectTime.stop();
 
     std::vector<std::string> link;
     auto append = [&](const fs::path& directory, std::initializer_list<const char*> filenames) {
@@ -254,7 +257,10 @@ std::vector<NativeArtifact> emitExecutable(llvm::Module& module, llvm::TargetMac
         if constexpr (arm64) append(target, {"ld-linux-aarch64.so.1"});
         append(target, {"crtendS.o", "crtn.o"});
     }
-    linkNative(sdk, link, log);
+    {
+        PhaseTimer linkTime(timings ? &timings->linkMs : nullptr);
+        linkNative(sdk, link, log);
+    }
     if (cacheMiss) storeCachedNative(cacheObject, cacheKey, object);
     std::vector<NativeArtifact> artifacts{{output, fileContentKey(executable)}};
     if constexpr (windows) {
@@ -292,13 +298,14 @@ std::optional<std::string> fileContentKey(const fs::path& file) {
 }
 
 std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vector<Source>& sources, const fs::path& output,
-        NativeBuildOptions options, const std::vector<fs::path>& libraries) {
+        NativeBuildOptions options, const std::vector<fs::path>& libraries, NativeBuildTimings* timings) {
     if (fs::exists(output)) {
         for (const auto& source : sources) {
             if (!source.origin && fs::equivalent(source.path, output)) throw Diagnostic{"LYI0001", "输出路径不能覆盖输入源码：" + pathText(output)};
         }
         for (const auto& library : libraries) if (fs::equivalent(library, output)) throw Diagnostic{"LYI0001", "输出路径不能覆盖原生链接输入：" + pathText(output)};
     }
+    PhaseTimer loweringTime(timings ? &timings->codegenMs : nullptr);
     llvm::LLVMContext context;
     const bool symbols = !options.release || options.debugInfo;
     auto machine = nativeMachine(options.release);
@@ -313,7 +320,8 @@ std::vector<NativeArtifact> build(const CheckedModule& functions, const std::vec
         return native && !native->use_empty();
     });
     specializeListAccesses(*module, singleThreadedLists);
-    return emitExecutable(*module, *machine, fs::absolute(output).lexically_normal(), options.release, symbols, libraries);
+    loweringTime.stop();
+    return emitExecutable(*module, *machine, fs::absolute(output).lexically_normal(), options.release, symbols, libraries, timings);
 }
 
 int execute(const fs::path& executable, const std::vector<std::string_view>& arguments, const NativeOutput* output, unsigned timeoutSeconds) {

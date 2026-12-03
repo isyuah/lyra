@@ -1321,7 +1321,7 @@ private:
         }
         if (operatorDeclaration && (isAsync || foreign)) throw at(source, keyword.span, "LYP0001", "运算符需要同步实现");
         auto name = initializer ? Identifier{"$init$" + owner->text, keyword.span}
-                  : conversion ? Identifier{"$implicit" + std::to_string(file) + "_" + std::to_string(keyword.span.begin), keyword.span}
+                  : conversion ? Identifier{implicitConversionName(file, keyword.span), keyword.span}
                   : operatorDeclaration ? operatorSymbol() : identifier();
         auto generics = enclosing;
         auto bounds = enclosingBounds;

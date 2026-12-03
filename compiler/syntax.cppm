@@ -205,6 +205,7 @@ struct Function {
 struct FieldDefault { std::size_t function; bool emptyOption; };
 struct Field { Identifier name, type; bool writable; bool isPublic{}; std::vector<Attribute> attributes{}; std::optional<FieldDefault> defaultValue{}; Span span{}; };
 std::string fieldDefaultName(const std::string& record, const std::string& field) { return record + "$fieldDefault$" + field; }
+std::string implicitConversionName(std::size_t file, Span keyword) { return "$implicit" + std::to_string(file) + "_" + std::to_string(keyword.begin); }
 struct TypeMember { Identifier name, type; bool isPublic; };
 struct Aggregate { std::size_t file; Identifier name; bool reference; std::vector<Field> fields; bool isPublic{}; std::vector<Identifier> typeParameters{}; std::vector<Bound> bounds{}; Span span{}; std::vector<TypeMember> associated{}; };
 struct EnumField { std::optional<Identifier> name; Identifier type; };

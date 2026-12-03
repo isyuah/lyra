@@ -64,13 +64,13 @@ description: Lyra CLI 的命令、常用选项、退出码、诊断 JSON 和环�
 | `--debug-info` | 用于 `build`、`run`、`test`。与 `--release` 同用时保留优化版符号；Windows 的 `.pdb` 要和 `.exe` 放在同一目录。 |
 | `--diagnostics=json` | 把诊断数组写到标准错误；成功时为 `[]`。`check`、`build`、`run`、`test`、`doc` 等命令都支持。 |
 | `--no-incremental` | `check` 执行全量类型检查，跳过函数体缓存的读取和写入。 |
-| `--timings` | `check` 为每个入口包向标准输出写一行 JSON，包含加载与模块链接耗时 `loadMs`、类型检查与缓存耗时 `checkMs`、本轮检查和复用的具体函数体数量。 |
+| `--timings` | `check` 为每个入口包向标准输出写一行 JSON，包含加载与模块链接耗时 `loadMs`、类型检查与缓存耗时 `checkMs`、本轮检查和复用的具体函数体数量。`test` 报告每个执行入口的构建和执行耗时，使用 `--format=json` 时写入各项的 `timings` 字段。 |
 | `--format=json` | `test` 把测试结果写到标准输出；失败时仍输出报告，并以非零状态退出。 |
 | `--package <成员>` | 在 workspace 根为依赖命令或 `generate` 指定成员目录。 |
 | `--json` | 让 `tree`、`why`、`outdated` 和 `cache` 命令输出结构化 JSON。 |
 | `--no-fetch` | `add` / `update` 只改清单和锁，不下载；之后用 `lyra fetch` 继续。 |
 | `--exit-code` | `outdated` 发现有更新时返回 1。 |
-| `--rebuild` | 用于 `build`、`run`、`test`。跳过构建结果和 SDK 摘要复用；前端重新解析和类型检查，目标文件缓存仍可命中。 |
+| `--rebuild` | 用于 `build`、`run`、`test`。跳过构建结果和 SDK 摘要复用，重新执行前端。目标文件缓存仍可命中，`test` 仍在本次命令内复用共享文件的语法。 |
 | `--link <文件>` | 给 `build`、`run` 或 `test` 追加原生目标文件、静态库或共享库。Windows 接受 x64 COFF 的 `.obj`、`.lib`、`.a`；Linux 接受 `.o`、`.a`、`.so` 和带版本号的 soname。 |
 | `--update` | `lock` 在清单范围内重选 active 版本；不能和 `--locked` 同用。 |
 | `--timeout-seconds <秒>` | `test` 单个测试进程的超时，必须是正整数秒；不指定时不设这个超时。 |
@@ -85,6 +85,8 @@ description: Lyra CLI 的命令、常用选项、退出码、诊断 JSON 和环�
 - `--coverage <LCOV 路径>` 收集覆盖率并写出 LCOV 报告，不能和 `--list` 同用。
 
 `--format=json` 的测试报告在标准输出，形状是 `{ "tests": [...] }`。每项至少有 `id`、`name`、`file`、`status`；实际执行后还有 `stdout`、`stderr`、`exitCode`、`durationMs`，失败项还有 `error`（含 `code`、`message`、`phase`）。`status` 可以是 `listed`、`passed` 或 `failed`。
+
+`test --timings` 中以 `Ms` 结尾的值单位为毫秒。`buildMs` 包含每个入口的构建缓存检查、构建阶段和产物发布，`runMs` 是测试进程耗时。`loadMs` 包含源码加载、宏展开及模块链接，其中 `parseMs` 单独计量初次语法解析。`parsedFiles` 和 `reusedFiles` 分别记录初次语法解析中实际解析、复用的文件数。`checkMs` 是类型检查，`nativeMs` 是原生包输入校验与准备，`codegenMs` 是 LLVM IR 和目标文件生成或恢复，`linkMs` 是原生链接。`reusedBuild` 标记可执行产物缓存命中，未执行的阶段计为 0。`--list` 仅输出列表。
 
 ## 退出码与诊断
 

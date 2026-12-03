@@ -17,6 +17,7 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
+#include "timing.hpp"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -53,7 +54,7 @@ constexpr auto usage = "lyra --help | --version\n"
                        "lyra new <目录> [--name <包名>] [--lib]\n"
                        "lyra check|build|run|test <包目录> [--locked] [--offline] [--diagnostics=json]\n"
                        "lyra check <包目录> [--no-incremental] [--timings]\n"
-                       "lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timeout-seconds <秒>]\n"
+                       "lyra test <包目录> [--list] [--filter <片段>] [--case <ID>]... [--format=json] [--timings] [--timeout-seconds <秒>]\n"
                        "lyra test <包目录> [--bench | --fuzz [--seed <UInt64>] [--iterations <轮数> | --iteration <从零开始的轮次>]]\n"
                        "lyra test <包目录> [--coverage <LCOV 报告路径>]\n"
                        "lyra build <包目录> [-o <产物>] [--release] [--debug-info] [--link <C库>] | run <包目录> [--release] [--debug-info] [--link <C库>] [-- <程序实参>...]\n"
@@ -110,7 +111,7 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
         if (arg == "--locked" && !result.packages.locked) result.packages.locked = true;
         else if (arg == "--offline" && !result.packages.offline) result.packages.offline = true;
         else if (arg == "--no-incremental" && command == "check" && !result.noIncremental) result.noIncremental = true;
-        else if (arg == "--timings" && command == "check" && !result.timings) result.timings = true;
+        else if (arg == "--timings" && (command == "check" || command == "test") && !result.timings) result.timings = true;
         else if (arg == "--list" && command == "test" && !result.listTests) result.listTests = true;
         else if (arg == "--format=json" && command == "test" && !result.testJson) result.testJson = true;
         else if (arg == "--filter" && command == "test" && !result.testFilter && index + 1 < args.size()) result.testFilter = args[++index];
@@ -165,10 +166,18 @@ Options options(const std::vector<std::string_view>& args, const std::vector<std
     return result;
 }
 
+struct TestTimings {
+    double buildMs{}, loadMs{}, checkMs{}, nativeMs{}, runMs{};
+    NativeBuildTimings native;
+    bool reusedBuild{};
+};
+
 std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bool library, const fs::path& output, std::vector<Diagnostic>& warnings,
-    auto&& nativeLibraries) {
+    auto&& nativeLibraries, TestTimings* timings) {
     if (opts.buildProgress) llvm::errs() << "==> 正在进行类型检查…\n";
+    PhaseTimer checking(timings ? &timings->checkMs : nullptr);
     auto module = check(std::move(program.syntax), program.sources, !library);
+    checking.stop();
     warnings.insert(warnings.end(), module.warnings.begin(), module.warnings.end());
     if (library) throw Diagnostic{"LYC0002", "库没有可执行入口；使用 lyra check 或 lyra test 检查库"};
     if (fs::exists(output)) for (const auto& input : program.readOnlyInputs) {
@@ -178,28 +187,35 @@ std::vector<NativeArtifact> compile(const Options& opts, Compilation program, bo
     const auto& native = nativeLibraries();
     auto libraries = opts.libraries;
     libraries.insert(libraries.end(), native.libraries.begin(), native.libraries.end());
-    return build(module, program.sources, output, opts.native, libraries);
+    return build(module, program.sources, output, opts.native, libraries, timings ? &timings->native : nullptr);
 }
 
 void compileCached(const Options& opts, const fs::path& directory, const PackageGraph* graph, std::string_view entry,
-    const fs::path& output, bool library, std::vector<Diagnostic>& warnings, auto&& load, const fs::path& test = {}) {
+    const fs::path& output, bool library, std::vector<Diagnostic>& warnings, auto&& load, const fs::path& test = {}, TestTimings* timings = nullptr) {
+    PhaseTimer building(timings ? &timings->buildMs : nullptr);
     if (opts.buildProgress && !opts.rebuild) llvm::errs() << "==> 正在检查构建缓存…\n";
     BuildCache cache(directory, graph, entry, output, opts.native, opts.libraries, test, opts.rebuild);
     std::optional<NativeLibraries> native;
     auto nativeLibraries = [&]() -> const NativeLibraries& {
-        if (!native) native.emplace(graph ? buildNativePackages(*graph, entry, output, opts.native, opts.rebuild,
-            [&](NativePackageTool tool) { return cache.nativeToolFingerprint(tool); }) : NativeLibraries{});
+        if (!native) {
+            PhaseTimer preparing(timings ? &timings->nativeMs : nullptr);
+            native.emplace(graph ? buildNativePackages(*graph, entry, output, opts.native, opts.rebuild,
+                [&](NativePackageTool tool) { return cache.nativeToolFingerprint(tool); }) : NativeLibraries{});
+        }
         return *native;
     };
     if (!opts.rebuild && cache.reuse(warnings, [&] { return nativeLibraries().fingerprint(); })) {
+        if (timings) timings->reusedBuild = true;
         if (opts.buildProgress) llvm::errs() << "==> 已复用构建产物 " << pathText(output) << '\n';
         return;
     }
     auto firstWarning = warnings.size();
     if (opts.buildProgress) llvm::errs() << "==> 正在加载源码…\n";
+    PhaseTimer loading(timings ? &timings->loadMs : nullptr);
     auto program = load();
+    loading.stop();
     auto inputs = std::move(program.embeddedInputs);
-    auto artifacts = compile(opts, std::move(program), library, output, warnings, nativeLibraries);
+    auto artifacts = compile(opts, std::move(program), library, output, warnings, nativeLibraries, timings);
     cache.store(artifacts, std::span(warnings).subspan(firstWarning), inputs, nativeLibraries().fingerprint());
     if (opts.buildProgress) llvm::errs() << "==> 构建完成 " << pathText(output) << '\n';
 }
@@ -304,6 +320,8 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
     std::vector<std::string_view> testArguments;
     if (opts.testSuite == TestSuite::Fuzz) testArguments = {fuzzSeed, fuzzCountText, fuzzFirstText};
     CoverageFiles coverage;
+    ParseCache parseCache;
+    if (!opts.listTests && entries.size() > 1) parseCache.authored.emplace();
     json::Array results;
     for (const auto& entry : entries) {
         json::Object item{{"id", entry.id}, {"name", entry.name}, {"file", pathText(entry.path)}, {"status", "listed"}};
@@ -312,6 +330,8 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
             if (!opts.testJson) std::cout << entry.id << '\n';
         } else {
             auto start = std::chrono::steady_clock::now();
+            TestTimings timings;
+            if (opts.timings) parseCache.stats.emplace();
             auto name = entry.path.stem();
             if constexpr (windows) name += ".exe";
             const char* directory = opts.testSuite == TestSuite::Tests ? "test" : testDirectory(opts.testSuite);
@@ -337,16 +357,19 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
             };
             try {
                 compileCached(opts, entry.root, &graph, entry.packageId, binary, false, diagnostics.warnings,
-                    [&] { return loadProgram(graph, entry.packageId, entry.path); }, entry.path);
+                    [&] { return loadProgram(graph, entry.packageId, entry.path, nullptr, &parseCache); },
+                    entry.path, opts.timings ? &timings : nullptr);
                 phase = "run";
                 auto run = [&](const NativeOutput* streams, const fs::path& report = {}) {
                     auto arguments = testArguments;
                     auto reportPath = pathText(report);
                     if (!report.empty()) arguments.insert(arguments.end(), {"--lyra-test-coverage-output", reportPath});
+                    PhaseTimer running(opts.timings ? &timings.runMs : nullptr);
                     auto runStart = std::chrono::steady_clock::now();
                     int status = execute(binary, arguments, streams, opts.testTimeout);
                     if (opts.testSuite == TestSuite::Benchmarks)
                         item["runDurationNs"] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - runStart).count();
+                    running.stop();
                     if (!report.empty() && (!status || fs::exists(report))) mergeCoverage(report, graph.workspace, coverage);
                     return status;
                 };
@@ -376,6 +399,17 @@ int runTests(const Options& opts, AnalysisDiagnostics& diagnostics) {
             } catch (const Diagnostic& error) { failure(error); }
             catch (const fs::filesystem_error& error) { failure({"LYI0001", error.what()}); }
             item["durationMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+            if (opts.timings) {
+                const auto& parse = *parseCache.stats;
+                if (opts.testJson) item["timings"] = json::Object{{"reusedBuild", timings.reusedBuild}, {"buildMs", timings.buildMs},
+                    {"loadMs", timings.loadMs}, {"parseMs", parse.parseMs}, {"parsedFiles", parse.parsedFiles}, {"reusedFiles", parse.reusedFiles},
+                    {"checkMs", timings.checkMs}, {"nativeMs", timings.nativeMs}, {"codegenMs", timings.native.codegenMs},
+                    {"linkMs", timings.native.linkMs}, {"runMs", timings.runMs}};
+                else std::cout << llvm::formatv("{0}  构建 {1:F2} ms{2}  加载 {3:F2} ms（解析 {4:F2} ms，解析 {5} 文件，复用 {6} 文件）"
+                    "  检查 {7:F2} ms  原生依赖 {8:F2} ms  代码生成 {9:F2} ms  链接 {10:F2} ms  执行 {11:F2} ms\n",
+                    entry.id, timings.buildMs, timings.reusedBuild ? "（复用产物）" : "", timings.loadMs, parse.parseMs, parse.parsedFiles,
+                    parse.reusedFiles, timings.checkMs, timings.nativeMs, timings.native.codegenMs, timings.native.linkMs, timings.runMs).str();
+            }
         }
         if (opts.testJson) results.emplace_back(std::move(item));
     }

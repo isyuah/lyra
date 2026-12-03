@@ -14,6 +14,7 @@ module;
 #include <variant>
 #include <vector>
 #include <llvm/Support/SHA256.h>
+#include "timing.hpp"
 
 export module lyra.modules;
 import lyra.check;
@@ -34,7 +35,18 @@ const char* testDirectory(TestSuite suite);
 bool isTestEntry(const std::filesystem::path& root, const std::filesystem::path& path);
 std::vector<std::filesystem::path> testEntries(const std::filesystem::path& root, TestSuite suite = TestSuite::Tests);
 struct ParsedFileSyntax { std::string text; RecoveredSyntax parsed; };
-struct ParseCache { std::map<std::string, ParsedFileSyntax> files; };
+struct CachedAuthoredSyntax {
+    std::string text;
+    std::shared_ptr<const Module> syntax;
+    std::optional<std::size_t> conversionFile;
+    bool expressionMacros, embeds;
+};
+struct ParseStats { double parseMs{}; std::size_t parsedFiles{}, reusedFiles{}; };
+struct ParseCache {
+    std::map<std::string, ParsedFileSyntax> files;
+    std::optional<std::map<std::pair<std::filesystem::path, bool>, CachedAuthoredSyntax>> authored;
+    std::optional<ParseStats> stats;
+};
 struct EditorProbeEnvironment;
 struct ReferenceModule { std::string name, package, version; std::filesystem::path root; bool selected; };
 struct ReferenceExport { std::string module, name; SourceAnchor origin; std::optional<SourceAnchor> alias{}; std::optional<MacroKind> macro{}; std::optional<Span> documentation{}; };
@@ -956,7 +968,7 @@ void keepMacroDependencies(Module& syntax, const SymbolDependencies& dependencie
 
 struct MacroDependencies {
     const std::vector<Source>& sources;
-    const std::vector<Module>& files;
+    const std::vector<std::shared_ptr<const Module>>& files;
     const std::map<std::string, Space>& spaces;
     const std::map<std::string, const ResolvedPackage*>& packages;
     const std::map<std::string, std::string>& prefixes;
@@ -975,7 +987,7 @@ struct MacroDependencies {
         auto appendModule = [&](const std::string& module) {
             scopes.emplace(module, Space{spaces.at(module).package});
             for (std::size_t file = 0; file < sources.size(); ++file)
-                if (sources[file].moduleId == module) append(sources[file], files[file]);
+                if (sources[file].moduleId == module) append(sources[file], *files[file]);
         };
         read.insert(coreModule);
         appendModule(coreModule);
@@ -1623,7 +1635,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         program.sources.push_back(loadSource(*testFile, root, overlays));
     }
     Module authored;
-    std::vector<Module> fileSyntax;
+    std::vector<std::shared_ptr<const Module>> fileSyntax;
     std::vector<bool> expressionMacros;
     std::map<std::pair<fs::path, Span>, std::shared_ptr<const EmbedData>> embedded;
     auto bindEmbeds = [&](Module& syntax, const Source& source) {
@@ -1657,22 +1669,70 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
         program.incompleteDeclaration |= parsed.incompleteDeclaration;
         return std::move(parsed.syntax);
     };
+    auto parseStrict = [&](std::size_t file, bool allowExpressions) -> std::pair<std::shared_ptr<const Module>, bool> {
+        const auto& source = program.sources[file];
+        auto* stats = parseCache && parseCache->stats ? &*parseCache->stats : nullptr;
+        auto* cache = parseCache && parseCache->authored && (!testFile || source.path != *testFile) ? &*parseCache->authored : nullptr;
+        auto materialize = [&](const CachedAuthoredSyntax& parsed) -> std::shared_ptr<const Module> {
+            const bool rebaseConversions = parsed.conversionFile && *parsed.conversionFile != file;
+            if (!parsed.embeds && !rebaseConversions) return parsed.syntax;
+            auto syntax = std::make_shared<Module>(*parsed.syntax);
+            if (rebaseConversions) for (auto& function : syntax->functions)
+                if (function.conversion) function.name.text = implicitConversionName(file, function.name.span);
+            if (parsed.embeds) bindEmbeds(*syntax, source);
+            return syntax;
+        };
+        if (cache) {
+            auto found = cache->find({source.path, allowExpressions});
+            if (found != cache->end() && found->second.text == source.text) {
+                if (stats) ++stats->reusedFiles;
+                return {materialize(found->second), found->second.expressionMacros};
+            }
+        }
+        auto syntax = std::make_shared<Module>();
+        std::vector<ExpressionExpansion> calls;
+        {
+            if (stats) ++stats->parsedFiles;
+            PhaseTimer parsing(stats ? &stats->parseMs : nullptr);
+            parseFile(*syntax, source, file, allowExpressions ? &calls : nullptr);
+        }
+        if (!cache) {
+            bindEmbeds(*syntax, source);
+            return {std::move(syntax), !calls.empty()};
+        }
+        auto embeds = std::ranges::any_of(syntax->functions, [](const auto& function) {
+            return std::ranges::any_of(function.expressions, [](const auto& expression) {
+                return std::holds_alternative<EmbedExpression>(expression.node);
+            });
+        });
+        // Implicit conversion names carry the file index from the parsing context.
+        auto conversionFile = std::ranges::any_of(syntax->functions, &Function::conversion) ? std::optional(file) : std::nullopt;
+        auto stored = cache->insert_or_assign({source.path, allowExpressions},
+            CachedAuthoredSyntax{source.text, std::move(syntax), conversionFile, !calls.empty(), embeds});
+        return {materialize(stored.first->second), !calls.empty()};
+    };
     auto parseAuthored = [&](std::size_t file) {
         checkAnalysisCancellation();
         const auto& source = program.sources[file];
-        std::vector<ExpressionExpansion> calls;
-        Module syntax;
-        if (probe) {
-            const auto& parsed = indexedFile(source, probe->cache);
-            syntax = parsed.syntax;
-            calls = parsed.expressions;
-        } else if (editorProbe) syntax = indexFileSyntax(source, &calls);
-        else if (diagnostics) syntax = parseRecovering(source, &calls);
-        else parseFile(syntax, source, file, &calls);
-        bindEmbeds(syntax, source);
-        appendCachedSyntax(authored, syntax, file);
+        std::shared_ptr<const Module> syntax;
+        bool hasExpressions;
+        if (probe || editorProbe || diagnostics) {
+            std::vector<ExpressionExpansion> calls;
+            auto parsed = std::make_shared<Module>();
+            if (probe) {
+                const auto& indexed = indexedFile(source, probe->cache);
+                *parsed = indexed.syntax;
+                hasExpressions = !indexed.expressions.empty();
+            } else {
+                *parsed = editorProbe ? indexFileSyntax(source, &calls) : parseRecovering(source, &calls);
+                hasExpressions = !calls.empty();
+            }
+            bindEmbeds(*parsed, source);
+            syntax = std::move(parsed);
+        } else std::tie(syntax, hasExpressions) = parseStrict(file, true);
+        appendCachedSyntax(authored, *syntax, file);
         fileSyntax.push_back(std::move(syntax));
-        expressionMacros.push_back(!calls.empty());
+        expressionMacros.push_back(hasExpressions);
     };
     for (std::size_t file = 0; file < program.sources.size(); ++file) parseAuthored(file);
     std::map<std::string, ResolvedPackage> bundled;
@@ -1695,12 +1755,11 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             program.sources.push_back(std::move(source));
             auto file = program.sources.size() - 1;
             if (handwritten) parseAuthored(file);
-            else {
-                auto syntax = diagnostics ? parseRecovering(program.sources.back(), nullptr) : Module{};
-                if (!diagnostics) parseFile(syntax, program.sources.back(), file);
+            else if (diagnostics) {
+                auto syntax = parseRecovering(program.sources.back(), nullptr);
                 bindEmbeds(syntax, program.sources.back());
                 appendCachedSyntax(program.syntax, syntax, file);
-            }
+            } else appendCachedSyntax(program.syntax, *parseStrict(file, false).first, file);
         }
     };
     auto loadBundled = [&](Module& syntax, bool handwritten) {
@@ -1850,7 +1909,7 @@ Compilation loadProgram(const PackageGraph& graph, const std::string& entry, con
             else parseFile(syntax, source, file);
             bindEmbeds(syntax, source);
             appendCachedSyntax(program.syntax, syntax, file);
-        } else appendCachedSyntax(program.syntax, fileSyntax[file], file);
+        } else appendCachedSyntax(program.syntax, *fileSyntax[file], file);
     }
     std::vector<TypedMacroUse> typed;
     if (!program.syntax.expansions.empty()) {
